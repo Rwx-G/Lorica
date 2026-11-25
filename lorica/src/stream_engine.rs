@@ -28,7 +28,8 @@
 //!   because a worker creates its RPC endpoint after its stream runtime;
 //!   an empty slot admits, the fail-open policy of an RPC failure. In
 //!   worker mode an admission reads the supervisor's published circuit
-//!   state first and asks only to have a probe arbitrated.
+//!   state first and asks only to have a probe arbitrated, and success
+//!   reports are coalesced per circuit.
 //! - [`HickoryResolve`]: `hickory-resolver` from the system
 //!   configuration with the hosts file, which returns the record TTLs a
 //!   TTL-bounded schedule needs (D-n).
@@ -268,6 +269,138 @@ impl BackendSelector for StreamSelector {
     }
 }
 
+/// How long a worker holds back the non-probe success reports of one
+/// stream circuit after sending one (Story 12.12 Lot O, N1).
+///
+/// Every UDP session and TCP connection that succeeds reports, and over
+/// RPC each report is a supervisor round trip: a 30,000 sessions/s DNS
+/// flood sent 30,000 of them a second, which the supervisor serves on the
+/// same channels as HTTP, and HTTP p99 on that node rose from 1.7 ms to
+/// 290 ms. The supervisor's registry reads a success as "no consecutive
+/// failures, and close an open or half-open circuit", so a run of
+/// successes acts as one: holding them back for this long changes
+/// nothing for this worker's own sequence of outcomes. What can move, by
+/// at most this window, is where the held success lands among OTHER
+/// workers' reports. 100 ms keeps a busy circuit to about ten success
+/// reports a second per worker.
+pub const STREAM_SUCCESS_REPORT_WINDOW: Duration = Duration::from_millis(100);
+
+/// A circuit as the supervisor's registry keys it: the stream's breaker
+/// key and the backend address.
+type Circuit = (String, String);
+
+/// The non-probe success reports a worker holds back, per circuit, for
+/// [`STREAM_SUCCESS_REPORT_WINDOW`].
+///
+/// A circuit with no entry has no window open: its next success is sent
+/// at once, by a flush task that then reopens the window every
+/// [`STREAM_SUCCESS_REPORT_WINDOW`] for as long as successes keep coming
+/// and drops the entry after a window in which none came, so a churning
+/// stream table leaves nothing behind.
+#[derive(Default)]
+struct HeldSuccesses {
+    circuits: parking_lot::Mutex<HashMap<Circuit, HeldSuccess>>,
+}
+
+struct HeldSuccess {
+    /// A success recorded since the last one sent.
+    pending: bool,
+    /// Held across every report this gate sends for the circuit while
+    /// the entry lives, so that a success recorded before a failure
+    /// reaches the supervisor before that failure, not after it.
+    sending: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl HeldSuccesses {
+    /// Mark a success of `circuit` pending, and start its flush task if
+    /// no window is open.
+    fn record_success(self: &Arc<Self>, engine: Arc<BreakerEngine>, circuit: Circuit) {
+        {
+            let mut circuits = self.circuits.lock();
+            if let Some(held) = circuits.get_mut(&circuit) {
+                held.pending = true;
+                return;
+            }
+            circuits.insert(
+                circuit.clone(),
+                HeldSuccess {
+                    pending: true,
+                    sending: Arc::default(),
+                },
+            );
+        }
+        tokio::spawn(Arc::clone(self).flush(engine, circuit));
+    }
+
+    /// Send the pending success of `circuit` now, then once per window
+    /// while one became pending in it; drop the entry after a window that
+    /// left nothing pending and in which no failure is being sent.
+    async fn flush(self: Arc<Self>, engine: Arc<BreakerEngine>, circuit: Circuit) {
+        loop {
+            if let Some(sending) = self.sending_of(&circuit) {
+                let _turn = sending.lock().await;
+                self.send_pending(&engine, &circuit).await;
+            }
+            tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW).await;
+            if self.drop_if_idle(&circuit) {
+                return;
+            }
+        }
+    }
+
+    /// Drop the entry of `circuit` if nothing is pending and no failure
+    /// holds its `sending` lock: the entry's own reference is then the
+    /// only one.
+    fn drop_if_idle(&self, circuit: &Circuit) -> bool {
+        let mut circuits = self.circuits.lock();
+        let idle = circuits
+            .get(circuit)
+            .is_none_or(|held| !held.pending && Arc::strong_count(&held.sending) == 1);
+        if idle {
+            circuits.remove(circuit);
+        }
+        idle
+    }
+
+    /// Send a failure of `circuit`, after the success held back for it if
+    /// there is one: the supervisor must see this worker's outcomes in
+    /// the order they happened, or a failure could be counted and then
+    /// reset by a success that preceded it.
+    async fn record_failure(&self, engine: &BreakerEngine, circuit: &Circuit, was_probe: bool) {
+        let sending = self.sending_of(circuit);
+        let _turn = match &sending {
+            Some(sending) => Some(sending.lock().await),
+            None => None,
+        };
+        if sending.is_some() {
+            self.send_pending(engine, circuit).await;
+        }
+        engine
+            .record(&circuit.0, &circuit.1, false, was_probe)
+            .await;
+    }
+
+    fn sending_of(&self, circuit: &Circuit) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.circuits
+            .lock()
+            .get(circuit)
+            .map(|held| Arc::clone(&held.sending))
+    }
+
+    /// Send the success pending for `circuit`, if any. The caller holds
+    /// the circuit's `sending` lock.
+    async fn send_pending(&self, engine: &BreakerEngine, circuit: &Circuit) {
+        let pending = self
+            .circuits
+            .lock()
+            .get_mut(circuit)
+            .is_some_and(|held| std::mem::take(&mut held.pending));
+        if pending {
+            engine.record(&circuit.0, &circuit.1, true, false).await;
+        }
+    }
+}
+
 /// The circuit breaker of the stream engines (D-g): the process's
 /// [`BreakerEngine`], once installed.
 ///
@@ -275,9 +408,9 @@ impl BackendSelector for StreamSelector {
 /// breaker is this process's own) a circuit a stream's failure opens
 /// raises `stream_backend_down` (Story 12.9 D-h). In worker mode the
 /// registry, and so the alert, is the supervisor's: a failure report
-/// waits for its answer (D-g), a success report is sent from a task of
-/// its own and waits for nothing. An admission reads the state the
-/// supervisor publishes in the shared region
+/// waits for its answer (D-g), a success report waits for nothing and is
+/// coalesced per circuit ([`STREAM_SUCCESS_REPORT_WINDOW`]). An admission
+/// reads the state the supervisor publishes in the shared region
 /// ([`StreamBreakerGate::reading_published`]) and asks the supervisor
 /// only when that state leaves the answer to it: an open circuit past
 /// its cooldown, a half-open one, or a circuit the table cannot hold.
@@ -286,6 +419,7 @@ pub struct StreamBreakerGate {
     engine: ArcSwapOption<BreakerEngine>,
     alerts: Option<Arc<StreamAlerts>>,
     published: Option<&'static lorica_shmem::SharedRegion>,
+    held_successes: Arc<HeldSuccesses>,
 }
 
 impl std::fmt::Debug for StreamBreakerGate {
@@ -363,6 +497,25 @@ impl BreakerGate for StreamBreakerGate {
         })
     }
 
+    /// Report the outcome of an attempt to the installed engine.
+    ///
+    /// Over RPC (worker mode) a success report's answer changes nothing
+    /// for the attempt that made it, so the connection or session never
+    /// waits for it (Phase 1 audit, C9). A non-probe success is coalesced
+    /// per circuit: at most one is sent every
+    /// [`STREAM_SUCCESS_REPORT_WINDOW`], the first at once and the last of
+    /// a window when the window ends, so the last success is never lost.
+    /// N consecutive successes act on the supervisor's registry as one
+    /// does, so this worker's sequence of outcomes means what it meant;
+    /// only its interleaving with other workers' reports can shift, by at
+    /// most the window. A probe's success is sent at once, never held:
+    /// it is what closes a half-open circuit.
+    ///
+    /// A failure report is awaited: the attempt already failed, and this
+    /// worker's next admission must not overtake the failure that opens
+    /// the circuit. A success of the same circuit still held back is sent
+    /// first, and answered, before the failure is sent, so that a success
+    /// recorded before a failure is never counted after it.
     fn record<'a>(
         &'a self,
         stream_id: &'a str,
@@ -385,18 +538,20 @@ impl BreakerGate for StreamBreakerGate {
                         alerts.breaker_opened(stream_id, &backend.address);
                     }
                 }
-                // Over RPC a success report is a supervisor round trip on
-                // every connection, and its answer changes nothing for the
-                // attempt that made it: the connection or session goes on
-                // without waiting for it (Phase 1 audit, C9). A failure
-                // report is still awaited: the attempt already failed, and
-                // this worker's next admission must not overtake the
-                // failure that opens the circuit.
-                (BreakerEngine::Rpc { .. }, _) if success => {
+                (BreakerEngine::Rpc { .. }, _) if success && was_probe => {
                     let address = backend.address.clone();
                     tokio::spawn(async move {
-                        engine.record(&key, &address, success, was_probe).await;
+                        engine.record(&key, &address, true, true).await;
                     });
+                }
+                (BreakerEngine::Rpc { .. }, _) if success => {
+                    self.held_successes
+                        .record_success(engine, (key, backend.address.clone()));
+                }
+                (BreakerEngine::Rpc { .. }, _) => {
+                    self.held_successes
+                        .record_failure(&engine, &(key, backend.address.clone()), was_probe)
+                        .await
                 }
                 _ => {
                     engine
@@ -851,5 +1006,51 @@ mod tests {
 
         p.geoip.unload();
         assert_eq!(p.gate.country(us), None);
+    }
+
+    /// An RPC breaker engine whose supervisor end answers every request
+    /// and counts the reports.
+    fn answering_rpc_engine() -> (Arc<BreakerEngine>, Arc<std::sync::atomic::AtomicUsize>) {
+        let (worker_end, supervisor_end) =
+            tokio::net::UnixStream::pair().expect("test setup: UnixStream::pair");
+        let (endpoint, _worker_incoming) = lorica_command::RpcEndpoint::new(worker_end);
+        let (supervisor, mut incoming) = lorica_command::RpcEndpoint::new(supervisor_end);
+        let reports = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&reports);
+        tokio::spawn(async move {
+            let _supervisor = supervisor;
+            while let Some(request) = incoming.recv().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = request.reply_ok().await;
+            }
+        });
+        let engine = BreakerEngine::rpc(endpoint, Duration::from_millis(500));
+        (Arc::new(engine), reports)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_circuit_whose_window_ends_with_nothing_held_back_is_forgotten() {
+        let (engine, reports) = answering_rpc_engine();
+        let held = Arc::new(HeldSuccesses::default());
+        let circuit = || (stream_breaker_key("s1"), "192.0.2.10:5432".to_string());
+
+        held.record_success(Arc::clone(&engine), circuit());
+        held.record_success(Arc::clone(&engine), circuit());
+        assert_eq!(held.circuits.lock().len(), 1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !held.circuits.lock().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the circuit's entry outlived its windows"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sent = reports.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((1..=2).contains(&sent), "{sent} success reports");
+
+        // A failure with no window open sends at once and leaves nothing.
+        held.record_failure(&engine, &circuit(), false).await;
+        assert_eq!(reports.load(std::sync::atomic::Ordering::SeqCst), sent + 1);
+        assert!(held.circuits.lock().is_empty());
     }
 }

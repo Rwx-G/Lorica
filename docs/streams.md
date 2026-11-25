@@ -645,7 +645,13 @@ sub-microsecond. There is no cache to expire. A circuit a probe closes
 is admitted locally again once that probe's success report reaches the
 supervisor; success reports are sent without waiting for an answer, so
 for that instant the circuit reads half-open and connects ask, as they
-did. HTTP routes still ask the supervisor on every request. A single
+did. A worker sends at most one other success report per circuit every
+100 ms (`STREAM_SUCCESS_REPORT_WINDOW`): the first at once, the rest of
+the window as one report when it ends, or before a failure of the same
+circuit, which then follows it. The registry reads a run of successes
+as one, so each worker's outcomes count as before; what can move, by at
+most the window, is where a held success falls among other workers'
+reports. HTTP routes still ask the supervisor on every request. A single
 process has its breaker in-process and has nothing to publish
 ([worker shared state](architecture/worker-shared-state.md), § 7 WPAR-3).
 

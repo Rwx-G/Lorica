@@ -3572,11 +3572,21 @@ mod supervisor_tests {
         counted_breaker_rpc_worker(registry, Arc::default())
     }
 
-    /// [`breaker_rpc_worker`], counting in `queries` every breaker query
-    /// that reaches the supervisor end.
+    /// The breaker traffic that reaches the supervisor end of one test
+    /// worker's channel.
+    #[derive(Default)]
+    struct BreakerTraffic {
+        queries: std::sync::atomic::AtomicUsize,
+        /// Every report as `(success, was_probe)`, in the order the
+        /// registry applied them.
+        reports: parking_lot::Mutex<Vec<(bool, bool)>>,
+    }
+
+    /// [`breaker_rpc_worker`], recording in `traffic` every breaker query
+    /// and report that reaches the supervisor end.
     fn counted_breaker_rpc_worker(
         registry: Arc<SupervisorBreakerRegistry>,
-        queries: Arc<std::sync::atomic::AtomicUsize>,
+        traffic: Arc<BreakerTraffic>,
     ) -> lorica_command::RpcEndpoint {
         let (supervisor_end, worker_end) =
             tokio::net::UnixStream::pair().expect("test setup: UnixStream::pair");
@@ -3588,10 +3598,17 @@ mod supervisor_tests {
             while let Some(inc) = supervisor_incoming.recv().await {
                 match inc.command_type() {
                     lorica_command::CommandType::BreakerQuery => {
-                        queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        traffic
+                            .queries
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         handle_breaker_query(inc, &registry).await
                     }
                     lorica_command::CommandType::BreakerReport => {
+                        if let Some(lorica_command::command::Payload::BreakerReport(r)) =
+                            &inc.command().payload
+                        {
+                            traffic.reports.lock().push((r.success, r.was_probe));
+                        }
                         handle_breaker_report(inc, &registry).await
                     }
                     _ => {
@@ -3699,13 +3716,13 @@ mod supervisor_tests {
     /// Two workers' stream gates over one registry that publishes into a
     /// fresh shared region, as the supervisor's does: each gate reads the
     /// region through a mapping of its own, as a forked worker does, and
-    /// asks over an RPC endpoint of its own. Every breaker query that
-    /// reaches the registry is counted in `queries`.
+    /// asks over an RPC endpoint of its own. The breaker traffic of each
+    /// worker that reaches the registry is recorded in `traffic`.
     struct PublishedWorkers {
         registry: Arc<SupervisorBreakerRegistry>,
         region: &'static lorica_shmem::SharedRegion,
         gates: Vec<lorica::stream_engine::StreamBreakerGate>,
-        queries: Arc<std::sync::atomic::AtomicUsize>,
+        traffic: Vec<Arc<BreakerTraffic>>,
     }
 
     impl PublishedWorkers {
@@ -3715,9 +3732,10 @@ mod supervisor_tests {
                 lorica_shmem::SharedRegion::create_supervisor().expect("test setup: region");
             let registry =
                 Arc::new(SupervisorBreakerRegistry::new(threshold, cooldown).publishing_to(region));
-            let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let gates = (0..2)
-                .map(|_| {
+            let traffic: Vec<Arc<BreakerTraffic>> = (0..2).map(|_| Arc::default()).collect();
+            let gates = traffic
+                .iter()
+                .map(|traffic| {
                     let worker_fd = fd.try_clone().expect("test setup: dup").into_raw_fd();
                     // SAFETY: a fresh duplicate of the region's own memfd,
                     // owned by nothing else.
@@ -3726,7 +3744,7 @@ mod supervisor_tests {
                     let gate =
                         lorica::stream_engine::StreamBreakerGate::new().reading_published(mapping);
                     gate.install(lorica::proxy_wiring::BreakerEngine::rpc(
-                        counted_breaker_rpc_worker(Arc::clone(&registry), Arc::clone(&queries)),
+                        counted_breaker_rpc_worker(Arc::clone(&registry), Arc::clone(traffic)),
                         Duration::from_millis(500),
                     ));
                     gate
@@ -3736,12 +3754,39 @@ mod supervisor_tests {
                 registry,
                 region,
                 gates,
-                queries,
+                traffic,
             }
         }
 
+        /// The breaker queries of both workers.
         fn queries(&self) -> usize {
-            self.queries.load(std::sync::atomic::Ordering::SeqCst)
+            self.traffic
+                .iter()
+                .map(|t| t.queries.load(std::sync::atomic::Ordering::SeqCst))
+                .sum()
+        }
+
+        /// The reports of `worker` the registry applied, in order.
+        fn reports(&self, worker: usize) -> Vec<(bool, bool)> {
+            self.traffic[worker].reports.lock().clone()
+        }
+
+        /// The reports of `worker` once there are at least `count`, or
+        /// as they stand after `within`.
+        async fn reports_within(
+            &self,
+            worker: usize,
+            count: usize,
+            within: Duration,
+        ) -> Vec<(bool, bool)> {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let reports = self.reports(worker);
+                if reports.len() >= count || tokio::time::Instant::now() >= deadline {
+                    return reports;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
 
         async fn admit(&self, worker: usize) -> lorica_stream::Admission {
@@ -3881,6 +3926,120 @@ mod supervisor_tests {
             assert_eq!(w.admit(worker).await, Admission::Allow);
         }
         assert_eq!(w.queries(), settled, "closed again, admitted locally");
+    }
+
+    const SUCCESS: (bool, bool) = (true, false);
+    const FAILURE: (bool, bool) = (false, false);
+    const PROBE_SUCCESS: (bool, bool) = (true, true);
+    /// Far longer than a report's round trip on a socketpair.
+    const DELIVERY: Duration = Duration::from_secs(2);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_of_stream_successes_is_one_report_then_one_at_the_end_of_its_window() {
+        use lorica::stream_engine::STREAM_SUCCESS_REPORT_WINDOW;
+        let w = PublishedWorkers::new(5, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(
+            w.reports_within(0, 1, DELIVERY).await,
+            [SUCCESS],
+            "the first success of a circuit is sent at once"
+        );
+
+        for _ in 0..200 {
+            w.record(0, true, false).await;
+        }
+        assert_eq!(w.reports(0), [SUCCESS], "held back inside the window");
+        tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW * 4).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS, SUCCESS],
+            "one trailing report for the whole burst, then nothing"
+        );
+        assert!(w.reports(1).is_empty(), "the other worker reported nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_held_back_stream_success_reaches_the_supervisor_when_its_window_ends() {
+        use lorica_stream::Admission;
+        let w = PublishedWorkers::new(3, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, false, false).await;
+        w.record(0, false, false).await;
+        // Inside the window the first success opened: held back.
+        w.record(0, true, false).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE, FAILURE]);
+
+        assert_eq!(
+            w.reports_within(0, 4, DELIVERY).await,
+            [SUCCESS, FAILURE, FAILURE, SUCCESS],
+            "the trailing success is sent when the window ends"
+        );
+        // It reset the consecutive failures: one more does not open.
+        w.record(1, false, false).await;
+        assert_eq!(w.admit(1).await, Admission::Allow);
+        assert_eq!(
+            w.registry.query(
+                &lorica::stream_engine::stream_breaker_key(PUBLISHED_STREAM_ID),
+                &stream_backend().address
+            ),
+            lorica_command::BreakerDecision::Allow
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_back_stream_success_reaches_the_supervisor_before_the_failure_after_it() {
+        use lorica::stream_engine::STREAM_SUCCESS_REPORT_WINDOW;
+        use lorica_stream::Admission;
+        let w = PublishedWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, false, false).await;
+        for _ in 0..10 {
+            w.record(0, true, false).await;
+        }
+        // The failure report is awaited, and the success held back
+        // before it is sent first: no waiting for the window here.
+        w.record(0, false, false).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE, SUCCESS, FAILURE]);
+        assert_eq!(
+            w.admit(1).await,
+            Admission::Allow,
+            "failure, success, failure: one consecutive failure, below the threshold"
+        );
+
+        // The other worker's failure is the second consecutive one.
+        w.record(1, false, false).await;
+        for worker in 0..2 {
+            assert_eq!(w.admit(worker).await, Admission::Deny);
+        }
+        tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS, FAILURE, SUCCESS, FAILURE],
+            "the success sent before the failure is not sent again"
+        );
+        assert_eq!(w.admit(0).await, Admission::Deny);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_probe_success_is_reported_at_once_inside_a_window() {
+        let w = PublishedWorkers::new(5, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        for _ in 0..5 {
+            w.record(0, true, false).await;
+        }
+        w.record(0, true, true).await;
+        // The probe lands while the successes before it are still held.
+        assert_eq!(
+            w.reports_within(0, 2, DELIVERY).await,
+            [SUCCESS, PROBE_SUCCESS]
+        );
+        assert_eq!(
+            w.reports_within(0, 3, DELIVERY).await,
+            [SUCCESS, PROBE_SUCCESS, SUCCESS]
+        );
     }
 
     /// A worker on the far end of a real RPC socketpair that answers
