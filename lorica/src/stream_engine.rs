@@ -86,7 +86,10 @@ pub const STREAM_BREAKER_PREFIX: &str = "stream:";
 
 /// The breaker key of `stream_id`: [`STREAM_BREAKER_PREFIX`] and the id.
 pub fn stream_breaker_key(stream_id: &str) -> String {
-    format!("{STREAM_BREAKER_PREFIX}{stream_id}")
+    // Built on every admission and report of a stream session: `concat`
+    // sizes the string once and copies, where `format!` runs the whole
+    // formatting machinery for the same bytes.
+    [STREAM_BREAKER_PREFIX, stream_id].concat()
 }
 
 /// Per-attempt timeout of the system resolver. With
@@ -905,6 +908,14 @@ pub fn stream_client_identities<E>(
 mod tests {
     use super::*;
     use lorica_config::connection_filter::ConnectionFilterPolicy;
+
+    #[test]
+    fn a_stream_breaker_key_is_the_prefix_and_the_id() {
+        // The supervisor reads a stream's id back this way from the
+        // breaker reports it receives.
+        let key = stream_breaker_key("s1");
+        assert_eq!(key.strip_prefix(STREAM_BREAKER_PREFIX), Some("s1"));
+    }
 
     /// The MaxMind country test database the e2e GeoIP profile mounts.
     const GEOIP_FIXTURE: &str = concat!(
