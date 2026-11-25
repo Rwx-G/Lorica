@@ -388,10 +388,7 @@ impl Inner {
         if !session.retired() {
             self.sessions().insert(key, Arc::clone(&session));
         }
-        let reply_from = match d.socket.local_addr() {
-            Ok(bound) if bound.ip().is_unspecified() => Some(d.local.ip()),
-            _ => None,
-        };
+        let reply_from = d.wildcard.then_some(d.local.ip());
         let task = SessionTask {
             session,
             tracked: d.tracker.register(d.bind_gen, Arc::clone(snapshot)),

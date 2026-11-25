@@ -290,7 +290,15 @@ async fn receive_loop(
         let draining = *mode.borrow() == LoopMode::Draining;
         let received = with_receive_buffer(|buf| {
             let (len, source, local) = receive(&socket, wildcard, bound, buf)?;
-            deliver(&ctx, &socket, &buf[..len], source, local, draining);
+            deliver(
+                &ctx,
+                &socket,
+                &buf[..len],
+                source,
+                local,
+                wildcard,
+                draining,
+            );
             Ok::<(), io::Error>(())
         });
         let Err(e) = received else {
@@ -386,6 +394,7 @@ fn deliver(
     payload: &[u8],
     source: SocketAddr,
     local: SocketAddr,
+    wildcard: bool,
     draining: bool,
 ) {
     let Some(handler) = ctx.engines.udp.as_ref() else {
@@ -403,6 +412,7 @@ fn deliver(
         payload,
         source,
         local,
+        wildcard,
         socket,
         bind_gen: ctx.bind_gen,
         snapshot: &snapshot,

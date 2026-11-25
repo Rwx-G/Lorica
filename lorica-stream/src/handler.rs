@@ -106,6 +106,10 @@ pub struct Datagram<'a> {
     /// dual-stack `[::]` socket), so a reply sent with it as source
     /// leaves from the address the client targeted.
     pub local: SocketAddr,
+    /// Whether the socket is bound to `0.0.0.0` or `[::]`, as the
+    /// receive loop read it once for the socket: a reply from it must
+    /// then name `local` as its source.
+    pub wildcard: bool,
     /// The worker slot's socket it arrived on, to answer from.
     pub socket: &'a Arc<UdpSocket>,
     /// The binding the socket belongs to.
