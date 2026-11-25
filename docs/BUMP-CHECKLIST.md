@@ -33,6 +33,10 @@ When bumping the version, update ALL of these files:
 - [ ] `lorica-stream/Cargo.toml` - lorica-config, lorica-worker, lorica-shmem versions
 - [ ] `lorica-bench/Cargo.toml` - lorica-config, lorica-metrics, lorica-notify versions
 - [ ] `lorica-notify/Cargo.toml` - lorica-metrics version
+- [ ] `Cargo.lock` - the product crates' own entries. The next `cargo build`
+      rewrites them from the manifests; commit them with the bump, since a
+      lockfile left at the old version is rewritten by the first build after
+      the merge
 
 ## Frontend and API spec
 - [ ] `lorica-dashboard/frontend/package.json` - `version`
@@ -45,6 +49,9 @@ When bumping the version, update ALL of these files:
 - [ ] `README.md` - version badge
 - [ ] `README.md` - the roadmap table: the shipped row moves to `Shipped`, and
       the next version gets its own row
+- [ ] `README.md` - the test counts and the version that opens their
+      paragraph ("At x.y.z the two product-crate steps run ..."), and the
+      two test badges: recount them as "Drift checks" below says
 - [ ] `CHANGELOG.md` - move `[Unreleased]` to `[x.y.z] - YYYY-MM-DD`
 - [ ] `COMPARISON.md` - the `Last updated` line (date and version), and any
       table row the cycle moved. It sat at v1.6.0 until v1.8.0 because nothing
