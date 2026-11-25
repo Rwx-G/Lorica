@@ -4,6 +4,10 @@
 # exactly as the CI job `test-deb-upgrade` does, then unpacked onto the
 # same Debian 12 base as the e2e runtime image. Test image only.
 #
+# The default version is the rollback scenarios' (Story 12.1 AC #3).
+# docker-compose.perf.yml passes LORICA_BASELINE_VERSION for NFR1, whose
+# baseline is the latest release (D-k as amended on 2026-11-25).
+#
 # The key comes from a named build context, because the repository's
 # .dockerignore keeps docs/ out of the default one:
 #

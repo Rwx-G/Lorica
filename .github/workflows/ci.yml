@@ -413,7 +413,7 @@ jobs:
     needs: lint
     runs-on: ubuntu-latest
     # The performance phase of Story 12.12: Lorica against nginx `stream`
-    # and against the released 1.10.7, as ratios. A shared runner is too
+    # and against the latest release (NFR1), as ratios. A shared runner is too
     # noisy for those ratios (AC #5), so here they are published, never
     # gated: --perf-advisory exits 0 on any verdict, and continue-on-error
     # keeps a harness error or a timeout from failing the workflow. The
@@ -421,8 +421,12 @@ jobs:
     # released, and never fails on them. On a 4-CPU runner the phase
     # takes the small cpuset layout; the summary says which ran. The
     # gate is the local release run, which has the machine to itself.
+    # The small layout took 58 min at 10 p99 runs per arm; the 20 of D-k's
+    # 2026-11-25 amendment add 80 runs of about 22 s (connect 2 arms,
+    # NFR1 HTTP and HTTPS p99 3 arms each), about 29 min, before the
+    # image builds and any re-run of an incomplete p99 attempt.
     continue-on-error: true
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - name: Run the performance phase (advisory)

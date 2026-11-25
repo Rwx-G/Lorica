@@ -2,8 +2,9 @@
 # The performance phase of the e2e suite (Story 12.12 D-i to D-l), run by
 # run.sh on the host. Lorica 1.11.0 against nginx `stream` (TCP throughput
 # and CPU per GiB both ways, connection setup, a UDP hold at 80 % of
-# Lorica's ceiling), and NFR1 against the released 1.10.7 (HTTP, gated;
-# HTTPS, reported). Every number it gates on is a ratio taken on this
+# Lorica's ceiling), and NFR1 against the latest released version,
+# 1.10.10 (HTTP, gated; HTTPS, reported; docker-compose.perf.yml names the
+# version). Every number it gates on is a ratio taken on this
 # machine in this run.
 #
 # Usage: perf/run-perf.sh [--build] [--keep] [--advisory]
@@ -22,7 +23,7 @@
 #   PERF_REPS          repetitions per arm and attempt of the spread-rule
 #                      measurements, at least 5 (default 5)
 #   PERF_P99_REPS      repetitions per arm of the p99 measurements (connect,
-#                      nfr1-*-p99), at least 10 (default 10, D-k amendment)
+#                      nfr1-*-p99), at least 20 (default 20, D-k amendments)
 #   PERF_BOOTSTRAP_SEED  seed of the p99 bootstrap (default 12012), recorded
 #   PERF_MAX_RERUNS    re-runs of an inconclusive spread-rule measurement, or
 #                      of a p99 one that came back with too few runs (default 3)
@@ -56,7 +57,7 @@ PERF_PROJECT=lorica-e2e-perf
 export L4_IMAGE_TAG="${L4_IMAGE_TAG:-local}"
 PERF_RELEASE_RUN="${PERF_RELEASE_RUN:-0}"
 PERF_REPS="${PERF_REPS:-5}"
-PERF_P99_REPS="${PERF_P99_REPS:-10}"
+PERF_P99_REPS="${PERF_P99_REPS:-20}"
 PERF_BOOTSTRAP_SEED="${PERF_BOOTSTRAP_SEED:-12012}"
 PERF_MAX_RERUNS="${PERF_MAX_RERUNS:-3}"
 PERF_MEASUREMENTS="${PERF_MEASUREMENTS:-tcp-up,tcp-down,connect,udp,nfr1-http,nfr1-https}"
@@ -65,8 +66,8 @@ if [ "$PERF_REPS" -lt 5 ]; then
     exit 2
 fi
 # analyse.py's P99_RUNS: an attempt with fewer runs per arm is incomplete.
-if [ "$PERF_P99_REPS" -lt 10 ]; then
-    echo "run-perf.sh: PERF_P99_REPS must be at least 10 (Story 12.12 D-k, amended 2026-11-24)" >&2
+if [ "$PERF_P99_REPS" -lt 20 ]; then
+    echo "run-perf.sh: PERF_P99_REPS must be at least 20 (Story 12.12 D-k, amended 2026-11-24 and 2026-11-25)" >&2
     exit 2
 fi
 
@@ -321,7 +322,7 @@ for svc in perf-lorica perf-lorica-baseline; do
         | perf_compose exec -T perf-client sh -c "cat > /tmp/perf-api-${svc}.initial"
 done
 
-# The NFR1 route on both versions, through endpoints 1.10.7 has too: a
+# The NFR1 route on both versions, through endpoints the baseline has too: a
 # backend, a self-signed certificate and a route answering on the plain
 # HTTP listener and on HTTPS. Returns once both answer 200 with the 1 KiB
 # body.
@@ -634,7 +635,8 @@ if wanted udp; then
 fi
 
 # 4. NFR1: no stream on perf-lorica but L1's own. Throughput first, then
-# p99 at half of 1.10.7's median saturation throughput of this run.
+# p99 at half of the baseline's (B's) median saturation throughput of this
+# run.
 if wanted nfr1-http || wanted nfr1-https; then
     remaining=$(api perf-lorica GET /api/v1/streams --field data.streams)
     [ "$remaining" = "[]" ] || die "streams left on perf-lorica before NFR1: ${remaining}"

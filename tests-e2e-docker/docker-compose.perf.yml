@@ -1,6 +1,7 @@
 # The performance phase of the e2e suite (Story 12.12 D-i to D-l): Lorica
-# 1.11.0 against nginx `stream` and against the released 1.10.7, on one
-# machine, comparing ratios. A compose project of its own
+# 1.11.0 against nginx `stream` and, for NFR1, against the latest released
+# version (1.10.10, D-k as amended on 2026-11-25), on one machine,
+# comparing ratios. A compose project of its own
 # (`lorica-e2e-perf`), driven by perf/run-perf.sh, which run.sh calls; never
 # start it with a bare `docker compose up`, since the cpusets and the
 # worker counts come from the driver's environment:
@@ -15,8 +16,12 @@
 # service publishes a host port.
 #
 # Images: the Lorica one is the L4 phase's (one name, built once per run,
-# D-b), the baseline is l4/build-images.sh's, and the tools are the
-# perf-tools image, which the L4 phase's DNS load generator also uses.
+# D-b), and the tools are the perf-tools image, which the L4 phase's DNS
+# load generator also uses. The baseline is baseline/Dockerfile built
+# here at the NFR1 baseline version (perf/analyse.py's NFR1_BASELINE,
+# which test_analyse.py holds this file to), not l4/build-images.sh's
+# 1.10.7 image: that one serves the rollback scenarios, which keep
+# 1.10.7.
 name: lorica-e2e-perf
 
 x-proxy: &proxy
@@ -62,7 +67,9 @@ services:
       context: ./baseline
       additional_contexts:
         signing-key: ../docs
-    image: lorica-e2e/baseline:1.10.7
+      args:
+        LORICA_BASELINE_VERSION: "1.10.10"
+    image: lorica-e2e/baseline:1.10.10
 
   perf-nginx:
     <<: *proxy

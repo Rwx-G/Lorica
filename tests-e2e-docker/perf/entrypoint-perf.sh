@@ -1,9 +1,9 @@
 #!/bin/sh
 # Entrypoint of the Lorica proxies of the performance phase (Story 12.12
-# D-i): the same script for 1.11.0 (`perf-lorica`) and the released
-# 1.10.7 (`perf-lorica-baseline`), so it passes only flags both versions
-# know. Anything 1.11.0 added (a drain setting, a stream flag) would stop
-# the baseline container at start.
+# D-i): the same script for 1.11.0 (`perf-lorica`) and the released NFR1
+# baseline (`perf-lorica-baseline`, 1.10.10), so it passes only flags both
+# versions know. Anything 1.11.0 added (a drain setting, a stream flag)
+# would stop the baseline container at start.
 #
 # Runs as the image's `lorica` user: every port of the phase is above
 # 1024, so no capability is needed, and the processes stay readable to an

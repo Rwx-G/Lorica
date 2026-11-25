@@ -4,9 +4,10 @@ Standard library only, like analyse.py. Run from this directory:
 
     python3 -m unittest test_analyse
 
-or in a container, from tests-e2e-docker/:
+or in a container, from tests-e2e-docker/ (the whole directory: the tests
+also read docker-compose.perf.yml):
 
-    docker run --rm -v "$PWD/perf:/t:ro" -w /t python:3 python3 -m unittest -v test_analyse
+    docker run --rm -v "$PWD:/t:ro" -w /t/perf python:3 python3 -m unittest -v test_analyse
 """
 
 from __future__ import annotations
@@ -236,12 +237,15 @@ class Phase(unittest.TestCase):
         self.assertEqual(report["bootstrap"]["seed"], 7)
 
     def test_an_arm_p99_pools_every_latency_of_its_runs(self) -> None:
-        # One run in ten carries the whole tail: the median of the per-run
-        # p99s would not see it, the pooled p99 does.
+        # One run carries the whole tail: the median of the per-run p99s
+        # would not see it, the pooled p99 does. The tail is twice the
+        # pool's top 1 % (P99_RUNS values of P99_RUNS * 100), so the
+        # pooled p99 lands in it whatever the run count.
+        tail = 2 * analyse.P99_RUNS
         values = {"lorica": [], "nginx": []}
         for rep in range(1, analyse.P99_RUNS + 1):
             for arm in values:
-                run = [100.0] * 80 + [900.0] * 20 if arm == "lorica" and rep == 1 else [100.0] * 100
+                run = [100.0] * (100 - tail) + [900.0] * tail if arm == "lorica" and rep == 1 else [100.0] * 100
                 values[arm] += run
                 self.record_connect(1, rep, arm, run)
         attempt = analyse.bootstrap_attempt(CONNECT, analyse.load(self.runs), 1, self.dir)
@@ -348,6 +352,23 @@ class Driver(unittest.TestCase):
         for measurement, reps in calls.items():
             with self.subTest(measurement):
                 self.assertEqual(reps, "PERF_P99_REPS" if measurement in p99 else "PERF_REPS")
+
+
+class Compose(unittest.TestCase):
+    """The B arm the compose file builds is the one the labels name."""
+
+    COMPOSE = (Path(__file__).resolve().parent.parent / "docker-compose.perf.yml").read_text(encoding="utf-8")
+
+    def baseline_service(self) -> str:
+        found = re.search(r"^  perf-lorica-baseline:\n((?:    .*\n|\s*\n)+)", self.COMPOSE, re.MULTILINE)
+        self.assertIsNotNone(found)
+        assert found is not None
+        return found.group(1)
+
+    def test_the_baseline_is_built_and_tagged_at_nfr1_baseline(self) -> None:
+        service = self.baseline_service()
+        self.assertRegex(service, rf'(?m)^\s+LORICA_BASELINE_VERSION: "{re.escape(analyse.NFR1_BASELINE)}"$')
+        self.assertRegex(service, rf"(?m)^    image: lorica-e2e/baseline:{re.escape(analyse.NFR1_BASELINE)}$")
 
 
 if __name__ == "__main__":

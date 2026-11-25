@@ -60,10 +60,15 @@ from pathlib import Path
 MIN_REPS = 5
 MAX_SPREAD = 0.05
 GIB = 2**30
-P99_RUNS = 10
+# At 10 runs per arm the interval was about +/-10 % on the release machine,
+# wider than NFR1's 5 % threshold (D-k, amended 2026-11-25).
+P99_RUNS = 20
 BOOTSTRAP_RESAMPLES = 2000
 BOOTSTRAP_LEVEL = 0.95
 DEFAULT_SEED = 12012
+# NFR1's B arm, the latest released version: the `perf-lorica-baseline`
+# service builds this release's package (docker-compose.perf.yml).
+NFR1_BASELINE = "1.10.10"
 
 # Every check the phase reports. `gated` ones decide the phase's exit; the
 # others are printed beside them. `num` over `den` is the ratio held to
@@ -85,9 +90,9 @@ CHECKS: list[dict] = [
     {"id": "udp-memory-per-1000", "measurement": "udp", "metric": "pss_kib_per_1000", "num": "lorica", "den": "nginx",
      "gated": False, "label": "PSS per 1,000 UDP sessions, KiB"},
     {"id": "nfr1-http-rps-l0", "measurement": "nfr1-http-rps", "metric": "rps", "num": "L0", "den": "B",
-     "op": ">=", "threshold": 0.95, "gated": True, "label": "NFR1 HTTP requests/s, 1.11.0 no stream vs 1.10.7"},
+     "op": ">=", "threshold": 0.95, "gated": True, "label": f"NFR1 HTTP requests/s, 1.11.0 no stream vs {NFR1_BASELINE}"},
     {"id": "nfr1-http-rps-l1", "measurement": "nfr1-http-rps", "metric": "rps", "num": "L1", "den": "B",
-     "op": ">=", "threshold": 0.95, "gated": True, "label": "NFR1 HTTP requests/s, 1.11.0 idle stream vs 1.10.7"},
+     "op": ">=", "threshold": 0.95, "gated": True, "label": f"NFR1 HTTP requests/s, 1.11.0 idle stream vs {NFR1_BASELINE}"},
     {"id": "nfr1-http-p99-l0", "method": "bootstrap", "measurement": "nfr1-http-p99", "metric": "p99_ms", "num": "L0", "den": "B",
      "op": "<=", "threshold": 1.05, "gated": True, "label": "NFR1 HTTP p99 at a fixed rate, ms, no stream"},
     {"id": "nfr1-http-p99-l1", "method": "bootstrap", "measurement": "nfr1-http-p99", "metric": "p99_ms", "num": "L1", "den": "B",
