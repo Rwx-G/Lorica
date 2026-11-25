@@ -1908,7 +1908,7 @@ ratios only: TCP throughput and proxy CPU per GiB each way, the p99 from
 accept to backend connect, and a UDP hold at 80 % of Lorica's session
 ceiling with no loss and no eviction, with Lorica's memory per 1,000
 sessions reported beside nginx's. The same phase holds HTTP throughput
-and p99 against the released 1.10.7 (NFR1), with and without a stream
+and p99 against the latest release (NFR1), with and without a stream
 configured. The thresholds are Story 12.12's acceptance criteria. The
 method, the statistics that decide a verdict and how to run it are in
 [Layer-4 parity harness](benchmarks.md#layer-4-parity-harness); in CI

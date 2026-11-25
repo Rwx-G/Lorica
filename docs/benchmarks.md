@@ -146,9 +146,10 @@ reported, and every summary prints them beside the ratios.
 Compose project `lorica-e2e-perf` (`tests-e2e-docker/docker-compose.perf.yml`):
 
 - **Three proxies on one cpuset**: Lorica as built from the tree, the
-  released 1.10.7 binary (the signed `.deb`, verified with `gpgv` against
-  the published key when the image is built), and nginx with its `stream`
-  module. Each runs as many workers as the proxy cpuset has cores, and
+  latest released binary, 1.10.10 for 1.11.0 (the signed `.deb`, verified
+  with `gpgv` against the published key when the image is built; the
+  `perf-lorica-baseline` service names the version), and nginx with its
+  `stream` module. Each runs as many workers as the proxy cpuset has cores, and
   Lorica runs in worker mode, since its stream runtime has one thread
   per process. All three stay up; the load alternates between them, so
   no arm pays a warm-up the others do not.
@@ -204,8 +205,11 @@ gated verdict `INCONCLUSIVE (environment)`.
   per 1,000 sessions is the PSS of the Lorica container's processes
   (`smaps_rollup`, so the shared-memory region is not counted once per
   worker), reported, not gated.
-- **NFR1**, three arms: **B**, 1.10.7; **L0**, the release with no
-  stream; **L1**, the release with one idle TCP stream bound. `oha`
+- **NFR1**, three arms: **B**, the latest release; **L0**, the release
+  under test with no stream; **L1**, the same with one idle TCP stream
+  bound. B is the latest release rather than the one the cycle started
+  from, so the ratio measures this release alone and not the patch
+  releases merged into it. `oha`
   measures requests per second closed loop, then the p99 at a fixed rate
   of half B's saturation throughput, with coordinated-omission
   correction. Plain HTTP gates; HTTPS is reported only, because the
@@ -233,7 +237,9 @@ runs held within a few percent, so a p99 series met the spread rule
 rarely and by luck, and re-running until it did was a lottery. Instead:
 
 - every latency of every run is kept (`results/perf-<ts>.samples/`), and
-  an attempt is complete with `P99_RUNS` runs per arm;
+  an attempt is complete with `P99_RUNS` runs per arm. More runs narrow
+  the interval: with 10 runs per arm it was about 10 % either side of the
+  ratio on the release machine, wider than NFR1's 5 % threshold;
 - an arm's runs are pooled, its p99 is the nearest-rank 99th percentile
   of the pool, and the ratio is pooled p99 over pooled p99;
 - a `BOOTSTRAP_LEVEL` percentile bootstrap interval brackets the ratio:
@@ -294,8 +300,8 @@ the suite without it and is never used for the release run.
 `NOT-RUN`, which gates), and `PERF_REPS`, `PERF_P99_REPS` and
 `PERF_MAX_RERUNS` change the repetitions within the floors the
 statistics need; the header of `perf/run-perf.sh` lists every knob. On
-the larger layout without re-runs, expect the phase to take over an
-hour.
+the larger layout without re-runs, expect the phase to take about an
+hour and a half.
 
 ### What CI runs
 

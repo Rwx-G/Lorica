@@ -14,7 +14,9 @@ runner additions yet.
   story it waits for. 12.0, 12.1 and 12.7 are in Review; the others are
   InProgress.
 - The released 1.10.7 package (PR #57, `main`), as the NFR1 baseline
-  and the rollback target.
+  and the rollback target. *Since 2026-11-25 the NFR1 baseline is
+  1.10.10, the latest release (D-k, second amendment); 1.10.7 stays the
+  rollback target.*
 - The artefacts of D-p, approved on 2026-11-18 (Resolved 1 to 3); Lot
   A pins them and records every digest and checksum (AC #6).
 
@@ -325,6 +327,11 @@ v1.10.7 GitHub release, verifies them with `gpgv` against
 extracts the binary with `dpkg-deb -x` (the path `dpkg-deb -c` lists).
 The version is a build argument, `LORICA_BASELINE_VERSION=1.10.7`.
 
+*Amended 2026-11-25: NFR1's baseline is the latest released version,
+1.10.10, built from the same Dockerfile with the build argument set by
+`docker-compose.perf.yml`; 1.10.7, the argument's default, stays the
+rollback target of D-h (D-k, second amendment).*
+
 *Why the released package and not a build from the tag:* NFR1 is about
 what an operator regresses from, which is the shipped, signed binary;
 a build from the tag would add a second full Rust build (15 to 25
@@ -517,6 +524,28 @@ repetition, after one discarded warm-up run per arm.
     clears would bring the lottery back.
   - Throughput, CPU per GiB and requests per second keep the 5 % spread
     rule and its re-runs unchanged.
+- **Amendment, 2026-11-25 (maintainer decision): NFR1's baseline and
+  the p99 run count.** D-g took the released 1.10.7 as NFR1's baseline.
+  1.10.8, 1.10.9 and 1.10.10 have shipped on `main` since and are merged
+  into 1.11.0, so 1.11.0 against 1.10.7 measures those patch releases as
+  well as 1.11.0. The release run of 2026-11-25 read NFR1 HTTP p99 at
+  1.08 [1.039, 1.127] against 1.10.7; a diagnostic run against 1.10.10
+  read 0.985 [0.893, 1.099] with no stream and 0.952 [0.843, 1.088] with
+  an idle stream, and requests per second at 0.992 and 0.995. Decided:
+  - **NFR1's baseline is the latest released version, 1.10.10**, not
+    1.10.7 (`perf-lorica-baseline` builds `baseline/Dockerfile` with
+    `LORICA_BASELINE_VERSION` 1.10.10 and tags it
+    `lorica-e2e/baseline:1.10.10`; `analyse.py`'s `NFR1_BASELINE` names
+    it in the labels and `perf/test_analyse.py` holds the compose file
+    to it). The rollback scenarios of D-h keep 1.10.7 and its image. D-i's
+    table and D-l's B arm read accordingly.
+  - **A p99 series is 20 runs per arm**, not 10 (`P99_RUNS`, and
+    `PERF_P99_REPS` by default and at least). At 10 runs the bootstrap
+    interval was about +/-10 % on the release machine, wider than the
+    5 % threshold. Everything else in the 2026-11-24 amendment stands.
+  - If the release run is still `INCONCLUSIVE` at 20 runs, the owner
+    decides on the point estimate, as AC #3 provides; nothing in the
+    harness changes for that.
 
 ### D-l. NFR1
 
@@ -525,6 +554,8 @@ Three arms on the proxy cpuset: **B**, 1.10.7 (`perf-lorica-baseline`);
 bound (created through the API before the arm, deleted after, on the
 same `perf-lorica` container). The same route, seeded by the driver
 through endpoints both versions accept, to `perf-backend-http`.
+*Amended 2026-11-25: B is 1.10.10, the latest release, and a p99
+series is 20 runs per arm (D-k, second amendment).*
 
 - **Throughput**: `oha -z 15s -c 64` with keep-alive, closed loop, on
   the plain HTTP listener. Threshold: median requests per second of L0
@@ -2256,6 +2287,57 @@ pulled images.
     phase and the performance phase; Changed, the release waits for the
     L4 phase.
 
+- **NFR1 against 1.10.10, 20 runs per p99 arm, 2026-11-25** (D-k's
+  second amendment). No cargo, no Docker: the machine was measuring.
+  - **The baseline.** `docker-compose.perf.yml`'s `perf-lorica-baseline`
+    builds `baseline/Dockerfile` with `LORICA_BASELINE_VERSION: "1.10.10"`
+    as `lorica-e2e/baseline:1.10.10`. It no longer shares
+    `l4/build-images.sh`'s 1.10.7 image, which the rollback services of
+    `docker-compose.yml` and `docker-compose.l4.yml` keep; the perf
+    project builds it under `run-perf.sh --build`, or at `up` when the
+    image is missing. The Dockerfile's default stays 1.10.7.
+  - **The entrypoint's flags.** `perf/entrypoint-perf.sh` passes
+    `--data-dir`, `--management-port` and `--workers`. Checked on the
+    tags: `git diff v1.10.7 v1.10.10 -- lorica/src/cli.rs` changes only
+    the stdout colour decision (`stdout_ansi`, `NO_COLOR`) and its test,
+    no `Cli` field; the three flags are in `Cli` at v1.10.10. The
+    driver's API calls (backends, self-signed certificate, route) are
+    those 1.10.7 accepted, and the diagnostic run against 1.10.10 used
+    them.
+  - **`analyse.py`**: `P99_RUNS = 20`; `NFR1_BASELINE = "1.10.10"`,
+    which builds the NFR1 requests-per-second labels. `run-perf.sh`:
+    `PERF_P99_REPS` default and floor 20, its comments name the baseline
+    by role.
+  - **`perf/test_analyse.py`**, 27 tests, all passing on the host's
+    Python (`python -I tests-e2e-docker/perf/test_analyse.py`). New: the
+    compose file's build argument and image tag equal `NFR1_BASELINE`,
+    checked to fail when either is changed. Changed:
+    `test_an_arm_p99_pools_every_latency_of_its_runs` sized its tail run
+    for 10 runs (20 tail values in a pool of 1,000); at 20 runs the same
+    tail is exactly the pool's top 1 % and the pooled p99 fell outside it,
+    so the tail is now twice `P99_RUNS`. The docstring's container
+    command mounts the whole `tests-e2e-docker/`, since the tests now read
+    the compose file.
+  - **CI**: `e2e-perf`'s `timeout-minutes` 120 to 180. Estimate from
+    the small-layout run of Lot M (3,472 s): `connect` 464 s for 22 runs,
+    `nfr1-http-p99` 719 s and `nfr1-https-p99` 723 s for 33 each, about
+    21 to 22 s a run (`CONNECT_COUNT` at `CONNECT_RATE` is 20 s,
+    `OHA_FIXED_RATE_S` 20 s, plus a second or two of driver work). Ten
+    more runs per arm is 20 + 30 + 30 = 80 runs, about 1,730 s, so about
+    87 min for the phase on the small layout, before the job builds its
+    images on a 4-CPU runner and before any re-run of an incomplete p99
+    attempt (a whole attempt again, warm-ups included: about 15 min for
+    `connect`, 23 for an NFR1 p99). 120 min no longer left room; 180
+    covers the phase, the builds and one such re-run. The job is
+    advisory, and the release waits for it only until it ends. The larger layout goes from 64.9 to about 94 min by
+    the same arithmetic.
+  - **Documentation**: `docs/benchmarks.md` (the B arm is the latest
+    release and why, why `P99_RUNS` is what it is, the phase's expected
+    length), `docs/streams.md` "Performance against nginx",
+    `CHANGELOG.md`'s performance-phase entry. Hits for 1.10.7 left as
+    they are: the rollback scenarios and their docs, the `git diff
+    v1.10.7` review of 12.8 IV3, and history.
+
 ## File List
 
 Lot A:
@@ -2447,6 +2529,19 @@ Lot N:
 - `docs/streams.md` ("Parity verification")
 - `CHANGELOG.md` (`[Unreleased]`: Added, Changed)
 
+NFR1 baseline and p99 runs (2026-11-25, D-k's second amendment):
+
+- `tests-e2e-docker/docker-compose.perf.yml` (`perf-lorica-baseline` at
+  1.10.10, header)
+- `tests-e2e-docker/baseline/Dockerfile` (header comment)
+- `tests-e2e-docker/perf/analyse.py` (`P99_RUNS`, `NFR1_BASELINE`)
+- `tests-e2e-docker/perf/run-perf.sh` (`PERF_P99_REPS`, comments)
+- `tests-e2e-docker/perf/entrypoint-perf.sh` (header comment)
+- `tests-e2e-docker/perf/test_analyse.py` (the compose check, the pooled
+  tail test)
+- `.github/workflows/ci.yml` (`e2e-perf` comment and timeout)
+- `docs/benchmarks.md`, `docs/streams.md`, `CHANGELOG.md`
+
 ## Change Log
 
 | Date | Version | Description | Author |
@@ -2475,3 +2570,4 @@ Lot N:
 | 2026-11-24 | 0.22 | Phase 1 audit fixes: p99 checks judged on pooled samples with a seeded bootstrap interval on whole runs, 10 runs per p99 series (D-k amended, D-j 2 and D-l noted, Lot M note); shared e2e helpers moved to `l4/lib.sh` with a check that each scenario file runs on its own (C32); `report.py` covered by `test_report.py` (C15). | Romain G. |
 | 2026-11-24 | 0.23 | Lot N, all but the Lot O numbers and the forced branch run: the e2e suite split into E2E (Docker), E2E (L4) and E2E (performance, advisory, `continue-on-error`), plus an E2E scenario report job that holds the two gating jobs' logs together to `--strict` (deviation from D-m's three jobs: neither job alone is strict); `verify-tag` waits for all four; actionlint clean. `docs/benchmarks.md` "Layer-4 parity harness", `docs/streams.md` "Parity verification", changelog entries. | Romain G. |
 | 2026-11-24 | 0.24 | Lot M's post-audit run on `67573484`, both layouts with D-k's amended method: TCP download 0.989 (the pre-fix FAIL at 0.881 cleared) and every other TCP series passing; larger layout with connect p99 1.44 [1.285, 1.642] and NFR1 HTTP p99 L0 1.02 [0.940, 1.151] inconclusive, small layout passing every gated check; the dry-run task ticked. | Romain G. |
+| 2026-11-25 | 0.25 | D-k amended again (maintainer decision): NFR1's baseline is the latest release, 1.10.10, not 1.10.7 (the rollback scenarios keep 1.10.7), and a p99 series is 20 runs per arm; D-g, D-l and the dependency list noted. `docker-compose.perf.yml`, `analyse.py` (`P99_RUNS`, `NFR1_BASELINE`), `run-perf.sh`, a compose check in `test_analyse.py`, `e2e-perf` timeout 180 min, docs and CHANGELOG. | Romain G. |
