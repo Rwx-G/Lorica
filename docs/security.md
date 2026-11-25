@@ -197,6 +197,27 @@ appends it to whatever `X-Forwarded-For` the client sent, exactly as for
 a direct connection, so a backend that reads the rightmost entry gets
 the same guarantee with or without a balancer in front.
 
+**Behind a balancer that terminates TLS.** A balancer that decrypts
+HTTPS, then sends a PROXY header and plain HTTP to Lorica's HTTP
+listener, produces connections Lorica sees as `http`. Lorica does not
+read the balancer's `X-Forwarded-Proto`, by the precedence rule above,
+nor the TLS flag of a PROXY v2 header (`PP2_TYPE_SSL`), which any peer
+in the trust list could set. On such a listener a route with
+`force_https` redirects every request to `https://` and the browser
+loops, and backends receive `X-Forwarded-Proto: http`. Pick one of:
+
+- TLS passthrough (recommended): the balancer forwards the encrypted
+  bytes with the PROXY header to Lorica's HTTPS listener, and Lorica
+  terminates TLS. The scheme is `https`, the client address comes from
+  the header, and the certificate, mTLS and SNI routing stay Lorica's.
+- A balancer that terminates TLS and speaks HTTP: leave PROXY `off` on
+  that listener and list the balancer in `trusted_proxies`. Its
+  `X-Forwarded-For` and `X-Forwarded-Proto` are then believed, under the
+  rules of "The client address (v1.10.10)" below.
+- Keep the PROXY header with TLS terminated at the balancer only for
+  routes without `force_https` whose backends do not depend on the
+  scheme.
+
 **What changes for `connection_allow_cidrs`.** For a trusted peer, the
 global connection filter and the per-IP connection cap run on the
 carried client address, after the header, and the balancer itself is
