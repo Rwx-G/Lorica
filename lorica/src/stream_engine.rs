@@ -283,6 +283,15 @@ impl BackendSelector for StreamSelector {
 /// at most this window, is where the held success lands among OTHER
 /// workers' reports. 100 ms keeps a busy circuit to about ten success
 /// reports a second per worker.
+///
+/// Because the registry also closes an open or half-open circuit on any
+/// success, a held success is dropped, not sent, once the published
+/// state of its circuit has left Closed: it belongs to an attempt
+/// admitted before the circuit opened, and sent late it would close a
+/// circuit other workers' failures had just opened, which the next
+/// failures would open again with a second `stream_backend_down` for one
+/// incident. Closing an open or half-open circuit is the probe's job,
+/// and a probe's success is never held.
 pub const STREAM_SUCCESS_REPORT_WINDOW: Duration = Duration::from_millis(100);
 
 /// A circuit as the supervisor's registry keys it: the stream's breaker
@@ -300,6 +309,9 @@ type Circuit = (String, String);
 #[derive(Default)]
 struct HeldSuccesses {
     circuits: parking_lot::Mutex<HashMap<Circuit, HeldSuccess>>,
+    /// The circuit states the supervisor publishes, which say whether a
+    /// held success is still worth sending.
+    published: Option<&'static lorica_shmem::SharedRegion>,
 }
 
 struct HeldSuccess {
@@ -387,17 +399,32 @@ impl HeldSuccesses {
             .map(|held| Arc::clone(&held.sending))
     }
 
-    /// Send the success pending for `circuit`, if any. The caller holds
-    /// the circuit's `sending` lock.
+    /// Send the success pending for `circuit`, if any and if its circuit
+    /// is still Closed as published ([`STREAM_SUCCESS_REPORT_WINDOW`]
+    /// says why an open or half-open one drops it). The caller holds the
+    /// circuit's `sending` lock.
     async fn send_pending(&self, engine: &BreakerEngine, circuit: &Circuit) {
         let pending = self
             .circuits
             .lock()
             .get_mut(circuit)
             .is_some_and(|held| std::mem::take(&mut held.pending));
-        if pending {
+        if pending && !self.left_closed(circuit) {
             engine.record(&circuit.0, &circuit.1, true, false).await;
         }
+    }
+
+    /// Whether the published state of `circuit` is open or half-open. With
+    /// no region, or a circuit the table does not hold, nothing says so.
+    fn left_closed(&self, circuit: &Circuit) -> bool {
+        self.published.is_some_and(|region| {
+            matches!(
+                region
+                    .stream_breakers
+                    .lookup(region.breaker_key(&circuit.0, &circuit.1)),
+                Some(BreakerState::Open { .. } | BreakerState::HalfOpen)
+            )
+        })
     }
 }
 
@@ -461,9 +488,15 @@ impl StreamBreakerGate {
     /// ([`BreakerEngine::Rpc`]): a closed circuit admits and an open one
     /// inside its cooldown refuses with no round trip. The local engine
     /// a worker falls back to without an RPC channel is its own
-    /// authority, and is always asked.
+    /// authority, and is always asked. The same states drop a held
+    /// success report whose circuit has left Closed
+    /// ([`STREAM_SUCCESS_REPORT_WINDOW`]).
     pub fn reading_published(mut self, region: &'static lorica_shmem::SharedRegion) -> Self {
         self.published = Some(region);
+        self.held_successes = Arc::new(HeldSuccesses {
+            published: Some(region),
+            ..HeldSuccesses::default()
+        });
         self
     }
 }
@@ -509,7 +542,9 @@ impl BreakerGate for StreamBreakerGate {
     /// does, so this worker's sequence of outcomes means what it meant;
     /// only its interleaving with other workers' reports can shift, by at
     /// most the window. A probe's success is sent at once, never held:
-    /// it is what closes a half-open circuit.
+    /// it is what closes a half-open circuit. A held success is dropped
+    /// once the published state of its circuit has left Closed, so it
+    /// never closes a circuit that opened after its attempt was admitted.
     ///
     /// A failure report is awaited: the attempt already failed, and this
     /// worker's next admission must not overtake the failure that opens

@@ -4042,6 +4042,66 @@ mod supervisor_tests {
         );
     }
 
+    /// The registry's answer for the circuit of [`PublishedWorkers`].
+    fn published_circuit_decision(w: &PublishedWorkers) -> lorica_command::BreakerDecision {
+        w.registry.query(
+            &lorica::stream_engine::stream_breaker_key(PUBLISHED_STREAM_ID),
+            &stream_backend().address,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_stream_success_is_dropped_once_another_worker_opens_its_circuit() {
+        use lorica::stream_engine::STREAM_SUCCESS_REPORT_WINDOW;
+        use lorica_stream::Admission;
+        let w = PublishedWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        // Held: its attempt was admitted while the circuit was closed.
+        w.record(0, true, false).await;
+        // The backend dies; the other worker's failures open the circuit.
+        w.record(1, false, false).await;
+        w.record(1, false, false).await;
+        assert_eq!(w.admit(0).await, Admission::Deny);
+
+        tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS],
+            "a stale success would close the circuit the failures opened"
+        );
+        assert_eq!(
+            published_circuit_decision(&w),
+            lorica_command::BreakerDecision::Deny,
+            "still open, inside its cooldown"
+        );
+        for worker in 0..2 {
+            assert_eq!(w.admit(worker).await, Admission::Deny);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_stream_success_is_dropped_before_a_failure_of_its_open_circuit() {
+        use lorica::stream_engine::STREAM_SUCCESS_REPORT_WINDOW;
+        let w = PublishedWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, true, false).await;
+        w.record(1, false, false).await;
+        w.record(1, false, false).await;
+
+        // The worker's own failure, with the circuit open: the held
+        // success is not sent ahead of it.
+        w.record(0, false, false).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE]);
+        tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE]);
+        assert_eq!(
+            published_circuit_decision(&w),
+            lorica_command::BreakerDecision::Deny
+        );
+    }
+
     /// A worker on the far end of a real RPC socketpair that answers
     /// the two-phase reload, accepting it or refusing the Prepare.
     fn fake_worker(accept_prepare: bool) -> lorica_command::RpcEndpoint {
