@@ -1,6 +1,6 @@
 # Lorica - Competitive Feature Comparison
 
-> Last updated: 2026-11-23 | Lorica v1.10.10
+> Last updated: 2026-11-25 | Lorica v1.11.0
 >
 > **Legend:** Y = Yes | N = No | P = Partial | Paid = Paid/Enterprise only | Plug = Plugin, third-party module or external agent (not built-in) | ? = not verified | - = not applicable
 >
@@ -50,8 +50,8 @@
 | Header-based routing | Y | P | Y | Y | Y | N | Y | Y |
 | Canary / traffic split (weighted) | Y | N | N | Y | Y | N | P | Y |
 | Response body rewriting | Y | N | N | Y | Plug | P | Plug | N |
-| **TCP/L4 proxying** | **N** | Y | Y | Y | Y | Y | Plug | Y |
-| **UDP proxying** | **N** | N | Y | Y | Y | Y | Plug | Paid |
+| TCP/L4 proxying | Y | Y | Y | Y | Y | Y | Plug | Y |
+| UDP proxying | Y | N | Y | Y | Y | Y | Plug | Paid |
 
 ### Lorica Notes
 
@@ -61,7 +61,7 @@
 
 ### Gaps for Lorica
 
-- **TCP/L4 and UDP proxying** - Supported by most competitors. Enables database, MQTT, SSH, DNS and syslog proxying.
+- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is planned for v1.12.0.
 - **HTTP/3 (QUIC)** - Caddy (since 2.6), Traefik v3 and HAProxy (frontend QUIC since 2.8) have production support, BunkerWeb enables NGINX's QUIC by default, and Nginx still documents `ngx_http_v3_module` as experimental. Upstream Pingora has no QUIC code: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged. Long-term gap.
 
 ---
@@ -372,12 +372,12 @@ These features are either unique to Lorica or extremely rare among competitors:
 
 ## Summary: Remaining Gaps
 
-All table-stakes features (forward auth, basic auth, mTLS, retries, custom error pages, etc.) are shipped. All major differentiators planned through v1.10.0 are shipped: v1.6.0 added the hot binary upgrade, multi-user RBAC and the AI/LLM crawler deny-list; v1.7.0 added the multi-node cluster and the syslog / OTLP log export; v1.8.0 added conditional request capture and the CI automation API with GitLab OIDC; v1.9.0 added the management MCP server in three tiers; v1.10.0 added certificate enrollment from Active Directory Certificate Services (first packaged in v1.10.1). Remaining gaps are by design or planned for future versions.
+All table-stakes features (forward auth, basic auth, mTLS, retries, custom error pages, etc.) are shipped. All major differentiators planned through v1.11.0 are shipped: v1.6.0 added the hot binary upgrade, multi-user RBAC and the AI/LLM crawler deny-list; v1.7.0 added the multi-node cluster and the syslog / OTLP log export; v1.8.0 added conditional request capture and the CI automation API with GitLab OIDC; v1.9.0 added the management MCP server in three tiers; v1.10.0 added certificate enrollment from Active Directory Certificate Services (first packaged in v1.10.1); v1.11.0 added TCP and UDP stream proxying at parity with nginx `stream {}`. Remaining gaps are by design or planned for future versions.
 
 | Gap | Plan |
 |---|---|
 | HTTP/3 (QUIC) | Planned for v2.0.0. Upstream Pingora has no QUIC code yet: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged |
-| TCP/L4 proxying | Planned for v1.11.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md)): TCP and UDP stream proxying at parity with nginx `stream {}`, then beyond parity in v1.12.0 |
+| Stream proxying beyond parity | Planned for v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted P2C, transparent proxying, active UDP health checks, protocol detection on a shared port, live stream handover across a hot upgrade, full nginx `stream {}` import |
 | Service discovery (Docker labels, K8s Ingress) | Out of scope by design. Lorica targets standalone edge / bastion, not in-cluster deployment |
 | Config providers (etcd, Consul) | Out of scope by design. Same rationale as service discovery |
 | ACME TLS-ALPN-01 | Low priority. HTTP-01 and DNS-01 cover all real-world scenarios |
