@@ -189,7 +189,7 @@ pub struct RequestCtx {
     pub mirror_body_state: Option<MirrorBodyState>,
     /// Address of the backend admitted via a HalfOpen probe slot on
     /// this request, when any. Drives `was_probe=true` on the
-    /// subsequent `BreakerEngine::record(...)` call for that exact
+    /// subsequent `BreakerEngine::record_detached(...)` call for that exact
     /// backend so the supervisor can close the breaker on success (or
     /// bounce back to Open on failure). `None` for requests that went
     /// out on a Closed breaker.

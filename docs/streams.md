@@ -653,7 +653,9 @@ as one, so each worker's outcomes count as before; what can move, by at
 most the window, is where a held success falls among other workers'
 reports. A held success is dropped once the circuit has left closed:
 its connection was admitted before the circuit opened, and only a
-probe's success, never held, closes an open circuit. HTTP routes still ask the supervisor on every request. A single
+probe's success, never held, closes an open circuit. HTTP routes still
+ask the supervisor on every request; since 1.11.0 they coalesce their
+success reports the same way, and no request waits for its report. A single
 process has its breaker in-process and has nothing to publish
 ([worker shared state](architecture/worker-shared-state.md), § 7 WPAR-3).
 

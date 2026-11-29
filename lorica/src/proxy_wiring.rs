@@ -3087,10 +3087,11 @@ impl ProxyHttp for LoricaProxy {
             // failure, a completed sub-500 response is a success. Keyed by
             // (route_id, backend) so a failing route does not punish sibling
             // routes that share the same upstream IP:port. In worker mode the
-            // supervisor owns the state machine and `record(...)` issues an
-            // RPC; `was_probe` is derived from `ctx.breaker_probe_backend` so a
-            // HalfOpen probe can transition the breaker back to Closed on
-            // success.
+            // supervisor owns the state machine and the report leaves from a
+            // task of its own, so the connection is handed back without
+            // waiting for the supervisor (backlog #99); `was_probe` is derived
+            // from `ctx.breaker_probe_backend` so a HalfOpen probe can
+            // transition the breaker back to Closed on success.
             //
             // A downstream-origin error (client navigated away, reset the
             // stream, or dropped the connection mid-flight) carries no signal
@@ -3109,8 +3110,7 @@ impl ProxyHttp for LoricaProxy {
                         .map(|probe_addr| probe_addr == addr.as_str())
                         .unwrap_or(false);
                     self.circuit_breaker_engine
-                        .record(route_id, addr, success, was_probe)
-                        .await;
+                        .record_detached(route_id, addr, success, was_probe);
                 }
             }
         }
