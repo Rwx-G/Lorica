@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
   import { api, type CertExportAclResponse, type CertExportOrphan } from '../../lib/api';
   import {
     parseOctalMode,
@@ -205,17 +204,16 @@
     return `0o${n.toString(8).padStart(3, '0')}`;
   }
 
-  let aclsRefreshTimer: ReturnType<typeof setInterval> | null = null;
-  onMount(() => {
-    loadAcls();
-    loadOrphans();
-    // Refresh the ACL list every 30s so two admins editing the
-    // same settings page do not drift. Cheap call, authenticated,
-    // no state mutation.
-    aclsRefreshTimer = setInterval(loadAcls, 30_000);
-  });
-  onDestroy(() => {
-    if (aclsRefreshTimer) clearInterval(aclsRefreshTimer);
+  // Read while the section is open, and refresh the ACL list every 30s
+  // then, so two admins editing the same settings page do not drift. A
+  // collapsed section shows nothing, so it polls nothing; opening it
+  // reads both lists again.
+  $effect(() => {
+    if (!expanded) return;
+    void loadAcls();
+    void loadOrphans();
+    const refresh = setInterval(loadAcls, 30_000);
+    return () => clearInterval(refresh);
   });
 
   const hasAnyFieldErr = $derived(
@@ -396,7 +394,7 @@
               id="acl-pattern"
               type="text"
               bind:value={newPattern}
-              placeholder="*.prod.mibu.fr"
+              placeholder="*.example.com"
               autocomplete="off"
               onblur={checkNewPattern} oninput={checkNewPattern}
             />
@@ -529,13 +527,13 @@
       </p>
 
       {#if !orphansEnabled}
-        <p class="acl-empty">Export is disabled ; there is nothing to scan.</p>
+        <p class="acl-empty">Export is disabled: there is nothing to scan.</p>
       {:else if orphansLoading}
         <p class="settings-hint">Scanning export directory...</p>
       {:else if orphansError}
         <div class="settings-form-error">{orphansError}</div>
       {:else if orphans.length === 0}
-        <p class="acl-empty">No orphan directory found. 🎉</p>
+        <p class="acl-empty">No orphan directory found.</p>
       {:else}
         <table class="settings-table settings-table-wide">
           <thead>

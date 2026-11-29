@@ -26,21 +26,36 @@
   const HELPER_KEY = 'lorica_helper_dismissed';
   const SS_PREF_KEY = 'lorica_self_signed_pref';
 
-  let helperGuideVisible = $state(localStorage.getItem(HELPER_KEY) !== 'true');
-  let selfSignedPrefValue = $state<string | null>(localStorage.getItem(SS_PREF_KEY));
+  // Browser storage may be refused (a private window, a blocked site):
+  // the toggles then work for the visit and are not remembered.
+  function stored(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function remember(key: string, value: string | null): void {
+    try {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch {
+      // Not remembered; the choice still holds for this visit.
+    }
+  }
+
+  let helperGuideVisible = $state(stored(HELPER_KEY) !== 'true');
+  let selfSignedPrefValue = $state<string | null>(stored(SS_PREF_KEY));
   let deletingPref: UserPreferenceResponse | null = $state(null);
 
   function toggleHelperGuide() {
     helperGuideVisible = !helperGuideVisible;
-    if (helperGuideVisible) {
-      localStorage.removeItem(HELPER_KEY);
-    } else {
-      localStorage.setItem(HELPER_KEY, 'true');
-    }
+    remember(HELPER_KEY, helperGuideVisible ? null : 'true');
   }
 
   function setSelfSignedPref(value: 'never' | 'always' | 'once') {
-    localStorage.setItem(SS_PREF_KEY, value);
+    remember(SS_PREF_KEY, value);
     selfSignedPrefValue = value;
   }
 

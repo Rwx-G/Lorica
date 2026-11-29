@@ -144,7 +144,11 @@
 
   function toggleSection(key: string) {
     expandedSections[key] = !expandedSections[key];
-    localStorage.setItem(SECTIONS_KEY, JSON.stringify(expandedSections));
+    try {
+      localStorage.setItem(SECTIONS_KEY, JSON.stringify(expandedSections));
+    } catch {
+      // Storage refused: the sections stay as toggled for this visit.
+    }
   }
 
   // Page-wide `loading` covers the first load only. A later reload is

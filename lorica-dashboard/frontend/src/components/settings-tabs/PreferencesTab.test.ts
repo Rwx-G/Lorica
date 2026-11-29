@@ -91,3 +91,17 @@ describe('PreferencesTab toggles', () => {
     expect(screen.getByRole('button', { name: 'Never' })).toHaveAttribute('aria-pressed', 'false');
   });
 });
+
+describe('PreferencesTab without browser storage', () => {
+  it('renders and toggles when storage is refused', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError');
+    });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError');
+    });
+    render(PreferencesTab, { props: props([]) });
+    await fireEvent.click(screen.getByRole('button', { name: 'Always' }));
+    expect(screen.getByRole('button', { name: 'Always' })).toHaveAttribute('aria-pressed', 'true');
+  });
+});
