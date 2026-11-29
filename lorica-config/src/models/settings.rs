@@ -167,7 +167,8 @@ pub struct GlobalSettings {
     /// are not cut by it.
     #[serde(default = "default_downstream_idle_timeout_s")]
     pub downstream_idle_timeout_s: u32,
-    /// Number of WAF blocks before an IP is auto-banned. 0 = disabled (default 5).
+    /// Number of WAF blocks before an IP is auto-banned. 0 = disabled.
+    /// Default: `default_waf_ban_threshold`.
     #[serde(default = "default_waf_ban_threshold")]
     pub waf_ban_threshold: i32,
     /// Duration in seconds for WAF-triggered IP bans. Default 3600 (1h).
