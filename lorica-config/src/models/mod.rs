@@ -88,7 +88,7 @@ pub use oidc_issuer::{
     OIDC_BOUND_CLAIM_NAMES, OIDC_BOUND_CLAIM_VALUE_MAX_LEN, OIDC_BOUND_CLAIM_WITH_GLOB,
     OIDC_ISSUER_DEFAULT_JWKS_PATH, OIDC_ISSUER_URL_MAX_LEN, OIDC_OWNERSHIP_BOUND_CLAIMS,
 };
-pub use preferences::{User, UserPreference};
+pub use preferences::{User, UserPreference, CREATABLE_PREFERENCE_KEYS};
 pub use probes::{ProbeConfig, ProbeResultRow};
 pub use route::{
     organizations_admitted, validate_node_selector_names, AiBotPolicy, BotBypassRules,

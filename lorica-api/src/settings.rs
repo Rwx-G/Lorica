@@ -2409,7 +2409,16 @@ pub struct UpdatePreferenceRequest {
     pub value: String,
 }
 
-/// PUT /api/v1/preferences/:id - update one user preference value.
+/// PUT /api/v1/preferences/:id - set one user preference value,
+/// creating the row when it does not exist yet.
+///
+/// `id` names the row by its id or by its `preference_key`, the id
+/// first. With neither stored, a key in
+/// [`lorica_config::models::CREATABLE_PREFERENCE_KEYS`] creates the row
+/// (a fresh id, both timestamps now, the import's row shape) and
+/// answers `201`; anything else is a `404`. An update answers `200`.
+/// The audit row says which happened (`preference.create` or
+/// `preference.update`) and names the row's id either way.
 pub async fn update_preference(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -2417,44 +2426,63 @@ pub async fn update_preference(
     Extension(session): Extension<Session>,
     Path(id): Path<String>,
     Json(body): Json<UpdatePreferenceRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let value: lorica_config::models::PreferenceValue = body
         .value
         .parse()
         .map_err(|e: strum::ParseError| ApiError::BadRequest(e.to_string()))?;
 
-    let preference_id = id.clone();
-    let (before_pref, updated) = db_blocking(&state.store, move |store| {
-        let existing = store
-            .get_user_preference(&id)?
-            .ok_or_else(|| ApiError::NotFound(format!("preference {id}")))?;
-        let before_pref = existing.clone();
-
+    let (before_pref, written) = db_blocking(&state.store, move |store| {
+        let existing = match store.get_user_preference(&id)? {
+            found @ Some(_) => found,
+            None => store.get_user_preference_by_key(&id)?,
+        };
+        let now = chrono::Utc::now();
+        let Some(existing) = existing else {
+            if !lorica_config::models::CREATABLE_PREFERENCE_KEYS.contains(&id.as_str()) {
+                return Err(ApiError::NotFound(format!("preference {id}")));
+            }
+            let created = lorica_config::models::UserPreference {
+                id: lorica_config::store::new_id(),
+                preference_key: id,
+                value,
+                created_at: now,
+                updated_at: now,
+            };
+            store.create_user_preference(&created)?;
+            return Ok::<_, ApiError>((None, created));
+        };
         let updated = lorica_config::models::UserPreference {
             value,
-            updated_at: chrono::Utc::now(),
-            ..existing
+            updated_at: now,
+            ..existing.clone()
         };
-
         store.update_user_preference(&updated)?;
-        Ok::<_, ApiError>((before_pref, updated))
+        Ok((Some(existing), updated))
     })
     .await?;
 
+    let (action, status) = if before_pref.is_some() {
+        ("preference.update", StatusCode::OK)
+    } else {
+        ("preference.create", StatusCode::CREATED)
+    };
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
-    let before = serde_json::to_value(&before_pref).ok();
-    let after = serde_json::to_value(&updated).ok();
+    let before = before_pref
+        .as_ref()
+        .and_then(|pref| serde_json::to_value(pref).ok());
+    let after = serde_json::to_value(&written).ok();
     crate::audit::record(
         &state,
         &audit_ctx,
-        "preference.update",
-        ("preference", &preference_id),
+        action,
+        ("preference", &written.id),
         before.as_ref(),
         after.as_ref(),
     )
     .await;
 
-    Ok(json_data(updated))
+    Ok(json_data_with_status(status, written))
 }
 
 /// DELETE /api/v1/preferences/:id - remove a user preference.
@@ -2694,5 +2722,127 @@ mod tests {
         for field in ranged_settings() {
             assert_eq!(stored[field], schema[field]["max"], "{field}");
         }
+    }
+
+    /// A node whose audit rows can be read back, and the directory
+    /// holding its log store, which must outlive the test.
+    async fn audited_state() -> (
+        crate::server::AppState,
+        crate::middleware::auth::SessionStore,
+        crate::middleware::rate_limit::RateLimiter,
+        tempfile::TempDir,
+    ) {
+        let (mut state, sessions, limiter) = test_state().await;
+        let dir: tempfile::TempDir = tempfile::tempdir().expect("test setup: tempdir");
+        state.log_store = Some(std::sync::Arc::new(
+            crate::log_store::LogStore::open(dir.path()).expect("test setup: log store"),
+        ));
+        (state, sessions, limiter, dir)
+    }
+
+    /// `PUT /api/v1/preferences/{target}` with `value`, as `cookie`.
+    async fn put_preference(
+        state: &crate::server::AppState,
+        sessions: &crate::middleware::auth::SessionStore,
+        limiter: &crate::middleware::rate_limit::RateLimiter,
+        cookie: &str,
+        target: &str,
+        value: &str,
+    ) -> axum::response::Response {
+        send(
+            state,
+            sessions,
+            limiter,
+            "PUT",
+            &format!("/api/v1/preferences/{target}"),
+            cookie,
+            Some(serde_json::json!({ "value": value })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_theme_preference_is_created_by_its_first_write_and_updated_by_the_next() {
+        // The dashboard's theme toggle writes `theme` by key, and no
+        // backend path creates the row (review B8): the first write has
+        // to.
+        assert!(lorica_config::models::CREATABLE_PREFERENCE_KEYS.contains(&"theme"));
+        let (state, sessions, limiter, _dir) = audited_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |target: String, value: &'static str| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move { put_preference(state, sessions, limiter, admin, &target, value).await }
+        };
+
+        let created = put("theme".into(), "always").await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = parse_data(created).await;
+        assert_eq!(created["preference_key"], "theme");
+        assert_eq!(created["value"], "always");
+        let id = created["id"].as_str().expect("an id").to_string();
+        assert_ne!(id, "theme", "the row gets an id of its own");
+        assert_eq!(created["created_at"], created["updated_at"]);
+
+        let listed = parse_data(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/preferences",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+        let rows = listed["preferences"].as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["id"], id.as_str());
+        assert_eq!(rows[0]["value"], "always");
+
+        // Once it exists, the key and the id both reach the same row.
+        let by_key = put("theme".into(), "never").await;
+        assert_eq!(by_key.status(), StatusCode::OK);
+        let by_key = parse_data(by_key).await;
+        assert_eq!(by_key["id"], id.as_str());
+        assert_eq!(by_key["value"], "never");
+        let by_id = put(id.clone(), "always").await;
+        assert_eq!(by_id.status(), StatusCode::OK);
+        assert_eq!(parse_data(by_id).await["value"], "always");
+
+        let created_rows =
+            crate::automation::test_support::audit_rows_under(&state, "preference.create").await;
+        assert_eq!(created_rows.len(), 1);
+        assert_eq!(created_rows[0].target_id, id);
+        assert!(created_rows[0].before_payload_hash.is_empty());
+        let updated_rows =
+            crate::automation::test_support::audit_rows_under(&state, "preference.update").await;
+        assert_eq!(updated_rows.len(), 2);
+        assert!(updated_rows.iter().all(|row| row.target_id == id));
+    }
+
+    #[tokio::test]
+    async fn a_preference_write_naming_no_row_and_no_creatable_key_is_a_404() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let target = "dashboard_never_wrote_this";
+        assert!(!lorica_config::models::CREATABLE_PREFERENCE_KEYS.contains(&target));
+        let answer = put_preference(&state, &sessions, &limiter, &admin, target, "always").await;
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        let listed = parse_data(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/preferences",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(listed["preferences"], serde_json::json!([]));
     }
 }

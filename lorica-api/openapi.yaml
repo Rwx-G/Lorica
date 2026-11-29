@@ -4928,13 +4928,27 @@ paths:
           $ref: "#/components/responses/Unauthorized"
 
   /api/v1/preferences/{id}:
-    parameters:
-      - $ref: "#/components/parameters/ResourceId"
     put:
       tags: [Preferences]
-      summary: Update a preference
+      summary: Set a preference, creating it when missing
+      description: |
+        `id` names the row by its `id` or by its `preference_key`, the id
+        first. When neither is stored, a key the dashboard writes (the
+        server's `CREATABLE_PREFERENCE_KEYS` constant in `lorica-config`)
+        creates the row with a fresh id and both timestamps set to now,
+        and the answer is
+        `201`; any other `id` is a `404`. An existing row is updated and
+        the answer is `200`. The audit log records `preference.create` or
+        `preference.update` accordingly, naming the row's id.
       security:
         - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The row's id, or its `preference_key`.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -4951,6 +4965,17 @@ paths:
                 properties:
                   data:
                     $ref: "#/components/schemas/UserPreference"
+        "201":
+          description: Preference created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/UserPreference"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4960,6 +4985,8 @@ paths:
       summary: Delete a preference
       security:
         - sessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
       responses:
         "200":
           description: Preference deleted

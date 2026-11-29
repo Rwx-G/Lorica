@@ -726,7 +726,7 @@ The automation routes answer on `--automation-listen`, authenticate with `Author
 | `POST` | `/api/v1/notifications/{id}/test` | Test notification channel |
 | `GET` | `/api/v1/notifications/history` | Notification dispatch history |
 | `GET` | `/api/v1/preferences` | List user preferences |
-| `PUT` | `/api/v1/preferences/{id}` | Update preference |
+| `PUT` | `/api/v1/preferences/{id}` | Set a preference by id or key; creates a dashboard-written key (`201`) when missing |
 | `DELETE` | `/api/v1/preferences/{id}` | Delete preference |
 
 ## Building from Source
