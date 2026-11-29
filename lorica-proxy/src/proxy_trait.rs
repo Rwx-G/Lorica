@@ -18,6 +18,7 @@ use lorica_cache::{
     CacheKey, CacheMeta, ForcedFreshness, HitHandler,
     RespCacheable::{self, *},
 };
+use lorica_core::protocols::http::compression::Algorithm;
 use proxy_cache::range_filter::{self};
 use std::any::Any;
 use std::time::Duration;
@@ -457,19 +458,19 @@ pub trait ProxyHttp {
         Ok(None)
     }
 
-    /// Called before upstream compression is applied to a response.
-    /// Return the desired compression level (0 = disabled, 1-9 = gzip/brotli level).
-    /// Default returns 0 (disabled).
+    /// Lorica: how the upstream response whose header is
+    /// `upstream_response` is compressed, or `None` to leave it alone.
+    /// Default returns `None`.
     ///
-    /// This is invoked once per response, when the first header task arrives from
-    /// upstream but before the compression context transitions to body phase.
-    fn response_compression_level(
+    /// Invoked once per response, on the final (non-1xx) header from
+    /// upstream, before the compression context reads it.
+    fn response_compression(
         &self,
         _session: &mut Session,
         _upstream_response: &ResponseHeader,
         _ctx: &mut Self::CTX,
-    ) -> u32 {
-        0
+    ) -> Option<ResponseCompression> {
+        None
     }
 
     /// Return the maximum number of retries for this request.
@@ -695,6 +696,21 @@ pub trait ProxyHttp {
     ) -> Result<()> {
         Ok(())
     }
+}
+
+/// Lorica: how [`ProxyHttp::response_compression`] has one response
+/// compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseCompression {
+    /// The algorithm the response is encoded with, or `None` when the
+    /// client accepts none the application offers: the body then goes
+    /// out as it is, marked `Vary: Accept-Encoding` because another
+    /// client would get it encoded.
+    pub encoding: Option<Algorithm>,
+    /// The level `encoding` is compressed at. Never 0, which turns the
+    /// context off: with no encoding it still keeps the context on, which
+    /// is what marks the response `Vary`.
+    pub level: u32,
 }
 
 /// Context struct returned by `fail_to_proxy`.

@@ -242,6 +242,27 @@ impl ResponseCompressionCtx {
         }
     }
 
+    /// Lorica: the encoding the application negotiated for this response,
+    /// in place of the list [`Self::request_filter`] read from the
+    /// client's `Accept-Encoding`. `Some` compresses with that algorithm,
+    /// at its level, whatever order the client listed its codings in;
+    /// `None` compresses nothing, and an enabled context still marks a
+    /// compressible response `Vary: Accept-Encoding`, as it does for a
+    /// client that accepts no coding it knows.
+    /// # Panic
+    /// This function will panic if it has already started encoding the response body.
+    pub fn negotiated_encoding(&mut self, encoding: Option<Algorithm>) {
+        match &mut self.0 {
+            CtxInner::HeaderPhase {
+                accept_encoding, ..
+            } => {
+                accept_encoding.clear();
+                accept_encoding.extend(encoding);
+            }
+            CtxInner::BodyPhase(_) => panic!("Wrong phase: BodyPhase"),
+        }
+    }
+
     /// Feed the request header into this ctx.
     pub fn request_filter(&mut self, req: &RequestHeader) {
         if !self.is_enabled() {
@@ -1165,5 +1186,51 @@ mod tests_dictionary_compression {
         assert_eq!(name, "dcz");
         assert_eq!(total_in, chunk1.len() + chunk2.len());
         assert!(total_out > 0);
+    }
+}
+
+/// Lorica: the encoding an application negotiates replaces the client's
+/// list (`negotiated_encoding`).
+#[cfg(test)]
+mod tests_negotiated_encoding {
+    use super::*;
+
+    fn negotiated(accept_encoding: &str, encoding: Option<Algorithm>) -> ResponseHeader {
+        let mut ctx = ResponseCompressionCtx::new(6, false, false);
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("accept-encoding", accept_encoding)
+            .unwrap();
+        ctx.request_filter(&req);
+        ctx.negotiated_encoding(encoding);
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", "text/html").unwrap();
+        resp.insert_header("content-length", "1000").unwrap();
+        ctx.response_header_filter(&mut resp, false);
+        resp
+    }
+
+    #[test]
+    fn the_negotiated_encoding_wins_over_the_order_the_client_lists() {
+        let resp = negotiated("br, gzip", Some(Algorithm::Gzip));
+        assert_eq!(
+            resp.headers.get("content-encoding").unwrap().as_bytes(),
+            b"gzip"
+        );
+    }
+
+    #[test]
+    fn no_negotiated_encoding_leaves_the_body_alone_and_still_varies() {
+        let resp = negotiated("gzip", None);
+        assert!(resp.headers.get("content-encoding").is_none());
+        assert_eq!(
+            resp.headers.get("content-length").unwrap().as_bytes(),
+            b"1000"
+        );
+        assert!(resp
+            .headers
+            .get("vary")
+            .unwrap()
+            .as_bytes()
+            .eq_ignore_ascii_case(b"accept-encoding"));
     }
 }

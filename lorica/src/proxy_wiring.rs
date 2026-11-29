@@ -279,7 +279,7 @@ pub(crate) use forward_auth::{
 pub(crate) use forward_auth::{run_forward_auth_keyed, ForwardAuthOutcome};
 
 mod compression;
-use compression::{compresses_response, RESPONSE_COMPRESSION_LEVEL};
+use compression::{compresses_response, route_response_compression};
 
 pub mod mirror_rewrite;
 #[cfg(test)]
@@ -836,8 +836,8 @@ impl ProxyHttp for LoricaProxy {
     type CTX = RequestCtx;
 
     fn init_downstream_modules(&self, modules: &mut lorica_core::modules::http::HttpModules) {
-        // Default compression module (disabled; per-route level set in
-        // response_compression_level)
+        // Default compression module (disabled; per-route compression is
+        // set in response_compression)
         modules.add_module(
             lorica_core::modules::http::compression::ResponseCompressionBuilder::enable(0),
         );
@@ -2785,22 +2785,17 @@ impl ProxyHttp for LoricaProxy {
     /// whether it fires is only settled there, after the cache has judged
     /// the response and the route's header overrides have applied, so the
     /// only answer this hook can give without racing it is "not here".
-    fn response_compression_level(
+    fn response_compression(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &ResponseHeader,
         ctx: &mut Self::CTX,
-    ) -> u32 {
-        match ctx.route_snapshot.as_deref() {
-            Some(route)
-                if route.compression_enabled
-                    && route.response_rewrite.is_none()
-                    && compresses_response(upstream_response) =>
-            {
-                RESPONSE_COMPRESSION_LEVEL
-            }
-            _ => 0,
-        }
+    ) -> Option<lorica_proxy::ResponseCompression> {
+        let route = ctx.route_snapshot.as_deref()?;
+        (route.compression_enabled
+            && route.response_rewrite.is_none()
+            && compresses_response(upstream_response))
+        .then(|| route_response_compression(route, session.req_header()))
     }
 
     fn max_request_retries(&self, session: &Session, ctx: &Self::CTX) -> Option<usize> {

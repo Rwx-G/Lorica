@@ -604,23 +604,32 @@ lives in.
   0.9 ms). With the same stalls on four contended cores: 0 failures in
   480 runs of the two tests and in 720 runs of the whole crate. Upstream `main` still has the old tests (checked at
   `13ad3297`). On an upstream sync, keep these two tests.
-- **`lorica-proxy`, a compression level chosen per response (v0.1.2,
-  repaired in v1.10.8).** Sites: `lorica-proxy/src/proxy_trait.rs`
-  (`ProxyHttp::response_compression_level`, defaulted to `0`) and
-  `lorica-proxy/src/lib.rs` (`apply_response_compression_level`, called
+- **`lorica-proxy` and `lorica-core`, the compression of a response
+  chosen per response (v0.1.2, repaired in v1.10.8, negotiated in
+  v1.11.0).** Sites: `lorica-proxy/src/proxy_trait.rs`
+  (`ProxyHttp::response_compression`, defaulted to `None`, and the
+  `ResponseCompression` it answers, re-exported from the crate root),
+  `lorica-proxy/src/lib.rs` (`apply_response_compression`, called
   before `upstream_compression.response_filter` in `proxy_h1.rs`,
-  `proxy_h2.rs` and `proxy_custom.rs`, and `enable_response_compression`).
-  Upstream's own response-time hook, `adjust_upstream_modules` (feature
+  `proxy_h2.rs` and `proxy_custom.rs`, and `enable_response_compression`)
+  and `lorica-core/src/protocols/http/compression/mod.rs`
+  (`ResponseCompressionCtx::negotiated_encoding`). Upstream's own
+  response-time hook, `adjust_upstream_modules` (feature
   `upstream_modules`, `21fa5929` and `6ac51b38`), is not ported, so this
-  is the only place the level is set. Lorica asks for it on the final
-  response header, so the route's `compression_enabled` decides.
-  The context is created disabled and a disabled context does not record
-  the request's `Accept-Encoding`, so `enable_response_compression` feeds
-  the client's request header again after raising the level; until
-  1.10.8 it did not, and no response was ever compressed (#59).
-  `raising_the_level_alone_compresses_nothing` pins the context
-  behaviour this works around: if an upstream sync makes it fail, the
-  second `request_filter` call can go.
+  is the only place compression is set. Lorica asks for it on the final
+  response header, so the route's settings decide. Upstream's context
+  compresses with the first coding the client lists and ignores quality
+  values, so `gzip;q=0` gets gzip; Lorica negotiates the coding itself,
+  by the route's order among the codings the client accepts with a
+  quality above zero, and `negotiated_encoding` replaces the context's
+  list with that one coding, or with none, which leaves the body as it
+  is and still marks `Vary: Accept-Encoding`. The context is created
+  disabled and a disabled context does not record the request's
+  `Accept-Encoding`; until 1.10.8 nothing compensated and no response
+  was ever compressed (#59), from 1.10.8 to 1.11.0 a second
+  `request_filter` call did. On an upstream sync, keep
+  `negotiated_encoding` and the hook; a sync that teaches the context
+  quality values and a server preference could replace both.
 
 ## Upstream sync record
 

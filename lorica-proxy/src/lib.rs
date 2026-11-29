@@ -96,7 +96,7 @@ use subrequest::{BodyMode, Ctx as SubrequestCtx};
 
 pub use proxy_cache::range_filter::{range_header_filter, MultiRangeInfo, RangeType};
 pub use proxy_purge::PurgeStatus;
-pub use proxy_trait::{FailToProxy, ProxyHttp};
+pub use proxy_trait::{FailToProxy, ProxyHttp, ResponseCompression};
 
 pub mod prelude {
     pub use crate::{http_proxy, http_proxy_service, ProxyHttp, Session};
@@ -459,15 +459,12 @@ where
         }
     }
 
-    /// Apply per-request compression level before the compression context
-    /// processes the final response header. This must be called while the
-    /// compression context is still in HeaderPhase.
-    fn apply_response_compression_level(
-        &self,
-        session: &mut Session,
-        task: &HttpTask,
-        ctx: &mut SV::CTX,
-    ) where
+    /// Lorica: apply what [`ProxyHttp::response_compression`] decides for
+    /// this response before the compression context processes its final
+    /// header. This must be called while the compression context is
+    /// still in HeaderPhase.
+    fn apply_response_compression(&self, session: &mut Session, task: &HttpTask, ctx: &mut SV::CTX)
+    where
         SV: ProxyHttp,
     {
         if let HttpTask::Header(header, _) = task {
@@ -477,13 +474,8 @@ where
             if header.status.is_informational() {
                 return;
             }
-            let level = self.inner.response_compression_level(session, header, ctx);
-            if level > 0 {
-                enable_response_compression(
-                    &mut session.upstream_compression,
-                    level,
-                    session.downstream_session.req_header(),
-                );
+            if let Some(compression) = self.inner.response_compression(session, header, ctx) {
+                enable_response_compression(&mut session.upstream_compression, compression);
             }
         }
     }
@@ -569,21 +561,20 @@ where
 use lorica_cache::HttpCache;
 use lorica_core::protocols::http::compression::ResponseCompressionCtx;
 
-/// Lorica: turn on the compression of the response to `client_request`.
+/// Lorica: turn on the compression of one response, as `compression`
+/// says, while the context is still in its header phase.
 ///
 /// The session's context starts disabled, and a disabled context skips the
-/// request's `Accept-Encoding` when the request goes upstream. Raising the
-/// level at response time therefore left it with no encoding to choose,
-/// and every response went out uncompressed (#59). The client's header is
-/// fed once the level is set, while the context is still in its header
-/// phase.
+/// request's `Accept-Encoding` when the request goes upstream, so raising
+/// the level alone left it with no encoding to choose and every response
+/// went out uncompressed (#59). The application negotiates the encoding
+/// itself and hands it over, in place of that list.
 fn enable_response_compression(
-    compression: &mut ResponseCompressionCtx,
-    level: u32,
-    client_request: &RequestHeader,
+    context: &mut ResponseCompressionCtx,
+    compression: ResponseCompression,
 ) {
-    compression.adjust_level(level);
-    compression.request_filter(client_request);
+    context.adjust_level(compression.level);
+    context.negotiated_encoding(compression.encoding);
 }
 
 /// The established HTTP session
@@ -1578,6 +1569,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lorica_core::protocols::http::compression::Algorithm;
     use lorica_core::protocols::l4::stream::Stream as L4Stream;
     use lorica_core::protocols::l4::virt::{VirtualSockOpt, VirtualSocket, VirtualSocketStream};
     use std::pin::Pin;
@@ -1718,12 +1710,16 @@ mod tests {
         }
     }
 
+    fn negotiated(encoding: Option<Algorithm>) -> ResponseCompression {
+        ResponseCompression { encoding, level: 6 }
+    }
+
     #[test]
-    fn enabled_compression_compresses_for_a_client_that_accepts_it() {
+    fn enabled_compression_compresses_with_the_negotiated_encoding() {
         let req = client_request(Some("gzip, deflate, br"));
         let mut compression = context_after_upstream_request(&req);
 
-        enable_response_compression(&mut compression, 6, &req);
+        enable_response_compression(&mut compression, negotiated(Some(Algorithm::Gzip)));
         let (resp, body) = respond_with_html(&mut compression);
 
         assert_eq!(resp.headers[header::CONTENT_ENCODING], "gzip");
@@ -1734,12 +1730,15 @@ mod tests {
     }
 
     #[test]
-    fn enabled_compression_uses_the_encoding_the_client_lists_first() {
-        for (accept_encoding, expected) in [("br, gzip", "br"), ("zstd, gzip", "zstd")] {
+    fn the_negotiated_encoding_wins_over_the_order_the_client_lists() {
+        for (accept_encoding, algorithm, expected) in [
+            ("gzip, br", Algorithm::Brotli, "br"),
+            ("gzip, br, zstd", Algorithm::Zstd, "zstd"),
+        ] {
             let req = client_request(Some(accept_encoding));
             let mut compression = context_after_upstream_request(&req);
 
-            enable_response_compression(&mut compression, 6, &req);
+            enable_response_compression(&mut compression, negotiated(Some(algorithm)));
             let (resp, _) = respond_with_html(&mut compression);
 
             assert_eq!(resp.headers[header::CONTENT_ENCODING], expected);
@@ -1747,31 +1746,17 @@ mod tests {
     }
 
     #[test]
-    fn enabled_compression_leaves_the_response_alone_without_accept_encoding() {
-        let req = client_request(None);
+    fn no_negotiated_encoding_leaves_the_body_alone_and_still_varies() {
+        let req = client_request(Some("deflate"));
         let mut compression = context_after_upstream_request(&req);
 
-        enable_response_compression(&mut compression, 6, &req);
+        enable_response_compression(&mut compression, negotiated(None));
         let (resp, body) = respond_with_html(&mut compression);
 
         assert!(resp.headers.get(header::CONTENT_ENCODING).is_none());
-        assert_eq!(&body[..], COMPRESSIBLE_BODY);
-    }
-
-    /// Pins the behaviour of the forked context that
-    /// `enable_response_compression` works around: a level raised after the
-    /// request went upstream compresses nothing. If an upstream sync makes
-    /// this fail, the context records Accept-Encoding while disabled and the
-    /// second `request_filter` call can go.
-    #[test]
-    fn raising_the_level_alone_compresses_nothing() {
-        let req = client_request(Some("gzip"));
-        let mut compression = context_after_upstream_request(&req);
-
-        compression.adjust_level(6);
-        let (resp, body) = respond_with_html(&mut compression);
-
-        assert!(resp.headers.get(header::CONTENT_ENCODING).is_none());
+        assert!(resp.headers[header::VARY]
+            .as_bytes()
+            .eq_ignore_ascii_case(b"accept-encoding"));
         assert_eq!(&body[..], COMPRESSIBLE_BODY);
     }
 }
