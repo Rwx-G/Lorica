@@ -401,8 +401,3 @@
     oncancel={() => deletingNotif = null}
   />
 {/if}
-
-<style>
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-</style>
-

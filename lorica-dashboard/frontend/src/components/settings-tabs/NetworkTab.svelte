@@ -149,7 +149,7 @@
       {/if}
       <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
         <legend class="sr-only">Network</legend>
-      <p class="section-hint">
+      <p class="settings-hint">
         Network-level request filtering and IP intelligence databases.
         Trusted-proxy / allow / deny rules gate connections at accept time.
         GeoIP and ASN databases enrich the request with country and ASN
@@ -157,7 +157,7 @@
         rules. All settings hot-reload on save.
       </p>
 
-      <h3>Proxy trust &amp; connection filter</h3>
+      <h3 class="settings-subheading">Proxy trust &amp; connection filter</h3>
 
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -242,15 +242,15 @@
         </span>
       </div>
 
-      <h3>PROXY protocol</h3>
-      <p class="section-hint">
+      <h3 class="settings-subheading">PROXY protocol</h3>
+      <p class="settings-hint">
         Take the client address from a PROXY protocol header (v1 or v2) that a
         layer-4 load balancer in front of this node sends ahead of each
         connection. Node-local: never replicated, so each node is set on its
         own (a follower before it enrolls, or inside a break-glass window).
         Changes apply to connections accepted after the save.
       </p>
-      <p class="section-hint">
+      <p class="settings-hint">
         Not the same as Trusted Proxies above: those are HTTP proxies whose
         <code>X-Forwarded-For</code> is believed. Use PROXY protocol when the
         balancer passes TCP through (TLS included) and cannot add a header;
@@ -308,7 +308,7 @@
         </span>
       </div>
 
-      <h3>GeoIP (country database)</h3>
+      <h3 class="settings-subheading">GeoIP (country database)</h3>
 
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -331,7 +331,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-label" for="geoip-auto-update">
+          <label class="settings-toggle" for="geoip-auto-update">
             <input
               id="geoip-auto-update"
               type="checkbox"
@@ -349,7 +349,7 @@
         </span>
       </div>
 
-      <h3>ASN database</h3>
+      <h3 class="settings-subheading">ASN database</h3>
 
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -373,7 +373,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-label" for="asn-auto-update">
+          <label class="settings-toggle" for="asn-auto-update">
             <input
               id="asn-auto-update"
               type="checkbox"
@@ -391,8 +391,8 @@
         </span>
       </div>
 
-      <h3>Defense in depth</h3>
-      <p class="section-hint">
+      <h3 class="settings-subheading">Defense in depth</h3>
+      <p class="settings-hint">
         Data-plane hardening bounds. Caps on connection fan-out,
         bot-challenge memory, request-mirroring concurrency, and
         audit-log retention. All hot-reload on save.
@@ -507,32 +507,3 @@
     </div>
   {/if}
 </section>
-
-<style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
-  .toggle-label {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-sm);
-    color: var(--color-text-muted);
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-</style>

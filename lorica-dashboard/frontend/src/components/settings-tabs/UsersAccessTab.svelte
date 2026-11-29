@@ -236,7 +236,7 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="section-hint">
+      <p class="settings-hint">
         Team accounts with role-based access. Super admins manage
         everything including users and settings; operators have full
         control over routes, backends, certificates and protections;
@@ -248,8 +248,8 @@
       {:else if !loaded}
         <p class="hint">Loading...</p>
       {:else}
-        <div class="users-table-wrap">
-          <table class="users-table">
+        <div class="settings-table-wrap users-table-wrap">
+          <table class="settings-table settings-table-wide">
             <thead>
               <tr>
                 <th>Username</th>
@@ -264,7 +264,7 @@
                 <tr class:disabled-row={user.disabled}>
                   <td>
                     {user.username}
-                    {#if user.username === ownUsername}<span class="you-badge">you</span>{/if}
+                    {#if user.username === ownUsername}<span class="badge badge-blue you-badge">you</span>{/if}
                   </td>
                   <td>
                     <!--
@@ -290,14 +290,14 @@
                     </span>
                   </td>
                   <td class="actions-cell">
-                    <button class="btn btn-small" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
+                    <button class="settings-btn-action settings-btn-edit" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
                       Reset password
                     </button>
-                    <button class="btn btn-small" onclick={() => toggleDisabled(user)}>
+                    <button class="settings-btn-action settings-btn-edit" onclick={() => toggleDisabled(user)}>
                       {user.disabled ? 'Enable' : 'Disable'}
                     </button>
                     {#if user.username !== ownUsername}
-                      <button class="btn btn-small btn-danger" onclick={() => (deleteTarget = user)}>
+                      <button class="settings-btn-action settings-btn-delete" onclick={() => (deleteTarget = user)}>
                         Delete
                       </button>
                     {/if}
@@ -349,12 +349,12 @@
             {#if createError}
               <div class="settings-form-error">{createError}</div>
             {/if}
-            <div class="form-actions">
+            <div class="settings-dialog-actions">
+              <button type="button" class="btn btn-cancel" onclick={() => { creating = false; createError = ''; }}>
+                Cancel
+              </button>
               <button type="submit" class="btn btn-primary" disabled={submitting}>
                 {submitting ? 'Creating...' : 'Create user'}
-              </button>
-              <button type="button" class="btn" onclick={() => { creating = false; createError = ''; }}>
-                Cancel
               </button>
             </div>
           </form>
@@ -364,7 +364,7 @@
       {/if}
 
       {#if settingsForm}
-        <h3 class="policy-title">Password policy</h3>
+        <h3 class="settings-subheading">Password policy</h3>
         <p class="hint">
           Applied wherever a password is set: a new account, a reset and a
           password change. Existing passwords keep working until they are next
@@ -391,7 +391,7 @@
         </div>
         <div class="settings-form-row">
           <div class="settings-field-head">
-            <label class="policy-toggle" for="password-complexity">
+            <label class="settings-toggle" for="password-complexity">
               <input id="password-complexity" type="checkbox" bind:checked={settingsForm.password_require_complexity} />
               Require an uppercase and a lowercase letter, a digit and a symbol
             </label>
@@ -428,9 +428,9 @@
       {#if resetError}
         <div class="settings-form-error">{resetError}</div>
       {/if}
-      <div class="form-actions">
+      <div class="settings-dialog-actions">
+        <button type="button" class="btn btn-cancel" onclick={() => (resetTarget = null)}>Cancel</button>
         <button type="submit" class="btn btn-primary">Reset password</button>
-        <button type="button" class="btn" onclick={() => (resetTarget = null)}>Cancel</button>
       </div>
     </form>
   </div>
@@ -459,26 +459,7 @@
 
 <style>
   .users-table-wrap {
-    overflow-x: auto;
     margin-bottom: 1rem;
-  }
-
-  .users-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.875rem;
-  }
-
-  .users-table th,
-  .users-table td {
-    text-align: left;
-    padding: 0.5rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-  }
-
-  .users-table th {
-    color: var(--color-text-muted);
-    font-weight: 500;
   }
 
   .disabled-row td {
@@ -487,51 +468,21 @@
 
   .you-badge {
     margin-left: 0.375rem;
-    font-size: 0.6875rem;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 999px;
-    background: var(--color-primary);
-    color: var(--color-text-on-solid);
+    font-size: var(--text-xs);
   }
 
   .actions-cell {
     white-space: nowrap;
   }
 
-  .actions-cell .btn {
+  .actions-cell .settings-btn-action {
     margin-right: 0.375rem;
-  }
-
-  .btn-small {
-    font-size: 0.75rem;
-    padding: 0.25rem 0.5rem;
-  }
-
-  .policy-title {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
-
-  .policy-toggle {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-sm);
   }
 
   .create-form {
     margin-top: 0.5rem;
     padding-top: 0.75rem;
     border-top: 1px solid var(--color-border);
-  }
-
-  .form-actions {
-    display: flex;
-    gap: 0.5rem;
-    margin-top: 0.75rem;
   }
 
   .overlay {

@@ -230,7 +230,7 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <div class="cert-export-warning" role="alert">
+      <div class="settings-warning" role="alert">
         <strong>Warning.</strong> When this feature is enabled, every
         certificate's <code>privkey.pem</code> is written <strong>in
         plaintext</strong> to the export directory. Private-key
@@ -240,7 +240,7 @@
         the directory itself is on an encrypted volume.
       </div>
 
-      <p class="section-hint">
+      <p class="settings-hint">
         Writes <code>cert.pem</code> / <code>chain.pem</code> /
         <code>fullchain.pem</code> / <code>privkey.pem</code> under
         <code>&lt;dir&gt;/&lt;hostname&gt;/</code> every time a cert
@@ -258,7 +258,7 @@
         <legend class="sr-only">Certificate export</legend>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.cert_export_enabled} />
             Enable filesystem certificate export
           </label>
@@ -289,7 +289,7 @@
         </span>
       </div>
 
-      <h3>Permissions</h3>
+      <h3 class="settings-subheading settings-subheading-flush">Permissions</h3>
 
       <div class="perm-grid">
         <div class="settings-form-row">
@@ -376,8 +376,8 @@
 
       <hr class="section-separator" />
 
-      <h3>Access control (per-pattern ACL)</h3>
-      <p class="section-hint">
+      <h3 class="settings-subheading settings-subheading-flush">Access control (per-pattern ACL)</h3>
+      <p class="settings-hint">
         ACLs narrow which hostnames are exported and under which
         operator UID / GID. On export, Lorica picks the
         most-specific matching pattern (exact hostname &gt;
@@ -446,14 +446,14 @@
       {/if}
 
       {#if aclsLoading && acls.length === 0}
-        <p class="loading">Loading ACLs...</p>
+        <p class="settings-hint">Loading ACLs...</p>
       {:else if acls.length === 0}
         <p class="acl-empty">
           No ACL rules yet. Without at least one pattern, no
           certificate is exported.
         </p>
       {:else}
-        <table class="acl-table">
+        <table class="settings-table settings-table-wide">
           <thead>
             <tr>
               <th>Pattern</th>
@@ -474,7 +474,7 @@
                   {#if $isSuperAdmin}
                     <button
                       type="button"
-                      class="btn btn-danger-subtle"
+                      class="settings-btn-action settings-btn-delete"
                       onclick={() => (deletingAcl = acl)}
                     >
                       Delete
@@ -490,11 +490,11 @@
       <hr class="section-separator" />
 
       {#if $isSuperAdmin}
-        <h3>Operator actions</h3>
+        <h3 class="settings-subheading settings-subheading-flush">Operator actions</h3>
         <div class="settings-form-row reapply-row">
           <div class="reapply-inner">
             {#if reapplyMsg}
-              <span class="test-msg {reapplyOk ? 'test-ok' : 'test-err'}" role="status">
+              <span class="settings-test-msg {reapplyOk ? 'settings-test-ok' : 'settings-test-err'}" role="status">
                 {reapplyMsg}
               </span>
             {/if}
@@ -518,8 +518,8 @@
         </div>
       {/if}
 
-      <h3>Orphan directories</h3>
-      <p class="section-hint">
+      <h3 class="settings-subheading settings-subheading-flush">Orphan directories</h3>
+      <p class="settings-hint">
         Per-hostname subdirectories found under the export root that
         no longer correspond to any live certificate. These are the
         residual bytes of a cert you deleted in the dashboard: the
@@ -531,13 +531,13 @@
       {#if !orphansEnabled}
         <p class="acl-empty">Export is disabled ; there is nothing to scan.</p>
       {:else if orphansLoading}
-        <p class="loading">Scanning export directory...</p>
+        <p class="settings-hint">Scanning export directory...</p>
       {:else if orphansError}
         <div class="settings-form-error">{orphansError}</div>
       {:else if orphans.length === 0}
         <p class="acl-empty">No orphan directory found. 🎉</p>
       {:else}
-        <table class="acl-table">
+        <table class="settings-table settings-table-wide">
           <thead>
             <tr>
               <th>Hostname</th>
@@ -556,7 +556,7 @@
                   {#if $isSuperAdmin}
                     <button
                       type="button"
-                      class="btn btn-secondary btn-small"
+                      class="settings-btn-action settings-btn-delete"
                       onclick={() => (deletingOrphan = o)}
                     >
                       Delete
@@ -602,38 +602,6 @@
 {/if}
 
 <style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  .field-error {
-    display: block;
-    color: var(--color-red);
-    font-size: var(--text-xs);
-    margin-top: 0.25rem;
-  }
-  .cert-export-warning {
-    border: 1px solid var(--color-danger, #b32);
-    background: var(--color-danger-subtle, rgba(187, 51, 51, 0.1));
-    color: var(--color-danger, #b32);
-    padding: 0.75rem 1rem;
-    border-radius: 4px;
-    font-size: 0.875rem;
-    margin-bottom: 1rem;
-  }
-  .toggle-row {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-weight: 500;
-  }
   .perm-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -660,42 +628,19 @@
   .acl-add-actions {
     margin-top: 0.5rem;
   }
-  .acl-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.875rem;
-    margin-top: 0.75rem;
-  }
-  .acl-table th {
-    text-align: left;
-    padding: 0.5rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    font-weight: 600;
-  }
-  .acl-table td {
-    padding: 0.5rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    vertical-align: middle;
-  }
   .acl-row-actions {
     text-align: right;
   }
   .acl-empty {
-    font-size: 0.875rem;
+    font-size: var(--text-md);
     color: var(--color-text-muted);
     margin: 0.75rem 0 0;
   }
-  /* Plain h3 typography. Cross-section separators are explicit
-     `<hr class="section-separator">` elements below, placed only
-     where a category boundary exists (after `Save Export
-     Settings` and at the end of the ACL block). Permissions is
-     a sub-section of the main export config, so no separator
-     above its h3. */
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-  }
+  /* The sub-headings are flush (no rule of their own): the
+     `<hr class="section-separator">` elements mark the category
+     boundaries, after `Save changes` and at the end of the ACL block.
+     Permissions is a sub-section of the main export config, so no
+     separator above its heading. */
   /* Separator between two full sub-sections. Deliberately
      distinct from the ACL / orphan table bottom borders that
      share the same `--color-border` : extra vertical breathing
@@ -703,50 +648,27 @@
      "last row of the table". */
   .section-separator {
     border: 0;
-    border-top: 1px solid var(--color-border-strong, var(--color-text-muted));
+    border-top: 1px solid var(--color-text-muted);
     margin: var(--space-6) 0 var(--space-4);
   }
-  /* The h3 above now carries the section separator, so this row
-     only needs internal spacing for the inner flex. */
   .reapply-row {
     margin-top: 0.5rem;
   }
-  /* Right-align the action row so the button matches the
-     `Save Export Settings` position (both read as per-section
-     primary actions). Status msg sits to the left of the button
-     so the reading order is "result, action" - natural after a
-     click where the operator glances back to confirm the
-     outcome. */
+  /* Right-align the action row so the button matches the Save
+     position (both read as per-section primary actions). Status msg
+     sits to the left of the button so the reading order is "result,
+     action". */
   .reapply-inner {
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 0.75rem;
     margin-bottom: 0.25rem;
   }
-  /* Right-align the rescan button so it reads as a deliberate
-     action row, matching the `settings-dialog-actions` pattern
-     used for `Save Export Settings` above. */
   .orphans-actions {
     display: flex;
     justify-content: flex-end;
     margin-top: 0.75rem;
-  }
-  .test-msg {
-    font-size: 0.8125rem;
-    padding: 0.25rem 0.5rem;
-    border-radius: 4px;
-  }
-  .test-ok {
-    color: var(--color-green, #1a7f37);
-    background: var(--color-green-subtle, rgba(26, 127, 55, 0.1));
-  }
-  .test-err {
-    color: var(--color-danger, #b32);
-    background: var(--color-danger-subtle, rgba(187, 51, 51, 0.1));
-  }
-  .loading {
-    font-size: 0.875rem;
-    color: var(--color-text-muted);
   }
 </style>

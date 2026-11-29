@@ -285,7 +285,7 @@
     background: var(--color-orange-subtle);
     border: 1px solid var(--color-orange);
     border-radius: var(--radius-md);
-    color: var(--color-orange);
+    color: var(--color-orange-text);
     font-size: 0.8125rem;
     margin: 0.5rem 0;
     padding: 0.75rem 1rem;
@@ -312,6 +312,12 @@
     grid-template-columns: 1fr 1fr;
     gap: 1rem;
     margin-bottom: 1rem;
+  }
+
+  @media (max-width: 720px) {
+    .export-import-grid {
+      grid-template-columns: 1fr;
+    }
   }
 
   .diff-preview {
@@ -351,17 +357,17 @@
 
   .diff-added li {
     background: var(--color-green-subtle);
-    color: var(--color-green);
+    color: var(--color-green-text);
   }
 
   .diff-modified li {
     background: var(--color-orange-subtle);
-    color: var(--color-orange);
+    color: var(--color-orange-text);
   }
 
   .diff-removed li {
     background: var(--color-red-subtle);
-    color: var(--color-red);
+    color: var(--color-red-text);
   }
 
   .diff-actions {

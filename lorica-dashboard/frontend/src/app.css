@@ -779,6 +779,13 @@ tbody tr:hover td {
   font-size: var(--text-sm);
   vertical-align: middle;
 }
+.settings-table td code {
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+  background: var(--color-bg-input);
+  padding: 0.125rem 0.375rem;
+  border-radius: var(--radius-sm);
+}
 
 .settings-btn-action {
   padding: 0.25rem 0.5rem;
@@ -935,8 +942,23 @@ tbody tr:hover td {
   resize: vertical;
 }
 
-.settings-form-row input:disabled {
+.settings-form-row input[type='number']:focus,
+.settings-form-row input[type='text']:focus,
+.settings-form-row input[type='email']:focus,
+.settings-form-row input[type='url']:focus,
+.settings-form-row input[type='password']:focus,
+.settings-form-row select:focus,
+.settings-form-row textarea:focus {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px var(--color-primary-subtle);
+}
+
+.settings-form-row input:disabled,
+.settings-form-row select:disabled,
+.settings-form-row textarea:disabled {
   opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .settings-form-hint {
@@ -1041,6 +1063,84 @@ tbody tr:hover td {
 .settings-actions-cell {
   display: flex;
   gap: 0.5rem;
+}
+
+/* A field's own check, under it. */
+.field-error {
+  display: block;
+  color: var(--color-red);
+  font-size: var(--text-xs);
+  margin-top: var(--space-1);
+}
+
+/* A sub-heading inside a settings section, with the rule above it that
+   separates it from the fields before. The flush variant has no rule,
+   for a section that draws its own separators. */
+.settings-subheading {
+  margin: var(--space-4) 0 var(--space-2);
+  font-size: var(--text-md);
+  color: var(--color-text-heading);
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-4);
+}
+.settings-subheading-flush {
+  border-top: none;
+  padding-top: 0;
+}
+
+/* A checkbox and its label on one line. */
+.settings-toggle,
+.settings-form-row label.settings-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: 0;
+  font-size: var(--text-base);
+  color: var(--color-text);
+  cursor: pointer;
+}
+.settings-toggle input[type='checkbox'] {
+  accent-color: var(--color-primary);
+}
+
+/* A connectivity probe: its button and its answer, which wraps under it
+   on a narrow screen. */
+.settings-test-row {
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-4);
+  margin-top: var(--space-4);
+}
+.settings-test-inner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-bottom: var(--space-1);
+}
+.settings-test-msg {
+  font-size: var(--text-base);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+}
+/* Text on a -subtle tint takes the -text token (see the theme tokens). */
+.settings-test-ok {
+  color: var(--color-green-text);
+  background: var(--color-green-subtle);
+}
+.settings-test-err {
+  color: var(--color-red-text);
+  background: var(--color-red-subtle);
+}
+
+/* A standing warning about what a setting does, not an error. */
+.settings-warning {
+  border: 1px solid var(--color-red);
+  background: var(--color-red-subtle);
+  color: var(--color-red-text);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  font-size: var(--text-md);
+  margin-bottom: var(--space-4);
 }
 
 /* Screen-reader-only utility: keeps labels accessible without

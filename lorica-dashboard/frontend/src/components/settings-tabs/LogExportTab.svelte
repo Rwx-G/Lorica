@@ -154,7 +154,7 @@
       {/if}
       <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
         <legend class="sr-only">Log export</legend>
-      <p class="section-hint">
+      <p class="settings-hint">
         Stream access, WAF, and audit logs to an external syslog
         receiver (RFC 5424) and/or an OTLP logs collector. Sinks
         hot-reload on save - no proxy restart needed. Leave the syslog
@@ -270,7 +270,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.syslog_access_enabled} />
             Export access logs
           </label>
@@ -280,7 +280,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.syslog_waf_enabled} />
             Export WAF events
           </label>
@@ -290,7 +290,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.syslog_audit_enabled} />
             Export audit logs
           </label>
@@ -300,7 +300,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.syslog_capture_enabled} />
             Export capture records
           </label>
@@ -310,7 +310,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.syslog_stream_enabled} />
             Export stream access logs
           </label>
@@ -398,11 +398,11 @@
         </span>
       </div>
 
-      <h3 class="subsection-title">OTLP logs</h3>
+      <h3 class="settings-subheading">OTLP logs</h3>
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.otlp_logs_enabled} />
             Export logs via OTLP
           </label>
@@ -417,7 +417,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.otlp_logs_access_enabled} />
             Export access logs via OTLP
           </label>
@@ -427,7 +427,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.otlp_logs_waf_enabled} />
             Export WAF events via OTLP
           </label>
@@ -437,7 +437,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.otlp_logs_audit_enabled} />
             Export audit logs via OTLP
           </label>
@@ -447,7 +447,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.otlp_logs_capture_enabled} />
             Export capture records via OTLP
           </label>
@@ -457,7 +457,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-row">
+          <label class="settings-toggle">
             <input type="checkbox" bind:checked={settingsForm.otlp_logs_stream_enabled} />
             Export stream access logs via OTLP
           </label>
@@ -488,8 +488,8 @@
       </fieldset>
 
       {#if $isSuperAdminRole}
-        <div class="settings-form-row test-connection-row">
-          <div class="test-connection-inner">
+        <div class="settings-form-row settings-test-row">
+          <div class="settings-test-inner">
             <button
               type="button"
               class="btn btn-secondary"
@@ -499,7 +499,7 @@
               {syslogTest.testing ? 'Testing...' : 'Test syslog'}
             </button>
             {#if syslogTest.msg}
-              <span class="test-msg {syslogTest.ok ? 'test-ok' : 'test-err'}" role="status">
+              <span class="settings-test-msg {syslogTest.ok ? 'settings-test-ok' : 'settings-test-err'}" role="status">
                 {syslogTest.msg}
               </span>
             {/if}
@@ -512,7 +512,7 @@
               {otlpTest.testing ? 'Testing...' : 'Test OTLP logs'}
             </button>
             {#if otlpTest.msg}
-              <span class="test-msg {otlpTest.ok ? 'test-ok' : 'test-err'}" role="status">
+              <span class="settings-test-msg {otlpTest.ok ? 'settings-test-ok' : 'settings-test-err'}" role="status">
                 {otlpTest.msg}
               </span>
             {/if}
@@ -528,55 +528,3 @@
     </div>
   {/if}
 </section>
-
-<style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .subsection-title {
-    font-size: 0.9375rem;
-    margin: 1.25rem 0 0.5rem;
-    padding-top: 0.75rem;
-    border-top: 1px solid var(--color-border);
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  .toggle-row {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-weight: 500;
-  }
-  .test-connection-row {
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-    margin-top: var(--space-4);
-  }
-  .test-connection-inner {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 0.75rem;
-    margin-bottom: 0.25rem;
-  }
-  .test-msg {
-    font-size: 0.8125rem;
-    padding: 0.25rem 0.5rem;
-    border-radius: 4px;
-  }
-  .test-ok {
-    color: var(--color-green, #1a7f37);
-    background: var(--color-green-subtle, rgba(26, 127, 55, 0.1));
-  }
-  .test-err {
-    color: var(--color-danger, #b32);
-    background: var(--color-danger-subtle, rgba(187, 51, 51, 0.1));
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-</style>

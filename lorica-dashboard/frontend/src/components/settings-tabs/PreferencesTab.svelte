@@ -113,7 +113,7 @@
         <p class="settings-empty-text">No other stored preferences.</p>
       {:else}
         <div class="settings-table-wrap">
-          <table>
+          <table class="settings-table settings-table-wide">
             <thead>
               <tr>
                 <th>Key</th>
@@ -145,7 +145,7 @@
                   </td>
                   <td class="settings-actions-cell">
                     {#if $canWrite}
-                      <button class="btn-link danger" onclick={() => deletingPref = pref}>Delete</button>
+                      <button class="settings-btn-action settings-btn-delete" onclick={() => deletingPref = pref}>Delete</button>
                     {/if}
                   </td>
                 </tr>
@@ -168,37 +168,6 @@
 {/if}
 
 <style>
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.875rem;
-  }
-
-  th {
-    text-align: left;
-    padding: 0.625rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    color: var(--color-text-muted);
-    font-weight: 500;
-    font-size: 0.8125rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-
-  td {
-    padding: 0.625rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    vertical-align: middle;
-  }
-
-  td code {
-    font-family: var(--mono);
-    font-size: 0.8125rem;
-    background: var(--color-bg-input);
-    padding: 0.125rem 0.375rem;
-    border-radius: 0.25rem;
-  }
-
   td select {
     padding: 0.25rem 0.5rem;
     background: var(--color-bg-input);
@@ -208,27 +177,12 @@
     font-size: 0.8125rem;
   }
 
-  .btn-link {
-    background: none;
-    border: none;
-    color: var(--color-primary);
-    font-size: 0.8125rem;
-    padding: 0;
-    cursor: pointer;
-  }
-
-  .btn-link:hover {
-    text-decoration: underline;
-  }
-
-  .btn-link.danger {
-    color: var(--color-red);
-  }
-
   .pref-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-3);
     padding: var(--space-3) var(--space-4);
     background: var(--color-bg-card);
     border: 1px solid var(--color-border);

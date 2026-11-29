@@ -365,7 +365,7 @@
         <span class="hint">Maximum stream connection and session rows in the persistent store (0 = unlimited). Kept apart from the HTTP access log, so a busy UDP stream cannot evict HTTP rows nor the reverse.</span>
       </div>
 
-      <h3 class="subsection-title">Draining and streams</h3>
+      <h3 class="settings-subheading">Draining and streams</h3>
       <div class="settings-form-row">
         <div class="settings-field-head">
           <label for="worker-drain-timeout">Drain timeout (seconds)</label>
@@ -385,7 +385,7 @@
         <span class="hint">Listening sockets the streams of one node may hold in all, one per port (default 2048). A stream write that would take a node past it is refused; the System page shows each node's budget.</span>
       </div>
 
-      <h3 class="subsection-title">Probes and load tests</h3>
+      <h3 class="settings-subheading">Probes and load tests</h3>
       <div class="settings-form-row">
         <div class="settings-field-head">
           <label for="max-active-probes">Max active probes</label>
@@ -423,10 +423,10 @@
         <span class="hint">A load test faster than this asks for confirmation before it runs.</span>
       </div>
 
-      <h3 class="subsection-title">SLA data purge</h3>
+      <h3 class="settings-subheading">SLA data purge</h3>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="sla-purge-toggle" class="toggle-label">
+          <label for="sla-purge-toggle" class="settings-toggle">
             <input id="sla-purge-toggle" type="checkbox" bind:checked={settingsForm.sla_purge_enabled} />
             Enable automatic SLA purge
           </label>
@@ -467,29 +467,3 @@
     </div>
   {/if}
 </section>
-
-<style>
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-
-  .subsection-title {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
-
-  .toggle-label {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-sm);
-    color: var(--color-text-muted);
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-</style>

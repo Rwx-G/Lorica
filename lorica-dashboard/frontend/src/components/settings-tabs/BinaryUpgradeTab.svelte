@@ -180,7 +180,7 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="section-hint">
+      <p class="settings-hint">
         Upload a new, signed <code>lorica</code> executable to upgrade in
         place with no downtime. The server verifies the detached Ed25519
         signature against the configured signing key before staging the
@@ -190,7 +190,7 @@
         shows this node's delay and the streams holding connections.
       </p>
 
-      <h3>Running version</h3>
+      <h3 class="settings-subheading">Running version</h3>
       {#if proxyError}
         <div class="settings-form-error">{proxyError}</div>
       {:else if proxy}
@@ -203,7 +203,7 @@
       {/if}
 
       {#if settingsForm}
-        <h3>Signing key</h3>
+        <h3 class="settings-subheading">Signing key</h3>
         {#if $settingsReadOnlyReason}
           <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
         {/if}
@@ -234,14 +234,14 @@
       {/if}
 
       {#if $isSuperAdmin}
-      <h3>New binary</h3>
+      <h3 class="settings-subheading">New binary</h3>
       <div class="settings-form-row">
         <label for="upgrade-binary">Binary file</label>
         <input id="upgrade-binary" type="file" onchange={onBinaryChange} />
         <span class="hint">The new <code>lorica</code> executable.</span>
       </div>
 
-      <h3>Signature</h3>
+      <h3 class="settings-subheading">Signature</h3>
       <div class="settings-form-row">
         <div class="mode-toggle" role="radiogroup" aria-label="Signature input mode">
           <label>
@@ -414,24 +414,6 @@
 {/if}
 
 <style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
   .running-info {
     display: flex;
     gap: var(--space-6);
@@ -453,7 +435,7 @@
     font-weight: 600;
   }
   .mono {
-    font-family: var(--font-mono, ui-monospace, monospace);
+    font-family: var(--mono);
     font-weight: 400;
     word-break: break-all;
   }
@@ -468,14 +450,8 @@
     font-size: var(--text-sm);
     color: var(--color-text-muted);
   }
-  .field-error {
-    display: block;
-    color: var(--color-red);
-    font-size: var(--text-xs);
-    margin-top: 0.25rem;
-  }
   .stage-success {
-    border: 1px solid var(--color-green, #16a34a);
+    border: 1px solid var(--color-green);
     border-radius: 0.5rem;
     padding: 0.75rem 1rem;
     margin-top: var(--space-3);

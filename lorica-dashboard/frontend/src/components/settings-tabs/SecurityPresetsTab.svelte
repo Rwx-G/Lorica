@@ -179,7 +179,7 @@
                 <tr>
                   <td><code>{bp.name}</code></td>
                   <td class="preset-desc" title={describeHeaders(bp.headers)}>{describeHeaders(bp.headers)}</td>
-                  <td><span class="badge badge-builtin">builtin</span></td>
+                  <td><span class="badge badge-gray">builtin</span></td>
                   <td><span class="text-muted">builtin</span></td>
                 </tr>
               {/each}
@@ -188,7 +188,7 @@
               <tr>
                 <td><code>{cp.name}</code></td>
                 <td class="preset-desc">{Object.keys(cp.headers).length} header{Object.keys(cp.headers).length !== 1 ? 's' : ''}</td>
-                <td><span class="badge badge-custom">custom</span></td>
+                <td><span class="badge badge-blue">custom</span></td>
                 <td class="settings-actions-cell">
                   {#if $isSuperAdmin}
                     <button class="settings-btn-action settings-btn-edit" onclick={() => openPresetEdit(idx)}>Edit</button>
@@ -248,69 +248,11 @@
 {/if}
 
 <style>
-  .badge {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    border-radius: 0.25rem;
-    font-size: 0.75rem;
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
-  }
-
-  .badge-builtin {
-    background: var(--color-bg-input);
-    color: var(--color-text);
-  }
-
-  .badge-custom {
-    background: var(--color-primary-subtle);
-    color: var(--color-primary-text);
-  }
-
   .preset-desc {
-    font-size: 0.8125rem;
+    font-size: var(--text-sm);
     color: var(--color-text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-
-  .text-muted {
-    color: var(--color-text-muted);
-    font-size: var(--text-xs);
-    font-style: italic;
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.875rem;
-  }
-
-  th {
-    text-align: left;
-    padding: 0.625rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    color: var(--color-text-muted);
-    font-weight: 500;
-    font-size: 0.8125rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-
-  td {
-    padding: 0.625rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    vertical-align: middle;
-  }
-
-  td code {
-    font-family: var(--mono);
-    font-size: 0.8125rem;
-    background: var(--color-bg-input);
-    padding: 0.125rem 0.375rem;
-    border-radius: 0.25rem;
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
 </style>

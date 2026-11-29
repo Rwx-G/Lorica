@@ -34,8 +34,8 @@
       {:else if notifHistory.length === 0}
         <p class="settings-empty-text">No notification events yet.</p>
       {:else}
-        <div class="notif-history-scroll">
-          <table>
+        <div class="settings-table-wrap notif-history-scroll">
+          <table class="settings-table settings-table-wide">
             <thead>
               <tr>
                 <th>Time</th>
@@ -63,28 +63,5 @@
   .notif-history-scroll {
     max-height: 400px;
     overflow-y: auto;
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.875rem;
-  }
-
-  th {
-    text-align: left;
-    padding: 0.625rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    color: var(--color-text-muted);
-    font-weight: 500;
-    font-size: 0.8125rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-
-  td {
-    padding: 0.625rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    vertical-align: middle;
   }
 </style>

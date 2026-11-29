@@ -222,7 +222,7 @@
       </p>
 
       {#if settingsForm}
-        <h3>Global policy</h3>
+        <h3 class="settings-subheading">Global policy</h3>
         {#if $settingsReadOnlyReason}
           <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
         {/if}
@@ -247,7 +247,7 @@
         </div>
         <div class="settings-form-row">
           <div class="settings-field-head">
-            <label class="toggle-cell" for="ai-bot-inject">
+            <label class="settings-toggle" for="ai-bot-inject">
               <input id="ai-bot-inject" type="checkbox" bind:checked={settingsForm.ai_bot_inject_headers} />
               <span>Tell backends about verified crawlers</span>
             </label>
@@ -270,7 +270,7 @@
         <p class="settings-hint">Loading...</p>
       {/if}
 
-      <h3>Built-in crawlers</h3>
+      <h3 class="settings-subheading">Built-in crawlers</h3>
       <div class="settings-table-wrap">
         <table class="settings-table">
           <thead>
@@ -301,7 +301,7 @@
         </table>
       </div>
 
-      <h3>Custom crawlers</h3>
+      <h3 class="settings-subheading">Custom crawlers</h3>
       <div class="settings-table-wrap">
         <table class="settings-table settings-table-wide">
           <thead>
@@ -364,7 +364,7 @@
 {#if showForm}
   <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }} role="dialog" aria-modal="true" tabindex="-1">
     <div class="settings-dialog" role="document">
-      <h3>{editingId !== null ? 'Edit' : 'Add'} Custom Crawler</h3>
+      <h3 class="settings-subheading">{editingId !== null ? 'Edit' : 'Add'} Custom Crawler</h3>
 
       <div class="settings-form-row">
         <label for="crawler-name">Name <span class="settings-required">*</span></label>
@@ -413,7 +413,7 @@
         <label for="crawler-test-ua">Test pattern against a sample UA</label>
         <div class="test-row">
           <input id="crawler-test-ua" type="text" bind:value={testUa} placeholder="Paste a User-Agent string" autocomplete="off" spellcheck="false" />
-          <button type="button" class="btn btn-cancel" onclick={runTest} disabled={testLoading}>{testLoading ? 'Testing...' : 'Test'}</button>
+          <button type="button" class="btn btn-secondary" onclick={runTest} disabled={testLoading}>{testLoading ? 'Testing...' : 'Test'}</button>
         </div>
         {#if testError}<span class="field-error" role="alert">{testError}</span>{/if}
         {#if testResult}
@@ -449,14 +449,6 @@
 {/if}
 
 <style>
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
-
   .badge {
     display: inline-block;
     padding: 0.125rem 0.5rem;
@@ -505,5 +497,4 @@
   .test-result { margin-top: 0.375rem; color: var(--color-text); }
   .test-result-note { margin-top: 0.25rem; color: var(--color-text-muted); font-size: var(--text-xs); }
 
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
 </style>

@@ -122,7 +122,7 @@
       {/if}
       <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
         <legend class="sr-only">Observability</legend>
-      <p class="section-hint">
+      <p class="settings-hint">
         OpenTelemetry distributed tracing via OTLP (HTTP/protobuf, HTTP/JSON,
         or gRPC). The exporter hot-reloads on save - no proxy restart needed.
         Leave the endpoint empty to disable tracing.
@@ -202,10 +202,10 @@
         </span>
       </div>
 
-      <h3 class="subsection-title">Prometheus metrics</h3>
+      <h3 class="settings-subheading">Prometheus metrics</h3>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label class="toggle-label" for="metrics-require-auth">
+          <label class="settings-toggle" for="metrics-require-auth">
             <input id="metrics-require-auth" type="checkbox" bind:checked={settingsForm.metrics_require_auth} />
             Require authentication on <code>/metrics</code>
           </label>
@@ -251,8 +251,8 @@
       </fieldset>
 
       {#if $isSuperAdminRole}
-        <div class="settings-form-row test-connection-row">
-          <div class="test-connection-inner">
+        <div class="settings-form-row settings-test-row">
+          <div class="settings-test-inner">
             <button
               type="button"
               class="btn btn-secondary"
@@ -262,7 +262,7 @@
               {testing ? 'Testing...' : 'Test connection'}
             </button>
             {#if testMsg}
-              <span class="test-msg {testOk ? 'test-ok' : 'test-err'}" role="status">
+              <span class="settings-test-msg {testOk ? 'settings-test-ok' : 'settings-test-err'}" role="status">
                 {testMsg}
               </span>
             {/if}
@@ -280,56 +280,3 @@
     </div>
   {/if}
 </section>
-
-<style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  .subsection-title {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
-  .toggle-label {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-sm);
-    color: var(--color-text-muted);
-  }
-  .test-connection-row {
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-    margin-top: var(--space-4);
-  }
-  .test-connection-inner {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    margin-bottom: 0.25rem;
-  }
-  .test-msg {
-    font-size: 0.8125rem;
-    padding: 0.25rem 0.5rem;
-    border-radius: 4px;
-  }
-  .test-ok {
-    color: var(--color-green, #1a7f37);
-    background: var(--color-green-subtle, rgba(26, 127, 55, 0.1));
-  }
-  .test-err {
-    color: var(--color-danger, #b32);
-    background: var(--color-danger-subtle, rgba(187, 51, 51, 0.1));
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-</style>

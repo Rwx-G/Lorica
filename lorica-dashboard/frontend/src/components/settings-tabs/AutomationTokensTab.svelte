@@ -573,7 +573,7 @@
   }
 
   .tier-warning {
-    color: var(--color-orange);
+    color: var(--color-orange-text);
     font-size: 0.8125rem;
     line-height: 1.5;
   }
@@ -595,10 +595,4 @@
     user-select: all;
   }
 
-  .field-error {
-    display: block;
-    color: var(--color-red);
-    font-size: var(--text-xs);
-    margin-top: 0.25rem;
-  }
 </style>
