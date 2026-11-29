@@ -310,13 +310,13 @@ node serves, as above. A token minted by 1.9.0 is unreadable by 1.8.0.
 
 **From 1.11.0 back to 1.10.7.** The new supervisor runs the database
 migrations before it forks its workers, so a 1.11.0 process that is
-rolled back has usually already taken `lorica.db` to schema 80, and a
+rolled back has usually already taken `lorica.db` to schema 81, and a
 package downgrade always finds it there. 1.10.7 opens that database
 and serves HTTP as before. Its migration runner applies nothing above
-its own last migration (70), and migrations 71 to 80 are additive by
+its own last migration (70), and migrations 71 to 81 are additive by
 construction: new tables (the streams, their backend links and their
 SLA targets and buckets), nullable or defaulted columns on them and on
-`backends` and `cluster_nodes`, and the new stream alert types appended
+`backends`, `cluster_nodes` and `routes`, and the new stream alert types appended
 to the notification channels saved with an explicit type list, which
 1.10.7 reads as strings and never raises. No `UNIQUE` index, trigger or
 `NOT NULL` column without a default is added to a table 1.10.7 writes,
@@ -329,6 +329,11 @@ What the rolled-back node does not do:
 
 - **It serves no stream.** The stream rows stay in the database
   untouched, and 1.11.0 finds them again on the next upgrade.
+- **It compresses as 1.10.7 does**: level 6, the first coding the
+  client lists, and nothing on a body without `Content-Length` or on a
+  route with a body rewrite. A route's compression encodings and levels
+  stay in the database untouched, and 1.11.0 applies them again on the
+  next upgrade.
 - **It reads a backend's active check from `health_check_path` only**:
   a path is an HTTP check, no path a TCP connect. 1.11.0 keeps writing
   that column beside the typed `health_check` for exactly this case.
