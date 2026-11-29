@@ -122,6 +122,49 @@ describe('Settings save', () => {
   });
 });
 
+describe('Settings theme', () => {
+  it('stores the theme on the server, creating the preference the first time', async () => {
+    answerPageLoad();
+    document.documentElement.setAttribute('data-theme', 'light');
+    const update = vi.spyOn(api, 'updatePreference').mockResolvedValue({
+      data: {
+        id: 'pref-1',
+        preference_key: 'theme',
+        value: 'never',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    });
+    render(Settings);
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Switch to Dark' }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith('theme', 'never'));
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+  });
+
+  it('names the stored theme Light or Dark in the preference table', async () => {
+    answerPageLoad();
+    vi.spyOn(api, 'listPreferences').mockResolvedValue({
+      data: {
+        preferences: [
+          {
+            id: 'pref-1',
+            preference_key: 'theme',
+            value: 'never',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+    });
+    render(Settings);
+
+    const value = (await screen.findByLabelText('Value of theme')) as HTMLSelectElement;
+    expect(value.selectedOptions[0].textContent).toBe('Dark');
+    expect(Array.from(value.options).map((o) => o.textContent)).toEqual(['Light', 'Dark']);
+  });
+});
+
 describe('Settings load', () => {
   it('shows no settings form when the document could not be read', async () => {
     // A form over values the page never read would save its own

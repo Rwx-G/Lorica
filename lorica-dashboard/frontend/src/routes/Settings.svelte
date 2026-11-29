@@ -31,6 +31,14 @@
   import AdcsAuthorityTab from '../components/settings-tabs/AdcsAuthorityTab.svelte';
   import { canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import {
+    applyTheme,
+    currentTheme,
+    saveTheme,
+    themeFromPreference,
+    themePreference,
+    type Theme,
+  } from '../lib/theme';
+  import {
     SETTINGS_FORM_SECTIONS,
     SETTINGS_FORM_SECTION_NAMES,
     changedFields,
@@ -93,10 +101,8 @@
   }
   let notifHistory: NotifEvent[] = $state([]);
 
-  // Theme
-  let theme = $state<'dark' | 'light'>(
-    (document.documentElement.getAttribute('data-theme') as 'dark' | 'light') || 'light'
-  );
+  // Theme, stored on the server as the `theme` preference.
+  let theme = $state<Theme>(currentTheme());
 
   // Collapsible sections
   const SECTIONS_KEY = 'lorica_settings_sections';
@@ -199,10 +205,11 @@
     if (res.data) {
       preferences = res.data.preferences;
       preferencesError = '';
-      const themePref = res.data.preferences.find((p) => p.preference_key === 'theme');
-      if (themePref && (themePref.value === 'always' || themePref.value === 'never')) {
-        theme = themePref.value === 'always' ? 'light' : 'dark';
-        applyTheme(theme);
+      const stored = themePreference(res.data.preferences);
+      const storedTheme = stored ? themeFromPreference(stored.value) : null;
+      if (storedTheme) {
+        theme = storedTheme;
+        applyTheme(storedTheme);
       }
     }
   }
@@ -225,17 +232,16 @@
 
   // ---- Theme ----
 
-  function applyTheme(t: 'dark' | 'light') {
-    document.documentElement.setAttribute('data-theme', t);
-  }
-
   async function toggleTheme() {
-    theme = theme === 'dark' ? 'light' : 'dark';
-    applyTheme(theme);
-    const themePref = preferences.find((p) => p.preference_key === 'theme');
-    if (themePref) {
-      await api.updatePreference(themePref.id, theme === 'light' ? 'always' : 'never');
+    const next: Theme = theme === 'dark' ? 'light' : 'dark';
+    theme = next;
+    applyTheme(next);
+    const res = await saveTheme(next, preferences);
+    if (res.error) {
+      showToast(`The theme could not be saved: ${res.error.message}`, 'error');
+      return;
     }
+    await reloadPreferences();
   }
 
   // ---- Settings ----

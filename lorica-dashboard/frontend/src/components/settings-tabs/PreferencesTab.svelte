@@ -2,6 +2,7 @@
   import { api, type UserPreferenceResponse } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { canWrite } from '../../lib/auth';
+  import { THEME_PREFERENCE_KEY } from '../../lib/theme';
 
   interface Props {
     preferences: UserPreferenceResponse[];
@@ -110,11 +111,18 @@
                     <select
                       value={pref.value}
                       disabled={!$canWrite}
+                      aria-label={`Value of ${pref.preference_key}`}
                       onchange={(e) => changePrefValue(pref, (e.target as HTMLSelectElement).value)}
                     >
-                      <option value="never">never</option>
-                      <option value="always">always</option>
-                      <option value="once">once</option>
+                      {#if pref.preference_key === THEME_PREFERENCE_KEY}
+                        <!-- The theme reuses the prompt vocabulary (lib/theme.ts). -->
+                        <option value="always">Light</option>
+                        <option value="never">Dark</option>
+                      {:else}
+                        <option value="never">never</option>
+                        <option value="always">always</option>
+                        <option value="once">once</option>
+                      {/if}
                     </select>
                   </td>
                   <td class="settings-actions-cell">
