@@ -93,7 +93,7 @@ ed25519-dalek = "3"
 # `cargo audit` is a CI gate. `aws-lc-rs` is already in the lockfile
 # through the `route53` feature path. No `use_pem`: the verifier
 # builds its keys from JWK components, never from PEM.
-jsonwebtoken = { version = "11.1", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 rand = "0.10"
 rand_chacha = "0.10"
 rcgen = "0.14"

@@ -54,7 +54,7 @@
 >
 > Additions after v1.0 that this document never listed:
 >
-> - `jsonwebtoken` 11 in `lorica-api`, new in v1.8.0, on its
+> - `jsonwebtoken` in `lorica-api` (12 since v1.11.0), new in v1.8.0, on its
 >   `aws_lc_rs` backend (the alternative pulls `rsa` and its open
 >   Marvin advisory). It verifies the GitLab ID tokens the automation
 >   listener accepts in place of a static token, and mints a test
