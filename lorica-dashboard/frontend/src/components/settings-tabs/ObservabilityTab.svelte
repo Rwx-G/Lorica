@@ -1,9 +1,11 @@
 <script lang="ts">
   import { api } from '../../lib/api';
   import { validateUrl } from '../../lib/validators';
-  import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
+  import { isSuperAdminRole, isViewerRole } from '../../lib/auth';
   import { REDACTED_SECRET } from '../../lib/settings-form';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   interface ObservabilityFormShape {
     otlp_endpoint: string;
@@ -109,6 +111,17 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
+      {#if $isViewerRole}
+        <p class="settings-readonly-note" role="note">
+          The collector endpoint is withheld from the Viewer role: an empty
+          endpoint here does not mean tracing is off.
+        </p>
+      {/if}
+      {#if $settingsReadOnlyReason}
+        <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+      {/if}
+      <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+        <legend class="sr-only">Observability</legend>
       <p class="section-hint">
         OpenTelemetry distributed tracing via OTLP (HTTP/protobuf, HTTP/JSON,
         or gRPC). The exporter hot-reloads on save - no proxy restart needed.
@@ -116,7 +129,10 @@
       </p>
 
       <div class="settings-form-row">
-        <label for="otlp-endpoint">OTLP endpoint</label>
+        <div class="settings-field-head">
+          <label for="otlp-endpoint">OTLP endpoint</label>
+          <ScopeBadge field="otlp_endpoint" />
+        </div>
         <input
           id="otlp-endpoint"
           type="text"
@@ -133,7 +149,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="otlp-protocol">Protocol</label>
+        <div class="settings-field-head">
+          <label for="otlp-protocol">Protocol</label>
+          <ScopeBadge field="otlp_protocol" />
+        </div>
         <select id="otlp-protocol" bind:value={settingsForm.otlp_protocol}>
           <option value="http-proto">HTTP + protobuf (default)</option>
           <option value="http-json">HTTP + JSON</option>
@@ -142,7 +161,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="otlp-service-name">Service name</label>
+        <div class="settings-field-head">
+          <label for="otlp-service-name">Service name</label>
+          <ScopeBadge field="otlp_service_name" />
+        </div>
         <input
           id="otlp-service-name"
           type="text"
@@ -158,10 +180,13 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="otlp-sampling">
-          Sampling ratio
-          <strong>{(settingsForm.otlp_sampling_ratio ?? 0).toFixed(2)}</strong>
-        </label>
+        <div class="settings-field-head">
+          <label for="otlp-sampling">
+            Sampling ratio
+            <strong>{(settingsForm.otlp_sampling_ratio ?? 0).toFixed(2)}</strong>
+          </label>
+          <ScopeBadge field="otlp_sampling_ratio" />
+        </div>
         <input
           id="otlp-sampling"
           type="range"
@@ -179,10 +204,13 @@
 
       <h3 class="subsection-title">Prometheus metrics</h3>
       <div class="settings-form-row">
-        <label class="toggle-label" for="metrics-require-auth">
-          <input id="metrics-require-auth" type="checkbox" bind:checked={settingsForm.metrics_require_auth} />
-          Require authentication on <code>/metrics</code>
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-label" for="metrics-require-auth">
+            <input id="metrics-require-auth" type="checkbox" bind:checked={settingsForm.metrics_require_auth} />
+            Require authentication on <code>/metrics</code>
+          </label>
+          <ScopeBadge field="metrics_require_auth" />
+        </div>
         <span class="hint">
           When on, a scrape needs a dashboard session or the scrape token
           below. When off, <code>/metrics</code> answers anyone who reaches
@@ -191,7 +219,10 @@
       </div>
       {#if $isSuperAdminRole}
         <div class="settings-form-row">
-          <label for="prometheus-scrape-token">Scrape token</label>
+          <div class="settings-field-head">
+            <label for="prometheus-scrape-token">Scrape token</label>
+            <ScopeBadge field="prometheus_scrape_token" />
+          </div>
           <input
             id="prometheus-scrape-token"
             type="password"
@@ -217,7 +248,9 @@
         </div>
       {/if}
 
-      {#if $isSuperAdmin}
+      </fieldset>
+
+      {#if $isSuperAdminRole}
         <div class="settings-form-row test-connection-row">
           <div class="test-connection-inner">
             <button

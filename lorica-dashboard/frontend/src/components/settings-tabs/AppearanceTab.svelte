@@ -1,5 +1,6 @@
 <script lang="ts">
   import { canWrite } from '../../lib/auth';
+  import { operatorReadOnlyReason } from '../../lib/settings-access';
 
   interface Props {
     theme: 'dark' | 'light';
@@ -19,6 +20,9 @@
   {#if expanded}
     <div class="settings-section-body">
       <p class="settings-hint">Current theme: {theme}.</p>
+      {#if $operatorReadOnlyReason}
+        <p class="settings-readonly-note" role="note">{$operatorReadOnlyReason}</p>
+      {/if}
       {#if $canWrite}
         <div class="settings-dialog-actions">
           <button class="btn btn-secondary" onclick={onToggleTheme}>

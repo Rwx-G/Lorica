@@ -3,7 +3,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { api, type GlobalSettingsResponse } from '../lib/api';
 import { auth } from '../lib/auth';
-import { clusterStatus } from '../lib/cluster';
+import { clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { nodeLocalSettings } from '../lib/settings-access';
 import { settingsDocument } from '../test-settings-fixtures';
 import Settings from './Settings.svelte';
 
@@ -47,6 +48,7 @@ beforeEach(() => {
   refuseEveryCall();
   auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
   clusterStatus.set(null);
+  nodeLocalSettings.set(null);
 });
 
 afterEach(() => {
@@ -119,6 +121,68 @@ describe('Settings save', () => {
 
     expect(await within(global).findByText('log_level is not a valid filter')).toBeInTheDocument();
     expect(within(section(/^network$/i)).queryByText('log_level is not a valid filter')).not.toBeInTheDocument();
+  });
+});
+
+describe('Settings access', () => {
+  it('disables the settings forms of an Operator and says why', async () => {
+    auth.set({ status: 'authenticated', username: 'op', role: 'operator' });
+    answerPageLoad();
+    render(Settings);
+
+    const global = section(/global configuration/i);
+    const logLevel = (await within(global).findByLabelText(/^log level$/i)) as HTMLSelectElement;
+    expect(logLevel).toBeDisabled();
+    expect(within(global).getByRole('note')).toHaveTextContent('only a super admin can change these settings');
+    expect(within(global).queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
+    expect(within(section(/^network$/i)).getByLabelText(/^trusted proxies/i)).toBeDisabled();
+  });
+
+  it('disables them on a follower outside break-glass, and keeps the probes a follower serves', async () => {
+    clusterStatus.set({ role: 'follower', node_name: 'edge-2', break_glass_until: null } as ClusterStatus);
+    answerPageLoad();
+    render(Settings);
+
+    const observability = section(/observability/i);
+    expect(await within(observability).findByLabelText(/^OTLP endpoint/i)).toBeDisabled();
+    expect(within(observability).getAllByRole('note').some((n) => /this node is a follower/i.test(n.textContent ?? ''))).toBe(true);
+    expect(within(observability).getByRole('button', { name: 'Test connection' })).toBeEnabled();
+    expect(screen.getByTestId('settings-node-banner')).toHaveTextContent(/edge-2.*is a follower/);
+  });
+
+  it('labels each field node-local or fleet-wide from the list the schema publishes', async () => {
+    clusterStatus.set({ role: 'control_plane', node_name: 'cp-1', break_glass_until: null } as ClusterStatus);
+    answerPageLoad();
+    vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: { node_local_fields: ['log_level'] } });
+    render(Settings);
+
+    const global = section(/global configuration/i);
+    const logLevelRow = (await within(global).findByLabelText(/^log level$/i)).closest('.settings-form-row') as HTMLElement;
+    const banRow = within(global).getByLabelText(/^waf auto-ban threshold$/i).closest('.settings-form-row') as HTMLElement;
+    expect(within(logLevelRow).getByText('Node-local')).toBeInTheDocument();
+    expect(within(banRow).getByText('Fleet-wide')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-node-banner')).toHaveTextContent('is the control plane');
+  });
+
+  it('labels no field on a standalone node', async () => {
+    clusterStatus.set({ role: 'standalone', break_glass_until: null } as ClusterStatus);
+    answerPageLoad();
+    vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: { node_local_fields: ['log_level'] } });
+    render(Settings);
+
+    await within(section(/global configuration/i)).findByLabelText(/^log level$/i);
+    expect(screen.queryByText('Node-local')).not.toBeInTheDocument();
+    expect(screen.queryByText('Fleet-wide')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('settings-node-banner')).not.toBeInTheDocument();
+  });
+
+  it('tells a Viewer that a blank sink field is withheld, not empty', async () => {
+    auth.set({ status: 'authenticated', username: 'viewer', role: 'viewer' });
+    answerPageLoad(settingsDocument({ syslog_endpoint: null }));
+    render(Settings);
+
+    const logExport = section(/log export/i);
+    expect(await within(logExport).findByText(/withheld from the Viewer role/)).toBeInTheDocument();
   });
 });
 

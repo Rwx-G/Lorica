@@ -8,6 +8,8 @@
     type SettingsBound,
   } from '../../lib/validators';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   interface SettingsFormShape {
     management_port: number;
@@ -175,19 +177,33 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
+      {#if $settingsReadOnlyReason}
+        <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+      {/if}
+      <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+        <legend class="sr-only">Global configuration</legend>
       <div class="settings-form-row">
-        <label for="mgmt-port">Management Port</label>
+        <div class="settings-field-head">
+          <label for="mgmt-port">Management Port</label>
+          <ScopeBadge field="management_port" />
+        </div>
         <input id="mgmt-port" type="number" bind:value={settingsForm.management_port} min="1" max="65535" disabled />
         <span class="hint">Read-only - requires restart to change</span>
       </div>
       <div class="settings-form-row">
-        <label for="mgmt-cert-path">Management TLS certificate path</label>
+        <div class="settings-field-head">
+          <label for="mgmt-cert-path">Management TLS certificate path</label>
+          <ScopeBadge field="management_cert_pem_path" />
+        </div>
         <input id="mgmt-cert-path" type="text" bind:value={settingsForm.management_cert_pem_path} placeholder="/etc/lorica/management/fullchain.pem" autocomplete="off" spellcheck="false" />
         {#if managementCertErr}<span class="field-error" role="alert">{managementCertErr}</span>{/if}
         <span class="hint">Absolute path to the PEM certificate chain the management listener serves instead of its self-signed certificate. Empty = the self-signed one.</span>
       </div>
       <div class="settings-form-row">
-        <label for="mgmt-key-path">Management TLS private key path</label>
+        <div class="settings-field-head">
+          <label for="mgmt-key-path">Management TLS private key path</label>
+          <ScopeBadge field="management_key_pem_path" />
+        </div>
         <input id="mgmt-key-path" type="text" bind:value={settingsForm.management_key_pem_path} placeholder="/etc/lorica/management/privkey.pem" autocomplete="off" spellcheck="false" />
         {#if managementKeyErr}<span class="field-error" role="alert">{managementKeyErr}</span>{/if}
         <span class="hint">Absolute path to the PEM private key paired with the certificate. The listener reads both when it starts, so a change takes effect at the next restart.</span>
@@ -196,7 +212,10 @@
         {/if}
       </div>
       <div class="settings-form-row">
-        <label for="log-level">Log Level</label>
+        <div class="settings-field-head">
+          <label for="log-level">Log Level</label>
+          <ScopeBadge field="log_level" />
+        </div>
         <select id="log-level" bind:value={settingsForm.log_level}>
           <option value="trace">trace</option>
           <option value="debug">debug</option>
@@ -206,133 +225,199 @@
         </select>
       </div>
       <div class="settings-form-row">
-        <label for="hc-interval">Default Health Check Interval (s)</label>
+        <div class="settings-field-head">
+          <label for="hc-interval">Default Health Check Interval (s)</label>
+          <ScopeBadge field="default_health_check_interval_s" />
+        </div>
         <input id="hc-interval" type="number" bind:value={settingsForm.default_health_check_interval_s} min={c.hcInterval.min} max={c.hcInterval.max} />
         {#if hcIntervalErr}<span class="field-error" role="alert">{hcIntervalErr}</span>{/if}
       </div>
       <div class="settings-form-row">
-        <label for="health-max-probes">Max Concurrent Health Probes</label>
+        <div class="settings-field-head">
+          <label for="health-max-probes">Max Concurrent Health Probes</label>
+          <ScopeBadge field="health_max_concurrent_probes" />
+        </div>
         <input id="health-max-probes" type="number" bind:value={settingsForm.health_max_concurrent_probes} min={c.healthProbes.min} max={c.healthProbes.max} />
         {#if healthProbesErr}<span class="field-error" role="alert">{healthProbesErr}</span>{/if}
       </div>
       <div class="settings-form-row">
-        <label for="cert-warn">Certificate Warning Threshold (days)</label>
+        <div class="settings-field-head">
+          <label for="cert-warn">Certificate Warning Threshold (days)</label>
+          <ScopeBadge field="cert_warning_days" />
+        </div>
         <input id="cert-warn" type="number" bind:value={settingsForm.cert_warning_days} min={c.certWarn.min} max={c.certWarn.max} />
         {#if certWarnErr}<span class="field-error" role="alert">{certWarnErr}</span>{/if}
       </div>
       <div class="settings-form-row">
-        <label for="cert-crit">Certificate Critical Threshold (days)</label>
+        <div class="settings-field-head">
+          <label for="cert-crit">Certificate Critical Threshold (days)</label>
+          <ScopeBadge field="cert_critical_days" />
+        </div>
         <input id="cert-crit" type="number" bind:value={settingsForm.cert_critical_days} min={c.certCrit.min} max={c.certCrit.max} />
         {#if certCritErr}<span class="field-error" role="alert">{certCritErr}</span>{/if}
       </div>
       <div class="settings-form-row">
-        <label for="max-global-conn">Max Global Connections</label>
+        <div class="settings-field-head">
+          <label for="max-global-conn">Max Global Connections</label>
+          <ScopeBadge field="max_global_connections" />
+        </div>
         <input id="max-global-conn" type="number" bind:value={settingsForm.max_global_connections} min={c.maxGlobal.min} max={c.maxGlobal.max} />
         {#if maxGlobalErr}<span class="field-error" role="alert">{maxGlobalErr}</span>{/if}
         <span class="hint">0 = unlimited. New requests get 503 when limit is reached.</span>
       </div>
       <div class="settings-form-row">
-        <label for="flood-threshold">Flood Detection Threshold (RPS)</label>
+        <div class="settings-field-head">
+          <label for="flood-threshold">Flood Detection Threshold (RPS)</label>
+          <ScopeBadge field="flood_threshold_rps" />
+        </div>
         <input id="flood-threshold" type="number" bind:value={settingsForm.flood_threshold_rps} min={c.flood.min} max={c.flood.max} />
         {#if floodErr}<span class="field-error" role="alert">{floodErr}</span>{/if}
         <span class="hint">0 = disabled. While the proxy-wide rate is above it, every client is held to the flood strict rate below.</span>
       </div>
       <div class="settings-form-row">
-        <label for="flood-strict">Flood Strict Rate (RPS per IP)</label>
+        <div class="settings-field-head">
+          <label for="flood-strict">Flood Strict Rate (RPS per IP)</label>
+          <ScopeBadge field="flood_strict_rps" />
+        </div>
         <input id="flood-strict" type="number" bind:value={settingsForm.flood_strict_rps} min={c.floodStrict.min} max={c.floodStrict.max} />
         {#if floodStrictErr}<span class="field-error" role="alert">{floodStrictErr}</span>{/if}
         <span class="hint">Per-IP admission rate while the proxy is in flood mode. 0 = auto (half the threshold). When set, it must be below the threshold.</span>
       </div>
       <div class="settings-form-row">
-        <label for="header-timeout">Header Timeout (seconds)</label>
+        <div class="settings-field-head">
+          <label for="header-timeout">Header Timeout (seconds)</label>
+          <ScopeBadge field="header_timeout_s" />
+        </div>
         <input id="header-timeout" type="number" bind:value={settingsForm.header_timeout_s} min={c.headerTimeout.min} max={c.headerTimeout.max} />
         {#if headerTimeoutErr}<span class="field-error" role="alert">{headerTimeoutErr}</span>{/if}
         <span class="hint">Time a client has to send its whole request header, from its first byte, before it is answered 408 and disconnected, on every route (a slowloris floor). There is no "off" value: per-route thresholds are judged only once the header is complete and cannot cut one still arriving.</span>
       </div>
       <div class="settings-form-row">
-        <label for="idle-timeout">Idle Connection Timeout (seconds)</label>
+        <div class="settings-field-head">
+          <label for="idle-timeout">Idle Connection Timeout (seconds)</label>
+          <ScopeBadge field="downstream_idle_timeout_s" />
+        </div>
         <input id="idle-timeout" type="number" bind:value={settingsForm.downstream_idle_timeout_s} min={c.idleTimeout.min} max={c.idleTimeout.max} />
         {#if idleTimeoutErr}<span class="field-error" role="alert">{idleTimeoutErr}</span>{/if}
         <span class="hint">How long a client connection may sit idle before the proxy closes it: an HTTP/1.1 keep-alive connection between requests, an HTTP/2 connection with no request in flight (default 75, as nginx). A response still streaming and a WebSocket are not idle. There is no "no limit" value. Applies to connections and keep-alive waits that start after the save.</span>
       </div>
       <div class="settings-form-row">
-        <label for="waf-ban-threshold">WAF Auto-ban Threshold</label>
+        <div class="settings-field-head">
+          <label for="waf-ban-threshold">WAF Auto-ban Threshold</label>
+          <ScopeBadge field="waf_ban_threshold" />
+        </div>
         <input id="waf-ban-threshold" type="number" bind:value={settingsForm.waf_ban_threshold} min={c.wafBanThreshold.min} max={c.wafBanThreshold.max} />
         {#if wafBanThresholdErr}<span class="field-error" role="alert">{wafBanThresholdErr}</span>{/if}
         <span class="hint">Ban IP after this many WAF blocks per worker (0 = disabled, default 3). With N workers, up to N x threshold requests may pass before the ban triggers.</span>
       </div>
       <div class="settings-form-row">
-        <label for="waf-ban-duration">WAF Ban Duration (seconds)</label>
+        <div class="settings-field-head">
+          <label for="waf-ban-duration">WAF Ban Duration (seconds)</label>
+          <ScopeBadge field="waf_ban_duration_s" />
+        </div>
         <input id="waf-ban-duration" type="number" bind:value={settingsForm.waf_ban_duration_s} min={c.wafBanDur.min} max={c.wafBanDur.max} />
         {#if wafBanDurErr}<span class="field-error" role="alert">{wafBanDurErr}</span>{/if}
         <span class="hint">How long to ban (default 3600 = 1 hour, max {Math.floor(c.wafBanDur.max / 86_400)} days).</span>
       </div>
       <div class="settings-form-row">
-        <label for="waf-scan-budget">WAF Body Scan Budget (bytes)</label>
+        <div class="settings-field-head">
+          <label for="waf-scan-budget">WAF Body Scan Budget (bytes)</label>
+          <ScopeBadge field="waf_body_scan_max_inflight_bytes" />
+        </div>
         <input id="waf-scan-budget" type="number" bind:value={settingsForm.waf_body_scan_max_inflight_bytes} min={c.wafScanBudget.min} max={c.wafScanBudget.max} />
         {#if wafScanBudgetErr}<span class="field-error" role="alert">{wafScanBudgetErr}</span>{/if}
         <span class="hint">Ceiling on the bytes held in WAF body-scan buffers at once (default 268435456 = 256 MiB). The budget is per process, so worker mode multiplies it by the worker count. A request that would exceed it is let through UNSCANNED rather than rejected, and raises a skipped-budget WAF event.</span>
       </div>
       <div class="settings-form-row">
-        <label for="waf-whitelist">WAF Whitelist IPs</label>
+        <div class="settings-field-head">
+          <label for="waf-whitelist">WAF Whitelist IPs</label>
+          <ScopeBadge field="waf_whitelist_ips" />
+        </div>
         <textarea id="waf-whitelist" rows="3" bind:value={settingsForm.waf_whitelist_ips} placeholder="203.0.113.50&#10;10.0.0.0/8"></textarea>
         {#if wafWhitelistErr}<span class="field-error" role="alert">{wafWhitelistErr}</span>{/if}
         <span class="hint">One IP or CIDR per line. These IPs bypass WAF, rate limiting, IP blocklist, and auto-ban entirely. Use for admin/operator IPs.</span>
       </div>
       <div class="settings-form-row">
-        <label for="s-log-retention">Access Log Retention (entries)</label>
+        <div class="settings-field-head">
+          <label for="s-log-retention">Access Log Retention (entries)</label>
+          <ScopeBadge field="access_log_retention" />
+        </div>
         <input id="s-log-retention" type="number" min={c.logRet.min} max={c.logRet.max} bind:value={settingsForm.access_log_retention} />
         {#if logRetErr}<span class="field-error" role="alert">{logRetErr}</span>{/if}
         <span class="hint">Maximum entries in persistent log store (0 = unlimited).</span>
       </div>
       <div class="settings-form-row">
-        <label for="s-waf-retention">WAF Event Retention (entries)</label>
+        <div class="settings-field-head">
+          <label for="s-waf-retention">WAF Event Retention (entries)</label>
+          <ScopeBadge field="waf_event_retention" />
+        </div>
         <input id="s-waf-retention" type="number" min={c.wafRet.min} max={c.wafRet.max} bind:value={settingsForm.waf_event_retention} />
         {#if wafRetErr}<span class="field-error" role="alert">{wafRetErr}</span>{/if}
         <span class="hint">Maximum WAF events in persistent store (0 = unlimited).</span>
       </div>
       <div class="settings-form-row">
-        <label for="s-stream-log-retention">Stream Access Log Retention (entries)</label>
+        <div class="settings-field-head">
+          <label for="s-stream-log-retention">Stream Access Log Retention (entries)</label>
+          <ScopeBadge field="stream_access_log_retention" />
+        </div>
         <input id="s-stream-log-retention" type="number" min={c.streamLogRet.min} max={c.streamLogRet.max} bind:value={settingsForm.stream_access_log_retention} />
         {#if streamLogRetErr}<span class="field-error" role="alert">{streamLogRetErr}</span>{/if}
-        <span class="hint">Maximum stream connection and session rows in the persistent store (0 = unlimited). Kept apart from the HTTP access log, so a busy UDP stream cannot evict HTTP rows nor the reverse. Replicated to every node.</span>
+        <span class="hint">Maximum stream connection and session rows in the persistent store (0 = unlimited). Kept apart from the HTTP access log, so a busy UDP stream cannot evict HTTP rows nor the reverse.</span>
       </div>
 
       <h3 class="subsection-title">Draining and Streams</h3>
       <div class="settings-form-row">
-        <label for="worker-drain-timeout">Drain Timeout (seconds)</label>
+        <div class="settings-field-head">
+          <label for="worker-drain-timeout">Drain Timeout (seconds)</label>
+          <ScopeBadge field="worker_drain_timeout_s" />
+        </div>
         <input id="worker-drain-timeout" type="number" bind:value={settingsForm.worker_drain_timeout_s} min={c.drainTimeout.min} max={c.drainTimeout.max} />
         {#if drainTimeoutErr}<span class="field-error" role="alert">{drainTimeoutErr}</span>{/if}
-        <span class="hint">How long a stop, or a stream that is removed, disabled or moved, gives established connections and in-flight requests to finish before closing what is left (default 30, at most {c.drainTimeout.max}). A stop ends as soon as the traffic is gone; under systemd it extends the unit's stop timeout while it drains. Replicated to every node.</span>
+        <span class="hint">How long a stop, or a stream that is removed, disabled or moved, gives established connections and in-flight requests to finish before closing what is left (default 30, at most {c.drainTimeout.max}). A stop ends as soon as the traffic is gone; under systemd it extends the unit's stop timeout while it drains.</span>
       </div>
       <div class="settings-form-row">
-        <label for="stream-socket-cap">Stream Listening Socket Cap</label>
+        <div class="settings-field-head">
+          <label for="stream-socket-cap">Stream Listening Socket Cap</label>
+          <ScopeBadge field="stream_listen_socket_cap" />
+        </div>
         <input id="stream-socket-cap" type="number" bind:value={settingsForm.stream_listen_socket_cap} min={c.streamSocketCap.min} max={c.streamSocketCap.max} />
         {#if streamSocketCapErr}<span class="field-error" role="alert">{streamSocketCapErr}</span>{/if}
-        <span class="hint">Listening sockets the streams of one node may hold in all, one per port (default 2048). A stream write that would take a node past it is refused; the System page shows each node's budget. Replicated to every node.</span>
+        <span class="hint">Listening sockets the streams of one node may hold in all, one per port (default 2048). A stream write that would take a node past it is refused; the System page shows each node's budget.</span>
       </div>
 
       <h3 class="subsection-title">Probes and Load Tests</h3>
       <div class="settings-form-row">
-        <label for="max-active-probes">Max Active Probes</label>
+        <div class="settings-field-head">
+          <label for="max-active-probes">Max Active Probes</label>
+          <ScopeBadge field="max_active_probes" />
+        </div>
         <input id="max-active-probes" type="number" bind:value={settingsForm.max_active_probes} min={c.activeProbes.min} max={c.activeProbes.max} />
         {#if activeProbesErr}<span class="field-error" role="alert">{activeProbesErr}</span>{/if}
         <span class="hint">Synthetic probes that run at once. Enabled probes past this many do not run.</span>
       </div>
       <div class="settings-form-row">
-        <label for="loadtest-max-concurrency">Load Test Concurrency Ceiling</label>
+        <div class="settings-field-head">
+          <label for="loadtest-max-concurrency">Load Test Concurrency Ceiling</label>
+          <ScopeBadge field="loadtest_max_concurrency" />
+        </div>
         <input id="loadtest-max-concurrency" type="number" bind:value={settingsForm.loadtest_max_concurrency} min={c.loadConcurrency.min} max={c.loadConcurrency.max} />
         {#if loadConcurrencyErr}<span class="field-error" role="alert">{loadConcurrencyErr}</span>{/if}
         <span class="hint">A load test with more concurrent connections than this asks for confirmation before it runs.</span>
       </div>
       <div class="settings-form-row">
-        <label for="loadtest-max-duration">Load Test Duration Ceiling (seconds)</label>
+        <div class="settings-field-head">
+          <label for="loadtest-max-duration">Load Test Duration Ceiling (seconds)</label>
+          <ScopeBadge field="loadtest_max_duration_s" />
+        </div>
         <input id="loadtest-max-duration" type="number" bind:value={settingsForm.loadtest_max_duration_s} min={c.loadDuration.min} max={c.loadDuration.max} />
         {#if loadDurationErr}<span class="field-error" role="alert">{loadDurationErr}</span>{/if}
         <span class="hint">A load test longer than this asks for confirmation before it runs.</span>
       </div>
       <div class="settings-form-row">
-        <label for="loadtest-max-rps">Load Test Rate Ceiling (RPS)</label>
+        <div class="settings-field-head">
+          <label for="loadtest-max-rps">Load Test Rate Ceiling (RPS)</label>
+          <ScopeBadge field="loadtest_max_rps" />
+        </div>
         <input id="loadtest-max-rps" type="number" bind:value={settingsForm.loadtest_max_rps} min={c.loadRps.min} max={c.loadRps.max} />
         {#if loadRpsErr}<span class="field-error" role="alert">{loadRpsErr}</span>{/if}
         <span class="hint">A load test faster than this asks for confirmation before it runs.</span>
@@ -340,20 +425,29 @@
 
       <h3 class="subsection-title">SLA Data Purge</h3>
       <div class="settings-form-row">
-        <label for="sla-purge-toggle" class="toggle-label">
-          <input id="sla-purge-toggle" type="checkbox" bind:checked={settingsForm.sla_purge_enabled} />
-          Enable automatic SLA purge
-        </label>
+        <div class="settings-field-head">
+          <label for="sla-purge-toggle" class="toggle-label">
+            <input id="sla-purge-toggle" type="checkbox" bind:checked={settingsForm.sla_purge_enabled} />
+            Enable automatic SLA purge
+          </label>
+          <ScopeBadge field="sla_purge_enabled" />
+        </div>
       </div>
       {#if settingsForm.sla_purge_enabled}
         <div class="settings-form-row">
-          <label for="sla-purge-days">Purge SLA data older than (days)</label>
+          <div class="settings-field-head">
+            <label for="sla-purge-days">Purge SLA data older than (days)</label>
+            <ScopeBadge field="sla_purge_retention_days" />
+          </div>
           <input id="sla-purge-days" type="number" min={c.slaPurge.min} max={c.slaPurge.max} bind:value={settingsForm.sla_purge_retention_days} />
           {#if slaPurgeErr}<span class="field-error" role="alert">{slaPurgeErr}</span>{/if}
           <span class="hint">Buckets older than this will be permanently deleted.</span>
         </div>
         <div class="settings-form-row">
-          <label for="sla-purge-schedule">Purge schedule</label>
+          <div class="settings-field-head">
+            <label for="sla-purge-schedule">Purge schedule</label>
+            <ScopeBadge field="sla_purge_schedule" />
+          </div>
           <select id="sla-purge-schedule" bind:value={settingsForm.sla_purge_schedule}>
             <option value="first_of_month">First day of the month</option>
             <option value="daily">Daily (rolling)</option>
@@ -366,6 +460,8 @@
           <span class="hint">When the purge job runs.</span>
         </div>
       {/if}
+
+      </fieldset>
 
       <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasFieldError} {onSave} />
     </div>

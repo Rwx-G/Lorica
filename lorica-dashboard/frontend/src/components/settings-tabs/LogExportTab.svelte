@@ -1,8 +1,10 @@
 <script lang="ts">
   import { api, type SettingsFieldBounds } from '../../lib/api';
   import { integerInRange, settingsBound, validateHostPort, validateExtraSd } from '../../lib/validators';
-  import { isSuperAdmin } from '../../lib/auth';
+  import { isSuperAdminRole, isViewerRole } from '../../lib/auth';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   interface LogExportFormShape {
     syslog_endpoint: string;
@@ -140,6 +142,18 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
+      {#if $isViewerRole}
+        <p class="settings-readonly-note" role="note">
+          The sink topology (endpoint, certificates, structured data) is
+          withheld from the Viewer role: an empty field here does not mean the
+          setting is empty.
+        </p>
+      {/if}
+      {#if $settingsReadOnlyReason}
+        <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+      {/if}
+      <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+        <legend class="sr-only">Log export</legend>
       <p class="section-hint">
         Stream access, WAF, and audit logs to an external syslog
         receiver (RFC 5424) and/or an OTLP logs collector. Sinks
@@ -148,7 +162,10 @@
       </p>
 
       <div class="settings-form-row">
-        <label for="syslog-endpoint">Syslog endpoint</label>
+        <div class="settings-field-head">
+          <label for="syslog-endpoint">Syslog endpoint</label>
+          <ScopeBadge field="syslog_endpoint" />
+        </div>
         <input
           id="syslog-endpoint"
           type="text"
@@ -165,7 +182,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-transport">Transport</label>
+        <div class="settings-field-head">
+          <label for="syslog-transport">Transport</label>
+          <ScopeBadge field="syslog_transport" />
+        </div>
         <select id="syslog-transport" bind:value={settingsForm.syslog_transport}>
           <option value="udp">UDP (default)</option>
           <option value="tcp">TCP</option>
@@ -182,7 +202,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-facility">Facility</label>
+        <div class="settings-field-head">
+          <label for="syslog-facility">Facility</label>
+          <ScopeBadge field="syslog_facility" />
+        </div>
         <input
           id="syslog-facility"
           type="number"
@@ -198,7 +221,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-sev-access">Access log severity</label>
+        <div class="settings-field-head">
+          <label for="syslog-sev-access">Access log severity</label>
+          <ScopeBadge field="syslog_severity_access" />
+        </div>
         <input
           id="syslog-sev-access"
           type="number"
@@ -211,7 +237,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-sev-waf">WAF event severity</label>
+        <div class="settings-field-head">
+          <label for="syslog-sev-waf">WAF event severity</label>
+          <ScopeBadge field="syslog_severity_waf" />
+        </div>
         <input
           id="syslog-sev-waf"
           type="number"
@@ -224,7 +253,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-sev-audit">Audit log severity</label>
+        <div class="settings-field-head">
+          <label for="syslog-sev-audit">Audit log severity</label>
+          <ScopeBadge field="syslog_severity_audit" />
+        </div>
         <input
           id="syslog-sev-audit"
           type="number"
@@ -237,44 +269,62 @@
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_access_enabled} />
-          Export access logs
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.syslog_access_enabled} />
+            Export access logs
+          </label>
+          <ScopeBadge field="syslog_access_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_waf_enabled} />
-          Export WAF events
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.syslog_waf_enabled} />
+            Export WAF events
+          </label>
+          <ScopeBadge field="syslog_waf_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_audit_enabled} />
-          Export audit logs
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.syslog_audit_enabled} />
+            Export audit logs
+          </label>
+          <ScopeBadge field="syslog_audit_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_capture_enabled} />
-          Export capture records
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.syslog_capture_enabled} />
+            Export capture records
+          </label>
+          <ScopeBadge field="syslog_capture_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_stream_enabled} />
-          Export stream access logs
-        </label>
-        <span class="hint">One message per stream connection, UDP session or refusal, MSGID <code>stream</code>, at the access log severity. This node only.</span>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.syslog_stream_enabled} />
+            Export stream access logs
+          </label>
+          <ScopeBadge field="syslog_stream_enabled" />
+        </div>
+        <span class="hint">One message per stream connection, UDP session or refusal, MSGID <code>stream</code>, at the access log severity.</span>
       </div>
 
       {#if settingsForm.syslog_transport === 'tcp-tls'}
         <div class="settings-form-row">
-          <label for="syslog-tls-ca">TLS CA bundle (PEM)</label>
+          <div class="settings-field-head">
+            <label for="syslog-tls-ca">TLS CA bundle (PEM)</label>
+            <ScopeBadge field="syslog_tls_ca_pem" />
+          </div>
           <textarea
             id="syslog-tls-ca"
             rows="4"
@@ -290,7 +340,10 @@
         </div>
 
         <div class="settings-form-row">
-          <label for="syslog-tls-cert">TLS client certificate (PEM)</label>
+          <div class="settings-field-head">
+            <label for="syslog-tls-cert">TLS client certificate (PEM)</label>
+            <ScopeBadge field="syslog_tls_client_cert_pem" />
+          </div>
           <textarea
             id="syslog-tls-cert"
             rows="4"
@@ -306,7 +359,10 @@
         </div>
 
         <div class="settings-form-row">
-          <label for="syslog-tls-key">TLS client key (PEM)</label>
+          <div class="settings-field-head">
+            <label for="syslog-tls-key">TLS client key (PEM)</label>
+            <ScopeBadge field="syslog_tls_client_key_pem" />
+          </div>
           <textarea
             id="syslog-tls-key"
             rows="4"
@@ -324,7 +380,10 @@
       {/if}
 
       <div class="settings-form-row">
-        <label for="syslog-extra-sd">Extra structured data</label>
+        <div class="settings-field-head">
+          <label for="syslog-extra-sd">Extra structured data</label>
+          <ScopeBadge field="syslog_extra_sd" />
+        </div>
         <input
           id="syslog-extra-sd"
           type="text"
@@ -342,10 +401,13 @@
       <h3 class="subsection-title">OTLP logs</h3>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_enabled} />
-          Export logs via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_enabled} />
+            Export logs via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_enabled" />
+        </div>
         <span class="hint">
           Reuses the OTLP collector endpoint and protocol configured in
           the Observability section. Requires a Lorica binary built
@@ -354,43 +416,60 @@
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_access_enabled} />
-          Export access logs via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_access_enabled} />
+            Export access logs via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_access_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_waf_enabled} />
-          Export WAF events via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_waf_enabled} />
+            Export WAF events via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_waf_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_audit_enabled} />
-          Export audit logs via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_audit_enabled} />
+            Export audit logs via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_audit_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_capture_enabled} />
-          Export capture records via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_capture_enabled} />
+            Export capture records via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_capture_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_stream_enabled} />
-          Export stream access logs via OTLP
-        </label>
-        <span class="hint">This node only.</span>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_stream_enabled} />
+            Export stream access logs via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_stream_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label for="otlp-logs-auth">OTLP logs authorization header</label>
+        <div class="settings-field-head">
+          <label for="otlp-logs-auth">OTLP logs authorization header</label>
+          <ScopeBadge field="otlp_logs_auth_header" />
+        </div>
         <input
           id="otlp-logs-auth"
           type="text"
@@ -406,7 +485,9 @@
         </span>
       </div>
 
-      {#if $isSuperAdmin}
+      </fieldset>
+
+      {#if $isSuperAdminRole}
         <div class="settings-form-row test-connection-row">
           <div class="test-connection-inner">
             <button

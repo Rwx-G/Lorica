@@ -46,6 +46,8 @@
   import { cidrListError } from '../../lib/settings-form';
   import type { SettingsFieldBounds } from '../../lib/api';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   interface NetworkFormShape extends ProxyProtocolForm {
     trusted_proxies: string;
@@ -142,6 +144,11 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
+      {#if $settingsReadOnlyReason}
+        <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+      {/if}
+      <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+        <legend class="sr-only">Network</legend>
       <p class="section-hint">
         Network-level request filtering and IP intelligence databases.
         Trusted-proxy / allow / deny rules gate connections at accept time.
@@ -153,7 +160,10 @@
       <h3>Proxy trust &amp; connection filter</h3>
 
       <div class="settings-form-row">
-        <label for="trusted-proxies">Trusted Proxies (CIDR)</label>
+        <div class="settings-field-head">
+          <label for="trusted-proxies">Trusted Proxies (CIDR)</label>
+          <ScopeBadge field="trusted_proxies" />
+        </div>
         <textarea
           id="trusted-proxies"
           rows="4"
@@ -174,7 +184,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="conn-deny">Connection Deny CIDRs</label>
+        <div class="settings-field-head">
+          <label for="conn-deny">Connection Deny CIDRs</label>
+          <ScopeBadge field="connection_deny_cidrs" />
+        </div>
         <textarea
           id="conn-deny"
           rows="3"
@@ -190,7 +203,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="conn-allow">Connection Allow CIDRs</label>
+        <div class="settings-field-head">
+          <label for="conn-allow">Connection Allow CIDRs</label>
+          <ScopeBadge field="connection_allow_cidrs" />
+        </div>
         <textarea
           id="conn-allow"
           rows="3"
@@ -206,7 +222,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="automation-allowed">Automation Listener Allowed CIDRs</label>
+        <div class="settings-field-head">
+          <label for="automation-allowed">Automation Listener Allowed CIDRs</label>
+          <ScopeBadge field="automation_allowed_cidrs" />
+        </div>
         <textarea
           id="automation-allowed"
           rows="3"
@@ -240,7 +259,10 @@
       </p>
 
       <div class="settings-form-row">
-        <label for="proxy-protocol-http">HTTP listener</label>
+        <div class="settings-field-head">
+          <label for="proxy-protocol-http">HTTP listener</label>
+          <ScopeBadge field="proxy_protocol_http" />
+        </div>
         <select id="proxy-protocol-http" bind:value={settingsForm.proxy_protocol_http}>
           <option value="off">off</option>
           <option value="required">required</option>
@@ -249,7 +271,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="proxy-protocol-https">HTTPS listener</label>
+        <div class="settings-field-head">
+          <label for="proxy-protocol-https">HTTPS listener</label>
+          <ScopeBadge field="proxy_protocol_https" />
+        </div>
         <select id="proxy-protocol-https" bind:value={settingsForm.proxy_protocol_https}>
           <option value="off">off</option>
           <option value="required">required</option>
@@ -265,7 +290,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="proxy-protocol-cidrs">PROXY Protocol Trusted Peers (CIDR)</label>
+        <div class="settings-field-head">
+          <label for="proxy-protocol-cidrs">PROXY Protocol Trusted Peers (CIDR)</label>
+          <ScopeBadge field="proxy_protocol_trusted_cidrs" />
+        </div>
         <textarea
           id="proxy-protocol-cidrs"
           rows="3"
@@ -283,7 +311,10 @@
       <h3>GeoIP (country database)</h3>
 
       <div class="settings-form-row">
-        <label for="geoip-db-path">GeoIP database path</label>
+        <div class="settings-field-head">
+          <label for="geoip-db-path">GeoIP database path</label>
+          <ScopeBadge field="geoip_db_path" />
+        </div>
         <input
           id="geoip-db-path"
           type="text"
@@ -299,14 +330,17 @@
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-label" for="geoip-auto-update">
-          <input
-            id="geoip-auto-update"
-            type="checkbox"
-            bind:checked={settingsForm.geoip_auto_update_enabled}
-          />
-          Auto-update weekly
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-label" for="geoip-auto-update">
+            <input
+              id="geoip-auto-update"
+              type="checkbox"
+              bind:checked={settingsForm.geoip_auto_update_enabled}
+            />
+            Auto-update weekly
+          </label>
+          <ScopeBadge field="geoip_auto_update_enabled" />
+        </div>
         <span class="hint">
           Downloads the current month's DB-IP Lite weekly, validates via a
           sanity probe, and atomic-renames onto <code>geoip_db_path</code>.
@@ -318,7 +352,10 @@
       <h3>ASN database</h3>
 
       <div class="settings-form-row">
-        <label for="asn-db-path">ASN database path</label>
+        <div class="settings-field-head">
+          <label for="asn-db-path">ASN database path</label>
+          <ScopeBadge field="asn_db_path" />
+        </div>
         <input
           id="asn-db-path"
           type="text"
@@ -335,14 +372,17 @@
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-label" for="asn-auto-update">
-          <input
-            id="asn-auto-update"
-            type="checkbox"
-            bind:checked={settingsForm.asn_auto_update_enabled}
-          />
-          Auto-update weekly
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-label" for="asn-auto-update">
+            <input
+              id="asn-auto-update"
+              type="checkbox"
+              bind:checked={settingsForm.asn_auto_update_enabled}
+            />
+            Auto-update weekly
+          </label>
+          <ScopeBadge field="asn_auto_update_enabled" />
+        </div>
         <span class="hint">
           Downloads the current month's DB-IP ASN Lite weekly, validates via a
           sanity probe, and atomic-renames onto <code>asn_db_path</code>.
@@ -359,7 +399,10 @@
       </p>
 
       <div class="settings-form-row">
-        <label for="audit-retention">Audit log retention (days)</label>
+        <div class="settings-field-head">
+          <label for="audit-retention">Audit log retention (days)</label>
+          <ScopeBadge field="audit_log_retention_days" />
+        </div>
         <input
           id="audit-retention"
           type="number"
@@ -372,7 +415,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="conn-limit-per-ip">Connection limit per IP</label>
+        <div class="settings-field-head">
+          <label for="conn-limit-per-ip">Connection limit per IP</label>
+          <ScopeBadge field="connection_limits_per_ip" />
+        </div>
         <input
           id="conn-limit-per-ip"
           type="text"
@@ -392,7 +438,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="bot-stash-max">Bot challenge stash - max entries</label>
+        <div class="settings-field-head">
+          <label for="bot-stash-max">Bot challenge stash - max entries</label>
+          <ScopeBadge field="bot_stash_max_entries" />
+        </div>
         <input
           id="bot-stash-max"
           type="number"
@@ -405,7 +454,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="bot-stash-prefix">Bot challenge stash - per-prefix max</label>
+        <div class="settings-field-head">
+          <label for="bot-stash-prefix">Bot challenge stash - per-prefix max</label>
+          <ScopeBadge field="bot_stash_per_prefix_max" />
+        </div>
         <input
           id="bot-stash-prefix"
           type="number"
@@ -418,7 +470,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="mirror-per-route">Mirror concurrency - per route</label>
+        <div class="settings-field-head">
+          <label for="mirror-per-route">Mirror concurrency - per route</label>
+          <ScopeBadge field="mirror_max_concurrent_per_route" />
+        </div>
         <input
           id="mirror-per-route"
           type="number"
@@ -431,7 +486,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="mirror-global">Mirror concurrency - global</label>
+        <div class="settings-field-head">
+          <label for="mirror-global">Mirror concurrency - global</label>
+          <ScopeBadge field="mirror_max_concurrent_global" />
+        </div>
         <input
           id="mirror-global"
           type="number"
@@ -442,6 +500,8 @@
         {#if mirrorGlobalErr}<span class="field-error" role="alert">{mirrorGlobalErr}</span>{/if}
         <span class="hint">Global cap on in-flight mirrored requests. Default 4096.</span>
       </div>
+
+      </fieldset>
 
       <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasFieldError} {onSave} />
     </div>

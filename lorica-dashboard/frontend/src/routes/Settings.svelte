@@ -31,6 +31,8 @@
   import RouteProtectionRecordsTab from '../components/settings-tabs/RouteProtectionRecordsTab.svelte';
   import AdcsAuthorityTab from '../components/settings-tabs/AdcsAuthorityTab.svelte';
   import { canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
+  import { clusterStatus, isClustered, isReadOnlyNode } from '../lib/cluster';
+  import { nodeLocalSettings } from '../lib/settings-access';
   import {
     applyTheme,
     currentTheme,
@@ -163,6 +165,7 @@
       const parts = splitSettingsSchema(schemaRes.data);
       settingsSchema = parts.fields;
       builtinPresets = parts.builtinPresets;
+      nodeLocalSettings.set(parts.nodeLocalFields);
     }
     if (settingsRes.error) {
       settingsLoadError = settingsRes.error.message;
@@ -290,6 +293,26 @@
   <div class="page-header">
     <h1>Settings</h1>
   </div>
+
+  <!--
+    Settings has no node filter: every value is read from and written to
+    this node. In a fleet, the page says which node that is and how its
+    values relate to the others; each field carries its own scope badge.
+  -->
+  {#if isClustered($clusterStatus)}
+    <p class="settings-scope-banner" role="note" data-testid="settings-node-banner">
+      {#if $clusterStatus?.role === 'follower'}
+        This node{$clusterStatus.node_name ? ` (${$clusterStatus.node_name})` : ''} is a follower. Its
+        fleet-wide settings are replicated from the control plane{isReadOnlyNode($clusterStatus)
+          ? ' and are read-only here outside a break-glass window'
+          : ', which replaces a change made here at its next replication'}; its node-local settings are its own.
+      {:else}
+        This node{$clusterStatus?.node_name ? ` (${$clusterStatus.node_name})` : ''} is the control plane. A
+        fleet-wide setting saved here replicates to every follower; a node-local one applies to this node
+        only.
+      {/if}
+    </p>
+  {/if}
 
   {#if settingsLoadError}
     <div class="error-banner" role="alert">

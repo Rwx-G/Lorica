@@ -7,6 +7,8 @@
   import { api, type UserResponse, type Role, type SettingsFieldBounds } from '../../lib/api';
   import { integerInRange, settingsBound } from '../../lib/validators';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
   import { auth } from '../../lib/auth';
   import { showToast } from '../../lib/toast';
   import ConfirmDialog from '../ConfirmDialog.svelte';
@@ -350,8 +352,16 @@
           password change. Existing passwords keep working until they are next
           changed.
         </p>
+        {#if $settingsReadOnlyReason}
+          <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+        {/if}
+        <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+          <legend class="sr-only">Password policy</legend>
         <div class="settings-form-row">
-          <label for="password-min-length">Minimum length (characters)</label>
+          <div class="settings-field-head">
+            <label for="password-min-length">Minimum length (characters)</label>
+            <ScopeBadge field="password_min_length" />
+          </div>
           <input
             id="password-min-length"
             type="number"
@@ -362,11 +372,15 @@
           {#if minLengthErr}<span class="field-error" role="alert">{minLengthErr}</span>{/if}
         </div>
         <div class="settings-form-row">
-          <label class="policy-toggle" for="password-complexity">
-            <input id="password-complexity" type="checkbox" bind:checked={settingsForm.password_require_complexity} />
-            Require an uppercase and a lowercase letter, a digit and a symbol
-          </label>
+          <div class="settings-field-head">
+            <label class="policy-toggle" for="password-complexity">
+              <input id="password-complexity" type="checkbox" bind:checked={settingsForm.password_require_complexity} />
+              Require an uppercase and a lowercase letter, a digit and a symbol
+            </label>
+            <ScopeBadge field="password_require_complexity" />
+          </div>
         </div>
+        </fieldset>
         <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={minLengthErr !== null} {onSave} />
       {/if}
     </div>

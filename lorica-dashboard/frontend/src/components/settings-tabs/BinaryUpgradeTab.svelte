@@ -3,6 +3,8 @@
   import { isSuperAdmin } from '../../lib/auth';
   import { validateAbsolutePath } from '../../lib/validators';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
   import {
     api,
     isValidUpgradeSignatureHex,
@@ -202,8 +204,16 @@
 
       {#if settingsForm}
         <h3>Signing key</h3>
+        {#if $settingsReadOnlyReason}
+          <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+        {/if}
+        <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+          <legend class="sr-only">Signing key</legend>
         <div class="settings-form-row">
-          <label for="upgrade-signing-key">Verifying key path</label>
+          <div class="settings-field-head">
+            <label for="upgrade-signing-key">Verifying key path</label>
+            <ScopeBadge field="upgrade_signing_pubkey_path" />
+          </div>
           <input
             id="upgrade-signing-key"
             type="text"
@@ -219,6 +229,7 @@
             disables hot binary upgrade: every upload is refused.
           </span>
         </div>
+        </fieldset>
         <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={keyPathErr !== null} {onSave} />
       {/if}
 

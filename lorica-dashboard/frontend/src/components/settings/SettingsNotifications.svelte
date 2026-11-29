@@ -6,7 +6,7 @@
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
   import { validateUrl } from '../../lib/validators';
-  import { isSuperAdmin } from '../../lib/auth';
+  import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
   import { ALERT_TYPE_CHOICES, choiceSelected, mergeAlertTypes } from '../../lib/alert-types';
 
   let {
@@ -257,8 +257,11 @@
                     {nc.enabled ? 'Yes' : 'No'}
                   </td>
                   <td class="settings-actions-cell">
-                    {#if $isSuperAdmin}
+                    <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
+                    {#if $isSuperAdminRole}
                       <button class="settings-btn-action settings-btn-test" onclick={() => handleTestNotif(nc.id)} disabled={testingNotif === nc.id}>Test</button>
+                    {/if}
+                    {#if $isSuperAdmin}
                       <button class="settings-btn-action settings-btn-edit" onclick={() => openNotifEdit(nc)}>Edit</button>
                       <button class="settings-btn-action settings-btn-delete" onclick={() => deletingNotif = nc}>Delete</button>
                     {/if}

@@ -9,6 +9,8 @@
     type SettingsFieldBounds,
   } from '../../lib/api';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
   import {
     crawlerToEdit,
     editToBody,
@@ -221,8 +223,16 @@
 
       {#if settingsForm}
         <h3>Global policy</h3>
+        {#if $settingsReadOnlyReason}
+          <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+        {/if}
+        <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+          <legend class="sr-only">AI crawler global policy</legend>
         <div class="settings-form-row">
-          <label for="ai-bot-spoofed">Spoofed crawler fallback</label>
+          <div class="settings-field-head">
+            <label for="ai-bot-spoofed">Spoofed crawler fallback</label>
+            <ScopeBadge field="ai_bot_treat_spoofed_as" />
+          </div>
           <select id="ai-bot-spoofed" bind:value={settingsForm.ai_bot_treat_spoofed_as}>
             {#each spoofedChoices as choice (choice)}
               <option value={choice}>{choice}</option>
@@ -236,16 +246,20 @@
           </span>
         </div>
         <div class="settings-form-row">
-          <label class="toggle-cell" for="ai-bot-inject">
-            <input id="ai-bot-inject" type="checkbox" bind:checked={settingsForm.ai_bot_inject_headers} />
-            <span>Tell backends about verified crawlers</span>
-          </label>
+          <div class="settings-field-head">
+            <label class="toggle-cell" for="ai-bot-inject">
+              <input id="ai-bot-inject" type="checkbox" bind:checked={settingsForm.ai_bot_inject_headers} />
+              <span>Tell backends about verified crawlers</span>
+            </label>
+            <ScopeBadge field="ai_bot_inject_headers" />
+          </div>
           <span class="settings-hint">
             Adds <code>X-Lorica-Verified-Bot</code> and
             <code>X-Lorica-Bot-Verification</code> to the upstream request when a
             crawler's verification passes.
           </span>
         </div>
+        </fieldset>
         <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={false} {onSave} />
       {/if}
 

@@ -2,6 +2,7 @@
   import { api, type UserPreferenceResponse } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { canWrite } from '../../lib/auth';
+  import { operatorReadOnlyReason } from '../../lib/settings-access';
   import { showToast } from '../../lib/toast';
   import { THEME_PREFERENCE_KEY } from '../../lib/theme';
 
@@ -77,6 +78,9 @@
   {#if expanded}
     <div class="settings-section-body">
       <p class="settings-hint">Stored decisions for prompts and UI preferences.</p>
+      {#if $operatorReadOnlyReason}
+        <p class="settings-readonly-note" role="note">The stored preferences below are read-only. {$operatorReadOnlyReason}</p>
+      {/if}
 
       <div class="pref-row">
         <div class="pref-info">

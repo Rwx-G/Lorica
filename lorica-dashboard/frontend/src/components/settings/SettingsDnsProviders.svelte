@@ -6,7 +6,7 @@
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
-  import { isSuperAdmin } from '../../lib/auth';
+  import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
 
   let {
     dnsProviders = $bindable([]),
@@ -179,10 +179,13 @@
                   <td class="settings-capitalize">{dp.provider_type}</td>
                   <td class="mono">{new Date(dp.created_at).toLocaleDateString()}</td>
                   <td class="settings-actions-cell">
-                    {#if $isSuperAdmin}
+                    <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
+                    {#if $isSuperAdminRole}
                       <button class="settings-btn-action settings-btn-test" onclick={() => handleTestDnsProvider(dp.id)} disabled={testingDnsProvider === dp.id}>
                         {testingDnsProvider === dp.id ? 'Testing...' : 'Test'}
                       </button>
+                    {/if}
+                    {#if $isSuperAdmin}
                       <button class="settings-btn-action settings-btn-edit" onclick={() => openDnsProviderEdit(dp)}>Edit</button>
                       <button class="settings-btn-action settings-btn-delete" onclick={() => deletingDnsProvider = dp}>Delete</button>
                     {/if}

@@ -13,6 +13,8 @@
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { isSuperAdmin } from '../../lib/auth';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   /**
    * Form shape for the cert-export section. The fields on the
@@ -256,15 +258,26 @@
         operator UID / GID.
       </p>
 
+      {#if $settingsReadOnlyReason}
+        <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+      {/if}
+      <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+        <legend class="sr-only">Certificate export</legend>
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.cert_export_enabled} />
-          Enable filesystem certificate export
-        </label>
+        <div class="settings-field-head">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={settingsForm.cert_export_enabled} />
+            Enable filesystem certificate export
+          </label>
+          <ScopeBadge field="cert_export_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label for="cert-export-dir">Export directory</label>
+        <div class="settings-field-head">
+          <label for="cert-export-dir">Export directory</label>
+          <ScopeBadge field="cert_export_dir" />
+        </div>
         <input
           id="cert-export-dir"
           type="text"
@@ -287,7 +300,10 @@
 
       <div class="perm-grid">
         <div class="settings-form-row">
-          <label for="cert-export-uid">Owner UID</label>
+          <div class="settings-field-head">
+            <label for="cert-export-uid">Owner UID</label>
+            <ScopeBadge field="cert_export_owner_uid" />
+          </div>
           <input
             id="cert-export-uid"
             type="text"
@@ -301,7 +317,10 @@
         </div>
 
         <div class="settings-form-row">
-          <label for="cert-export-gid">Group GID</label>
+          <div class="settings-field-head">
+            <label for="cert-export-gid">Group GID</label>
+            <ScopeBadge field="cert_export_group_gid" />
+          </div>
           <input
             id="cert-export-gid"
             type="text"
@@ -315,9 +334,12 @@
         </div>
 
         <div class="settings-form-row">
-          <label for="cert-export-file-mode">
-            File mode (octal) <strong>{maskedMode(settingsForm.cert_export_file_mode) || '0o640'}</strong>
-          </label>
+          <div class="settings-field-head">
+            <label for="cert-export-file-mode">
+              File mode (octal) <strong>{maskedMode(settingsForm.cert_export_file_mode) || '0o640'}</strong>
+            </label>
+            <ScopeBadge field="cert_export_file_mode" />
+          </div>
           <input
             id="cert-export-file-mode"
             type="text"
@@ -334,9 +356,12 @@
         </div>
 
         <div class="settings-form-row">
-          <label for="cert-export-dir-mode">
-            Directory mode (octal) <strong>{maskedMode(settingsForm.cert_export_dir_mode) || '0o750'}</strong>
-          </label>
+          <div class="settings-field-head">
+            <label for="cert-export-dir-mode">
+              Directory mode (octal) <strong>{maskedMode(settingsForm.cert_export_dir_mode) || '0o750'}</strong>
+            </label>
+            <ScopeBadge field="cert_export_dir_mode" />
+          </div>
           <input
             id="cert-export-dir-mode"
             type="text"
@@ -351,6 +376,8 @@
           </span>
         </div>
       </div>
+
+      </fieldset>
 
       <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasAnyFieldErr} {onSave} />
 
