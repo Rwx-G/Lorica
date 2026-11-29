@@ -1,10 +1,20 @@
 import { render, screen, fireEvent } from '@testing-library/svelte';
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { ComponentProps } from 'svelte';
 
 import NetworkTab, { proxyProtocolError } from './NetworkTab.svelte';
 import { auth } from '../../lib/auth';
 import { reactive } from '../../test-reactive.svelte';
+
+// The settings forms are disabled for a session that cannot write them,
+// so the tests that edit one sign in as the role that can.
+beforeEach(() => {
+  auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
+});
+
+afterEach(() => {
+  auth.set({ status: 'unauthenticated' });
+});
 
 type TabProps = ComponentProps<typeof NetworkTab>;
 type FormShape = TabProps['settingsForm'];
