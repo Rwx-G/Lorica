@@ -1405,11 +1405,26 @@ export interface SettingsFieldSchema {
   choices?: string[];
 }
 
+/** Field name -> bounds: what the settings forms render constraints from. */
+export type SettingsFieldBounds = Record<string, SettingsFieldSchema>;
+
+/** A security header preset the server ships, as the schema publishes it. */
+export interface BuiltinSecurityPreset {
+  name: string;
+  headers: Record<string, string>;
+}
+
 /**
- * `GET /settings/schema` payload: field name -> bounds. Consumed by the
- * settings forms to render input constraints from the server.
+ * `GET /settings/schema` payload: field name -> bounds, beside two
+ * lists the dashboard reads instead of restating them: the built-in
+ * security header presets, and the settings that are node-local (never
+ * replicated). Split by `splitSettingsSchema` in `lib/settings-form.ts`.
  */
-export type SettingsSchemaResponse = Record<string, SettingsFieldSchema>;
+export interface SettingsSchemaResponse {
+  [field: string]: SettingsFieldSchema | BuiltinSecurityPreset[] | string[] | undefined;
+  builtin_security_presets?: BuiltinSecurityPreset[];
+  node_local_fields?: string[];
+}
 
 export interface CertExportAclResponse {
   id: string;

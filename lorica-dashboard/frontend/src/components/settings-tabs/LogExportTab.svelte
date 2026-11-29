@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type SettingsSchemaResponse } from '../../lib/api';
+  import { api, type SettingsFieldBounds } from '../../lib/api';
   import { integerInRange, settingsBound, validateHostPort, validateExtraSd } from '../../lib/validators';
   import { isSuperAdmin } from '../../lib/auth';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
@@ -36,7 +36,7 @@
      * before the schema loads, so every input falls back to its UI
      * default via `settingsBound()`.
      */
-    schema: SettingsSchemaResponse;
+    schema: SettingsFieldBounds;
     expanded: boolean;
     toggleSection: () => void;
     onSave: () => void | Promise<void>;

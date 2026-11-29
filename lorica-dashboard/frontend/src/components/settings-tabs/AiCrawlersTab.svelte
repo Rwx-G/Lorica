@@ -6,7 +6,7 @@
     type BuiltinCrawler,
     type CustomCrawler,
     type AiCrawlerTestResponse,
-    type SettingsSchemaResponse,
+    type SettingsFieldBounds,
   } from '../../lib/api';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import {
@@ -33,7 +33,7 @@
     toggleSection: () => void;
     /** The settings form, or null while the settings are not loaded. */
     settingsForm?: AiCrawlerPolicyForm | null;
-    schema?: SettingsSchemaResponse;
+    schema?: SettingsFieldBounds;
     settingsSaving?: boolean;
     settingsError?: string;
     dirty?: boolean;

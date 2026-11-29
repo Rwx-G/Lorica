@@ -7,7 +7,8 @@
     type UserPreferenceResponse,
     type SecurityHeaderPreset,
     type DnsProviderResponse,
-    type SettingsSchemaResponse,
+    type BuiltinSecurityPreset,
+    type SettingsFieldBounds,
   } from '../lib/api';
   import { showToast } from '../lib/toast';
   import SettingsDnsProviders from '../components/settings/SettingsDnsProviders.svelte';
@@ -45,6 +46,7 @@
     rebaseForm,
     settingsPatch,
     settingsToForm,
+    splitSettingsSchema,
     type SettingsForm,
     type SettingsFormField,
     type SettingsFormSection,
@@ -56,7 +58,9 @@
   let settings: GlobalSettingsResponse | null = $state(null);
   // Story 8.10 AC #7. Server-authoritative field bounds; empty until
   // loaded, so the child components fall back to their UI defaults.
-  let settingsSchema = $state<SettingsSchemaResponse>({});
+  let settingsSchema = $state<SettingsFieldBounds>({});
+  // The server's built-in presets, from the schema; null until read.
+  let builtinPresets = $state<BuiltinSecurityPreset[] | null>(null);
   let settingsForm = $state<SettingsForm | null>(null);
   const baseline = $derived(settings ? settingsToForm(settings) : null);
 
@@ -156,7 +160,9 @@
   async function loadSettings() {
     const [settingsRes, schemaRes] = await Promise.all([api.getSettings(), api.getSettingsSchema()]);
     if (schemaRes.data) {
-      settingsSchema = schemaRes.data;
+      const parts = splitSettingsSchema(schemaRes.data);
+      settingsSchema = parts.fields;
+      builtinPresets = parts.builtinPresets;
     }
     if (settingsRes.error) {
       settingsLoadError = settingsRes.error.message;
@@ -364,6 +370,7 @@
 
     <SecurityPresetsTab
       bind:customPresets
+      {builtinPresets}
       expanded={expandedSections.presets}
       toggleSection={() => toggleSection('presets')}
       onSaved={(next) => adoptSettings(next)}

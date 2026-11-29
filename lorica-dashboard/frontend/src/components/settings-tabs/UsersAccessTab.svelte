@@ -4,7 +4,7 @@
   // error doubles as the access notice; the Settings page only
   // mounts it for SuperAdmin anyway.
   import { onMount } from 'svelte';
-  import { api, type UserResponse, type Role, type SettingsSchemaResponse } from '../../lib/api';
+  import { api, type UserResponse, type Role, type SettingsFieldBounds } from '../../lib/api';
   import { integerInRange, settingsBound } from '../../lib/validators';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { auth } from '../../lib/auth';
@@ -34,7 +34,7 @@
     passwordPolicy?: PasswordPolicy | null;
     /** The settings form, or null while the settings are not loaded. */
     settingsForm?: PasswordPolicyForm | null;
-    schema?: SettingsSchemaResponse;
+    schema?: SettingsFieldBounds;
     settingsSaving?: boolean;
     settingsError?: string;
     dirty?: boolean;

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { SettingsSchemaResponse } from '../../lib/api';
+  import type { SettingsFieldBounds } from '../../lib/api';
   import { cidrListError } from '../../lib/settings-form';
   import {
     integerInRange,
@@ -48,7 +48,7 @@
      * before the schema loads, so every input falls back to its UI
      * default via `settingsBound()`.
      */
-    schema: SettingsSchemaResponse;
+    schema: SettingsFieldBounds;
     expanded: boolean;
     toggleSection: () => void;
     settingsSaving: boolean;

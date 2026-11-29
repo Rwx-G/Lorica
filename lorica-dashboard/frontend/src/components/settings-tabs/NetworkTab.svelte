@@ -44,7 +44,7 @@
 <script lang="ts">
   import { integerInRange, settingsBound } from '../../lib/validators';
   import { cidrListError } from '../../lib/settings-form';
-  import type { SettingsSchemaResponse } from '../../lib/api';
+  import type { SettingsFieldBounds } from '../../lib/api';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
 
   interface NetworkFormShape extends ProxyProtocolForm {
@@ -75,7 +75,7 @@
      * before the schema loads, so every input falls back to its UI
      * default via `settingsBound()`.
      */
-    schema: SettingsSchemaResponse;
+    schema: SettingsFieldBounds;
     expanded: boolean;
     toggleSection: () => void;
     onSave: () => void | Promise<void>;

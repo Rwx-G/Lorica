@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { api, type GlobalSettingsResponse, type SecurityHeaderPreset } from '../../lib/api';
+  import {
+    api,
+    type BuiltinSecurityPreset,
+    type GlobalSettingsResponse,
+    type SecurityHeaderPreset,
+  } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
   import { validateHeadersMapText } from '../../lib/validators';
@@ -7,6 +12,8 @@
 
   interface Props {
     customPresets: SecurityHeaderPreset[];
+    /** The presets the server ships, from the schema; null when it did not say. */
+    builtinPresets: BuiltinSecurityPreset[] | null;
     expanded: boolean;
     toggleSection: () => void;
     /** The settings document a preset write answered, for the page to adopt. */
@@ -15,16 +22,17 @@
 
   let {
     customPresets = $bindable(),
+    builtinPresets,
     expanded,
     toggleSection,
     onSaved,
   }: Props = $props();
 
-  const builtinPresets: Array<{ name: string; description: string }> = [
-    { name: 'strict', description: 'X-Frame-Options: DENY, X-Content-Type-Options: nosniff, Referrer-Policy: no-referrer, Permissions-Policy: camera=(), microphone=(), geolocation=()' },
-    { name: 'moderate', description: 'X-Frame-Options: SAMEORIGIN, X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin' },
-    { name: 'none', description: 'No security headers added' },
-  ];
+  /** A preset's headers as one line, the way the table lists them. */
+  function describeHeaders(headers: Record<string, string>): string {
+    const pairs = Object.entries(headers);
+    return pairs.length === 0 ? 'No security headers added' : pairs.map(([k, v]) => `${k}: ${v}`).join(', ');
+  }
 
   let showPresetForm = $state(false);
   let presetEditing: number | null = $state(null);
@@ -47,6 +55,12 @@
       presetNameError = 'name may only contain ASCII letters, digits, `-` and `_`';
       return;
     }
+    // A route names its preset, so two presets of one name are one too
+    // many: the server stores the list as sent and does not check it.
+    const taken =
+      (builtinPresets ?? []).some((p) => p.name === s) ||
+      customPresets.some((p, i) => p.name === s && i !== presetEditing);
+    if (taken) { presetNameError = `a preset named ${s} already exists`; return; }
     presetNameError = null;
   }
   function checkPresetHeaders() {
@@ -74,6 +88,8 @@
     presetName = '';
     presetHeaders = '';
     presetError = '';
+    presetNameError = null;
+    presetHeadersError = null;
     showPresetForm = true;
   }
 
@@ -83,14 +99,15 @@
     presetName = p.name;
     presetHeaders = headersToText(p.headers);
     presetError = '';
+    presetNameError = null;
+    presetHeadersError = null;
     showPresetForm = true;
   }
 
   async function savePreset() {
-    if (!presetName.trim()) {
-      presetError = 'Name is required.';
-      return;
-    }
+    checkPresetName();
+    checkPresetHeaders();
+    if (presetNameError || presetHeadersError) return;
     const headers = textToHeaders(presetHeaders);
     if (Object.keys(headers).length === 0) {
       presetError = 'At least one header (Key=Value) is required.';
@@ -107,6 +124,7 @@
     const res = await api.updateSettings({ custom_security_presets: updated });
     if (res.error) {
       presetError = res.error.message;
+      showToast(`Failed to save the preset: ${res.error.message}`, 'error');
     } else {
       customPresets = res.data?.custom_security_presets ?? updated;
       if (res.data) onSaved(res.data);
@@ -118,13 +136,17 @@
 
   async function confirmDeletePreset() {
     if (deletingPresetIdx === null) return;
+    const name = customPresets[deletingPresetIdx]?.name;
     const updated = customPresets.filter((_, i) => i !== deletingPresetIdx);
-    const res = await api.updateSettings({ custom_security_presets: updated });
-    if (!res.error) {
-      customPresets = res.data?.custom_security_presets ?? updated;
-      if (res.data) onSaved(res.data);
-    }
     deletingPresetIdx = null;
+    const res = await api.updateSettings({ custom_security_presets: updated });
+    if (res.error) {
+      showToast(`Failed to delete the preset: ${res.error.message}`, 'error');
+      return;
+    }
+    customPresets = res.data?.custom_security_presets ?? updated;
+    if (res.data) onSaved(res.data);
+    showToast(`Preset ${name} deleted`, 'success');
   }
 </script>
 
@@ -135,7 +157,7 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="settings-hint">Custom presets appear alongside builtin presets (strict, moderate, none) in the route security headers dropdown.</p>
+      <p class="settings-hint">Custom presets appear beside the built-in ones in the route security headers dropdown.</p>
 
       <div class="settings-table-wrap">
         <table class="settings-table">
@@ -148,14 +170,20 @@
             </tr>
           </thead>
           <tbody>
-            {#each builtinPresets as bp (bp.name)}
+            {#if builtinPresets === null}
               <tr>
-                <td><code>{bp.name}</code></td>
-                <td class="preset-desc">{bp.description}</td>
-                <td><span class="badge badge-builtin">builtin</span></td>
-                <td><span class="text-muted">builtin</span></td>
+                <td colspan="4" class="text-muted">The built-in presets could not be read from the server.</td>
               </tr>
-            {/each}
+            {:else}
+              {#each builtinPresets as bp (bp.name)}
+                <tr>
+                  <td><code>{bp.name}</code></td>
+                  <td class="preset-desc" title={describeHeaders(bp.headers)}>{describeHeaders(bp.headers)}</td>
+                  <td><span class="badge badge-builtin">builtin</span></td>
+                  <td><span class="text-muted">builtin</span></td>
+                </tr>
+              {/each}
+            {/if}
             {#each customPresets as cp, idx (idx)}
               <tr>
                 <td><code>{cp.name}</code></td>
@@ -201,7 +229,7 @@
       {/if}
       <div class="settings-dialog-actions">
         <button class="btn btn-cancel" onclick={() => showPresetForm = false}>Cancel</button>
-        <button class="btn btn-primary" onclick={savePreset} disabled={presetSaving}>
+        <button class="btn btn-primary" onclick={savePreset} disabled={presetSaving || presetNameError !== null || presetHeadersError !== null}>
           {presetSaving ? 'Saving...' : 'Save'}
         </button>
       </div>

@@ -13,8 +13,12 @@
 
 import type {
   AiBotSpoofedFallback,
+  BuiltinSecurityPreset,
   GlobalSettingsResponse,
   ProxyProtocolMode,
+  SettingsFieldBounds,
+  SettingsFieldSchema,
+  SettingsSchemaResponse,
   UpdateSettingsRequest,
 } from './api';
 import { parseOctalMode, validateCidr } from './validators';
@@ -467,4 +471,30 @@ export function rebaseForm(
 
 function copyField<K extends SettingsFormField>(to: SettingsForm, from: SettingsForm, field: K): void {
   to[field] = from[field];
+}
+
+/** The schema answer, split into what each part of the page reads. */
+export interface SettingsSchemaParts {
+  fields: SettingsFieldBounds;
+  /** Null when the server did not publish them. */
+  builtinPresets: BuiltinSecurityPreset[] | null;
+  /** Null when the server did not publish it. */
+  nodeLocalFields: string[] | null;
+}
+
+function isFieldSchema(value: unknown): value is SettingsFieldSchema {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && 'type' in value;
+}
+
+export function splitSettingsSchema(schema: SettingsSchemaResponse): SettingsSchemaParts {
+  const { builtin_security_presets, node_local_fields, ...rest } = schema;
+  const fields: SettingsFieldBounds = {};
+  for (const [name, value] of Object.entries(rest)) {
+    if (isFieldSchema(value)) fields[name] = value;
+  }
+  return {
+    fields,
+    builtinPresets: builtin_security_presets ?? null,
+    nodeLocalFields: node_local_fields ?? null,
+  };
 }
