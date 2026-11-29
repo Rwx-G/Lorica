@@ -308,6 +308,11 @@ replication into an arbitrary-path file write on every edge. Users,
 sessions and preferences are never touched either: operator accounts
 stay node-local.
 
+The exact list of node-local settings is not kept in this page:
+`GET /api/v1/settings/schema` answers it as `node_local_fields`, read
+off the canonical settings type, and the dashboard labels each setting
+from it. Every setting that list does not name replicates.
+
 The client-address trust lists are node-local by the same decision:
 `trusted_proxies` and, since 1.11.0, the PROXY protocol settings of the
 HTTP and HTTPS listeners (`proxy_protocol_http`,
