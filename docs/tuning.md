@@ -127,6 +127,19 @@ The in-memory cache uses TinyUFO eviction (better than LRU for mixed workloads) 
 - Cache status is visible via `X-Cache-Status` header (HIT/MISS/BYPASS)
 - Purge per-route via `DELETE /api/v1/cache/routes/:id`
 
+## Response Compression
+
+The encodings a route may use and the level each one takes:
+
+<!-- BEGIN compression-encodings: rendered by lorica-api/tests/compression_fixture.rs, never edit by hand -->
+| Encoding | Token | Level field | Levels | Default |
+|---|---|---|---|---|
+| gzip | `gzip` | `compression_gzip_level` | 1 to 9 | 6 |
+| Brotli | `br` | `compression_brotli_level` | 1 to 11 | 6 |
+| Zstandard | `zstd` | `compression_zstd_level` | 1 to 19 | 6 |
+
+<!-- END compression-encodings -->
+
 ## Monitoring Under Load
 
 ### Prometheus

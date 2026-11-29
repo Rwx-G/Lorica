@@ -51,6 +51,10 @@ mod tests {
             cors_allowed_methods: Vec::new(),
             cors_max_age_s: None,
             compression_enabled: false,
+            compression_encodings: crate::models::default_compression_encodings(),
+            compression_gzip_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_brotli_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_zstd_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
             retry_attempts: None,
             cache_enabled: false,
             cache_ttl_s: 300,
@@ -1620,6 +1624,122 @@ created_at = "2026-01-01T00:00:00Z"
             );
             let err = parse_toml(&toml_str).expect_err(reason).to_string();
             assert!(err.contains("proxy_protocol_trusted_cidrs"), "{err}");
+        }
+    }
+
+    /// The export of `route` as a TOML document to edit.
+    fn exported_with(route: &Route) -> toml::Value {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        store.create_route(route).expect("test setup: route");
+        toml::from_str(&export_to_toml(&store).expect("test setup: export"))
+            .expect("test setup: the export is TOML")
+    }
+
+    #[test]
+    fn test_route_compression_settings_survive_export_and_import() {
+        let mut route = make_route();
+        route.compression_enabled = true;
+        route.compression_encodings = vec![CompressionEncoding::Brotli, CompressionEncoding::Gzip];
+        route.compression_gzip_level = 1;
+        route.compression_brotli_level = 11;
+        route.compression_zstd_level = 19;
+        let toml_str = toml::to_string(&exported_with(&route)).expect("re-encode");
+
+        let target = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let data = parse_toml(&toml_str).expect("the export imports");
+        import_to_store(&target, &data).expect("test setup: import succeeds");
+        let imported = target
+            .get_route(&route.id)
+            .expect("route reads")
+            .expect("route imported");
+        assert_eq!(imported.compression_encodings, route.compression_encodings);
+        assert_eq!(imported.compression_gzip_level, 1);
+        assert_eq!(imported.compression_brotli_level, 11);
+        assert_eq!(imported.compression_zstd_level, 19);
+    }
+
+    #[test]
+    fn test_a_route_exported_before_the_compression_settings_imports_with_the_defaults() {
+        let mut document = exported_with(&make_route());
+        let route = document
+            .get_mut("routes")
+            .and_then(|routes| routes.as_array_mut())
+            .and_then(|routes| routes.first_mut())
+            .and_then(|route| route.as_table_mut())
+            .expect("test setup: the export carries the route");
+        for field in [
+            "compression_encodings",
+            "compression_gzip_level",
+            "compression_brotli_level",
+            "compression_zstd_level",
+        ] {
+            assert!(
+                route.remove(field).is_some(),
+                "test setup: {field} exported"
+            );
+        }
+        let data = parse_toml(&toml::to_string(&document).expect("re-encode"))
+            .expect("an older export imports");
+        let imported = &data.routes[0];
+        assert_eq!(
+            imported.compression_encodings,
+            default_compression_encodings()
+        );
+        for encoding in CompressionEncoding::ALL {
+            assert_eq!(
+                imported.compression_level(encoding),
+                DEFAULT_COMPRESSION_LEVEL
+            );
+        }
+    }
+
+    #[test]
+    fn test_an_import_preview_reports_a_changed_compression_setting() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let route = make_route();
+        store.create_route(&route).expect("test setup: route");
+        let toml_str = export_to_toml(&store).expect("test setup: export");
+        let unchanged = crate::import::parse_toml_for_preview(&toml_str).expect("preview");
+        assert!(crate::diff::compute_diff(&store, &unchanged)
+            .expect("diff")
+            .routes
+            .is_empty());
+
+        let edits: [fn(&mut Route); 5] = [
+            |r| r.compression_enabled = !r.compression_enabled,
+            |r| r.compression_encodings = vec![CompressionEncoding::Zstd],
+            |r| r.compression_gzip_level = 1,
+            |r| r.compression_brotli_level = 11,
+            |r| r.compression_zstd_level = 19,
+        ];
+        for edit in edits {
+            let mut incoming = crate::import::parse_toml_for_preview(&toml_str).expect("preview");
+            edit(&mut incoming.routes[0]);
+            let diff = crate::diff::compute_diff(&store, &incoming).expect("diff");
+            assert_eq!(diff.routes.modified.len(), 1, "{:?}", diff.routes);
+        }
+    }
+
+    #[test]
+    fn test_import_refuses_compression_settings_the_api_refuses() {
+        for (field, value) in [
+            ("compression_gzip_level", toml::Value::Integer(10)),
+            ("compression_brotli_level", toml::Value::Integer(0)),
+            ("compression_zstd_level", toml::Value::Integer(22)),
+            ("compression_encodings", toml::Value::Array(Vec::new())),
+        ] {
+            let mut document = exported_with(&make_route());
+            document
+                .get_mut("routes")
+                .and_then(|routes| routes.as_array_mut())
+                .and_then(|routes| routes.first_mut())
+                .and_then(|route| route.as_table_mut())
+                .expect("test setup: the export carries the route")
+                .insert(field.to_string(), value);
+            let err = parse_toml(&toml::to_string(&document).expect("re-encode"))
+                .expect_err(field)
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
         }
     }
 

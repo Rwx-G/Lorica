@@ -893,6 +893,10 @@ mod tests {
             cors_allowed_methods: Vec::new(),
             cors_max_age_s: None,
             compression_enabled: false,
+            compression_encodings: crate::models::default_compression_encodings(),
+            compression_gzip_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_brotli_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_zstd_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
             retry_attempts: None,
             cache_enabled: false,
             cache_ttl_s: 300,
@@ -1654,6 +1658,45 @@ mod tests {
             .apply_replica(&config, "edge-1", 2, "h2")
             .expect("apply");
         assert!(!applied());
+    }
+
+    #[test]
+    fn route_compression_settings_land_on_the_follower_and_follow_a_change() {
+        use crate::models::CompressionEncoding;
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        let mut route = make_route("r-zip", "zip.example.com", &[]);
+        route.certificate_id = None;
+        route.compression_enabled = true;
+        route.compression_encodings = vec![CompressionEncoding::Zstd, CompressionEncoding::Brotli];
+        route.compression_brotli_level = 11;
+        source.create_route(&route).expect("test setup: route");
+        let applied = || target.get_route("r-zip").expect("reads").expect("applied");
+
+        let config = prepared(&source).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 1, "h1")
+            .expect("apply");
+        let on_follower = applied();
+        assert_eq!(
+            on_follower.compression_encodings,
+            route.compression_encodings
+        );
+        assert_eq!(on_follower.compression_brotli_level, 11);
+
+        route.compression_encodings = vec![CompressionEncoding::Gzip];
+        route.compression_gzip_level = 1;
+        source.update_route(&route).expect("test setup: changed");
+        let config = prepared(&source).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 2, "h2")
+            .expect("apply");
+        let on_follower = applied();
+        assert_eq!(
+            on_follower.compression_encodings,
+            vec![CompressionEncoding::Gzip]
+        );
+        assert_eq!(on_follower.compression_gzip_level, 1);
     }
 
     #[test]

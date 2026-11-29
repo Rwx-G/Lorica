@@ -379,6 +379,11 @@ fn route_eq(a: &Route, b: &Route) -> bool {
         && a.group_name == b.group_name
         && a.node_selector == b.node_selector
         && a.managed_by == b.managed_by
+        && a.compression_enabled == b.compression_enabled
+        && a.compression_encodings == b.compression_encodings
+        && a.compression_gzip_level == b.compression_gzip_level
+        && a.compression_brotli_level == b.compression_brotli_level
+        && a.compression_zstd_level == b.compression_zstd_level
 }
 
 fn backend_eq(a: &Backend, b: &Backend) -> bool {
