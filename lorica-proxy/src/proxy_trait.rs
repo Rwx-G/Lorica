@@ -711,6 +711,10 @@ pub struct ResponseCompression {
     /// context off: with no encoding it still keeps the context on, which
     /// is what marks the response `Vary`.
     pub level: u32,
+    /// Flush the encoder after every body chunk, so each reaches the
+    /// client as it comes, for a body that may be a stream. Without it
+    /// the encoder holds data until it fills a block or the body ends.
+    pub flush_each_chunk: bool,
 }
 
 /// Context struct returned by `fail_to_proxy`.

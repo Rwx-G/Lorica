@@ -630,6 +630,28 @@ lives in.
   `request_filter` call did. On an upstream sync, keep
   `negotiated_encoding` and the hook; a sync that teaches the context
   quality values and a server preference could replace both.
+- **`lorica-core`, compressors that flush after every chunk (v1.11.0).**
+  Sites: `lorica-core/src/protocols/http/compression/gzip.rs`,
+  `brotli.rs` and `zstd.rs` (`Compressor::flushing` and the
+  `flush_each_write` flag `encode` reads), and `mod.rs`
+  (`Algorithm::flushing_compressor`,
+  `ResponseCompressionCtx::adjust_flush_each_chunk` and the
+  `flush_each_chunk` field of the header phase, which
+  `response_header_filter` reads to pick the compressor). Upstream's
+  compressors return nothing until the encoder has filled a block or the
+  body ends, which `compress_zstd_data` pins, so a compressed long poll
+  or log tail stalls; Lorica compressed no body without
+  `Content-Length` for that reason until 1.11.0. A flushing compressor
+  sync-flushes (gzip), flushes (Brotli) or ends the block (zstd) after
+  every non-empty input that is not the last, so each chunk reaches the
+  client decodable; the stream stays one valid gzip, Brotli or zstd
+  stream. Off by default, so every upstream path compresses as upstream
+  does; Lorica turns it on for a body of undeclared length
+  (`ResponseCompression::flush_each_chunk`). Tests: the
+  `tests_flushing` module of each encoder and `tests_flush_each_chunk`
+  in `mod.rs`. On an upstream sync, keep the flag and the flush in each
+  `encode`, and keep `response_header_filter` choosing the compressor by
+  it.
 
 ## Upstream sync record
 

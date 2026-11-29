@@ -575,6 +575,7 @@ fn enable_response_compression(
 ) {
     context.adjust_level(compression.level);
     context.negotiated_encoding(compression.encoding);
+    context.adjust_flush_each_chunk(compression.flush_each_chunk);
 }
 
 /// The established HTTP session
@@ -1711,7 +1712,11 @@ mod tests {
     }
 
     fn negotiated(encoding: Option<Algorithm>) -> ResponseCompression {
-        ResponseCompression { encoding, level: 6 }
+        ResponseCompression {
+            encoding,
+            level: 6,
+            flush_each_chunk: false,
+        }
     }
 
     #[test]

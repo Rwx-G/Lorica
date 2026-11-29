@@ -12,13 +12,17 @@
 //! The forked compression context would encode any status and any
 //! `application/` type once given a level. That is too wide for a proxy
 //! in front of arbitrary backends: a `206` would keep a `Content-Range`
-//! that no longer describes its body, a binary download would lose its
-//! `Content-Length` and with it resuming, and a stream would stall: the
-//! encoders emit nothing until they have filled a block or the body
-//! ends, so an event stream, a long poll or a log tail would hold its
-//! data. Only a body of declared length is compressed for that reason; an
-//! open-ended one is sent chunked. The policy here is applied before the
-//! context is handed the encoding.
+//! that no longer describes its body, and a binary download would lose
+//! its `Content-Length` and with it resuming. The policy here is applied
+//! before the context is handed the encoding.
+//!
+//! A body without `Content-Length` may be a stream: a long poll, a log
+//! tail, a page the backend writes as it renders. The encoders emit
+//! nothing until they have filled a block or the body ends, so such a
+//! body is compressed with a flush after every chunk, which hands each
+//! one to the client as it comes. Until 1.11.0 it was not compressed at
+//! all. Event streams and gRPC stay out whatever their framing: their
+//! clients read the wire format, not just the bytes.
 //!
 //! The context also picks the first coding the client lists, ignoring
 //! its quality values, so `gzip;q=0` got gzip. The encoding is chosen
@@ -62,11 +66,7 @@ const COMPRESSED_SUFFIXES: &[&str] = &["+json", "+xml"];
 /// have encoded the body, and a declared `Content-Length` must be at
 /// least 20 bytes.
 pub(crate) fn compresses_response(upstream_response: &ResponseHeader) -> bool {
-    if !COMPRESSED_STATUSES.contains(&upstream_response.status.as_u16())
-        || !upstream_response
-            .headers
-            .contains_key(http::header::CONTENT_LENGTH)
-    {
+    if !COMPRESSED_STATUSES.contains(&upstream_response.status.as_u16()) {
         return false;
     }
     upstream_response
@@ -95,14 +95,17 @@ fn is_compressible_content_type(content_type: &str) -> bool {
         })
 }
 
-/// How `route` compresses a response it compresses, for the client that
-/// sent `client_request`: the first of its encodings the client accepts,
-/// at that encoding's level, or no encoding at all. With no encoding the
-/// level is the route's first encoding's, which only keeps the context
-/// on so the response still says `Vary: Accept-Encoding`.
+/// How `route` compresses `upstream_response`, a response it compresses,
+/// for the client that sent `client_request`: the first of its encodings
+/// the client accepts, at that encoding's level, or no encoding at all.
+/// With no encoding the level is the route's first encoding's, which only
+/// keeps the context on so the response still says
+/// `Vary: Accept-Encoding`. A body of undeclared length is flushed after
+/// every chunk.
 pub(crate) fn route_response_compression(
     route: &Route,
     client_request: &RequestHeader,
+    upstream_response: &ResponseHeader,
 ) -> ResponseCompression {
     let encoding = negotiate_encoding(
         client_request
@@ -117,6 +120,9 @@ pub(crate) fn route_response_compression(
     ResponseCompression {
         encoding: encoding.map(algorithm),
         level: route.compression_level(level_of),
+        flush_each_chunk: !upstream_response
+            .headers
+            .contains_key(http::header::CONTENT_LENGTH),
     }
 }
 
@@ -248,10 +254,10 @@ mod tests {
     }
 
     #[test]
-    fn a_body_without_declared_length_is_not_compressed() {
+    fn a_body_without_declared_length_is_compressed_too() {
         let mut chunked = response(200, Some("application/json"));
         chunked.remove_header(&http::header::CONTENT_LENGTH);
-        assert!(!compresses_response(&chunked));
+        assert!(compresses_response(&chunked));
     }
 
     #[test]
@@ -434,16 +440,18 @@ mod tests {
     #[test]
     fn the_chosen_encoding_takes_its_own_level() {
         let route = route_preferring(vec![Zstd, Brotli, Gzip]);
+        let declared = response(200, Some("text/html"));
         for (accept_encoding, encoding, level) in [
             ("gzip, br, zstd", Algorithm::Zstd, 11),
             ("gzip, br", Algorithm::Brotli, 5),
             ("gzip", Algorithm::Gzip, 2),
         ] {
             assert_eq!(
-                route_response_compression(&route, &client(accept_encoding)),
+                route_response_compression(&route, &client(accept_encoding), &declared),
                 ResponseCompression {
                     encoding: Some(encoding),
-                    level
+                    level,
+                    flush_each_chunk: false,
                 },
                 "{accept_encoding}"
             );
@@ -453,8 +461,22 @@ mod tests {
     #[test]
     fn a_client_accepting_none_gets_no_encoding_and_a_level_that_keeps_vary() {
         let route = route_preferring(vec![Brotli]);
-        let answer = route_response_compression(&route, &client("gzip"));
+        let answer =
+            route_response_compression(&route, &client("gzip"), &response(200, Some("text/html")));
         assert_eq!(answer.encoding, None);
         assert_eq!(answer.level, 5, "the first encoding's level, never 0");
+    }
+
+    #[test]
+    fn only_a_body_of_undeclared_length_is_flushed_after_every_chunk() {
+        let route = route_preferring(vec![Gzip]);
+        let declared = response(200, Some("application/json"));
+        let mut open_ended = declared.clone();
+        open_ended.remove_header(&http::header::CONTENT_LENGTH);
+        let flushes = |upstream: &ResponseHeader| {
+            route_response_compression(&route, &client("gzip"), upstream).flush_each_chunk
+        };
+        assert!(!flushes(&declared));
+        assert!(flushes(&open_ended));
     }
 }

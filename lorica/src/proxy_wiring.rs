@@ -2795,7 +2795,7 @@ impl ProxyHttp for LoricaProxy {
         (route.compression_enabled
             && route.response_rewrite.is_none()
             && compresses_response(upstream_response))
-        .then(|| route_response_compression(route, session.req_header()))
+        .then(|| route_response_compression(route, session.req_header(), upstream_response))
     }
 
     fn max_request_retries(&self, session: &Session, ctx: &Self::CTX) -> Option<usize> {

@@ -28,6 +28,8 @@ pub const DCZ_HEADER_SIZE: usize = 40;
 
 pub struct Compressor {
     compress: Mutex<Encoder<'static, Vec<u8>>>,
+    // Lorica: see `flushing`.
+    flush_each_write: bool,
     total_in: usize,
     total_out: usize,
     duration: Duration,
@@ -39,9 +41,22 @@ impl Compressor {
             // Mutex because Encoder is not Sync
             // https://github.com/gyscos/zstd-rs/issues/186
             compress: Mutex::new(Encoder::new(vec![], level as i32).unwrap()),
+            flush_each_write: false,
             total_in: 0,
             total_out: 0,
             duration: Duration::new(0, 0),
+        }
+    }
+
+    /// Lorica: a compressor that flushes after every non-empty input, so
+    /// each call returns everything written so far in a form a decoder
+    /// can already read. The default holds data until a block fills or
+    /// the input ends (`compress_zstd_data` pins it), which stalls a
+    /// stream.
+    pub fn flushing(level: u32) -> Self {
+        Compressor {
+            flush_each_write: true,
+            ..Compressor::new(level)
         }
     }
 }
@@ -65,6 +80,10 @@ impl Encode for Compressor {
             compress
                 .do_finish()
                 .or_err(COMPRESSION_ERROR, "while compress zstd")?;
+        } else if self.flush_each_write && !input.is_empty() {
+            compress
+                .flush()
+                .or_err(COMPRESSION_ERROR, "while flushing zstd")?;
         }
         self.total_out += compress.get_ref().len();
         self.duration += start.elapsed();
@@ -313,5 +332,31 @@ mod tests_dictionary {
         std::io::Read::read_to_end(&mut decoder, &mut decompressed).unwrap();
 
         assert_eq!(decompressed, input);
+    }
+}
+
+/// Lorica: a flushing compressor hands over every chunk as it comes,
+/// where `compress_zstd_data` pins that the default holds it.
+#[cfg(test)]
+mod tests_flushing {
+    use super::*;
+
+    #[test]
+    fn each_chunk_is_readable_before_the_body_ends() {
+        let mut compressor = Compressor::flushing(3);
+        let mut decoder = zstd::stream::write::Decoder::new(Vec::new()).unwrap();
+        let mut encoded = Vec::new();
+        let mut expected = Vec::new();
+        for chunk in [&b"first event\n"[..], &b"second event\n"[..]] {
+            let out = compressor.encode(chunk, false).unwrap();
+            assert!(!out.is_empty(), "the chunk is not held");
+            decoder.write_all(&out).unwrap();
+            decoder.flush().unwrap();
+            expected.extend_from_slice(chunk);
+            assert_eq!(&decoder.get_ref()[..], &expected[..]);
+            encoded.extend_from_slice(&out);
+        }
+        encoded.extend_from_slice(&compressor.encode(b"", true).unwrap());
+        assert_eq!(zstd::stream::decode_all(&encoded[..]).unwrap(), expected);
     }
 }
