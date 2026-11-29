@@ -121,3 +121,79 @@ describe('Settings save', () => {
     expect(within(section(/^network$/i)).queryByText('log_level is not a valid filter')).not.toBeInTheDocument();
   });
 });
+
+describe('Settings load', () => {
+  it('shows no settings form when the document could not be read', async () => {
+    // A form over values the page never read would save its own
+    // placeholders over the server's settings.
+    answerPageLoad();
+    vi.spyOn(api, 'getSettings').mockResolvedValue({
+      error: { code: 'internal', message: 'store unavailable' },
+    });
+    render(Settings);
+
+    expect(await screen.findByText(/The settings could not be loaded: store unavailable/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /global configuration/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^network$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
+    // The sections that read their own data are still there.
+    expect(screen.getByRole('button', { name: /dns providers/i })).toBeInTheDocument();
+  });
+
+  it('shows a list that failed to load as a failure, not as empty', async () => {
+    answerPageLoad();
+    vi.spyOn(api, 'listDnsProviders').mockResolvedValue({ error: { code: 'internal', message: 'boom' } });
+    render(Settings);
+
+    const dns = section(/dns providers/i);
+    expect(await within(dns).findByText(/The DNS providers could not be loaded: boom/)).toBeInTheDocument();
+    expect(within(dns).queryByText('No DNS providers configured.')).not.toBeInTheDocument();
+  });
+
+  it('reloads after an import without remounting the page or dropping an unsaved edit', async () => {
+    answerPageLoad();
+    const getSettings = vi
+      .spyOn(api, 'getSettings')
+      .mockResolvedValueOnce({ data: settingsDocument() })
+      .mockResolvedValueOnce({ data: settingsDocument({ waf_ban_threshold: 9 }) });
+    const listAcls = vi.spyOn(api, 'listCertExportAcls');
+    vi.spyOn(api, 'importPreview').mockResolvedValue({
+      data: {
+        routes: { added: [], modified: [], removed: [] },
+        backends: { added: [], modified: [], removed: [] },
+        certificates: { added: ['example.com'], modified: [], removed: [] },
+        route_backends: { added: [], modified: [], removed: [] },
+        notification_configs: { added: [], modified: [], removed: [] },
+        user_preferences: { added: [], modified: [], removed: [] },
+        users: { added: [], modified: [], removed: [] },
+        global_settings: { changes: [] },
+      },
+    });
+    vi.spyOn(api, 'importConfig').mockResolvedValue({ data: { message: 'imported', warnings: [] } });
+    render(Settings);
+
+    const network = section(/^network$/i);
+    const trusted = (await within(network).findByLabelText(/^trusted proxies/i)) as HTMLTextAreaElement;
+    await fireEvent.input(trusted, { target: { value: '192.0.2.0/24' } });
+    const aclReadsBefore = listAcls.mock.calls.length;
+
+    const transfer = section(/configuration export/i);
+    const file = new File(['version = 1\n'], 'lorica-config.toml', { type: 'text/plain' });
+    await fireEvent.change(transfer.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [file] },
+    });
+    await waitFor(() => expect(within(transfer).getByRole('button', { name: 'Preview Changes' })).toBeEnabled());
+    await fireEvent.click(within(transfer).getByRole('button', { name: 'Preview Changes' }));
+    await fireEvent.click(await within(transfer).findByRole('button', { name: 'Apply Import' }));
+
+    await waitFor(() => expect(getSettings).toHaveBeenCalledTimes(2));
+    const global = section(/global configuration/i);
+    await waitFor(() =>
+      expect((within(global).getByLabelText(/^waf auto-ban threshold$/i) as HTMLInputElement).value).toBe('9'),
+    );
+    // The same textarea, still holding the edit: nothing was remounted.
+    expect(trusted.isConnected).toBe(true);
+    expect(trusted.value).toBe('192.0.2.0/24');
+    expect(listAcls.mock.calls.length).toBe(aclReadsBefore);
+  });
+});

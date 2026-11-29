@@ -11,11 +11,14 @@
 
   let {
     notifications = $bindable([]),
+    loadError = '',
     expandedSections = $bindable({}),
     toggleSection,
     onReload,
   }: {
     notifications: NotificationConfigResponse[];
+    /** Why the list could not be read, or ''; shown instead of an empty list. */
+    loadError?: string;
     expandedSections: Record<string, boolean>;
     toggleSection: (key: string) => void;
     onReload: () => Promise<void>;
@@ -220,7 +223,9 @@
     <div class="settings-section-body">
       <p class="settings-hint">Stdout logging is always enabled. Configure additional channels below.</p>
 
-      {#if notifications.length === 0}
+      {#if loadError}
+        <div class="settings-form-error" role="alert">The notification channels could not be loaded: {loadError}</div>
+      {:else if notifications.length === 0}
         <p class="settings-empty-text">No notification channels configured.</p>
       {:else}
         <div class="settings-table-wrap">

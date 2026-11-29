@@ -5,6 +5,8 @@
 
   interface Props {
     preferences: UserPreferenceResponse[];
+    /** Why the preferences could not be read, or ''; shown instead of an empty list. */
+    loadError?: string;
     expanded: boolean;
     toggleSection: () => void;
     onReload: () => Promise<void>;
@@ -12,6 +14,7 @@
 
   let {
     preferences,
+    loadError = '',
     expanded,
     toggleSection,
     onReload,
@@ -85,7 +88,9 @@
         </div>
       </div>
 
-      {#if preferences.length === 0}
+      {#if loadError}
+        <div class="settings-form-error" role="alert">The stored preferences could not be loaded: {loadError}</div>
+      {:else if preferences.length === 0}
         <p class="settings-empty-text">No other stored preferences.</p>
       {:else}
         <div class="settings-table-wrap">

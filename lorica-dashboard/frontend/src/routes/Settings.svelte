@@ -135,51 +135,93 @@
     localStorage.setItem(SECTIONS_KEY, JSON.stringify(expandedSections));
   }
 
+  // Page-wide `loading` covers the first load only. A later reload is
+  // scoped to what changed, so it neither unmounts the sections (their
+  // own state and timers) nor replaces an edit the operator has not
+  // saved. Each list keeps its own load error, so a failed read shows
+  // as a failure and not as an empty list.
   let loading = $state(true);
-  let error = $state('');
+  let settingsLoadError = $state('');
+  let notificationsError = $state('');
+  let historyError = $state('');
+  let dnsError = $state('');
+  let preferencesError = $state('');
 
-  async function loadAll() {
-    loading = true;
-    error = '';
-    const [settingsRes, notifRes, prefRes, histRes, dnsRes, schemaRes] = await Promise.all([
-      api.getSettings(),
-      api.listNotifications(),
-      api.listPreferences(),
-      api.notificationHistory(),
-      api.listDnsProviders(),
-      api.getSettingsSchema(),
-    ]);
+  async function loadSettings() {
+    const [settingsRes, schemaRes] = await Promise.all([api.getSettings(), api.getSettingsSchema()]);
     if (schemaRes.data) {
       settingsSchema = schemaRes.data;
     }
     if (settingsRes.error) {
-      error = settingsRes.error.message;
+      settingsLoadError = settingsRes.error.message;
     } else if (settingsRes.data) {
-      settings = settingsRes.data;
-      settingsForm = settingsToForm(settingsRes.data);
-      customPresets = settingsRes.data.custom_security_presets ?? [];
+      settingsLoadError = '';
+      adoptSettings(settingsRes.data);
     }
-    if (notifRes.data) {
-      notifications = notifRes.data.notifications;
+  }
+
+  async function reloadNotifications() {
+    const res = await api.listNotifications();
+    if (res.error) {
+      notificationsError = res.error.message;
+    } else if (res.data) {
+      notifications = res.data.notifications;
+      notificationsError = '';
     }
-    if (histRes.data) {
-      notifHistory = histRes.data.events;
+  }
+
+  async function reloadHistory() {
+    const res = await api.notificationHistory();
+    if (res.error) {
+      historyError = res.error.message;
+    } else if (res.data) {
+      notifHistory = res.data.events;
+      historyError = '';
     }
-    if (dnsRes.data) {
-      dnsProviders = dnsRes.data.dns_providers;
+  }
+
+  async function reloadDnsProviders() {
+    const res = await api.listDnsProviders();
+    if (res.error) {
+      dnsError = res.error.message;
+    } else if (res.data) {
+      dnsProviders = res.data.dns_providers;
+      dnsError = '';
     }
-    if (prefRes.data) {
-      preferences = prefRes.data.preferences;
-      const themePref = prefRes.data.preferences.find((p) => p.preference_key === 'theme');
+  }
+
+  async function reloadPreferences() {
+    const res = await api.listPreferences();
+    if (res.error) {
+      preferencesError = res.error.message;
+      return;
+    }
+    if (res.data) {
+      preferences = res.data.preferences;
+      preferencesError = '';
+      const themePref = res.data.preferences.find((p) => p.preference_key === 'theme');
       if (themePref && (themePref.value === 'always' || themePref.value === 'never')) {
         theme = themePref.value === 'always' ? 'light' : 'dark';
         applyTheme(theme);
       }
     }
-    loading = false;
   }
 
-  onMount(loadAll);
+  /** Everything the page reads itself, after an import replaced it. */
+  async function reloadAll() {
+    await Promise.all([
+      loadSettings(),
+      reloadNotifications(),
+      reloadHistory(),
+      reloadDnsProviders(),
+      reloadPreferences(),
+    ]);
+  }
+
+  onMount(async () => {
+    await reloadAll();
+    loading = false;
+  });
 
   // ---- Theme ----
 
@@ -237,8 +279,15 @@
     <h1>Settings</h1>
   </div>
 
-  {#if error}
-    <div class="error-banner">{error}</div>
+  {#if settingsLoadError}
+    <div class="error-banner" role="alert">
+      The settings could not be loaded: {settingsLoadError}.
+      {#if settingsForm}
+        The sections below show the values last read.
+      {:else}
+        Their sections are not shown, so nothing is saved over values this page never read.
+      {/if}
+    </div>
   {/if}
 
   {#if loading}
@@ -323,7 +372,7 @@
       toggleSection={() => toggleSection('ai_crawlers')}
     />
 
-    <SettingsDnsProviders bind:dnsProviders {expandedSections} {toggleSection} onReload={loadAll} />
+    <SettingsDnsProviders bind:dnsProviders loadError={dnsError} {expandedSections} {toggleSection} onReload={reloadDnsProviders} />
 
     <!--
       Every role sees it: reads are Viewer server-side. The tab gates
@@ -335,25 +384,27 @@
       toggleSection={() => toggleSection('adcs_authority')}
     />
 
-    <SettingsNotifications bind:notifications {expandedSections} {toggleSection} onReload={loadAll} />
+    <SettingsNotifications bind:notifications loadError={notificationsError} {expandedSections} {toggleSection} onReload={reloadNotifications} />
 
     <NotificationHistoryTab
       {notifHistory}
+      loadError={historyError}
       expanded={expandedSections.history}
       toggleSection={() => toggleSection('history')}
     />
 
     <PreferencesTab
       {preferences}
+      loadError={preferencesError}
       expanded={expandedSections.preferences}
       toggleSection={() => toggleSection('preferences')}
-      onReload={loadAll}
+      onReload={reloadPreferences}
     />
 
     <ExportImportTab
       expanded={expandedSections.export}
       toggleSection={() => toggleSection('export')}
-      onReload={loadAll}
+      onReload={reloadAll}
     />
 
     <BinaryUpgradeTab

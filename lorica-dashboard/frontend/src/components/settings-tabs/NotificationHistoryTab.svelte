@@ -10,11 +10,13 @@
 
   interface Props {
     notifHistory: NotifEvent[];
+    /** Why the history could not be read, or ''; shown instead of an empty list. */
+    loadError?: string;
     expanded: boolean;
     toggleSection: () => void;
   }
 
-  let { notifHistory, expanded, toggleSection }: Props = $props();
+  let { notifHistory, loadError = '', expanded, toggleSection }: Props = $props();
 </script>
 
 <section class="settings-section">
@@ -26,7 +28,9 @@
     <div class="settings-section-body">
       <p class="settings-hint">Recent alert events dispatched by Lorica (last 100).</p>
 
-      {#if notifHistory.length === 0}
+      {#if loadError}
+        <div class="settings-form-error" role="alert">The notification history could not be loaded: {loadError}</div>
+      {:else if notifHistory.length === 0}
         <p class="settings-empty-text">No notification events yet.</p>
       {:else}
         <div class="notif-history-scroll">

@@ -10,11 +10,14 @@
 
   let {
     dnsProviders = $bindable([]),
+    loadError = '',
     expandedSections = $bindable({}),
     toggleSection,
     onReload,
   }: {
     dnsProviders: DnsProviderResponse[];
+    /** Why the list could not be read, or ''; shown instead of an empty list. */
+    loadError?: string;
     expandedSections: Record<string, boolean>;
     toggleSection: (key: string) => void;
     onReload: () => Promise<void>;
@@ -148,7 +151,9 @@
     <div class="settings-section-body">
       <p class="settings-hint">Global DNS provider credentials for ACME DNS-01 certificate provisioning. Credentials are stored encrypted and never shown back.</p>
 
-      {#if dnsProviders.length === 0}
+      {#if loadError}
+        <div class="settings-form-error" role="alert">The DNS providers could not be loaded: {loadError}</div>
+      {:else if dnsProviders.length === 0}
         <p class="settings-empty-text">No DNS providers configured.</p>
       {:else}
         <div class="settings-table-wrap">
