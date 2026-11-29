@@ -81,7 +81,7 @@ reqwest = { workspace = true, features = ["http2"] }
 # The tests' reqwest clients take their TLS from `lorica_tls::http_client`;
 # a dev-dependency because the normal one is behind the `rustls` feature.
 lorica-tls = { version = "0.1.0", path = "../lorica-tls" }
-rstest = "0.28"
+rstest = "0.29"
 # Types only (ServerCertVerifier, CertificateDer, DigitallySignedStruct in
 # the connector tests). No provider feature: the runtime provider arrives
 # through lorica-tls, which pins ring. Left on default features this entry
