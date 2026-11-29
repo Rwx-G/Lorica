@@ -28,6 +28,13 @@
 //! its quality values, so `gzip;q=0` got gzip. The encoding is chosen
 //! here instead, by the route's order among the codings the client
 //! accepts ([`negotiate_encoding`]), and handed to the context.
+//!
+//! On a route with a response-body rewrite, a response the rewrite may
+//! rewrite ([`rewrite_may_apply`]) is compressed after the rewrite, by a
+//! context of the proxy's own, rather than by the session's, which runs
+//! before it and would hand it an encoded body.
+
+use std::collections::HashMap;
 
 use http::HeaderValue;
 use lorica_config::models::{CompressionEncoding, Route};
@@ -35,7 +42,7 @@ use lorica_core::protocols::http::compression::Algorithm;
 use lorica_http::{RequestHeader, ResponseHeader};
 use lorica_proxy::ResponseCompression;
 
-use super::mirror_rewrite::is_stream_content_type;
+use super::mirror_rewrite::{is_stream_content_type, should_rewrite_response};
 
 /// Statuses whose body is compressed, as nginx's gzip filter does.
 const COMPRESSED_STATUSES: &[u16] = &[200, 403, 404];
@@ -124,6 +131,60 @@ pub(crate) fn route_response_compression(
             .headers
             .contains_key(http::header::CONTENT_LENGTH),
     }
+}
+
+/// Whether the response-body rewrite of `route` may rewrite
+/// `upstream_response`, so compression must wait for it.
+///
+/// The rewrite is decided in `response_filter` on the header as it
+/// leaves: after the route's header overrides, and only while the cache
+/// is not in play. Here is the header as the backend sent it, so the
+/// answer leans to yes: whenever the route's own headers or its security
+/// preset (`preset_headers`) set or remove `Content-Type` or
+/// `Content-Encoding`, the two headers the rewrite reads, and whatever
+/// the cache will do. A wrong yes costs the compression of that one
+/// response; a wrong no would compress a body the rewrite then refuses,
+/// and the rewrite would not happen.
+pub(crate) fn rewrite_may_apply(
+    route: &Route,
+    preset_headers: Option<&HashMap<String, String>>,
+    client_request: &RequestHeader,
+    upstream_response: &ResponseHeader,
+) -> bool {
+    let Some(rewrite) = route.response_rewrite.as_ref() else {
+        return false;
+    };
+    if client_request.method.as_str().eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    let read_by_the_rewrite = |name: &str| {
+        name.eq_ignore_ascii_case(http::header::CONTENT_TYPE.as_str())
+            || name.eq_ignore_ascii_case(http::header::CONTENT_ENCODING.as_str())
+    };
+    let overridden = route
+        .response_headers
+        .keys()
+        .any(|n| read_by_the_rewrite(n))
+        || route
+            .response_headers_remove
+            .iter()
+            .any(|n| read_by_the_rewrite(n))
+        || preset_headers.is_some_and(|h| h.keys().any(|n| read_by_the_rewrite(n)));
+    if overridden {
+        return true;
+    }
+    let header = |name: http::header::HeaderName| {
+        upstream_response
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    };
+    should_rewrite_response(
+        rewrite,
+        header(http::header::CONTENT_TYPE),
+        header(http::header::CONTENT_ENCODING),
+    )
 }
 
 /// The context's algorithm for `encoding`.
@@ -478,5 +539,67 @@ mod tests {
         };
         assert!(!flushes(&declared));
         assert!(flushes(&open_ended));
+    }
+
+    /// A route with a body rewrite on `text/`, the rewrite's default.
+    fn rewriting_route() -> Route {
+        let mut route = route_preferring(vec![Gzip]);
+        route.response_rewrite = Some(lorica_config::models::ResponseRewriteConfig {
+            rules: Vec::new(),
+            max_body_bytes: 1_048_576,
+            content_type_prefixes: Vec::new(),
+        });
+        route
+    }
+
+    fn get() -> RequestHeader {
+        RequestHeader::build("GET", b"/", None).unwrap()
+    }
+
+    #[test]
+    fn compression_waits_for_a_rewrite_only_where_the_rewrite_may_fire() {
+        let route = rewriting_route();
+        let html = response(200, Some("text/html"));
+        let json = response(200, Some("application/json"));
+        let mut encoded = response(200, Some("text/html"));
+        encoded
+            .insert_header(http::header::CONTENT_ENCODING, "br")
+            .unwrap();
+        assert!(rewrite_may_apply(&route, None, &get(), &html));
+        assert!(!rewrite_may_apply(&route, None, &get(), &json));
+        assert!(!rewrite_may_apply(&route, None, &get(), &encoded));
+        let head = RequestHeader::build("HEAD", b"/", None).unwrap();
+        assert!(!rewrite_may_apply(&route, None, &head, &html));
+        let without_rewrite = route_preferring(vec![Gzip]);
+        assert!(!rewrite_may_apply(&without_rewrite, None, &get(), &html));
+    }
+
+    #[test]
+    fn an_override_of_a_header_the_rewrite_reads_makes_compression_wait() {
+        let json = response(200, Some("application/json"));
+        for header in ["Content-Type", "content-encoding"] {
+            let mut route = rewriting_route();
+            route
+                .response_headers
+                .insert(header.to_string(), "text/html".to_string());
+            assert!(rewrite_may_apply(&route, None, &get(), &json), "{header}");
+
+            let mut route = rewriting_route();
+            route.response_headers_remove.push(header.to_string());
+            assert!(rewrite_may_apply(&route, None, &get(), &json), "{header}");
+
+            let preset = HashMap::from([(header.to_string(), "text/html".to_string())]);
+            assert!(
+                rewrite_may_apply(&rewriting_route(), Some(&preset), &get(), &json),
+                "{header}"
+            );
+        }
+        let unrelated = HashMap::from([("X-Frame-Options".to_string(), "DENY".to_string())]);
+        assert!(!rewrite_may_apply(
+            &rewriting_route(),
+            Some(&unrelated),
+            &get(),
+            &json
+        ));
     }
 }

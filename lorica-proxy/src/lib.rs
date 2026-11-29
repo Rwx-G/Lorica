@@ -469,13 +469,13 @@ where
     {
         if let HttpTask::Header(header, _) = task {
             // Lorica: a 1xx leaves the context in its header phase and is
-            // followed by the final header, which would feed the client's
-            // Accept-Encoding a second time.
+            // followed by the final header, the one compression is
+            // decided on.
             if header.status.is_informational() {
                 return;
             }
             if let Some(compression) = self.inner.response_compression(session, header, ctx) {
-                enable_response_compression(&mut session.upstream_compression, compression);
+                compression.configure(&mut session.upstream_compression);
             }
         }
     }
@@ -560,23 +560,6 @@ where
 
 use lorica_cache::HttpCache;
 use lorica_core::protocols::http::compression::ResponseCompressionCtx;
-
-/// Lorica: turn on the compression of one response, as `compression`
-/// says, while the context is still in its header phase.
-///
-/// The session's context starts disabled, and a disabled context skips the
-/// request's `Accept-Encoding` when the request goes upstream, so raising
-/// the level alone left it with no encoding to choose and every response
-/// went out uncompressed (#59). The application negotiates the encoding
-/// itself and hands it over, in place of that list.
-fn enable_response_compression(
-    context: &mut ResponseCompressionCtx,
-    compression: ResponseCompression,
-) {
-    context.adjust_level(compression.level);
-    context.negotiated_encoding(compression.encoding);
-    context.adjust_flush_each_chunk(compression.flush_each_chunk);
-}
 
 /// The established HTTP session
 ///
@@ -1724,7 +1707,7 @@ mod tests {
         let req = client_request(Some("gzip, deflate, br"));
         let mut compression = context_after_upstream_request(&req);
 
-        enable_response_compression(&mut compression, negotiated(Some(Algorithm::Gzip)));
+        negotiated(Some(Algorithm::Gzip)).configure(&mut compression);
         let (resp, body) = respond_with_html(&mut compression);
 
         assert_eq!(resp.headers[header::CONTENT_ENCODING], "gzip");
@@ -1743,7 +1726,7 @@ mod tests {
             let req = client_request(Some(accept_encoding));
             let mut compression = context_after_upstream_request(&req);
 
-            enable_response_compression(&mut compression, negotiated(Some(algorithm)));
+            negotiated(Some(algorithm)).configure(&mut compression);
             let (resp, _) = respond_with_html(&mut compression);
 
             assert_eq!(resp.headers[header::CONTENT_ENCODING], expected);
@@ -1755,7 +1738,7 @@ mod tests {
         let req = client_request(Some("deflate"));
         let mut compression = context_after_upstream_request(&req);
 
-        enable_response_compression(&mut compression, negotiated(None));
+        negotiated(None).configure(&mut compression);
         let (resp, body) = respond_with_html(&mut compression);
 
         assert!(resp.headers.get(header::CONTENT_ENCODING).is_none());

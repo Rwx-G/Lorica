@@ -717,6 +717,24 @@ pub struct ResponseCompression {
     pub flush_each_chunk: bool,
 }
 
+impl ResponseCompression {
+    /// Set `context`, still in its header phase, to compress as this
+    /// says. The session's context starts disabled, and a disabled
+    /// context skips the request's `Accept-Encoding` when the request
+    /// goes upstream, so raising the level alone leaves it with no
+    /// encoding to choose (#59); the negotiated encoding replaces that
+    /// list. Also the way an application sets up a context of its own.
+    ///
+    /// # Panics
+    ///
+    /// If `context` has already started encoding a body.
+    pub fn configure(&self, context: &mut ResponseCompressionCtx) {
+        context.adjust_level(self.level);
+        context.negotiated_encoding(self.encoding);
+        context.adjust_flush_each_chunk(self.flush_each_chunk);
+    }
+}
+
 /// Context struct returned by `fail_to_proxy`.
 pub struct FailToProxy {
     pub error_code: u16,

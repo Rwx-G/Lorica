@@ -608,11 +608,12 @@ lives in.
   chosen per response (v0.1.2, repaired in v1.10.8, negotiated in
   v1.11.0).** Sites: `lorica-proxy/src/proxy_trait.rs`
   (`ProxyHttp::response_compression`, defaulted to `None`, and the
-  `ResponseCompression` it answers, re-exported from the crate root),
-  `lorica-proxy/src/lib.rs` (`apply_response_compression`, called
-  before `upstream_compression.response_filter` in `proxy_h1.rs`,
-  `proxy_h2.rs` and `proxy_custom.rs`, and `enable_response_compression`)
-  and `lorica-core/src/protocols/http/compression/mod.rs`
+  `ResponseCompression` it answers, re-exported from the crate root,
+  whose `configure` sets a context up, the session's or one Lorica runs
+  itself after a body rewrite), `lorica-proxy/src/lib.rs`
+  (`apply_response_compression`, called before
+  `upstream_compression.response_filter` in `proxy_h1.rs`, `proxy_h2.rs`
+  and `proxy_custom.rs`) and `lorica-core/src/protocols/http/compression/mod.rs`
   (`ResponseCompressionCtx::negotiated_encoding`). Upstream's own
   response-time hook, `adjust_upstream_modules` (feature
   `upstream_modules`, `21fa5929` and `6ac51b38`), is not ported, so this
