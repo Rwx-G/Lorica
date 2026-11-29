@@ -152,7 +152,7 @@
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Security Header Presets</h2>
+    <h2>Security header presets</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
@@ -215,7 +215,7 @@
     <div class="settings-dialog" role="document">
       <h3>{presetEditing !== null ? 'Edit' : 'Add'} Security Header Preset</h3>
       <div class="settings-form-row">
-        <label for="preset-name">Preset Name <span class="settings-required">*</span></label>
+        <label for="preset-name">Preset name <span class="settings-required">*</span></label>
         <input id="preset-name" type="text" bind:value={presetName} placeholder="e.g. my-api-preset" onblur={checkPresetName} oninput={checkPresetName} />
         {#if presetNameError}<span class="field-error" role="alert">{presetNameError}</span>{/if}
       </div>

@@ -161,7 +161,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="trusted-proxies">Trusted Proxies (CIDR)</label>
+          <label for="trusted-proxies">Trusted proxies (CIDR)</label>
           <ScopeBadge field="trusted_proxies" />
         </div>
         <textarea
@@ -185,7 +185,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="conn-deny">Connection Deny CIDRs</label>
+          <label for="conn-deny">Connection deny CIDRs</label>
           <ScopeBadge field="connection_deny_cidrs" />
         </div>
         <textarea
@@ -204,7 +204,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="conn-allow">Connection Allow CIDRs</label>
+          <label for="conn-allow">Connection allow CIDRs</label>
           <ScopeBadge field="connection_allow_cidrs" />
         </div>
         <textarea
@@ -223,7 +223,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="automation-allowed">Automation Listener Allowed CIDRs</label>
+          <label for="automation-allowed">Automation listener allowed CIDRs</label>
           <ScopeBadge field="automation_allowed_cidrs" />
         </div>
         <textarea
@@ -291,7 +291,7 @@
 
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="proxy-protocol-cidrs">PROXY Protocol Trusted Peers (CIDR)</label>
+          <label for="proxy-protocol-cidrs">PROXY protocol trusted peers (CIDR)</label>
           <ScopeBadge field="proxy_protocol_trusted_cidrs" />
         </div>
         <textarea

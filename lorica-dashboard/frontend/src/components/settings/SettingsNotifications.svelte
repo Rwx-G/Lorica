@@ -225,7 +225,7 @@
 <!-- Notification Channels -->
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expandedSections.notifications} aria-expanded={Boolean(expandedSections.notifications)} onclick={() => toggleSection('notifications')}>
-    <h2>Notification Channels</h2>
+    <h2>Notification channels</h2>
     <span class="settings-chevron" class:expanded={expandedSections.notifications}></span>
   </button>
   {#if expandedSections.notifications}
@@ -303,9 +303,9 @@
 
       {#if notifChannel === 'email'}
         <fieldset class="settings-fieldset">
-          <legend>SMTP Server</legend>
+          <legend>SMTP server</legend>
           <div class="settings-form-row">
-            <label for="notif-smtp-host">SMTP Host <span class="settings-required">*</span></label>
+            <label for="notif-smtp-host">SMTP host <span class="settings-required">*</span></label>
             <input id="notif-smtp-host" type="text" bind:value={notifSmtpHost} placeholder="smtp.example.com" required />
           </div>
           <div class="settings-form-row">
@@ -326,7 +326,7 @@
             </span>
           </div>
           <div class="settings-form-row">
-            <label for="notif-smtp-port">SMTP Port</label>
+            <label for="notif-smtp-port">SMTP port</label>
             <input id="notif-smtp-port" type="number" bind:value={notifSmtpPort} placeholder="587" min="1" max="65535" />
             <span class="settings-form-hint">Leave at the default for the selected encryption (587 / 465 / 25) unless your relay uses a custom port.</span>
           </div>
@@ -358,7 +358,7 @@
         </div>
         {#if notifChannel === 'webhook'}
           <div class="settings-form-row">
-            <label for="notif-auth">Authorization Header</label>
+            <label for="notif-auth">Authorization header</label>
             <input id="notif-auth" type="text" bind:value={notifAuthHeader} placeholder={notifEditing ? 'Leave empty to keep current' : 'Bearer your-token'} onblur={checkNotifAuthHeader} oninput={checkNotifAuthHeader} />
             {#if notifAuthHeaderError}<span class="field-error" role="alert">{notifAuthHeaderError}</span>{/if}
             <span class="settings-form-hint">Optional - sent as Authorization header</span>
@@ -367,7 +367,7 @@
       {/if}
 
       <fieldset class="settings-fieldset">
-        <legend>Alert Types</legend>
+        <legend>Alert types</legend>
         <div class="settings-alert-select-all">
           <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(true)}>Select all</button>
           <span class="settings-separator">|</span>

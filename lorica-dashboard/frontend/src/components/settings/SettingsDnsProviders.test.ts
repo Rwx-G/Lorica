@@ -45,7 +45,7 @@ describe('SettingsDnsProviders OVH endpoint on edit', () => {
     render(SettingsDnsProviders, { props: props() });
     await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     const dialog = screen.getByRole('dialog');
-    expect((within(dialog).getByLabelText(/^API Endpoint/) as HTMLSelectElement).value).toBe('');
+    expect((within(dialog).getByLabelText(/^API endpoint/) as HTMLSelectElement).value).toBe('');
 
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Update' }));
     expect(within(dialog).getByText(/Choose the OVH API endpoint/)).toBeInTheDocument();
@@ -57,7 +57,7 @@ describe('SettingsDnsProviders OVH endpoint on edit', () => {
     render(SettingsDnsProviders, { props: props() });
     await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     const dialog = screen.getByRole('dialog');
-    await fireEvent.change(within(dialog).getByLabelText(/^API Endpoint/), { target: { value: 'ca.api.ovh.com' } });
+    await fireEvent.change(within(dialog).getByLabelText(/^API endpoint/), { target: { value: 'ca.api.ovh.com' } });
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Update' }));
 
     await waitFor(() => expect(update).toHaveBeenCalledOnce());

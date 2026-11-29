@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { formatDateTime } from '../../lib/format';
   import {
     api,
     type AdcsAuthority,
@@ -284,7 +285,7 @@
   }
 
   function when(value: string): string {
-    return new Date(value).toLocaleString();
+    return formatDateTime(value, '-');
   }
 </script>
 

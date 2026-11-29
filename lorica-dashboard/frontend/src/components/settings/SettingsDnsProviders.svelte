@@ -6,6 +6,7 @@
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
+  import { formatDate } from '../../lib/format';
   import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
 
   let {
@@ -158,7 +159,7 @@
 <!-- DNS Providers -->
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expandedSections.dns_providers} aria-expanded={Boolean(expandedSections.dns_providers)} onclick={() => toggleSection('dns_providers')}>
-    <h2>DNS Providers</h2>
+    <h2>DNS providers</h2>
     <span class="settings-chevron" class:expanded={expandedSections.dns_providers}></span>
   </button>
   {#if expandedSections.dns_providers}
@@ -185,7 +186,7 @@
                 <tr>
                   <td>{dp.name}</td>
                   <td class="settings-capitalize">{dp.provider_type}</td>
-                  <td class="mono">{new Date(dp.created_at).toLocaleDateString()}</td>
+                  <td class="mono">{formatDate(dp.created_at)}</td>
                   <td class="settings-actions-cell">
                     <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
                     {#if $isSuperAdminRole}
@@ -225,7 +226,7 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="dp-type">Provider Type</label>
+        <label for="dp-type">Provider type</label>
         <select id="dp-type" bind:value={dnsProviderType}>
           <option value="ovh">OVH</option>
           <option value="cloudflare">Cloudflare</option>
@@ -235,19 +236,19 @@
 
       {#if dnsProviderType === 'ovh'}
         <div class="settings-form-row">
-          <label for="dp-ovh-appkey">Application Key <span class="settings-required">*</span></label>
+          <label for="dp-ovh-appkey">Application key <span class="settings-required">*</span></label>
           <input id="dp-ovh-appkey" type="text" bind:value={dpOvhAppKey} placeholder="OVH Application Key" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-ovh-appsecret">Application Secret <span class="settings-required">*</span></label>
+          <label for="dp-ovh-appsecret">Application secret <span class="settings-required">*</span></label>
           <input id="dp-ovh-appsecret" type="password" bind:value={dpOvhAppSecret} placeholder="OVH Application Secret" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-ovh-ck">Consumer Key <span class="settings-required">*</span></label>
+          <label for="dp-ovh-ck">Consumer key <span class="settings-required">*</span></label>
           <input id="dp-ovh-ck" type="password" bind:value={dpOvhConsumerKey} placeholder="OVH Consumer Key" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-ovh-endpoint">API Endpoint <span class="settings-required">*</span></label>
+          <label for="dp-ovh-endpoint">API endpoint <span class="settings-required">*</span></label>
           <select id="dp-ovh-endpoint" bind:value={dpOvhEndpoint}>
             {#if dpOvhEndpoint === ''}
               <option value="" disabled>Choose the endpoint</option>
@@ -259,7 +260,7 @@
         </div>
       {:else if dnsProviderType === 'cloudflare'}
         <div class="settings-form-row">
-          <label for="dp-cf-token">API Token <span class="settings-required">*</span></label>
+          <label for="dp-cf-token">API token <span class="settings-required">*</span></label>
           <input id="dp-cf-token" type="password" bind:value={dpCfApiToken} placeholder="Cloudflare API token" />
         </div>
         <div class="settings-form-row">
@@ -268,15 +269,15 @@
         </div>
       {:else if dnsProviderType === 'route53'}
         <div class="settings-form-row">
-          <label for="dp-r53-key">AWS Access Key ID <span class="settings-required">*</span></label>
+          <label for="dp-r53-key">AWS access key ID <span class="settings-required">*</span></label>
           <input id="dp-r53-key" type="text" bind:value={dpR53AccessKey} placeholder="Access key ID" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-r53-secret">AWS Secret Access Key <span class="settings-required">*</span></label>
+          <label for="dp-r53-secret">AWS secret access key <span class="settings-required">*</span></label>
           <input id="dp-r53-secret" type="password" bind:value={dpR53SecretKey} placeholder="Secret access key" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-r53-zone">Hosted Zone ID <span class="settings-required">*</span></label>
+          <label for="dp-r53-zone">Hosted zone ID <span class="settings-required">*</span></label>
           <input id="dp-r53-zone" type="text" bind:value={dpR53HostedZoneId} placeholder="Hosted zone ID" />
         </div>
       {/if}

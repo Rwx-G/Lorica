@@ -172,7 +172,7 @@
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Global Configuration</h2>
+    <h2>Global configuration</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
@@ -184,7 +184,7 @@
         <legend class="sr-only">Global configuration</legend>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="mgmt-port">Management Port</label>
+          <label for="mgmt-port">Management port</label>
           <ScopeBadge field="management_port" />
         </div>
         <input id="mgmt-port" type="number" bind:value={settingsForm.management_port} min="1" max="65535" disabled />
@@ -213,7 +213,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="log-level">Log Level</label>
+          <label for="log-level">Log level</label>
           <ScopeBadge field="log_level" />
         </div>
         <select id="log-level" bind:value={settingsForm.log_level}>
@@ -226,7 +226,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="hc-interval">Default Health Check Interval (s)</label>
+          <label for="hc-interval">Default health check interval (seconds)</label>
           <ScopeBadge field="default_health_check_interval_s" />
         </div>
         <input id="hc-interval" type="number" bind:value={settingsForm.default_health_check_interval_s} min={c.hcInterval.min} max={c.hcInterval.max} />
@@ -234,7 +234,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="health-max-probes">Max Concurrent Health Probes</label>
+          <label for="health-max-probes">Max concurrent health probes</label>
           <ScopeBadge field="health_max_concurrent_probes" />
         </div>
         <input id="health-max-probes" type="number" bind:value={settingsForm.health_max_concurrent_probes} min={c.healthProbes.min} max={c.healthProbes.max} />
@@ -242,7 +242,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="cert-warn">Certificate Warning Threshold (days)</label>
+          <label for="cert-warn">Certificate warning threshold (days)</label>
           <ScopeBadge field="cert_warning_days" />
         </div>
         <input id="cert-warn" type="number" bind:value={settingsForm.cert_warning_days} min={c.certWarn.min} max={c.certWarn.max} />
@@ -250,7 +250,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="cert-crit">Certificate Critical Threshold (days)</label>
+          <label for="cert-crit">Certificate critical threshold (days)</label>
           <ScopeBadge field="cert_critical_days" />
         </div>
         <input id="cert-crit" type="number" bind:value={settingsForm.cert_critical_days} min={c.certCrit.min} max={c.certCrit.max} />
@@ -258,7 +258,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="max-global-conn">Max Global Connections</label>
+          <label for="max-global-conn">Max global connections</label>
           <ScopeBadge field="max_global_connections" />
         </div>
         <input id="max-global-conn" type="number" bind:value={settingsForm.max_global_connections} min={c.maxGlobal.min} max={c.maxGlobal.max} />
@@ -267,7 +267,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="flood-threshold">Flood Detection Threshold (RPS)</label>
+          <label for="flood-threshold">Flood detection threshold (RPS)</label>
           <ScopeBadge field="flood_threshold_rps" />
         </div>
         <input id="flood-threshold" type="number" bind:value={settingsForm.flood_threshold_rps} min={c.flood.min} max={c.flood.max} />
@@ -276,7 +276,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="flood-strict">Flood Strict Rate (RPS per IP)</label>
+          <label for="flood-strict">Flood strict rate (RPS per IP)</label>
           <ScopeBadge field="flood_strict_rps" />
         </div>
         <input id="flood-strict" type="number" bind:value={settingsForm.flood_strict_rps} min={c.floodStrict.min} max={c.floodStrict.max} />
@@ -285,7 +285,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="header-timeout">Header Timeout (seconds)</label>
+          <label for="header-timeout">Header timeout (seconds)</label>
           <ScopeBadge field="header_timeout_s" />
         </div>
         <input id="header-timeout" type="number" bind:value={settingsForm.header_timeout_s} min={c.headerTimeout.min} max={c.headerTimeout.max} />
@@ -294,7 +294,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="idle-timeout">Idle Connection Timeout (seconds)</label>
+          <label for="idle-timeout">Idle connection timeout (seconds)</label>
           <ScopeBadge field="downstream_idle_timeout_s" />
         </div>
         <input id="idle-timeout" type="number" bind:value={settingsForm.downstream_idle_timeout_s} min={c.idleTimeout.min} max={c.idleTimeout.max} />
@@ -303,7 +303,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="waf-ban-threshold">WAF Auto-ban Threshold</label>
+          <label for="waf-ban-threshold">WAF auto-ban threshold</label>
           <ScopeBadge field="waf_ban_threshold" />
         </div>
         <input id="waf-ban-threshold" type="number" bind:value={settingsForm.waf_ban_threshold} min={c.wafBanThreshold.min} max={c.wafBanThreshold.max} />
@@ -312,7 +312,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="waf-ban-duration">WAF Ban Duration (seconds)</label>
+          <label for="waf-ban-duration">WAF ban duration (seconds)</label>
           <ScopeBadge field="waf_ban_duration_s" />
         </div>
         <input id="waf-ban-duration" type="number" bind:value={settingsForm.waf_ban_duration_s} min={c.wafBanDur.min} max={c.wafBanDur.max} />
@@ -321,7 +321,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="waf-scan-budget">WAF Body Scan Budget (bytes)</label>
+          <label for="waf-scan-budget">WAF body scan budget (bytes)</label>
           <ScopeBadge field="waf_body_scan_max_inflight_bytes" />
         </div>
         <input id="waf-scan-budget" type="number" bind:value={settingsForm.waf_body_scan_max_inflight_bytes} min={c.wafScanBudget.min} max={c.wafScanBudget.max} />
@@ -330,7 +330,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="waf-whitelist">WAF Whitelist IPs</label>
+          <label for="waf-whitelist">WAF whitelist IPs</label>
           <ScopeBadge field="waf_whitelist_ips" />
         </div>
         <textarea id="waf-whitelist" rows="3" bind:value={settingsForm.waf_whitelist_ips} placeholder="203.0.113.50&#10;10.0.0.0/8"></textarea>
@@ -339,7 +339,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="s-log-retention">Access Log Retention (entries)</label>
+          <label for="s-log-retention">Access log retention (entries)</label>
           <ScopeBadge field="access_log_retention" />
         </div>
         <input id="s-log-retention" type="number" min={c.logRet.min} max={c.logRet.max} bind:value={settingsForm.access_log_retention} />
@@ -348,7 +348,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="s-waf-retention">WAF Event Retention (entries)</label>
+          <label for="s-waf-retention">WAF event retention (entries)</label>
           <ScopeBadge field="waf_event_retention" />
         </div>
         <input id="s-waf-retention" type="number" min={c.wafRet.min} max={c.wafRet.max} bind:value={settingsForm.waf_event_retention} />
@@ -357,7 +357,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="s-stream-log-retention">Stream Access Log Retention (entries)</label>
+          <label for="s-stream-log-retention">Stream access log retention (entries)</label>
           <ScopeBadge field="stream_access_log_retention" />
         </div>
         <input id="s-stream-log-retention" type="number" min={c.streamLogRet.min} max={c.streamLogRet.max} bind:value={settingsForm.stream_access_log_retention} />
@@ -365,10 +365,10 @@
         <span class="hint">Maximum stream connection and session rows in the persistent store (0 = unlimited). Kept apart from the HTTP access log, so a busy UDP stream cannot evict HTTP rows nor the reverse.</span>
       </div>
 
-      <h3 class="subsection-title">Draining and Streams</h3>
+      <h3 class="subsection-title">Draining and streams</h3>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="worker-drain-timeout">Drain Timeout (seconds)</label>
+          <label for="worker-drain-timeout">Drain timeout (seconds)</label>
           <ScopeBadge field="worker_drain_timeout_s" />
         </div>
         <input id="worker-drain-timeout" type="number" bind:value={settingsForm.worker_drain_timeout_s} min={c.drainTimeout.min} max={c.drainTimeout.max} />
@@ -377,7 +377,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="stream-socket-cap">Stream Listening Socket Cap</label>
+          <label for="stream-socket-cap">Stream listening socket cap</label>
           <ScopeBadge field="stream_listen_socket_cap" />
         </div>
         <input id="stream-socket-cap" type="number" bind:value={settingsForm.stream_listen_socket_cap} min={c.streamSocketCap.min} max={c.streamSocketCap.max} />
@@ -385,10 +385,10 @@
         <span class="hint">Listening sockets the streams of one node may hold in all, one per port (default 2048). A stream write that would take a node past it is refused; the System page shows each node's budget.</span>
       </div>
 
-      <h3 class="subsection-title">Probes and Load Tests</h3>
+      <h3 class="subsection-title">Probes and load tests</h3>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="max-active-probes">Max Active Probes</label>
+          <label for="max-active-probes">Max active probes</label>
           <ScopeBadge field="max_active_probes" />
         </div>
         <input id="max-active-probes" type="number" bind:value={settingsForm.max_active_probes} min={c.activeProbes.min} max={c.activeProbes.max} />
@@ -397,7 +397,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="loadtest-max-concurrency">Load Test Concurrency Ceiling</label>
+          <label for="loadtest-max-concurrency">Load test concurrency ceiling</label>
           <ScopeBadge field="loadtest_max_concurrency" />
         </div>
         <input id="loadtest-max-concurrency" type="number" bind:value={settingsForm.loadtest_max_concurrency} min={c.loadConcurrency.min} max={c.loadConcurrency.max} />
@@ -406,7 +406,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="loadtest-max-duration">Load Test Duration Ceiling (seconds)</label>
+          <label for="loadtest-max-duration">Load test duration ceiling (seconds)</label>
           <ScopeBadge field="loadtest_max_duration_s" />
         </div>
         <input id="loadtest-max-duration" type="number" bind:value={settingsForm.loadtest_max_duration_s} min={c.loadDuration.min} max={c.loadDuration.max} />
@@ -415,7 +415,7 @@
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
-          <label for="loadtest-max-rps">Load Test Rate Ceiling (RPS)</label>
+          <label for="loadtest-max-rps">Load test rate ceiling (RPS)</label>
           <ScopeBadge field="loadtest_max_rps" />
         </div>
         <input id="loadtest-max-rps" type="number" bind:value={settingsForm.loadtest_max_rps} min={c.loadRps.min} max={c.loadRps.max} />
@@ -423,7 +423,7 @@
         <span class="hint">A load test faster than this asks for confirmation before it runs.</span>
       </div>
 
-      <h3 class="subsection-title">SLA Data Purge</h3>
+      <h3 class="subsection-title">SLA data purge</h3>
       <div class="settings-form-row">
         <div class="settings-field-head">
           <label for="sla-purge-toggle" class="toggle-label">

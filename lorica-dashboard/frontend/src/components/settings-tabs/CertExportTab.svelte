@@ -9,7 +9,7 @@
     validatePosixId,
   } from '../../lib/validators';
   import { showToast } from '../../lib/toast';
-  import { formatBytes } from '../../lib/format';
+  import { formatBytes, formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { isSuperAdmin } from '../../lib/auth';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
@@ -173,13 +173,6 @@
       showToast(`Orphan ${name} removed.`, 'success');
       await loadOrphans();
     }
-  }
-
-  function formatTimestamp(ts: string): string {
-    if (!ts) return '-';
-    const d = new Date(ts);
-    if (isNaN(d.getTime())) return ts;
-    return d.toLocaleString();
   }
 
   async function reapply() {
@@ -476,7 +469,7 @@
                 <td><code>{acl.hostname_pattern}</code></td>
                 <td>{acl.allowed_uid ?? '-'}</td>
                 <td>{acl.allowed_gid ?? '-'}</td>
-                <td><time datetime={acl.created_at}>{new Date(acl.created_at).toLocaleString()}</time></td>
+                <td><time datetime={acl.created_at}>{formatDateTime(acl.created_at, '-')}</time></td>
                 <td class="acl-row-actions">
                   {#if $isSuperAdmin}
                     <button
@@ -558,7 +551,7 @@
               <tr>
                 <td><code>{o.name}</code></td>
                 <td>{formatBytes(o.size_bytes)}</td>
-                <td>{formatTimestamp(o.modified_at)}</td>
+                <td>{formatDateTime(o.modified_at, '-')}</td>
                 <td class="acl-row-actions">
                   {#if $isSuperAdmin}
                     <button

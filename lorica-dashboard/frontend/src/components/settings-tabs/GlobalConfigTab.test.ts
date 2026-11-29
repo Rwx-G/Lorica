@@ -63,13 +63,13 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
 /// idle timeout. Each label is paired with the key it edits, so a test
 /// can say which one failed.
 const ADDED_FIELDS: [string, keyof FormShape][] = [
-  ['Flood Strict Rate (RPS per IP)', 'flood_strict_rps'],
-  ['Header Timeout (seconds)', 'header_timeout_s'],
-  ['Idle Connection Timeout (seconds)', 'downstream_idle_timeout_s'],
-  ['Max Active Probes', 'max_active_probes'],
-  ['Load Test Concurrency Ceiling', 'loadtest_max_concurrency'],
-  ['Load Test Duration Ceiling (seconds)', 'loadtest_max_duration_s'],
-  ['Load Test Rate Ceiling (RPS)', 'loadtest_max_rps'],
+  ['Flood strict rate (RPS per IP)', 'flood_strict_rps'],
+  ['Header timeout (seconds)', 'header_timeout_s'],
+  ['Idle connection timeout (seconds)', 'downstream_idle_timeout_s'],
+  ['Max active probes', 'max_active_probes'],
+  ['Load test concurrency ceiling', 'loadtest_max_concurrency'],
+  ['Load test duration ceiling (seconds)', 'loadtest_max_duration_s'],
+  ['Load test rate ceiling (RPS)', 'loadtest_max_rps'],
 ];
 
 describe('GlobalConfigTab, the settings backlog #89 added', () => {
@@ -94,7 +94,7 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
   it('writes an edit back into the form', async () => {
     const settingsForm = form();
     render(GlobalConfigTab, { props: props({ settingsForm }) });
-    await fireEvent.input(screen.getByLabelText('Max Active Probes'), { target: { value: '12' } });
+    await fireEvent.input(screen.getByLabelText('Max active probes'), { target: { value: '12' } });
     expect(settingsForm.max_active_probes).toBe(12);
   });
 
@@ -121,7 +121,7 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     render(GlobalConfigTab, {
       props: props({ settingsForm: form({ flood_threshold_rps: 100 }) }),
     });
-    const strict = screen.getByLabelText('Flood Strict Rate (RPS per IP)');
+    const strict = screen.getByLabelText('Flood strict rate (RPS per IP)');
     const row = strict.parentElement as HTMLElement;
     await fireEvent.input(strict, { target: { value: '100' } });
     expect(row.querySelector('[role="alert"]')?.textContent).toContain('below the flood detection threshold (100)');
@@ -135,8 +135,8 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     render(GlobalConfigTab, {
       props: props({ settingsForm: form({ flood_threshold_rps: 100, flood_strict_rps: 60 }) }),
     });
-    const row = screen.getByLabelText('Flood Strict Rate (RPS per IP)').parentElement as HTMLElement;
-    await fireEvent.input(screen.getByLabelText('Flood Detection Threshold (RPS)'), {
+    const row = screen.getByLabelText('Flood strict rate (RPS per IP)').parentElement as HTMLElement;
+    await fireEvent.input(screen.getByLabelText('Flood detection threshold (RPS)'), {
       target: { value: '50' },
     });
     expect(row.querySelector('[role="alert"]')?.textContent).toContain('(50)');
@@ -144,7 +144,7 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
 
   it('refuses a header timeout of 0 before the schema loads', async () => {
     render(GlobalConfigTab, { props: props() });
-    const field = screen.getByLabelText('Header Timeout (seconds)') as HTMLInputElement;
+    const field = screen.getByLabelText('Header timeout (seconds)') as HTMLInputElement;
     expect(field.min).toBe('1');
     const row = field.parentElement as HTMLElement;
     await fireEvent.input(field, { target: { value: '0' } });
@@ -155,7 +155,7 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
 
   it('refuses an idle timeout of 0 before the schema loads', async () => {
     render(GlobalConfigTab, { props: props() });
-    const field = screen.getByLabelText('Idle Connection Timeout (seconds)') as HTMLInputElement;
+    const field = screen.getByLabelText('Idle connection timeout (seconds)') as HTMLInputElement;
     expect(field.min).toBe('1');
     const row = field.parentElement as HTMLElement;
     await fireEvent.input(field, { target: { value: '0' } });
@@ -165,8 +165,8 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
   });
 
   it.each([
-    ['Drain Timeout (seconds)', 1, 3600],
-    ['Stream Listening Socket Cap', 1, 16_384],
+    ['Drain timeout (seconds)', 1, 3600],
+    ['Stream listening socket cap', 1, 16_384],
   ])('holds %s to %i..%i before the schema loads, refusing one past each bound', async (label, min, max) => {
     // The server's bounds (Story 12.2 D-e and D-f); 0 is no drain and
     // no listening socket, which neither setting has.
@@ -192,10 +192,10 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     };
     const settingsForm = form({ worker_drain_timeout_s: 45, stream_listen_socket_cap: 512 });
     render(GlobalConfigTab, { props: props({ schema, settingsForm }) });
-    const drain = screen.getByLabelText('Drain Timeout (seconds)') as HTMLInputElement;
+    const drain = screen.getByLabelText('Drain timeout (seconds)') as HTMLInputElement;
     expect(drain.value).toBe('45');
     expect(drain.max).toBe('600');
-    expect((screen.getByLabelText('Stream Listening Socket Cap') as HTMLInputElement).max).toBe('4096');
+    expect((screen.getByLabelText('Stream listening socket cap') as HTMLInputElement).max).toBe('4096');
     await fireEvent.input(drain, { target: { value: '601' } });
     expect(drain.parentElement?.querySelector('[role="alert"]')?.textContent).toContain('1..600');
     await fireEvent.input(drain, { target: { value: '90' } });
@@ -205,7 +205,7 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
   it('states the WAF ban ceiling the schema publishes', () => {
     const schema = { waf_ban_duration_s: { type: 'integer' as const, min: 0, max: 2_592_000 } };
     render(GlobalConfigTab, { props: props({ schema }) });
-    const row = screen.getByLabelText('WAF Ban Duration (seconds)').parentElement as HTMLElement;
+    const row = screen.getByLabelText('WAF ban duration (seconds)').parentElement as HTMLElement;
     expect(row.textContent).toContain('max 30 days');
   });
 });
@@ -214,7 +214,7 @@ describe('GlobalConfigTab, the stream access log retention (Story 12.9)', () => 
   it('edits its own setting, apart from the HTTP access log retention', async () => {
     const settingsForm = form({ access_log_retention: 100000, stream_access_log_retention: 5000 });
     render(GlobalConfigTab, { props: props({ settingsForm }) });
-    const field = screen.getByLabelText('Stream Access Log Retention (entries)') as HTMLInputElement;
+    const field = screen.getByLabelText('Stream access log retention (entries)') as HTMLInputElement;
     expect(field.disabled).toBe(false);
     expect(field.value).toBe('5000');
     await fireEvent.input(field, { target: { value: '0' } });
@@ -225,7 +225,7 @@ describe('GlobalConfigTab, the stream access log retention (Story 12.9)', () => 
   it('takes its floor from the server schema', async () => {
     const schema = { stream_access_log_retention: { type: 'integer' as const, min: 0 } };
     render(GlobalConfigTab, { props: props({ schema }) });
-    const field = screen.getByLabelText('Stream Access Log Retention (entries)') as HTMLInputElement;
+    const field = screen.getByLabelText('Stream access log retention (entries)') as HTMLInputElement;
     expect(field.min).toBe('0');
     await fireEvent.input(field, { target: { value: '-1' } });
     expect(field.parentElement?.querySelector('[role="alert"]')).not.toBeNull();

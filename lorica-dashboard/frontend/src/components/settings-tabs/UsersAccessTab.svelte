@@ -11,6 +11,7 @@
   import ScopeBadge from '../settings/ScopeBadge.svelte';
   import { auth } from '../../lib/auth';
   import { showToast } from '../../lib/toast';
+  import { formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
 
   /** The policy the server applies where a password is set. */
@@ -226,10 +227,6 @@
     await load();
   }
 
-  function formatDate(iso: string | null): string {
-    if (iso === null) return 'never';
-    return new Date(iso).toLocaleString();
-  }
 </script>
 
 <section class="settings-section">
@@ -286,7 +283,7 @@
                       <option value="viewer">Viewer</option>
                     </select>
                   </td>
-                  <td>{formatDate(user.last_login_at)}</td>
+                  <td>{formatDateTime(user.last_login_at)}</td>
                   <td>
                     <span class="status-pill" class:pill-disabled={user.disabled}>
                       {user.disabled ? 'Disabled' : 'Active'}

@@ -38,7 +38,7 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
 async function openCreate(name: string, headers: string): Promise<HTMLElement> {
   await fireEvent.click(screen.getByRole('button', { name: 'Add Preset' }));
   const dialog = screen.getByRole('dialog');
-  await fireEvent.input(within(dialog).getByLabelText(/^Preset Name/), { target: { value: name } });
+  await fireEvent.input(within(dialog).getByLabelText(/^Preset name/), { target: { value: name } });
   await fireEvent.input(within(dialog).getByLabelText(/^Headers/), { target: { value: headers } });
   return dialog;
 }
@@ -84,7 +84,7 @@ describe('SecurityPresetsTab preset form', () => {
     render(SecurityPresetsTab, { props: props() });
     const dialog = await openCreate('strict', 'X-Frame-Options=DENY');
     expect(within(dialog).getByRole('alert')).toHaveTextContent('a preset named strict already exists');
-    await fireEvent.input(within(dialog).getByLabelText(/^Preset Name/), { target: { value: 'api-strict' } });
+    await fireEvent.input(within(dialog).getByLabelText(/^Preset name/), { target: { value: 'api-strict' } });
     expect(within(dialog).getByRole('alert')).toHaveTextContent('a preset named api-strict already exists');
   });
 

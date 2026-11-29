@@ -9,7 +9,7 @@ import { reactive } from '../../test-reactive.svelte';
 type TabProps = ComponentProps<typeof NetworkTab>;
 type FormShape = TabProps['settingsForm'];
 
-const FIELD_LABEL = 'Automation Listener Allowed CIDRs';
+const FIELD_LABEL = 'Automation listener allowed CIDRs';
 
 /// `settingsForm` is `$bindable`, so it has to arrive as a `$state`
 /// proxy: a plain object makes the component's writes through the
@@ -119,7 +119,7 @@ describe('NetworkTab automation allowlist', () => {
 
 const HTTP_MODE = 'HTTP listener';
 const HTTPS_MODE = 'HTTPS listener';
-const PEERS = 'PROXY Protocol Trusted Peers (CIDR)';
+const PEERS = 'PROXY protocol trusted peers (CIDR)';
 
 function proxyAlert(): string | null {
   const row = screen.getByLabelText(PEERS).parentElement as HTMLElement;

@@ -90,6 +90,7 @@
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
+  import { formatDateTime } from '../../lib/format';
   import { isSuperAdmin } from '../../lib/auth';
 
   interface Props {
@@ -242,14 +243,11 @@
     }
   }
 
-  function when(value: string | null): string {
-    return value === null ? 'never' : new Date(value).toLocaleString();
-  }
 </script>
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Automation Tokens</h2>
+    <h2>Automation tokens</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
@@ -310,8 +308,8 @@
                     <span class="text-muted">not applicable</span>
                   {/if}
                 </td>
-                <td class="text-muted">{when(token.expires_at)}</td>
-                <td class="text-muted">{when(token.last_used_at)}</td>
+                <td class="text-muted">{formatDateTime(token.expires_at)}</td>
+                <td class="text-muted">{formatDateTime(token.last_used_at)}</td>
                 <td class="settings-actions-cell">
                   {#if $isSuperAdmin && token.revoked_at === null}
                     <button

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { alertLabel, alertTone } from '../../lib/alert-types';
+  import { formatDateTime } from '../../lib/format';
 
   interface NotifEvent {
     alert_type: string;
@@ -21,7 +22,7 @@
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Notification History</h2>
+    <h2>Notification history</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
@@ -45,7 +46,7 @@
             <tbody>
               {#each notifHistory as ev, i (i)}
                 <tr>
-                  <td class="mono">{new Date(ev.timestamp).toLocaleString()}</td>
+                  <td class="mono">{formatDateTime(ev.timestamp, '-')}</td>
                   <td><span class="badge badge-{alertTone(ev.alert_type)}" title={ev.alert_type}>{alertLabel(ev.alert_type)}</span></td>
                   <td>{ev.summary}</td>
                 </tr>
