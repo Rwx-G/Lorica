@@ -75,9 +75,6 @@ impl TimerStub {
         self.poll_impl(|| {})
     }
 
-    // Lorica: port of upstream PR #983 (head 12fc297b), not yet merged
-    // upstream. The old order read the flag, then created the waiter, and
-    // lost a fire landing in between.
     // The hook makes the window before the waiter is created deterministic in tests.
     async fn poll_impl<F>(self, before_waiter: F)
     where
@@ -373,7 +370,6 @@ mod tests {
         assert!(start.elapsed() + TRUNCATION_ALLOWANCE > long_delay);
     }
 
-    // Lorica: from upstream PR #983, with the fix above.
     #[tokio::test]
     async fn test_timer_stub_poll_does_not_miss_fire() {
         let timer = Timer::new();
