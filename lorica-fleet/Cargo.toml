@@ -22,7 +22,7 @@ chrono = "0.4"
 # its own task.
 futures-util = "0.3"
 parking_lot = "0.12"
-rusqlite = { version = "0.42", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2"
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
