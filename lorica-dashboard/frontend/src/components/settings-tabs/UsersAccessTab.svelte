@@ -13,6 +13,7 @@
   import { showToast } from '../../lib/toast';
   import { formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
 
   /** The policy the server applies where a password is set. */
   interface PasswordPolicy {
@@ -55,6 +56,9 @@
     dirty = false,
     onSave = () => {},
   }: Props = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
 
   // The server's ceiling is a fixed 128 bytes (`password_policy.rs`);
   // the floor is the schema's, with a UI fallback before it loads.
@@ -406,9 +410,18 @@
 </section>
 
 {#if resetTarget !== null}
-  <div class="overlay">
-    <form class="dialog reset-dialog" onsubmit={submitReset}>
-      <h3>Reset password for {resetTarget.username}</h3>
+  <div
+    class="settings-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby={dialogTitleId}
+    tabindex="-1"
+    onclick={(e) => { if (e.target === e.currentTarget) resetTarget = null; }}
+    onkeydown={(e) => { if (e.key === 'Escape') resetTarget = null; }}
+    {@attach modalFocus}
+  >
+    <form class="settings-dialog" onsubmit={submitReset}>
+      <h3 id={dialogTitleId}>Reset password for {resetTarget.username}</h3>
       <p class="hint">
         They will be forced to choose a new password on their next
         login, and every active session of theirs is logged out now.
@@ -485,22 +498,4 @@
     border-top: 1px solid var(--color-border);
   }
 
-  .overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-  }
-
-  .reset-dialog {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-radius: 0.75rem;
-    padding: 1.5rem;
-    width: 100%;
-    max-width: 420px;
-  }
 </style>

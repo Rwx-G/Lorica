@@ -134,3 +134,17 @@ describe('UsersAccessTab role changes', () => {
     await waitFor(() => expect(update).toHaveBeenCalledWith('u-2', { role: 'viewer' }));
   });
 });
+
+describe('UsersAccessTab reset password dialog', () => {
+  it('is a dialog named after its title, focused, and closed by Escape', async () => {
+    render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: false } }) });
+    const resets = await screen.findAllByRole('button', { name: 'Reset password' });
+    await fireEvent.click(resets[1]);
+
+    const dialog = screen.getByRole('dialog', { name: 'Reset password for jdoe' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(within(dialog).getByLabelText('Temporary password')).toHaveFocus();
+    await fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+});

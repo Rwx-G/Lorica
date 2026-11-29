@@ -5,6 +5,7 @@
     type DnsProviderConfig,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { formatDate } from '../../lib/format';
   import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
@@ -23,6 +24,9 @@
     toggleSection: (key: string) => void;
     onReload: () => Promise<void>;
   } = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
 
   // DNS Provider form state
   let showDnsProviderForm = $state(false);
@@ -216,9 +220,9 @@
 
 <!-- DNS Provider form modal -->
 {#if showDnsProviderForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showDnsProviderForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showDnsProviderForm = false; }} role="dialog" aria-modal="true" tabindex="-1">
+  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showDnsProviderForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showDnsProviderForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3>{dnsProviderEditing ? 'Edit' : 'Add'} DNS Provider</h3>
+      <h3 id={dialogTitleId}>{dnsProviderEditing ? 'Edit' : 'Add'} DNS Provider</h3>
 
       <div class="settings-form-row">
         <label for="dp-name">Name <span class="settings-required">*</span></label>

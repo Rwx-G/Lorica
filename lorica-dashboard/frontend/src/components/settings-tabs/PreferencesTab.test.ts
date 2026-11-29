@@ -77,3 +77,17 @@ describe('PreferencesTab outcomes', () => {
     expect(get(toasts).some((t) => t.type === 'success')).toBe(true);
   });
 });
+
+describe('PreferencesTab toggles', () => {
+  it('state whether they are on', async () => {
+    render(PreferencesTab, { props: props([]) });
+    const guide = screen.getByRole('button', { name: 'Show the getting started guide' });
+    const pressed = guide.getAttribute('aria-pressed');
+    await fireEvent.click(guide);
+    expect(guide.getAttribute('aria-pressed')).not.toBe(pressed);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Always' }));
+    expect(screen.getByRole('button', { name: 'Always' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Never' })).toHaveAttribute('aria-pressed', 'false');
+  });
+});

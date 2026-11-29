@@ -89,7 +89,7 @@
         </div>
         <label class="toggle-label">
           <span>{helperGuideVisible ? 'Visible' : 'Hidden'}</span>
-          <button class="toggle" class:on={helperGuideVisible} onclick={toggleHelperGuide} aria-label="Toggle helper guide visibility">
+          <button class="toggle" class:on={helperGuideVisible} onclick={toggleHelperGuide} aria-label="Show the getting started guide" aria-pressed={helperGuideVisible}>
             <span class="toggle-knob"></span>
           </button>
         </label>
@@ -100,10 +100,10 @@
           <code>self_signed_cert</code>
           <span class="pref-hint">Self-signed certificate generation prompt preference</span>
         </div>
-        <div class="toggle-triple">
-          <button class:active={selfSignedPrefValue === 'never'} onclick={() => setSelfSignedPref('never')}>Never</button>
-          <button class:active={selfSignedPrefValue === 'once' || !selfSignedPrefValue} onclick={() => setSelfSignedPref('once')}>Ask</button>
-          <button class:active={selfSignedPrefValue === 'always'} onclick={() => setSelfSignedPref('always')}>Always</button>
+        <div class="toggle-triple" role="group" aria-label="Self-signed certificate prompt">
+          <button class:active={selfSignedPrefValue === 'never'} aria-pressed={selfSignedPrefValue === 'never'} onclick={() => setSelfSignedPref('never')}>Never</button>
+          <button class:active={selfSignedPrefValue === 'once' || !selfSignedPrefValue} aria-pressed={selfSignedPrefValue === 'once' || !selfSignedPrefValue} onclick={() => setSelfSignedPref('once')}>Ask</button>
+          <button class:active={selfSignedPrefValue === 'always'} aria-pressed={selfSignedPrefValue === 'always'} onclick={() => setSelfSignedPref('always')}>Always</button>
         </div>
       </div>
 

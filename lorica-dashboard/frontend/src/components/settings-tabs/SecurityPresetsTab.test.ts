@@ -119,3 +119,12 @@ describe('SecurityPresetsTab delete', () => {
     expect(screen.getByText('api-strict')).toBeInTheDocument();
   });
 });
+
+describe('SecurityPresetsTab dialog semantics', () => {
+  it('names the dialog after its title and moves focus into it', async () => {
+    render(SecurityPresetsTab, { props: props() });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add Preset' }));
+    const dialog = screen.getByRole('dialog', { name: 'Add Security Header Preset' });
+    expect(within(dialog).getByLabelText(/^Preset name/)).toHaveFocus();
+  });
+});

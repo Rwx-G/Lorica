@@ -89,6 +89,7 @@
     type AutomationTokenResponse,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { formatDateTime } from '../../lib/format';
   import { isSuperAdmin } from '../../lib/auth';
@@ -99,6 +100,9 @@
   }
 
   let { expanded, toggleSection }: Props = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
 
   let tokens = $state<AutomationTokenResponse[]>([]);
   let loading = $state(false);
@@ -346,10 +350,12 @@
     onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}
     role="dialog"
     aria-modal="true"
+    aria-labelledby={dialogTitleId}
     tabindex="-1"
+    {@attach modalFocus}
   >
     <div class="settings-dialog" role="document">
-      <h3>Create Automation Token</h3>
+      <h3 id={dialogTitleId}>Create Automation Token</h3>
 
       <div class="settings-form-row">
         <label for="automation-token-name">Name <span class="settings-required">*</span></label>
@@ -486,7 +492,7 @@
   credential they just created. Only the explicit button closes it.
 -->
 {#if mintedToken !== null}
-  <div class="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="minted-token-title">
+  <div class="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="minted-token-title" tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
       <h3 id="minted-token-title">Copy this token now</h3>
       <p class="warning" role="alert">

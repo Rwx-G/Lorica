@@ -151,3 +151,13 @@ describe('ExportImportTab import warnings', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
+
+describe('ExportImportTab keyboard access', () => {
+  it('lets the keyboard reach the import file input', () => {
+    const { container } = renderTab();
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input.style.display).not.toBe('none');
+    input.focus();
+    expect(input).toHaveFocus();
+  });
+});

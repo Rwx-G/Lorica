@@ -179,8 +179,9 @@
           <p class="settings-hint">Upload a TOML file to preview and apply changes.</p>
           {#if $isSuperAdmin && !importDiff}
             <div class="actions-center">
+              <!-- Visually hidden, not display:none, so Tab reaches it and the label shows its focus. -->
               <label class="file-input-label">
-                <input type="file" accept=".toml,text/plain" onchange={handleFileSelect} style="display:none" />
+                <input type="file" class="sr-only" accept=".toml,text/plain" onchange={handleFileSelect} />
                 {importFile ? importFile.name : 'Choose TOML file...'}
               </label>
             </div>
@@ -395,6 +396,10 @@
     font-size: 0.875rem;
     cursor: pointer;
     transition: all 0.15s;
+  }
+  .file-input-label:focus-within {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
   }
   .file-input-label:hover {
     background: var(--color-bg-hover);

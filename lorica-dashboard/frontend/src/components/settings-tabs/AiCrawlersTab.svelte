@@ -21,6 +21,7 @@
     type CrawlerEditState,
   } from '../../lib/ai-crawlers';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { canWrite } from '../../lib/auth';
 
@@ -52,6 +53,9 @@
     dirty = false,
     onSave = () => {},
   }: Props = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
 
   // The choices the server publishes, so a fallback it gains is offered
   // here; before the schema loads, the stored value is the only one.
@@ -362,9 +366,9 @@
 
 <!-- Create / edit form modal -->
 {#if showForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }} role="dialog" aria-modal="true" tabindex="-1">
+  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3 class="settings-subheading">{editingId !== null ? 'Edit' : 'Add'} Custom Crawler</h3>
+      <h3 id={dialogTitleId}>{editingId !== null ? 'Edit' : 'Add'} Custom Crawler</h3>
 
       <div class="settings-form-row">
         <label for="crawler-name">Name <span class="settings-required">*</span></label>

@@ -6,6 +6,7 @@
     type SecurityHeaderPreset,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { validateHeadersMapText } from '../../lib/validators';
   import { isSuperAdmin } from '../../lib/auth';
@@ -27,6 +28,9 @@
     toggleSection,
     onSaved,
   }: Props = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
 
   /** A preset's headers as one line, the way the table lists them. */
   function describeHeaders(headers: Record<string, string>): string {
@@ -211,9 +215,9 @@
 
 <!-- Preset form modal -->
 {#if showPresetForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showPresetForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showPresetForm = false; }} role="dialog" aria-modal="true" tabindex="-1">
+  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showPresetForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showPresetForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3>{presetEditing !== null ? 'Edit' : 'Add'} Security Header Preset</h3>
+      <h3 id={dialogTitleId}>{presetEditing !== null ? 'Edit' : 'Add'} Security Header Preset</h3>
       <div class="settings-form-row">
         <label for="preset-name">Preset name <span class="settings-required">*</span></label>
         <input id="preset-name" type="text" bind:value={presetName} placeholder="e.g. my-api-preset" onblur={checkPresetName} oninput={checkPresetName} />

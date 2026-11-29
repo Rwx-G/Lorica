@@ -230,7 +230,7 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <div class="settings-warning" role="alert">
+      <div class="settings-warning" role="note">
         <strong>Warning.</strong> When this feature is enabled, every
         certificate's <code>privkey.pem</code> is written <strong>in
         plaintext</strong> to the export directory. Private-key
