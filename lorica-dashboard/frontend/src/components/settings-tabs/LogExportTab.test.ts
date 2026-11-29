@@ -42,12 +42,13 @@ function form(overrides: Partial<FormShape> = {}): FormShape {
 function props(overrides: Partial<TabProps> = {}): TabProps {
   return {
     settingsForm: form(),
+    schema: {},
     expanded: true,
     toggleSection: vi.fn(),
     onSave: vi.fn(),
     settingsSaving: false,
-    settingsMsg: '',
     settingsError: '',
+    dirty: false,
     ...overrides,
   };
 }

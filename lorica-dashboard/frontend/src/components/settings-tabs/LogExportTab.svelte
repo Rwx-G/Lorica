@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { api } from '../../lib/api';
-  import { validateHostPort, validateExtraSd } from '../../lib/validators';
+  import { api, type SettingsSchemaResponse } from '../../lib/api';
+  import { integerInRange, settingsBound, validateHostPort, validateExtraSd } from '../../lib/validators';
   import { isSuperAdmin } from '../../lib/auth';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
 
   interface LogExportFormShape {
     syslog_endpoint: string;
@@ -30,33 +31,54 @@
 
   interface Props {
     settingsForm: LogExportFormShape;
+    /**
+     * Server-authoritative field bounds (Story 8.10 AC #7). Empty
+     * before the schema loads, so every input falls back to its UI
+     * default via `settingsBound()`.
+     */
+    schema: SettingsSchemaResponse;
     expanded: boolean;
     toggleSection: () => void;
     onSave: () => void | Promise<void>;
     settingsSaving: boolean;
-    settingsMsg: string;
     settingsError: string;
+    /** Whether this section holds a change the page has not saved. */
+    dirty: boolean;
   }
 
   let {
     settingsForm = $bindable(),
+    schema,
     expanded,
     toggleSection,
     onSave,
     settingsSaving,
-    settingsMsg,
     settingsError,
+    dirty,
   }: Props = $props();
 
-  // --- Blur-time field validators ---
-  let endpointError = $state<string | null>(null);
-  let extraSdError = $state<string | null>(null);
-  function checkEndpoint() {
-    endpointError = validateHostPort(settingsForm.syslog_endpoint);
-  }
-  function checkExtraSd() {
-    extraSdError = validateExtraSd(settingsForm.syslog_extra_sd);
-  }
+  // The RFC 5424 ranges, as the server publishes them; the fallbacks
+  // apply before the schema loads.
+  const c = $derived({
+    facility: settingsBound(schema, 'syslog_facility', 0, 23),
+    sevAccess: settingsBound(schema, 'syslog_severity_access', 0, 7),
+    sevWaf: settingsBound(schema, 'syslog_severity_waf', 0, 7),
+    sevAudit: settingsBound(schema, 'syslog_severity_audit', 0, 7),
+  });
+
+  // Derived rather than set on blur: a value the form holds is judged
+  // whatever put it there, and a section with an error cannot save.
+  const endpointError = $derived(validateHostPort(settingsForm.syslog_endpoint));
+  const extraSdError = $derived(validateExtraSd(settingsForm.syslog_extra_sd));
+  const facilityError = $derived(integerInRange(settingsForm.syslog_facility, c.facility));
+  const sevAccessError = $derived(integerInRange(settingsForm.syslog_severity_access, c.sevAccess));
+  const sevWafError = $derived(integerInRange(settingsForm.syslog_severity_waf, c.sevWaf));
+  const sevAuditError = $derived(integerInRange(settingsForm.syslog_severity_audit, c.sevAudit));
+  const hasFieldError = $derived(
+    [endpointError, extraSdError, facilityError, sevAccessError, sevWafError, sevAuditError].some(
+      (err) => err !== null,
+    ),
+  );
 
   // --- Test connection state: one state machine per sink, one
   // shared runner (the two handlers used to be ~30 duplicated lines
@@ -133,7 +155,6 @@
           bind:value={settingsForm.syslog_endpoint}
           placeholder="e.g. syslog.example.com:514 or [::1]:6514"
           autocomplete="off"
-          onblur={checkEndpoint} oninput={checkEndpoint}
         />
         {#if endpointError}<span class="field-error" role="alert">{endpointError}</span>{/if}
         <span class="hint">
@@ -166,11 +187,12 @@
           id="syslog-facility"
           type="number"
           bind:value={settingsForm.syslog_facility}
-          min="0"
-          max="23"
+          min={c.facility.min}
+          max={c.facility.max}
         />
+        {#if facilityError}<span class="field-error" role="alert">{facilityError}</span>{/if}
         <span class="hint">
-          RFC 5424 facility code (0-23). 16 = <code>local0</code>,
+          RFC 5424 facility code ({c.facility.min}-{c.facility.max}). 16 = <code>local0</code>,
           the default.
         </span>
       </div>
@@ -181,10 +203,11 @@
           id="syslog-sev-access"
           type="number"
           bind:value={settingsForm.syslog_severity_access}
-          min="0"
-          max="7"
+          min={c.sevAccess.min}
+          max={c.sevAccess.max}
         />
-        <span class="hint">RFC 5424 severity (0-7). Default 6 = informational.</span>
+        {#if sevAccessError}<span class="field-error" role="alert">{sevAccessError}</span>{/if}
+        <span class="hint">RFC 5424 severity ({c.sevAccess.min}-{c.sevAccess.max}). Default 6 = informational.</span>
       </div>
 
       <div class="settings-form-row">
@@ -193,10 +216,11 @@
           id="syslog-sev-waf"
           type="number"
           bind:value={settingsForm.syslog_severity_waf}
-          min="0"
-          max="7"
+          min={c.sevWaf.min}
+          max={c.sevWaf.max}
         />
-        <span class="hint">RFC 5424 severity (0-7). Default 4 = warning.</span>
+        {#if sevWafError}<span class="field-error" role="alert">{sevWafError}</span>{/if}
+        <span class="hint">RFC 5424 severity ({c.sevWaf.min}-{c.sevWaf.max}). Default 4 = warning.</span>
       </div>
 
       <div class="settings-form-row">
@@ -205,10 +229,11 @@
           id="syslog-sev-audit"
           type="number"
           bind:value={settingsForm.syslog_severity_audit}
-          min="0"
-          max="7"
+          min={c.sevAudit.min}
+          max={c.sevAudit.max}
         />
-        <span class="hint">RFC 5424 severity (0-7). Default 5 = notice.</span>
+        {#if sevAuditError}<span class="field-error" role="alert">{sevAuditError}</span>{/if}
+        <span class="hint">RFC 5424 severity ({c.sevAudit.min}-{c.sevAudit.max}). Default 5 = notice.</span>
       </div>
 
       <div class="settings-form-row">
@@ -306,7 +331,6 @@
           bind:value={settingsForm.syslog_extra_sd}
           placeholder="e.g. env=prod,region=eu-west"
           autocomplete="off"
-          onblur={checkExtraSd} oninput={checkExtraSd}
         />
         {#if extraSdError}<span class="field-error" role="alert">{extraSdError}</span>{/if}
         <span class="hint">
@@ -419,16 +443,7 @@
         </div>
       {/if}
 
-      {#if settingsError}
-        <div class="settings-form-error">{settingsError}</div>
-      {/if}
-      {#if $isSuperAdmin}
-        <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={onSave} disabled={settingsSaving}>
-            {settingsSaving ? 'Saving...' : 'Save Log Export Settings'}
-          </button>
-        </div>
-      {/if}
+      <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasFieldError} {onSave} />
     </div>
   {/if}
 </section>

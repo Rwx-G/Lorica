@@ -12,6 +12,7 @@
   import { formatBytes } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { isSuperAdmin } from '../../lib/auth';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
 
   /**
    * Form shape for the cert-export section. The fields on the
@@ -34,8 +35,9 @@
     toggleSection: () => void;
     onSave: () => void | Promise<void>;
     settingsSaving: boolean;
-    settingsMsg: string;
     settingsError: string;
+    /** Whether this section holds a change the page has not saved. */
+    dirty: boolean;
   }
 
   let {
@@ -44,27 +46,22 @@
     toggleSection,
     onSave,
     settingsSaving,
-    settingsMsg: _settingsMsg,
     settingsError,
+    dirty,
   }: Props = $props();
 
-  // Field-level blur/input validators. Null = clean.
-  let dirErr = $state<string | null>(null);
-  let uidErr = $state<string | null>(null);
-  let gidErr = $state<string | null>(null);
-  let fileModeErr = $state<string | null>(null);
-  let dirModeErr = $state<string | null>(null);
-
-  function checkDir() {
-    dirErr = validateAbsolutePath(settingsForm.cert_export_dir);
-    if (!dirErr && settingsForm.cert_export_enabled && settingsForm.cert_export_dir.trim() === '') {
-      dirErr = 'required when the export is enabled';
-    }
-  }
-  function checkUid() { uidErr = validatePosixId(settingsForm.cert_export_owner_uid); }
-  function checkGid() { gidErr = validatePosixId(settingsForm.cert_export_group_gid); }
-  function checkFileMode() { fileModeErr = validateOctalMode(settingsForm.cert_export_file_mode); }
-  function checkDirMode() { dirModeErr = validateOctalMode(settingsForm.cert_export_dir_mode); }
+  // Derived rather than set on blur: a value the form holds is judged
+  // whatever put it there, and a section with an error cannot save.
+  const dirErr = $derived(
+    validateAbsolutePath(settingsForm.cert_export_dir) ??
+      (settingsForm.cert_export_enabled && settingsForm.cert_export_dir.trim() === ''
+        ? 'required when the export is enabled'
+        : null),
+  );
+  const uidErr = $derived(validatePosixId(settingsForm.cert_export_owner_uid));
+  const gidErr = $derived(validatePosixId(settingsForm.cert_export_group_gid));
+  const fileModeErr = $derived(validateOctalMode(settingsForm.cert_export_file_mode));
+  const dirModeErr = $derived(validateOctalMode(settingsForm.cert_export_dir_mode));
 
   // --- ACL list state ---
   let acls: CertExportAclResponse[] = $state([]);
@@ -226,7 +223,7 @@
     if (aclsRefreshTimer) clearInterval(aclsRefreshTimer);
   });
 
-  let hasAnyFieldErr = $derived(
+  const hasAnyFieldErr = $derived(
     !!dirErr || !!uidErr || !!gidErr || !!fileModeErr || !!dirModeErr
   );
 </script>
@@ -274,7 +271,6 @@
           bind:value={settingsForm.cert_export_dir}
           placeholder="/var/lib/lorica/exported-certs"
           autocomplete="off"
-          onblur={checkDir} oninput={checkDir}
         />
         {#if dirErr}<span class="field-error" role="alert">{dirErr}</span>{/if}
         <span class="hint">
@@ -299,10 +295,9 @@
             bind:value={settingsForm.cert_export_owner_uid}
             placeholder="1001"
             autocomplete="off"
-            onblur={checkUid} oninput={checkUid}
           />
           {#if uidErr}<span class="field-error" role="alert">{uidErr}</span>{/if}
-          <span class="hint">Leave empty to keep the Lorica process UID.</span>
+          <span class="hint">Leave empty for the Lorica process UID; emptying a stored UID clears it.</span>
         </div>
 
         <div class="settings-form-row">
@@ -314,10 +309,9 @@
             bind:value={settingsForm.cert_export_group_gid}
             placeholder="2001"
             autocomplete="off"
-            onblur={checkGid} oninput={checkGid}
           />
           {#if gidErr}<span class="field-error" role="alert">{gidErr}</span>{/if}
-          <span class="hint">Leave empty to keep the Lorica process GID.</span>
+          <span class="hint">Leave empty for the Lorica process GID; emptying a stored GID clears it.</span>
         </div>
 
         <div class="settings-form-row">
@@ -330,7 +324,6 @@
             bind:value={settingsForm.cert_export_file_mode}
             placeholder="640"
             autocomplete="off"
-            onblur={checkFileMode} oninput={checkFileMode}
           />
           {#if fileModeErr}<span class="field-error" role="alert">{fileModeErr}</span>{/if}
           <span class="hint">
@@ -350,7 +343,6 @@
             bind:value={settingsForm.cert_export_dir_mode}
             placeholder="750"
             autocomplete="off"
-            onblur={checkDirMode} oninput={checkDirMode}
           />
           {#if dirModeErr}<span class="field-error" role="alert">{dirModeErr}</span>{/if}
           <span class="hint">
@@ -360,20 +352,7 @@
         </div>
       </div>
 
-      {#if settingsError}
-        <div class="settings-form-error">{settingsError}</div>
-      {/if}
-      {#if $isSuperAdmin}
-        <div class="settings-dialog-actions">
-          <button
-            class="btn btn-primary"
-            onclick={onSave}
-            disabled={settingsSaving || hasAnyFieldErr}
-          >
-            {settingsSaving ? 'Saving...' : 'Save Export Settings'}
-          </button>
-        </div>
-      {/if}
+      <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasAnyFieldErr} {onSave} />
 
       <hr class="section-separator" />
 

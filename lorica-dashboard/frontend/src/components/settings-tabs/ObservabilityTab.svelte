@@ -2,6 +2,7 @@
   import { api } from '../../lib/api';
   import { validateUrl } from '../../lib/validators';
   import { isSuperAdmin } from '../../lib/auth';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
 
   interface ObservabilityFormShape {
     otlp_endpoint: string;
@@ -16,8 +17,9 @@
     toggleSection: () => void;
     onSave: () => void | Promise<void>;
     settingsSaving: boolean;
-    settingsMsg: string;
     settingsError: string;
+    /** Whether this section holds a change the page has not saved. */
+    dirty: boolean;
   }
 
   let {
@@ -26,29 +28,23 @@
     toggleSection,
     onSave,
     settingsSaving,
-    settingsMsg,
     settingsError,
+    dirty,
   }: Props = $props();
 
-  // --- Blur-time field validators ---
-  let endpointError = $state<string | null>(null);
-  let serviceNameError = $state<string | null>(null);
-  function checkEndpoint() {
-    endpointError = validateUrl(settingsForm.otlp_endpoint);
+  // Derived rather than set on blur: a value the form holds is judged
+  // whatever put it there, and a section with an error cannot save.
+  const endpointError = $derived(validateUrl(settingsForm.otlp_endpoint));
+  const serviceNameError = $derived(serviceNameProblem(settingsForm.otlp_service_name));
+  function serviceNameProblem(name: string): string | null {
+    const s = name.trim();
+    if (s.length === 0) return 'service name must not be empty';
+    if (s.length > 256) return 'service name must be <= 256 characters';
+    // eslint-disable-next-line no-control-regex -- intentional control-char rejection, mirror of the backend validator
+    if (/[\u0000-\u001f\u007f]/.test(s)) return 'service name must not contain control characters';
+    return null;
   }
-  function checkServiceName() {
-    const s = settingsForm.otlp_service_name.trim();
-    if (s.length === 0) {
-      serviceNameError = 'service name must not be empty';
-    } else if (s.length > 256) {
-      serviceNameError = 'service name must be <= 256 characters';
-      // eslint-disable-next-line no-control-regex -- intentional control-char rejection, mirror of the backend validator
-    } else if (/[\u0000-\u001f\u007f]/.test(s)) {
-      serviceNameError = 'service name must not contain control characters';
-    } else {
-      serviceNameError = null;
-    }
-  }
+  const hasFieldError = $derived(endpointError !== null || serviceNameError !== null);
 
   // --- Test connection state ---
   let testing = $state(false);
@@ -109,7 +105,6 @@
           bind:value={settingsForm.otlp_endpoint}
           placeholder="e.g. http://jaeger:4318 or https://tempo.example.com:4317"
           autocomplete="off"
-          onblur={checkEndpoint} oninput={checkEndpoint}
         />
         {#if endpointError}<span class="field-error" role="alert">{endpointError}</span>{/if}
         <span class="hint">
@@ -136,7 +131,6 @@
           bind:value={settingsForm.otlp_service_name}
           placeholder="lorica"
           autocomplete="off"
-          onblur={checkServiceName} oninput={checkServiceName}
         />
         {#if serviceNameError}<span class="field-error" role="alert">{serviceNameError}</span>{/if}
         <span class="hint">
@@ -191,16 +185,7 @@
         </div>
       {/if}
 
-      {#if settingsError}
-        <div class="settings-form-error">{settingsError}</div>
-      {/if}
-      {#if $isSuperAdmin}
-        <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={onSave} disabled={settingsSaving}>
-            {settingsSaving ? 'Saving...' : 'Save Observability Settings'}
-          </button>
-        </div>
-      {/if}
+      <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasFieldError} {onSave} />
     </div>
   {/if}
 </section>

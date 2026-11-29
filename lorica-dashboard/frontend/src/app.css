@@ -808,6 +808,15 @@ tbody tr:hover td {
   margin-top: 1rem;
 }
 
+.settings-save-row {
+  align-items: center;
+}
+
+.settings-save-note {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
 .settings-form-row {
   margin-bottom: 1rem;
 }

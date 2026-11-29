@@ -50,8 +50,8 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
     expanded: true,
     toggleSection: vi.fn(),
     settingsSaving: false,
-    settingsMsg: '',
     settingsError: '',
+    dirty: false,
     onSave: vi.fn(),
     ...overrides,
   };

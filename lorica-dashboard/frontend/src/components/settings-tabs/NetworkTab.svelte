@@ -1,5 +1,6 @@
 <script module lang="ts">
-  import type { ProxyProtocolMode, UpdateSettingsRequest } from '../../lib/api';
+  import type { ProxyProtocolMode } from '../../lib/api';
+  import { listEntries } from '../../lib/settings-form';
   import { validateCidr } from '../../lib/validators';
 
   /** The form's three PROXY protocol fields; the list is one entry per line. */
@@ -7,25 +8,6 @@
     proxy_protocol_http: ProxyProtocolMode;
     proxy_protocol_https: ProxyProtocolMode;
     proxy_protocol_trusted_cidrs: string;
-  }
-
-  function lines(text: string): string[] {
-    return text.split('\n').map((s) => s.trim()).filter((s) => s.length > 0);
-  }
-
-  /**
-   * The settings write's PROXY protocol fields. All three always ride,
-   * since the server judges the mode and the list together on the merged
-   * result.
-   */
-  export function proxyProtocolPayload(
-    form: ProxyProtocolForm,
-  ): Required<Pick<UpdateSettingsRequest, 'proxy_protocol_http' | 'proxy_protocol_https' | 'proxy_protocol_trusted_cidrs'>> {
-    return {
-      proxy_protocol_http: form.proxy_protocol_http,
-      proxy_protocol_https: form.proxy_protocol_https,
-      proxy_protocol_trusted_cidrs: lines(form.proxy_protocol_trusted_cidrs),
-    };
   }
 
   /**
@@ -37,13 +19,12 @@
    * trusted entry, or no peer could ever send a header.
    */
   export function proxyProtocolError(form: ProxyProtocolForm): string | null {
-    const entries = lines(form.proxy_protocol_trusted_cidrs);
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      const invalid = validateCidr(entry);
-      if (invalid) return `line ${i + 1} (${entry}): ${invalid}`;
-      if (/\/0+$/.test(entry)) {
-        return `line ${i + 1} (${entry}) trusts every address to name its own client; list the load balancers that send the header`;
+    const entries = listEntries(form.proxy_protocol_trusted_cidrs);
+    for (const { line, value } of entries) {
+      const invalid = validateCidr(value);
+      if (invalid) return `line ${line} (${value}): ${invalid}`;
+      if (/\/0+$/.test(value)) {
+        return `line ${line} (${value}) trusts every address to name its own client; list the load balancers that send the header`;
       }
     }
     if (entries.length > 0) return null;
@@ -62,19 +43,9 @@
 
 <script lang="ts">
   import { integerInRange, settingsBound } from '../../lib/validators';
-  import { isSuperAdmin } from '../../lib/auth';
+  import { cidrListError } from '../../lib/settings-form';
   import type { SettingsSchemaResponse } from '../../lib/api';
-
-  function cidrListErr(text: string): string | null {
-    const raw = text.trim();
-    if (raw === '') return null;
-    const entries = raw.split(/[,\n]/).map((s) => s.trim()).filter((s) => s.length > 0);
-    for (let i = 0; i < entries.length; i++) {
-      const e = validateCidr(entries[i]);
-      if (e) return `line ${i + 1} (${entries[i]}): ${e}`;
-    }
-    return null;
-  }
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
 
   interface NetworkFormShape extends ProxyProtocolForm {
     trusted_proxies: string;
@@ -109,8 +80,9 @@
     toggleSection: () => void;
     onSave: () => void | Promise<void>;
     settingsSaving: boolean;
-    settingsMsg: string;
     settingsError: string;
+    /** Whether this section holds a change the page has not saved. */
+    dirty: boolean;
   }
 
   let {
@@ -120,18 +92,16 @@
     toggleSection,
     onSave,
     settingsSaving,
-    settingsMsg,
     settingsError,
+    dirty,
   }: Props = $props();
 
-  let trustedProxiesErr = $state<string | null>(null);
-  let denyCidrsErr = $state<string | null>(null);
-  let allowCidrsErr = $state<string | null>(null);
-  function checkTrustedProxies() { trustedProxiesErr = cidrListErr(settingsForm.trusted_proxies); }
-  function checkDenyCidrs() { denyCidrsErr = cidrListErr(settingsForm.connection_deny_cidrs); }
-  function checkAllowCidrs() { allowCidrsErr = cidrListErr(settingsForm.connection_allow_cidrs); }
-  let automationCidrsErr = $state<string | null>(null);
-  function checkAutomationCidrs() { automationCidrsErr = cidrListErr(settingsForm.automation_allowed_cidrs); }
+  // Derived rather than set on blur: a value the form holds is judged
+  // whatever put it there, and a section with an error cannot save.
+  const trustedProxiesErr = $derived(cidrListError(settingsForm.trusted_proxies));
+  const denyCidrsErr = $derived(cidrListError(settingsForm.connection_deny_cidrs));
+  const allowCidrsErr = $derived(cidrListError(settingsForm.connection_allow_cidrs));
+  const automationCidrsErr = $derived(cidrListError(settingsForm.automation_allowed_cidrs));
   // Derived rather than checked on an event: the rule spans three
   // fields, and a mode switched on is as much a cause as a list emptied.
   // The stored values passed the same rule server-side, so a freshly
@@ -150,18 +120,19 @@
     mirrorRoute: settingsBound(schema, 'mirror_max_concurrent_per_route', 1, 1_000_000),
     mirrorGlobal: settingsBound(schema, 'mirror_max_concurrent_global', 1, 1_000_000),
   });
-  let auditRetentionErr = $state<string | null>(null);
-  let connLimitErr = $state<string | null>(null);
-  let botStashMaxErr = $state<string | null>(null);
-  let botStashPrefixErr = $state<string | null>(null);
-  let mirrorRouteErr = $state<string | null>(null);
-  let mirrorGlobalErr = $state<string | null>(null);
-  function checkAuditRetention() { auditRetentionErr = integerInRange(settingsForm.audit_log_retention_days, c.auditRetention); }
-  function checkConnLimit() { connLimitErr = integerInRange(settingsForm.connection_limits_per_ip, c.connLimit); }
-  function checkBotStashMax() { botStashMaxErr = integerInRange(settingsForm.bot_stash_max_entries, c.botStashMax); }
-  function checkBotStashPrefix() { botStashPrefixErr = integerInRange(settingsForm.bot_stash_per_prefix_max, c.botStashPrefix); }
-  function checkMirrorRoute() { mirrorRouteErr = integerInRange(settingsForm.mirror_max_concurrent_per_route, c.mirrorRoute); }
-  function checkMirrorGlobal() { mirrorGlobalErr = integerInRange(settingsForm.mirror_max_concurrent_global, c.mirrorGlobal); }
+  const auditRetentionErr = $derived(integerInRange(settingsForm.audit_log_retention_days, c.auditRetention));
+  const connLimitErr = $derived(integerInRange(settingsForm.connection_limits_per_ip, c.connLimit));
+  const botStashMaxErr = $derived(integerInRange(settingsForm.bot_stash_max_entries, c.botStashMax));
+  const botStashPrefixErr = $derived(integerInRange(settingsForm.bot_stash_per_prefix_max, c.botStashPrefix));
+  const mirrorRouteErr = $derived(integerInRange(settingsForm.mirror_max_concurrent_per_route, c.mirrorRoute));
+  const mirrorGlobalErr = $derived(integerInRange(settingsForm.mirror_max_concurrent_global, c.mirrorGlobal));
+
+  const hasFieldError = $derived(
+    [
+      trustedProxiesErr, denyCidrsErr, allowCidrsErr, automationCidrsErr, proxyProtocolErr,
+      auditRetentionErr, connLimitErr, botStashMaxErr, botStashPrefixErr, mirrorRouteErr, mirrorGlobalErr,
+    ].some((err) => err !== null),
+  );
 </script>
 
 <section class="settings-section">
@@ -188,7 +159,6 @@
           rows="4"
           bind:value={settingsForm.trusted_proxies}
           placeholder="192.168.0.0/16&#10;10.0.0.0/8&#10;172.16.0.0/12"
-          onblur={checkTrustedProxies} oninput={checkTrustedProxies}
         ></textarea>
         {#if trustedProxiesErr}<span class="field-error" role="alert">{trustedProxiesErr}</span>{/if}
         <span class="hint">
@@ -210,7 +180,6 @@
           rows="3"
           bind:value={settingsForm.connection_deny_cidrs}
           placeholder="198.51.100.0/24&#10;2001:db8::/32"
-          onblur={checkDenyCidrs} oninput={checkDenyCidrs}
         ></textarea>
         {#if denyCidrsErr}<span class="field-error" role="alert">{denyCidrsErr}</span>{/if}
         <span class="hint">
@@ -227,7 +196,6 @@
           rows="3"
           bind:value={settingsForm.connection_allow_cidrs}
           placeholder="10.0.0.0/8&#10;192.168.0.0/16"
-          onblur={checkAllowCidrs} oninput={checkAllowCidrs}
         ></textarea>
         {#if allowCidrsErr}<span class="field-error" role="alert">{allowCidrsErr}</span>{/if}
         <span class="hint">
@@ -244,7 +212,6 @@
           rows="3"
           bind:value={settingsForm.automation_allowed_cidrs}
           placeholder="10.0.0.0/8&#10;192.0.2.10"
-          onblur={checkAutomationCidrs} oninput={checkAutomationCidrs}
         ></textarea>
         {#if automationCidrsErr}<span class="field-error" role="alert">{automationCidrsErr}</span>{/if}
         <span class="hint">
@@ -399,7 +366,6 @@
           min={c.auditRetention.min}
           max={c.auditRetention.max}
           bind:value={settingsForm.audit_log_retention_days}
-          onblur={checkAuditRetention} oninput={checkAuditRetention}
         />
         {#if auditRetentionErr}<span class="field-error" role="alert">{auditRetentionErr}</span>{/if}
         <span class="hint">Operator audit records older than this are purged. 0 = kept forever. Default 90.</span>
@@ -414,7 +380,6 @@
           bind:value={settingsForm.connection_limits_per_ip}
           placeholder="(no cap)"
           autocomplete="off"
-          onblur={checkConnLimit} oninput={checkConnLimit}
         />
         {#if connLimitErr}<span class="field-error" role="alert">{connLimitErr}</span>{/if}
         <span class="hint">
@@ -434,7 +399,6 @@
           min={c.botStashMax.min}
           max={c.botStashMax.max}
           bind:value={settingsForm.bot_stash_max_entries}
-          onblur={checkBotStashMax} oninput={checkBotStashMax}
         />
         {#if botStashMaxErr}<span class="field-error" role="alert">{botStashMaxErr}</span>{/if}
         <span class="hint">Global cap on stored bot-protection challenge entries. Default 10000.</span>
@@ -448,7 +412,6 @@
           min={c.botStashPrefix.min}
           max={c.botStashPrefix.max}
           bind:value={settingsForm.bot_stash_per_prefix_max}
-          onblur={checkBotStashPrefix} oninput={checkBotStashPrefix}
         />
         {#if botStashPrefixErr}<span class="field-error" role="alert">{botStashPrefixErr}</span>{/if}
         <span class="hint">Per source-prefix cap on bot-protection challenge entries. Default 100.</span>
@@ -462,7 +425,6 @@
           min={c.mirrorRoute.min}
           max={c.mirrorRoute.max}
           bind:value={settingsForm.mirror_max_concurrent_per_route}
-          onblur={checkMirrorRoute} oninput={checkMirrorRoute}
         />
         {#if mirrorRouteErr}<span class="field-error" role="alert">{mirrorRouteErr}</span>{/if}
         <span class="hint">Cap on in-flight mirrored requests per route. Default 32.</span>
@@ -476,22 +438,12 @@
           min={c.mirrorGlobal.min}
           max={c.mirrorGlobal.max}
           bind:value={settingsForm.mirror_max_concurrent_global}
-          onblur={checkMirrorGlobal} oninput={checkMirrorGlobal}
         />
         {#if mirrorGlobalErr}<span class="field-error" role="alert">{mirrorGlobalErr}</span>{/if}
         <span class="hint">Global cap on in-flight mirrored requests. Default 4096.</span>
       </div>
 
-      {#if settingsError}
-        <div class="settings-form-error">{settingsError}</div>
-      {/if}
-      {#if $isSuperAdmin}
-        <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={onSave} disabled={settingsSaving}>
-            {settingsSaving ? 'Saving...' : 'Save Network Settings'}
-          </button>
-        </div>
-      {/if}
+      <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasFieldError} {onSave} />
     </div>
   {/if}
 </section>

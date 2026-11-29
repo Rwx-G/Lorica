@@ -1,0 +1,123 @@
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+import { api, type GlobalSettingsResponse } from '../lib/api';
+import { auth } from '../lib/auth';
+import { clusterStatus } from '../lib/cluster';
+import { settingsDocument } from '../test-settings-fixtures';
+import Settings from './Settings.svelte';
+
+type ApiCall = (...args: never[]) => Promise<unknown>;
+
+/**
+ * Every call the page and its sections make, refused, so a section the
+ * test does not look at renders its error state instead of reaching
+ * for a network that is not there. Each test then answers the calls it
+ * is about.
+ */
+function refuseEveryCall(): void {
+  const calls = api as unknown as Record<string, ApiCall>;
+  for (const name of Object.keys(calls)) {
+    if (typeof calls[name] === 'function') {
+      vi.spyOn(calls, name).mockResolvedValue({ error: { code: 'unmocked', message: `${name} is not mocked` } });
+    }
+  }
+}
+
+function answerPageLoad(settings: GlobalSettingsResponse = settingsDocument()): void {
+  vi.spyOn(api, 'getSettings').mockResolvedValue({ data: settings });
+  vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: {} });
+  vi.spyOn(api, 'listNotifications').mockResolvedValue({ data: { notifications: [] } });
+  vi.spyOn(api, 'listPreferences').mockResolvedValue({ data: { preferences: [] } });
+  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [] } });
+  vi.spyOn(api, 'listDnsProviders').mockResolvedValue({ data: { dns_providers: [] } });
+}
+
+/** The section whose collapsible header reads `name`. */
+function section(name: RegExp): HTMLElement {
+  const header = screen.getByRole('button', { name });
+  const owner = header.closest('section');
+  if (!owner) throw new Error(`no section around ${name}`);
+  return owner;
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  localStorage.clear();
+  refuseEveryCall();
+  auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
+  clusterStatus.set(null);
+});
+
+afterEach(() => {
+  auth.set({ status: 'unauthenticated' });
+  clusterStatus.set(null);
+});
+
+describe('Settings save', () => {
+  it('sends only the field that changed, and keeps the presets the server holds', async () => {
+    answerPageLoad();
+    const withPreset = settingsDocument({
+      custom_security_presets: [{ name: 'api-strict', headers: { 'X-Frame-Options': 'DENY' } }],
+    });
+    const update = vi
+      .spyOn(api, 'updateSettings')
+      .mockResolvedValueOnce({ data: withPreset })
+      .mockResolvedValueOnce({ data: { ...withPreset, log_level: 'debug' } });
+    render(Settings);
+
+    // Add a preset: the presets section writes its own list.
+    await fireEvent.click(await screen.findByRole('button', { name: 'Add Preset' }));
+    const dialog = screen.getByRole('dialog');
+    await fireEvent.input(within(dialog).getByLabelText(/^Preset Name/), { target: { value: 'api-strict' } });
+    await fireEvent.input(within(dialog).getByLabelText(/^Headers/), { target: { value: 'X-Frame-Options=DENY' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+
+    // Then a log level change, saved from its own section.
+    const global = section(/global configuration/i);
+    await fireEvent.change(within(global).getByLabelText(/^log level$/i), { target: { value: 'debug' } });
+    await fireEvent.click(within(global).getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls[1][0]).toEqual({ log_level: 'debug' });
+    expect(within(section(/security header presets/i)).getByText('api-strict')).toBeInTheDocument();
+  });
+
+  it('leaves an edit in another section unsaved, and still there', async () => {
+    answerPageLoad();
+    const update = vi
+      .spyOn(api, 'updateSettings')
+      .mockResolvedValue({ data: settingsDocument({ log_level: 'debug' }) });
+    render(Settings);
+
+    const network = section(/^network$/i);
+    const trusted = (await within(network).findByLabelText(/^trusted proxies/i)) as HTMLTextAreaElement;
+    await fireEvent.input(trusted, { target: { value: '10.0.0.0/8\n192.0.2.10' } });
+
+    const global = section(/global configuration/i);
+    await fireEvent.change(within(global).getByLabelText(/^log level$/i), { target: { value: 'debug' } });
+    await fireEvent.click(within(global).getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][0]).toEqual({ log_level: 'debug' });
+    expect(trusted.value).toBe('10.0.0.0/8\n192.0.2.10');
+    expect(within(network).getByRole('button', { name: 'Save changes' })).toBeEnabled();
+    expect(within(global).getByRole('button', { name: 'Save changes' })).toBeDisabled();
+  });
+
+  it('shows a refused save in the section that sent it only', async () => {
+    answerPageLoad();
+    vi.spyOn(api, 'updateSettings').mockResolvedValue({
+      error: { code: 'bad_request', message: 'log_level is not a valid filter' },
+    });
+    render(Settings);
+
+    const global = section(/global configuration/i);
+    await fireEvent.change(await within(global).findByLabelText(/^log level$/i), { target: { value: 'trace' } });
+    await fireEvent.click(within(global).getByRole('button', { name: 'Save changes' }));
+
+    expect(await within(global).findByText('log_level is not a valid filter')).toBeInTheDocument();
+    expect(within(section(/^network$/i)).queryByText('log_level is not a valid filter')).not.toBeInTheDocument();
+  });
+});

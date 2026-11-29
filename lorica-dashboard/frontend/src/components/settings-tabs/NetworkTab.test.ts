@@ -2,7 +2,7 @@ import { render, screen, fireEvent } from '@testing-library/svelte';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { ComponentProps } from 'svelte';
 
-import NetworkTab, { proxyProtocolError, proxyProtocolPayload } from './NetworkTab.svelte';
+import NetworkTab, { proxyProtocolError } from './NetworkTab.svelte';
 import { auth } from '../../lib/auth';
 import { reactive } from '../../test-reactive.svelte';
 
@@ -45,8 +45,8 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
     toggleSection: vi.fn(),
     onSave: vi.fn(),
     settingsSaving: false,
-    settingsMsg: '',
     settingsError: '',
+    dirty: false,
     ...overrides,
   };
 }
@@ -98,6 +98,15 @@ describe('NetworkTab automation allowlist', () => {
     expect(errors.some((e) => e.textContent?.includes('line 2 (not-a-cidr)'))).toBe(true);
   });
 
+  it('refuses a comma-separated line, which the server takes as one address', async () => {
+    render(NetworkTab, { props: props() });
+    await fireEvent.input(screen.getByLabelText(FIELD_LABEL), {
+      target: { value: '10.0.0.0/8, 192.0.2.10' },
+    });
+    const errors = screen.getAllByRole('alert');
+    expect(errors.some((e) => e.textContent?.includes('line 1 (10.0.0.0/8, 192.0.2.10): one address per line'))).toBe(true);
+  });
+
   it('clears the error once every entry parses', async () => {
     render(NetworkTab, { props: props() });
     const field = screen.getByLabelText(FIELD_LABEL);
@@ -146,28 +155,26 @@ describe('NetworkTab PROXY protocol', () => {
     expect(text).toContain('apply to connections accepted after the save');
   });
 
-  it('sends the three fields, the list as one entry per line', async () => {
+  it('saves once a field changed, and offers nothing to save before', async () => {
     auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
-    const settingsForm = form();
     const onSave = vi.fn();
-    render(NetworkTab, { props: props({ settingsForm, onSave }) });
-    await fireEvent.input(screen.getByLabelText(PEERS), { target: { value: ' 10.0.0.0/24 \n\n192.0.2.10\n' } });
-    await fireEvent.change(screen.getByLabelText(HTTP_MODE), { target: { value: 'optional' } });
-    await fireEvent.change(screen.getByLabelText(HTTPS_MODE), { target: { value: 'required' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Save Network Settings' }));
-
+    const { rerender } = render(NetworkTab, { props: props({ onSave }) });
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    await rerender(props({ onSave, dirty: true }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(onSave).toHaveBeenCalledOnce();
-    expect(proxyProtocolPayload(settingsForm)).toEqual({
-      proxy_protocol_http: 'optional',
-      proxy_protocol_https: 'required',
-      proxy_protocol_trusted_cidrs: ['10.0.0.0/24', '192.0.2.10'],
-    });
   });
 
-  it('sends an emptied list as an empty array, so clearing it reaches the server', () => {
-    expect(
-      proxyProtocolPayload({ proxy_protocol_http: 'off', proxy_protocol_https: 'off', proxy_protocol_trusted_cidrs: '  \n' }),
-    ).toEqual({ proxy_protocol_http: 'off', proxy_protocol_https: 'off', proxy_protocol_trusted_cidrs: [] });
+  it('refuses to save while an entry fails its check', async () => {
+    auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
+    const onSave = vi.fn();
+    render(NetworkTab, { props: props({ onSave, dirty: true }) });
+    await fireEvent.input(screen.getByLabelText(PEERS), { target: { value: '10.0.0.0/24
+not-a-cidr' } });
+    const save = screen.getByRole('button', { name: 'Save changes' });
+    expect(save).toBeDisabled();
+    await fireEvent.click(save);
+    expect(onSave).not.toHaveBeenCalled();
   });
 
   it('shows the server refusal as returned', () => {

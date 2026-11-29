@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type SecurityHeaderPreset } from '../../lib/api';
+  import { api, type GlobalSettingsResponse, type SecurityHeaderPreset } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
   import { validateHeadersMapText } from '../../lib/validators';
@@ -9,12 +9,15 @@
     customPresets: SecurityHeaderPreset[];
     expanded: boolean;
     toggleSection: () => void;
+    /** The settings document a preset write answered, for the page to adopt. */
+    onSaved: (settings: GlobalSettingsResponse) => void;
   }
 
   let {
     customPresets = $bindable(),
     expanded,
     toggleSection,
+    onSaved,
   }: Props = $props();
 
   const builtinPresets: Array<{ name: string; description: string }> = [
@@ -106,6 +109,7 @@
       presetError = res.error.message;
     } else {
       customPresets = res.data?.custom_security_presets ?? updated;
+      if (res.data) onSaved(res.data);
       showPresetForm = false;
       showToast(presetEditing !== null ? 'Preset updated' : 'Preset created', 'success');
     }
@@ -118,6 +122,7 @@
     const res = await api.updateSettings({ custom_security_presets: updated });
     if (!res.error) {
       customPresets = res.data?.custom_security_presets ?? updated;
+      if (res.data) onSaved(res.data);
     }
     deletingPresetIdx = null;
   }
