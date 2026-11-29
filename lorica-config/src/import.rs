@@ -315,6 +315,12 @@ fn validate(data: &ImportData) -> Result<()> {
     data.global_settings
         .validate_proxy_protocol()
         .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))?;
+    // The password policy is refused here on the bounds the management
+    // API publishes, so a hand-edited file cannot set a minimum no
+    // password can meet, or none worth the name.
+    data.global_settings
+        .validate_password_policy()
+        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))?;
 
     // Validate certificate references in routes
     for route in &data.routes {
@@ -448,6 +454,36 @@ mod tests {
     /// The store's export, decoded as a TOML value to edit.
     fn exported(store: &ConfigStore) -> toml::Value {
         toml::from_str(&export_to_toml(store).expect("export")).expect("the export is TOML")
+    }
+
+    #[test]
+    fn an_import_is_held_to_the_password_policy_bounds_the_api_enforces() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let with_min = |min: u32| {
+            let mut document = exported(&store);
+            document
+                .get_mut("global_settings")
+                .and_then(toml::Value::as_table_mut)
+                .expect("test setup: the export carries the settings")
+                .insert(
+                    "password_min_length".into(),
+                    toml::Value::Integer(min.into()),
+                );
+            toml::to_string(&document).expect("re-encodes")
+        };
+        for accepted in [
+            GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR,
+            GlobalSettings::PASSWORD_MAX_LENGTH,
+        ] {
+            parse_toml(&with_min(accepted)).expect("in bounds");
+        }
+        for refused in [
+            GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR - 1,
+            GlobalSettings::PASSWORD_MAX_LENGTH + 1,
+        ] {
+            let err = parse_toml(&with_min(refused)).expect_err("out of bounds");
+            assert!(err.to_string().contains("password_min_length"), "{err}");
+        }
     }
 
     #[test]

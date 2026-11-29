@@ -667,6 +667,36 @@ impl GlobalSettings {
     /// The shipped [`GlobalSettings::stream_access_log_retention`], in
     /// rows: the HTTP access log's default.
     pub const DEFAULT_STREAM_ACCESS_LOG_RETENTION: i64 = 100_000;
+
+    /// The smallest [`GlobalSettings::password_min_length`] the API and an
+    /// import accept: the NIST SP 800-63B floor for a memorised secret.
+    /// Below it the policy stops being one, and an administrator
+    /// lowering it by mistake would not be told.
+    pub const PASSWORD_MIN_LENGTH_FLOOR: u32 = 8;
+
+    /// The longest password Lorica accepts, in bytes, whatever the
+    /// policy, and so the largest [`GlobalSettings::password_min_length`]
+    /// that leaves a password anyone can set. The cap guards the Argon2
+    /// hasher against DoS-sized inputs.
+    pub const PASSWORD_MAX_LENGTH: u32 = 128;
+
+    /// Refuse a password policy no account could satisfy, or one that
+    /// is no policy at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operator-facing reason, naming the setting.
+    pub fn validate_password_policy(&self) -> Result<(), String> {
+        let accepted = Self::PASSWORD_MIN_LENGTH_FLOOR..=Self::PASSWORD_MAX_LENGTH;
+        if !accepted.contains(&self.password_min_length) {
+            return Err(format!(
+                "password_min_length must be in {}..={}",
+                accepted.start(),
+                accepted.end()
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn default_worker_drain_timeout_s() -> u32 {
@@ -1137,6 +1167,30 @@ mod tests {
             flood_threshold_rps,
             flood_strict_rps,
             ..GlobalSettings::default()
+        }
+    }
+
+    #[test]
+    fn the_password_policy_is_held_to_its_floor_and_the_password_cap() {
+        let with_min = |password_min_length: u32| GlobalSettings {
+            password_min_length,
+            ..GlobalSettings::default()
+        };
+        assert!(GlobalSettings::default().validate_password_policy().is_ok());
+        for accepted in [
+            GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR,
+            GlobalSettings::PASSWORD_MAX_LENGTH,
+        ] {
+            assert!(with_min(accepted).validate_password_policy().is_ok());
+        }
+        for refused in [
+            GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR - 1,
+            GlobalSettings::PASSWORD_MAX_LENGTH + 1,
+        ] {
+            let reason = with_min(refused)
+                .validate_password_policy()
+                .expect_err("out of bounds");
+            assert!(reason.contains("password_min_length"), "{reason}");
         }
     }
 

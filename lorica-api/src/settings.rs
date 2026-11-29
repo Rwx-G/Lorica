@@ -103,6 +103,11 @@ const BOT_STASH_PER_PREFIX_MAX_MIN: u32 = 1;
 const BOT_STASH_PER_PREFIX_MAX_MAX: u32 = 1_000_000;
 const MIRROR_MAX_CONCURRENT_MIN: u32 = 1;
 const MIRROR_MAX_CONCURRENT_MAX: u32 = 1_000_000;
+// Review B11. The floor and the ceiling and their reasons live with the
+// setting in `lorica-config`, where the import checks the same bounds.
+const PASSWORD_MIN_LENGTH_MIN: u32 =
+    lorica_config::models::GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR;
+const PASSWORD_MIN_LENGTH_MAX: u32 = lorica_config::models::GlobalSettings::PASSWORD_MAX_LENGTH;
 const OTLP_SAMPLING_RATIO_MIN: f64 = 0.0;
 const OTLP_SAMPLING_RATIO_MAX: f64 = 1.0;
 const CERT_EXPORT_MODE_MAX: u32 = 0o777;
@@ -303,6 +308,16 @@ pub fn settings_schema() -> serde_json::Value {
         "sla_purge_enabled": {
             "type": "boolean",
             "default": d.sla_purge_enabled,
+        },
+        "password_min_length": {
+            "type": "integer",
+            "min": PASSWORD_MIN_LENGTH_MIN,
+            "max": PASSWORD_MIN_LENGTH_MAX,
+            "default": d.password_min_length,
+        },
+        "password_require_complexity": {
+            "type": "boolean",
+            "default": d.password_require_complexity,
         },
         "sla_purge_retention_days": {
             "type": "integer",
@@ -633,6 +648,14 @@ pub struct UpdateSettingsRequest {
     pub upgrade_signing_pubkey_path: Option<String>,
     /// Story 8.8 AC #4. Require auth on `/metrics`.
     pub metrics_require_auth: Option<bool>,
+    /// Story 8.3 AC #8, review B11. Minimum length of a password set
+    /// from now on; stored hashes are never re-checked. Bounds: the
+    /// schema's `password_min_length`.
+    pub password_min_length: Option<u32>,
+    /// Story 8.3 AC #8, review B11. Require an upper-case letter, a
+    /// lower-case letter, a digit and a symbol in a password set from
+    /// now on.
+    pub password_require_complexity: Option<bool>,
     /// Story 8.8 AC #4. Static bearer token accepted on `/metrics`.
     /// An empty (after trim) value clears the token. The masking
     /// sentinel `**REDACTED**` returned by `GET /settings` is treated
@@ -1147,6 +1170,18 @@ pub(crate) async fn update_settings_as(
         )?;
         // Story 8.8 AC #4 + AC #2.
         apply_plain(body.metrics_require_auth, &mut settings.metrics_require_auth);
+        // Review B11. The audit row's changed keys name either field,
+        // like every other security setting this write reaches.
+        apply_ranged(
+            body.password_min_length,
+            &mut settings.password_min_length,
+            PASSWORD_MIN_LENGTH_MIN..=PASSWORD_MIN_LENGTH_MAX,
+            "password_min_length",
+        )?;
+        apply_plain(
+            body.password_require_complexity,
+            &mut settings.password_require_complexity,
+        );
         apply_secret_token(
             body.prometheus_scrape_token,
             &mut settings.prometheus_scrape_token,
@@ -2722,6 +2757,134 @@ mod tests {
         };
         assert_eq!(stored.cert_export_owner_uid, None);
         assert_eq!(stored.cert_export_group_gid, None);
+    }
+
+    #[tokio::test]
+    async fn the_password_policy_is_written_inside_its_published_bounds_and_audited() {
+        // Review B11: the policy had no write path at all.
+        let (state, sessions, limiter, _dir) = audited_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |body: serde_json::Value| {
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(body),
+            )
+        };
+        let schema = super::settings_schema();
+        let min = schema["password_min_length"]["min"]
+            .as_i64()
+            .expect("a published min");
+        let max = schema["password_min_length"]["max"]
+            .as_i64()
+            .expect("a published max");
+        assert_eq!(schema["password_require_complexity"]["type"], "boolean");
+        for value in [min, max] {
+            let answer = put(serde_json::json!({ "password_min_length": value })).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{value}");
+            assert_eq!(parse_data(answer).await["password_min_length"], value);
+        }
+        for value in [min - 1, max + 1] {
+            let answer = put(serde_json::json!({ "password_min_length": value })).await;
+            assert_eq!(answer.status(), StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        }
+        let defaults = lorica_config::models::GlobalSettings::default();
+        let flipped = !defaults.password_require_complexity;
+        let answer = put(serde_json::json!({ "password_require_complexity": flipped })).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(
+            parse_data(answer).await["password_require_complexity"],
+            flipped
+        );
+
+        let rows =
+            crate::automation::test_support::audit_rows_under(&state, "settings.update").await;
+        let named: Vec<&str> = rows.iter().map(|row| row.target_id.as_str()).collect();
+        assert!(named.contains(&"password_min_length"), "{named:?}");
+        assert!(named.contains(&"password_require_complexity"), "{named:?}");
+
+        // The read the dashboard renders the policy from answers both.
+        let read = parse_data(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/settings",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(read["password_min_length"], max);
+        assert_eq!(read["password_require_complexity"], flipped);
+    }
+
+    #[tokio::test]
+    async fn a_password_set_after_a_policy_write_is_held_to_the_new_policy() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let create_user = |username: &'static str, password: String| {
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/users",
+                &admin,
+                Some(serde_json::json!({
+                    "username": username,
+                    "password": password,
+                    "role": "viewer",
+                })),
+            )
+        };
+        let stricter = 20_usize;
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            "/api/v1/settings",
+            &admin,
+            Some(serde_json::json!({
+                "password_min_length": stricter,
+                "password_require_complexity": true,
+            })),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+
+        let complex = |len: usize| format!("Aa1!{}", "x".repeat(len - 4));
+        let short = create_user("short01", complex(stricter - 1)).await;
+        assert_eq!(short.status(), StatusCode::BAD_REQUEST);
+        let long_enough = create_user("long01", complex(stricter)).await;
+        assert_eq!(long_enough.status(), StatusCode::CREATED);
+
+        let floor = lorica_config::models::GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR as usize;
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            "/api/v1/settings",
+            &admin,
+            Some(serde_json::json!({
+                "password_min_length": floor,
+                "password_require_complexity": false,
+            })),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let plain = create_user("plain01", "a".repeat(floor)).await;
+        assert_eq!(plain.status(), StatusCode::CREATED);
+        let too_short = create_user("plain02", "a".repeat(floor - 1)).await;
+        assert_eq!(too_short.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

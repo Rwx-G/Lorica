@@ -71,9 +71,14 @@ dashboard (Story 8.3):
   post-verification timing as a wrong password (no account
   enumeration oracle).
 - Password policy on set/change: minimum 14 characters plus
-  upper/lower/digit/symbol classes (tunable via
-  `password_min_length` / `password_require_complexity`); Argon2id
-  (19 MiB, t=2) for storage.
+  upper/lower/digit/symbol classes by default; Argon2id (19 MiB, t=2)
+  for storage. A SuperAdmin tunes it with `password_min_length` and
+  `password_require_complexity` on `PUT /api/v1/settings` (since
+  1.11.0; before that only a config import could). The accepted range
+  of the minimum is published by `GET /api/v1/settings/schema` and an
+  import is held to the same range. The policy replicates to every node
+  of a fleet, and applies to the next password set, never to a stored
+  hash.
 - Migration details: [migrations/v1.6.0-rbac.md](migrations/v1.6.0-rbac.md).
 
 ### Tamper-evident admin audit log (v1.6.0)
