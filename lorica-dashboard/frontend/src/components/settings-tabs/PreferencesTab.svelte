@@ -273,7 +273,7 @@
   }
 
   .toggle.on {
-    background: var(--color-green);
+    background: var(--color-primary-fill);
   }
 
   .toggle-knob {
@@ -283,7 +283,7 @@
     width: 16px;
     height: 16px;
     border-radius: 50%;
-    background: white;
+    background: var(--color-text-on-fill);
     transition: transform var(--transition-fast);
   }
 
@@ -313,8 +313,8 @@
   }
 
   .toggle-triple button.active {
-    background: var(--color-primary);
-    color: white;
+    background: var(--color-primary-fill);
+    color: var(--color-text-on-fill);
     font-weight: 600;
   }
 

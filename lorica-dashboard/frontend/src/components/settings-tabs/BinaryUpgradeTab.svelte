@@ -515,15 +515,4 @@
     color: var(--color-text-muted);
     margin-left: 0.25rem;
   }
-  .upgrade-confirm .btn-warning {
-    background: var(--color-orange, #f59e0b);
-    color: white;
-  }
-  .upgrade-confirm .btn-warning:hover:not(:disabled) {
-    background: #d97706;
-  }
-  .upgrade-confirm .btn-warning:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
 </style>

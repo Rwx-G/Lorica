@@ -78,7 +78,9 @@
   --color-bg-hover: rgba(0, 0, 0, 0.04);
   --color-bg-elevated: #ffffff;
   --color-text: #334155;
-  --color-text-muted: #64748b;
+  /* Muted text holds WCAG AA (4.5:1) on every surface, row hover
+     included, in both themes (app-contrast.test.ts). */
+  --color-text-muted: #5a697e;
   --color-text-heading: #0f172a;
   --color-primary: #2563eb;
   --color-primary-hover: #1d4ed8;
@@ -102,6 +104,16 @@
   --color-red-text: #991b1b;
   --color-primary-text: #1e40af;
   --color-text-on-solid: #ffffff;
+  /* Fills for solid buttons and toggles, under --color-text-on-fill.
+     The base colours are tuned for text and dots on the page, and in the
+     dark theme they are too light to carry white text at AA. */
+  --color-primary-fill: #2563eb;
+  --color-primary-fill-hover: #1d4ed8;
+  --color-red-fill: #dc2626;
+  --color-red-fill-hover: #b91c1c;
+  --color-orange-fill: #b45309;
+  --color-orange-fill-hover: #92400e;
+  --color-text-on-fill: #ffffff;
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
   --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -120,7 +132,7 @@
   --color-bg-hover: rgba(255, 255, 255, 0.06);
   --color-bg-elevated: #1a2435;
   --color-text: #cbd5e1;
-  --color-text-muted: #64748b;
+  --color-text-muted: #94a3b8;
   --color-text-heading: #f1f5f9;
   --color-primary: #3b82f6;
   --color-primary-hover: #2563eb;
@@ -139,6 +151,13 @@
   --color-red-text: #fca5a5;
   --color-primary-text: #93c5fd;
   --color-text-on-solid: #0b1120;
+  --color-primary-fill: #2563eb;
+  --color-primary-fill-hover: #1d4ed8;
+  --color-red-fill: #dc2626;
+  --color-red-fill-hover: #b91c1c;
+  --color-orange-fill: #b45309;
+  --color-orange-fill-hover: #92400e;
+  --color-text-on-fill: #ffffff;
 
   color-scheme: dark;
   color: var(--color-text);
@@ -221,15 +240,38 @@ input, select, textarea {
 }
 
 .btn-primary {
-  background: var(--color-primary);
-  color: white;
+  background: var(--color-primary-fill);
+  color: var(--color-text-on-fill);
 }
 
-.btn-primary:hover {
-  background: var(--color-primary-hover);
+.btn-primary:hover:not(:disabled) {
+  background: var(--color-primary-fill-hover);
 }
 
-.btn-primary:disabled {
+/* A confirmation that cannot be undone from the dashboard (an upgrade,
+   a cache purge): solid, where .btn-danger below is the subtle tint. */
+.btn-warning {
+  background: var(--color-orange-fill);
+  color: var(--color-text-on-fill);
+}
+
+.btn-warning:hover:not(:disabled) {
+  background: var(--color-orange-fill-hover);
+}
+
+/* The confirm button of a destructive dialog. */
+.btn-danger-solid {
+  background: var(--color-red-fill);
+  color: var(--color-text-on-fill);
+}
+
+.btn-danger-solid:hover:not(:disabled) {
+  background: var(--color-red-fill-hover);
+}
+
+.btn-primary:disabled,
+.btn-warning:disabled,
+.btn-danger-solid:disabled {
   opacity: 0.5;
   cursor: not-allowed;
   transform: none;

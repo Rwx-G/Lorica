@@ -17,7 +17,7 @@
   function confirmClass(s: 'danger' | 'primary' | 'warning'): string {
     if (s === 'primary') return 'btn-primary';
     if (s === 'warning') return 'btn-warning';
-    return 'btn-danger';
+    return 'btn-danger-solid';
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -89,47 +89,4 @@
     gap: 0.75rem;
   }
 
-  .btn {
-    padding: 0.5rem 1rem;
-    border-radius: 0.375rem;
-    font-weight: 500;
-    border: none;
-    font-size: 0.875rem;
-  }
-
-  .btn-cancel {
-    background: var(--color-bg-input);
-    color: var(--color-text);
-  }
-
-  .btn-cancel:hover {
-    background: var(--color-bg-hover);
-  }
-
-  .btn-danger {
-    background: var(--color-red);
-    color: white;
-  }
-
-  .btn-danger:hover {
-    background: #dc2626;
-  }
-
-  .btn-primary {
-    background: var(--color-primary);
-    color: white;
-  }
-
-  .btn-primary:hover {
-    background: var(--color-primary-hover, #2563eb);
-  }
-
-  .btn-warning {
-    background: var(--color-orange, #f59e0b);
-    color: white;
-  }
-
-  .btn-warning:hover {
-    background: #d97706;
-  }
 </style>

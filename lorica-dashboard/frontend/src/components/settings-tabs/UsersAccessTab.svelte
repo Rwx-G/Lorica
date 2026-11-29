@@ -285,7 +285,7 @@
                   </td>
                   <td>{formatDateTime(user.last_login_at)}</td>
                   <td>
-                    <span class="status-pill" class:pill-disabled={user.disabled}>
+                    <span class="badge {user.disabled ? 'badge-gray' : 'badge-green'}">
                       {user.disabled ? 'Disabled' : 'Active'}
                     </span>
                   </td>
@@ -492,18 +492,6 @@
     border-radius: 999px;
     background: var(--color-primary);
     color: var(--color-text-on-solid);
-  }
-
-  .status-pill {
-    font-size: 0.75rem;
-    padding: 0.125rem 0.5rem;
-    border-radius: 999px;
-    background: var(--color-success, #16a34a);
-    color: #fff;
-  }
-
-  .pill-disabled {
-    background: var(--color-text-muted);
   }
 
   .actions-cell {
