@@ -3,7 +3,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../../lib/auth';
 import { clusterStatus } from '../../lib/cluster';
+import { get } from 'svelte/store';
+
 import { api, type EntityDiff, type ImportDiffResponse } from '../../lib/api';
+import { toasts } from '../../lib/toast';
 import ExportImportTab, { changedDiffSections, diffHasChanges } from './ExportImportTab.svelte';
 
 const NO_CHANGE = { added: [], modified: [], removed: [] };
@@ -63,12 +66,13 @@ async function importWith(warnings: string[]): Promise<void> {
   await fireEvent.click(screen.getByRole('button', { name: 'Preview Changes' }));
   await fireEvent.click(await screen.findByRole('button', { name: 'Apply Import' }));
 
-  await screen.findByText('Configuration imported successfully.');
-  expect(onReload).toHaveBeenCalledOnce();
+  await waitFor(() => expect(onReload).toHaveBeenCalledOnce());
+  expect(get(toasts).some((t) => t.type === 'success' && t.message === 'Configuration imported.')).toBe(true);
 }
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  toasts.set([]);
   auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
   clusterStatus.set(null);
 });

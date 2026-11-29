@@ -2,6 +2,7 @@
   import { api, type UserPreferenceResponse } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { canWrite } from '../../lib/auth';
+  import { showToast } from '../../lib/toast';
   import { THEME_PREFERENCE_KEY } from '../../lib/theme';
 
   interface Props {
@@ -43,14 +44,27 @@
   }
 
   async function changePrefValue(pref: UserPreferenceResponse, newVal: string) {
-    await api.updatePreference(pref.id, newVal);
+    const res = await api.updatePreference(pref.id, newVal);
+    if (res.error) {
+      showToast(`Failed to update ${pref.preference_key}: ${res.error.message}`, 'error');
+    } else {
+      showToast(`Preference ${pref.preference_key} updated`, 'success');
+    }
+    // Reloaded either way: a refused change must show the stored value
+    // again, not the one the select was moved to.
     await onReload();
   }
 
   async function confirmDeletePref() {
     if (!deletingPref) return;
-    await api.deletePreference(deletingPref.id);
+    const target = deletingPref;
     deletingPref = null;
+    const res = await api.deletePreference(target.id);
+    if (res.error) {
+      showToast(`Failed to delete ${target.preference_key}: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast(`Preference ${target.preference_key} deleted`, 'success');
     await onReload();
   }
 </script>

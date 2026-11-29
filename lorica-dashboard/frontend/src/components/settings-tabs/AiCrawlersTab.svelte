@@ -146,6 +146,7 @@
         : await api.createAiCrawlerCustom(body);
     if (res.error) {
       formError = res.error.message;
+      showToast(`Failed to save the crawler: ${res.error.message}`, 'error');
       saving = false;
       return;
     }
@@ -165,22 +166,24 @@
     body.enabled = !c.enabled;
     const res = await api.updateAiCrawlerCustom(c.id, body);
     if (res.error) {
-      showToast(res.error.message, 'error');
+      showToast(`Failed to update ${c.name}: ${res.error.message}`, 'error');
     } else {
       customs = customs.map((x) => (x.id === c.id ? (res.data ?? x) : x));
+      showToast(`Crawler ${c.name} ${body.enabled ? 'enabled' : 'disabled'}`, 'success');
     }
   }
 
   async function confirmDelete(): Promise<void> {
     if (deletingId === null) return;
     const id = deletingId;
+    deletingId = null;
     const res = await api.deleteAiCrawlerCustom(id);
     if (res.error) {
-      showToast(res.error.message, 'error');
+      showToast(`Failed to delete the crawler: ${res.error.message}`, 'error');
     } else {
       customs = customs.filter((x) => x.id !== id);
+      showToast('Crawler deleted', 'success');
     }
-    deletingId = null;
   }
 
   async function runTest(): Promise<void> {

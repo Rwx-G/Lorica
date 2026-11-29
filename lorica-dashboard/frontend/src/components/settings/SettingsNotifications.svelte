@@ -182,22 +182,31 @@
 
     const body = { channel: notifChannel, enabled: notifEnabled, config: configStr, alert_types: alertArr };
 
-    if (notifEditing) {
-      const res = await api.updateNotification(notifEditing.id, body);
-      if (res.error) { notifError = res.error.message; notifSaving = false; return; }
-    } else {
-      const res = await api.createNotification(body);
-      if (res.error) { notifError = res.error.message; notifSaving = false; return; }
+    const editing = notifEditing !== null;
+    const res = notifEditing
+      ? await api.updateNotification(notifEditing.id, body)
+      : await api.createNotification(body);
+    notifSaving = false;
+    if (res.error) {
+      notifError = res.error.message;
+      showToast(`Failed to save the notification channel: ${res.error.message}`, 'error');
+      return;
     }
     showNotifForm = false;
-    notifSaving = false;
+    showToast(editing ? 'Notification channel updated' : 'Notification channel created', 'success');
     await onReload();
   }
 
   async function confirmDeleteNotif() {
     if (!deletingNotif) return;
-    await api.deleteNotification(deletingNotif.id);
+    const target = deletingNotif;
     deletingNotif = null;
+    const res = await api.deleteNotification(target.id);
+    if (res.error) {
+      showToast(`Failed to delete the ${target.channel} channel: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast(`Notification channel ${target.channel} deleted`, 'success');
     await onReload();
   }
 

@@ -107,25 +107,31 @@
 
     const body = { name: dnsProviderName.trim(), provider_type: dnsProviderType, config };
 
-    if (dnsProviderEditing) {
-      const res = await api.updateDnsProvider(dnsProviderEditing.id, body);
-      if (res.error) { dnsProviderError = res.error.message; dnsProviderSaving = false; return; }
-    } else {
-      const res = await api.createDnsProvider(body);
-      if (res.error) { dnsProviderError = res.error.message; dnsProviderSaving = false; return; }
+    const editing = dnsProviderEditing !== null;
+    const res = dnsProviderEditing
+      ? await api.updateDnsProvider(dnsProviderEditing.id, body)
+      : await api.createDnsProvider(body);
+    dnsProviderSaving = false;
+    if (res.error) {
+      dnsProviderError = res.error.message;
+      showToast(`Failed to save the DNS provider: ${res.error.message}`, 'error');
+      return;
     }
     showDnsProviderForm = false;
-    dnsProviderSaving = false;
+    showToast(editing ? `DNS provider ${body.name} updated` : `DNS provider ${body.name} created`, 'success');
     await onReload();
   }
 
   async function confirmDeleteDnsProvider() {
     if (!deletingDnsProvider) return;
-    const res = await api.deleteDnsProvider(deletingDnsProvider.id);
-    if (res.error) {
-      showToast(res.error.message, 'error');
-    }
+    const target = deletingDnsProvider;
     deletingDnsProvider = null;
+    const res = await api.deleteDnsProvider(target.id);
+    if (res.error) {
+      showToast(`Failed to delete ${target.name}: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast(`DNS provider ${target.name} deleted`, 'success');
     await onReload();
   }
 

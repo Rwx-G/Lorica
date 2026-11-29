@@ -45,6 +45,7 @@
 
 <script lang="ts">
   import { api } from '../../lib/api';
+  import { showToast } from '../../lib/toast';
   import { canWriteRole, isSuperAdmin } from '../../lib/auth';
 
   interface Props {
@@ -63,7 +64,6 @@
   let importDiff: ImportDiffResponse | null = $state(null);
   let importPreviewing = $state(false);
   let importApplying = $state(false);
-  let importSuccess = $state('');
   let importWarnings: string[] = $state([]);
 
   async function handleExport() {
@@ -72,6 +72,7 @@
     const res = await api.exportConfig();
     if (res.error) {
       exportError = res.error.message;
+      showToast(`Export failed: ${res.error.message}`, 'error');
     } else if (res.data) {
       const blob = new Blob([res.data], { type: 'application/toml' });
       const url = URL.createObjectURL(blob);
@@ -92,7 +93,6 @@
     importToml = await file.text();
     importDiff = null;
     importError = '';
-    importSuccess = '';
     importWarnings = [];
   }
 
@@ -107,6 +107,7 @@
     const res = await api.importPreview(importToml);
     if (res.error) {
       importError = res.error.message;
+      showToast(`Import preview failed: ${res.error.message}`, 'error');
     } else if (res.data) {
       importDiff = res.data;
     }
@@ -116,13 +117,13 @@
   async function applyImport() {
     importApplying = true;
     importError = '';
-    importSuccess = '';
     importWarnings = [];
     const res = await api.importConfig(importToml);
     if (res.error) {
       importError = res.error.message;
+      showToast(`Import failed: ${res.error.message}`, 'error');
     } else {
-      importSuccess = 'Configuration imported successfully.';
+      showToast('Configuration imported.', 'success');
       importWarnings = res.data?.warnings ?? [];
       importDiff = null;
       importToml = '';
@@ -188,9 +189,6 @@
             {/if}
             {#if importError}
               <div class="settings-form-error">{importError}</div>
-            {/if}
-            {#if importSuccess}
-              <div class="form-success">{importSuccess}</div>
             {/if}
             {#if importWarnings.length > 0}
               <div class="import-warnings" role="alert">
@@ -283,12 +281,6 @@
 </section>
 
 <style>
-  .form-success {
-    color: var(--color-green);
-    font-size: 0.8125rem;
-    margin: 0.5rem 0;
-  }
-
   .import-warnings {
     background: var(--color-orange-subtle);
     border: 1px solid var(--color-orange);
