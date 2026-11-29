@@ -55,6 +55,7 @@ import type {
   CertificateSource,
 } from './adcs.generated';
 import type { MatchAnchor, TcpCheckTemplateName } from './health-check-templates.generated';
+import type { CompressionEncoding } from './compression.generated';
 
 export type { AdcsKeyType, AdcsSubjectField, CertificateSource };
 export type { MatchAnchor, TcpCheckTemplateName };
@@ -369,6 +370,11 @@ export interface RouteResponse {
   cors_allowed_methods: string[];
   cors_max_age_s: number | null;
   compression_enabled: boolean;
+  /// The codings compression may use, most preferred first.
+  compression_encodings: CompressionEncoding[];
+  compression_gzip_level: number;
+  compression_brotli_level: number;
+  compression_zstd_level: number;
   retry_attempts: number | null;
   cache_enabled: boolean;
   cache_ttl_s: number;
@@ -588,6 +594,10 @@ export interface CreateRouteRequest {
   cors_allowed_methods?: string[];
   cors_max_age_s?: number;
   compression_enabled?: boolean;
+  compression_encodings?: CompressionEncoding[];
+  compression_gzip_level?: number;
+  compression_brotli_level?: number;
+  compression_zstd_level?: number;
   retry_attempts?: number;
   cache_enabled?: boolean;
   cache_ttl_s?: number;
@@ -662,6 +672,10 @@ export interface UpdateRouteRequest {
   cors_allowed_methods?: string[];
   cors_max_age_s?: number;
   compression_enabled?: boolean;
+  compression_encodings?: CompressionEncoding[];
+  compression_gzip_level?: number;
+  compression_brotli_level?: number;
+  compression_zstd_level?: number;
   retry_attempts?: number;
   cache_enabled?: boolean;
   cache_ttl_s?: number;

@@ -12,6 +12,9 @@ import {
   inferTabFromBackendError,
   wafBodyScanMbToBytes,
   validateWafBodyScanMb,
+  validateCompressionSettings,
+  toggleCompressionEncoding,
+  moveCompressionEncoding,
   ROUTE_DEFAULTS,
   WAF_BODY_SCAN_MAX_BYTES,
   WAF_BODY_SCAN_MIN_BYTES,
@@ -38,6 +41,7 @@ import {
   validateErrorPageHtml,
   validateGroupName,
 } from './validators';
+import { COMPRESSION_ENCODINGS, DEFAULT_COMPRESSION_LEVEL } from './compression.generated';
 
 // ---------------------------------------------------------------------------
 // validateHostname
@@ -583,6 +587,10 @@ describe('routeToFormState', () => {
     websocket_enabled: false,
     access_log_enabled: true,
     compression_enabled: true,
+    compression_encodings: ['br', 'gzip'],
+    compression_gzip_level: 4,
+    compression_brotli_level: 9,
+    compression_zstd_level: 12,
     connect_timeout_s: 10,
     read_timeout_s: 30,
     send_timeout_s: 30,
@@ -669,6 +677,21 @@ describe('routeToFormState', () => {
     expect(
       routeToFormState({ ...mockRoute, case_insensitive_paths: true }).case_insensitive_paths,
     ).toBe(true);
+  });
+
+  it('reads the compression encodings in order and each level, and sends them back', () => {
+    const form = routeToFormState(mockRoute);
+    expect(form.compression_encodings).toEqual(['br', 'gzip']);
+    expect(form.compression_encodings).not.toBe(mockRoute.compression_encodings);
+    expect(form.compression_gzip_level).toBe(4);
+    expect(form.compression_brotli_level).toBe(9);
+    expect(form.compression_zstd_level).toBe(12);
+    for (const request of [formStateToUpdateRequest(form), formStateToCreateRequest(form)]) {
+      expect(request.compression_encodings).toEqual(['br', 'gzip']);
+      expect(request.compression_gzip_level).toBe(4);
+      expect(request.compression_brotli_level).toBe(9);
+      expect(request.compression_zstd_level).toBe(12);
+    }
   });
 
   it('maps a null waf_body_scan_max_bytes to an empty field', () => {
@@ -912,6 +935,10 @@ describe('header_rules', () => {
       cors_allowed_methods: [],
       cors_max_age_s: null,
       compression_enabled: false,
+      compression_encodings: ['gzip', 'br', 'zstd'],
+      compression_gzip_level: 6,
+      compression_brotli_level: 6,
+      compression_zstd_level: 6,
       retry_attempts: null,
       cache_enabled: false,
       cache_ttl_s: 300,
@@ -998,6 +1025,10 @@ describe('header_rules', () => {
       cors_allowed_methods: [],
       cors_max_age_s: null,
       compression_enabled: false,
+      compression_encodings: ['gzip', 'br', 'zstd'],
+      compression_gzip_level: 6,
+      compression_brotli_level: 6,
+      compression_zstd_level: 6,
       retry_attempts: null,
       cache_enabled: false,
       cache_ttl_s: 300,
@@ -1142,6 +1173,10 @@ describe('traffic_splits', () => {
       cors_allowed_methods: [],
       cors_max_age_s: null,
       compression_enabled: false,
+      compression_encodings: ['gzip', 'br', 'zstd'],
+      compression_gzip_level: 6,
+      compression_brotli_level: 6,
+      compression_zstd_level: 6,
       retry_attempts: null,
       cache_enabled: false,
       cache_ttl_s: 300,
@@ -1278,6 +1313,10 @@ describe('forward_auth', () => {
       cors_allowed_methods: [],
       cors_max_age_s: null,
       compression_enabled: false,
+      compression_encodings: ['gzip', 'br', 'zstd'],
+      compression_gzip_level: 6,
+      compression_brotli_level: 6,
+      compression_zstd_level: 6,
       retry_attempts: null,
       cache_enabled: false,
       cache_ttl_s: 300,
@@ -1445,6 +1484,10 @@ describe('mirror', () => {
       cors_allowed_methods: [],
       cors_max_age_s: null,
       compression_enabled: false,
+      compression_encodings: ['gzip', 'br', 'zstd'],
+      compression_gzip_level: 6,
+      compression_brotli_level: 6,
+      compression_zstd_level: 6,
       retry_attempts: null,
       cache_enabled: false,
       cache_ttl_s: 300,
@@ -1739,6 +1782,10 @@ describe('cache_vary_headers round-trip', () => {
       cors_allowed_methods: [],
       cors_max_age_s: null,
       compression_enabled: false,
+      compression_encodings: ['gzip', 'br', 'zstd'],
+      compression_gzip_level: 6,
+      compression_brotli_level: 6,
+      compression_zstd_level: 6,
       retry_attempts: null,
       cache_enabled: true,
       cache_ttl_s: 300,
@@ -2089,5 +2136,68 @@ describe('waf_body_scan_max_mb', () => {
 
   it('maps a backend rejection to the Protection tab', () => {
     expect(inferTabFromBackendError('waf_body_scan_max_bytes must be in 4096..=67108864')).toBe('protection');
+  });
+});
+
+describe('route compression settings', () => {
+  function makeForm(overrides: Partial<RouteFormState> = {}): RouteFormState {
+    return { ...ROUTE_DEFAULTS, hostname: 'test.com', compression_enabled: true, ...overrides };
+  }
+
+  it('defaults to every encoding in the generated order, each at the default level', () => {
+    expect(ROUTE_DEFAULTS.compression_encodings).toEqual(COMPRESSION_ENCODINGS.map((e) => e.token));
+    for (const spec of COMPRESSION_ENCODINGS) {
+      expect(ROUTE_DEFAULTS[spec.levelField]).toBe(DEFAULT_COMPRESSION_LEVEL);
+    }
+    expect(validateCompressionSettings(makeForm())).toBeNull();
+    expect(getModifiedFields(makeForm()).has('compression_encodings')).toBe(false);
+  });
+
+  it('holds each level to its own range, at both ends', () => {
+    for (const spec of COMPRESSION_ENCODINGS) {
+      for (const [level, valid] of [
+        [spec.minLevel, true],
+        [spec.maxLevel, true],
+        [spec.minLevel - 1, false],
+        [spec.maxLevel + 1, false],
+        [2.5, false],
+      ] as const) {
+        const message = validateCompressionSettings(makeForm({ [spec.levelField]: level }));
+        expect(message === null, `${spec.token} at ${level}`).toBe(valid);
+        if (message !== null) expect(message).toContain(spec.token);
+      }
+    }
+  });
+
+  it('refuses an empty list and a coding listed twice', () => {
+    expect(validateCompressionSettings(makeForm({ compression_encodings: [] }))).toMatch(/at least one/);
+    expect(validateCompressionSettings(makeForm({ compression_encodings: ['br', 'br'] }))).toMatch(/once/);
+  });
+
+  it('reports a compression error on the Transform tab, from both validators', () => {
+    const form = makeForm({ compression_gzip_level: 0 });
+    expect(validateRouteFormWithTab(form).tab).toBe('transform');
+    expect(validateRouteForm(form)).toContain('gzip');
+  });
+
+  it('maps a backend refusal of a level to the Transform tab', () => {
+    for (const spec of COMPRESSION_ENCODINGS) {
+      expect(inferTabFromBackendError(`${spec.levelField} must be in 1..=9, got 10`)).toBe('transform');
+    }
+    expect(inferTabFromBackendError('compression_encodings lists `br` twice')).toBe('transform');
+  });
+
+  it('adds a coding last, removes one, and reorders within the list', () => {
+    expect(toggleCompressionEncoding(['gzip'], 'zstd', true)).toEqual(['gzip', 'zstd']);
+    expect(toggleCompressionEncoding(['gzip', 'zstd'], 'gzip', false)).toEqual(['zstd']);
+    expect(toggleCompressionEncoding(['gzip', 'zstd'], 'zstd', true)).toEqual(['gzip', 'zstd']);
+    expect(moveCompressionEncoding(['gzip', 'br', 'zstd'], 'zstd', -1)).toEqual(['gzip', 'zstd', 'br']);
+    expect(moveCompressionEncoding(['gzip', 'br', 'zstd'], 'gzip', -1)).toEqual(['gzip', 'br', 'zstd']);
+    expect(moveCompressionEncoding(['gzip', 'br', 'zstd'], 'gzip', 5)).toEqual(['br', 'zstd', 'gzip']);
+    expect(moveCompressionEncoding(['gzip'], 'br', 1)).toEqual(['gzip']);
+  });
+
+  it('marks a changed order as modified', () => {
+    expect(getModifiedFields(makeForm({ compression_encodings: ['br', 'gzip', 'zstd'] })).has('compression_encodings')).toBe(true);
   });
 });

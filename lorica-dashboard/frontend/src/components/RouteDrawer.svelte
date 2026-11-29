@@ -269,7 +269,7 @@
 
     // Transform (compression is the smallest flag worth surfacing)
     if (form.compression_enabled) {
-      chips.push({ label: 'gzip', tone: 'teal' });
+      chips.push({ label: form.compression_encodings.join(' / ') || 'compression', tone: 'teal' });
     }
 
     return chips;
