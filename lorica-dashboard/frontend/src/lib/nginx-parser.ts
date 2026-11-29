@@ -9,6 +9,12 @@
  * @license Apache-2.0
  */
 
+import {
+  COMPRESSION_ENCODINGS,
+  DEFAULT_COMPRESSION_LEVEL,
+  type CompressionEncoding,
+} from './compression.generated';
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -82,6 +88,12 @@ export interface NginxParseResult {
   streamServers: NginxStreamServer[];
   /** `upstream` blocks inside `stream {}`. Never used to resolve an HTTP `proxy_pass`. */
   streamUpstreams: NginxStreamUpstream[];
+  /**
+   * The compression directives (`COMPRESSION_DIRECTIVES`) set in `http {}`
+   * or at the top level, which nginx applies to every server that does
+   * not set its own.
+   */
+  httpDirectives: NginxDirective[];
   diagnostics: NginxDiagnostic[];
 }
 
@@ -131,6 +143,16 @@ export interface LoricaRouteImport {
   rate_limit_burst: number | null;
   cache_enabled: boolean;
   cache_ttl_s: number;
+  compression_enabled: boolean;
+  compression_encodings: CompressionEncoding[];
+  compression_gzip_level: number;
+  compression_brotli_level: number;
+  /**
+   * The `gzip`, `brotli` and `*_comp_level` directives as read, in
+   * directive order, turned into the compression fields once the whole
+   * server is read (`resolveCompression`).
+   */
+  _nginxCompression?: NginxCompression;
   path_rules: PathRuleImport[];
   return_status: number | null;
   /** Detected ssl_certificate path from Nginx config. */
@@ -140,6 +162,32 @@ export interface LoricaRouteImport {
   /** Tracks which fields were explicitly imported (vs defaults). */
   importedFields: Set<string>;
 }
+
+/** The compression directives of one server, as nginx would apply them. */
+export interface NginxCompression {
+  gzip?: boolean;
+  brotli?: boolean;
+  gzipLevel?: { value: string; line: number };
+  brotliLevel?: { value: string; line: number };
+}
+
+/**
+ * The directives nginx inherits from `http {}` that the import reads:
+ * the switches and levels of gzip and of the Brotli module
+ * (`ngx_brotli`). The rest of the gzip family stays annotated only.
+ */
+export const COMPRESSION_DIRECTIVES: ReadonlySet<string> = new Set([
+  'gzip',
+  'gzip_comp_level',
+  'brotli',
+  'brotli_comp_level',
+]);
+
+/**
+ * The level nginx compresses at when a server turns a module on without
+ * a level: `gzip_comp_level` defaults to 1, `brotli_comp_level` to 6.
+ */
+const NGINX_DEFAULT_LEVEL: Record<'gzip' | 'br', number> = { gzip: 1, br: 6 };
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -262,6 +310,22 @@ type DirectiveHandler = (
  * a LoricaRouteImport.
  */
 const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
+  gzip: (v, r) => {
+    r._nginxCompression = { ...r._nginxCompression, gzip: v.trim() === 'on' };
+  },
+
+  gzip_comp_level: (v, r, _diagnostics, line) => {
+    r._nginxCompression = { ...r._nginxCompression, gzipLevel: { value: v.trim(), line } };
+  },
+
+  brotli: (v, r) => {
+    r._nginxCompression = { ...r._nginxCompression, brotli: v.trim() === 'on' };
+  },
+
+  brotli_comp_level: (v, r, _diagnostics, line) => {
+    r._nginxCompression = { ...r._nginxCompression, brotliLevel: { value: v.trim(), line } };
+  },
+
   server_name: (v, r) => {
     const names = v.split(/\s+/).filter(Boolean);
     if (names.length > 0) {
@@ -656,6 +720,7 @@ export function parseNginxConfig(text: string): NginxParseResult {
   const upstreams: NginxUpstream[] = [];
   const streamServers: NginxStreamServer[] = [];
   const streamUpstreams: NginxStreamUpstream[] = [];
+  const httpDirectives: NginxDirective[] = [];
   const diagnostics: NginxDiagnostic[] = [];
 
   const blockStack: BlockFrame[] = [{ type: 'root', name: '', startLine: 0 }];
@@ -882,6 +947,11 @@ export function parseNginxConfig(text: string): NginxParseResult {
         if (nameLower === 'proxy_pass') {
           currentLocation.proxyPass = value;
         }
+      } else if (
+        COMPRESSION_DIRECTIVES.has(nameLower) &&
+        (currentFrame?.type === 'root' || (currentFrame?.type === 'other' && currentFrame.name === 'http'))
+      ) {
+        httpDirectives.push(directive);
       } else if (currentFrame?.type === 'server' && currentServer) {
         currentServer.directives.push(directive);
         if (nameLower === 'listen') {
@@ -921,7 +991,7 @@ export function parseNginxConfig(text: string): NginxParseResult {
     }
   }
 
-  return { servers, upstreams, streamServers, streamUpstreams, diagnostics };
+  return { servers, upstreams, streamServers, streamUpstreams, httpDirectives, diagnostics };
 }
 
 // ---------------------------------------------------------------------------
@@ -960,10 +1030,76 @@ function createDefaultRoute(): LoricaRouteImport {
     rate_limit_burst: null,
     cache_enabled: false,
     cache_ttl_s: 0,
+    compression_enabled: false,
+    compression_encodings: COMPRESSION_ENCODINGS.map((e) => e.token),
+    compression_gzip_level: DEFAULT_COMPRESSION_LEVEL,
+    compression_brotli_level: DEFAULT_COMPRESSION_LEVEL,
     path_rules: [],
     return_status: null,
     importedFields: new Set<string>(),
   };
+}
+
+/**
+ * The level nginx would use for `encoding`, brought into the range Lorica
+ * accepts (`COMPRESSION_ENCODINGS`), with a warning when it had to move.
+ */
+function importedLevel(
+  encoding: 'gzip' | 'br',
+  directive: { value: string; line: number } | undefined,
+  diagnostics: NginxDiagnostic[],
+): number {
+  const spec = COMPRESSION_ENCODINGS.find((e) => e.token === encoding);
+  const fallback = NGINX_DEFAULT_LEVEL[encoding];
+  if (!spec || !directive) return fallback;
+  const name = encoding === 'gzip' ? 'gzip_comp_level' : 'brotli_comp_level';
+  const level = Number(directive.value);
+  if (!Number.isInteger(level)) {
+    diagnostics.push({
+      level: 'warning',
+      line: directive.line,
+      message: `${name} "${directive.value}" is not a level; nginx's default ${fallback} is used.`,
+      directive: name,
+    });
+    return fallback;
+  }
+  const clamped = Math.min(spec.maxLevel, Math.max(spec.minLevel, level));
+  if (clamped !== level) {
+    diagnostics.push({
+      level: 'warning',
+      line: directive.line,
+      message: `${name} ${level} is outside the ${spec.minLevel} to ${spec.maxLevel} Lorica accepts; ${clamped} is used.`,
+      directive: name,
+    });
+  }
+  return clamped;
+}
+
+/**
+ * Turn the compression directives read for `route` into its compression
+ * fields. nginx's Brotli filter runs ahead of gzip, so a client that
+ * accepts both gets Brotli: with both on the route prefers `br`, then
+ * `gzip`. A server that names neither switch keeps the defaults, off.
+ */
+function resolveCompression(route: LoricaRouteImport, diagnostics: NginxDiagnostic[]): void {
+  const read = route._nginxCompression;
+  if (!read || (read.gzip === undefined && read.brotli === undefined)) return;
+  const encodings: CompressionEncoding[] = [];
+  if (read.brotli) encodings.push('br');
+  if (read.gzip) encodings.push('gzip');
+  route.compression_enabled = encodings.length > 0;
+  route.importedFields.add('compression_enabled');
+  if (encodings.length === 0) return;
+  route.compression_encodings = encodings;
+  route.importedFields.add('compression_encodings');
+  if (read.gzip) {
+    route.compression_gzip_level = importedLevel('gzip', read.gzipLevel, diagnostics);
+    route.importedFields.add('compression_gzip_level');
+  }
+  if (read.brotli) {
+    route.compression_brotli_level = importedLevel('br', read.brotliLevel, diagnostics);
+    route.importedFields.add('compression_brotli_level');
+  }
 }
 
 /**
@@ -1049,21 +1185,15 @@ export const LORICA_HANDLED_DIRECTIVES: Record<string, string> = {
   log_subrequest: 'ignored: not applicable',
   open_log_file_cache: 'ignored: not applicable',
   // Compression
-  gzip: 'Lorica: compression_enabled',
   gzip_types: 'ignored: fixed type list',
   gzip_vary: 'Lorica: compression auto',
   gzip_proxied: 'Lorica: compression auto',
-  gzip_comp_level: 'ignored: fixed compression level',
   gzip_min_length: 'ignored: fixed minimum length',
   gzip_disable: 'Lorica: compression auto',
   gzip_buffers: 'Lorica: compression auto',
   gzip_http_version: 'Lorica: compression auto',
   gzip_static: 'ignored: static files',
-  // compression_enabled also compresses with Brotli, for a client that
-  // lists br first.
-  brotli: 'Lorica: compression_enabled',
   brotli_types: 'ignored: fixed type list',
-  brotli_comp_level: 'ignored: fixed compression level',
   brotli_min_length: 'ignored: fixed minimum length',
   brotli_static: 'ignored: static files',
   // Server/networking
@@ -1492,6 +1622,16 @@ function locationToPathRule(
     rule.return_status = 301;
   }
 
+  if (tempRoute._nginxCompression) {
+    const first = location.directives.find((d) => COMPRESSION_DIRECTIVES.has(d.name));
+    diagnostics.push({
+      level: 'info',
+      line: first?.line ?? 0,
+      message: `Compression set in location ${location.path} is not imported: Lorica sets compression per route, from the server and its "location /".`,
+      directive: first?.name,
+    });
+  }
+
   // Skip empty rules that have no meaningful overrides
   const hasOverride = rule.backend_addresses || rule.cache_enabled != null ||
     rule.response_headers || rule.rate_limit_rps != null ||
@@ -1533,6 +1673,11 @@ export function convertToLoricaRoutes(result: NginxParseResult): LoricaRouteImpo
       route.importedFields.add('certificate_needed');
     }
 
+    // Compression set in http {} first, so the server's own wins.
+    for (const dir of result.httpDirectives) {
+      applyDirective(dir, route, diagnostics);
+    }
+
     // Apply server-level directives
     for (const dir of server.directives) {
       applyDirective(dir, route, diagnostics);
@@ -1540,6 +1685,7 @@ export function convertToLoricaRoutes(result: NginxParseResult): LoricaRouteImpo
 
     if (server.locations.length === 0) {
       // No locations: simple route
+      resolveCompression(route, diagnostics);
       resolveUpstreams(route, result.upstreams);
       routes.push(route);
     } else {
@@ -1563,6 +1709,7 @@ export function convertToLoricaRoutes(result: NginxParseResult): LoricaRouteImpo
         }
       }
 
+      resolveCompression(route, diagnostics);
       resolveUpstreams(route, result.upstreams);
       routes.push(route);
     }

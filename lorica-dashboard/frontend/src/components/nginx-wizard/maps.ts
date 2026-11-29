@@ -27,6 +27,10 @@ export const FIELD_LABELS: Record<string, string> = {
   rate_limit_burst: 'Rate limit burst',
   cache_enabled: 'Cache enabled',
   cache_ttl_s: 'Cache TTL (s)',
+  compression_enabled: 'Compression',
+  compression_encodings: 'Compression encodings',
+  compression_gzip_level: 'gzip level',
+  compression_brotli_level: 'Brotli level',
   path_rules: 'Path rules',
   return_status: 'Return status',
 };
@@ -56,6 +60,10 @@ export const NGINX_DIRECTIVE_MAP: Record<string, string> = {
   rate_limit_burst: 'limit_req burst=',
   cache_enabled: 'proxy_cache',
   cache_ttl_s: 'proxy_cache_valid',
+  compression_enabled: 'gzip / brotli',
+  compression_encodings: 'gzip / brotli',
+  compression_gzip_level: 'gzip_comp_level',
+  compression_brotli_level: 'brotli_comp_level',
   path_rules: 'location (sub-paths)',
   return_status: 'return (status)',
 };
@@ -77,6 +85,10 @@ export const LORICA_ANNOTATION: Record<string, string> = {
   rewrite: 'path_rewrite',
   return: 'force_https / redirect_to',
   location: 'path_prefix',
+  gzip: 'compression_enabled, compression_encodings',
+  gzip_comp_level: 'compression_gzip_level',
+  brotli: 'compression_enabled, compression_encodings',
+  brotli_comp_level: 'compression_brotli_level',
 };
 
 // Builtin security header presets for comparison.
