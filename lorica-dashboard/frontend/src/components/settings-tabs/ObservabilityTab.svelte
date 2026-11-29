@@ -192,7 +192,7 @@
           type="range"
           min="0"
           max="1"
-          step="0.05"
+          step="0.01"
           bind:value={settingsForm.otlp_sampling_ratio}
         />
         <span class="hint">

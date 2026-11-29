@@ -84,3 +84,14 @@ describe('ObservabilityTab metrics settings', () => {
     expect(screen.queryByLabelText('Scrape token')).not.toBeInTheDocument();
   });
 });
+
+describe('ObservabilityTab sampling ratio', () => {
+  it('sets the ratio to the hundredth, as the server accepts any value in 0..1', async () => {
+    const settingsForm = form();
+    render(ObservabilityTab, { props: props({ settingsForm }) });
+    const slider = screen.getByLabelText(/^Sampling ratio/) as HTMLInputElement;
+    expect(slider.step).toBe('0.01');
+    await fireEvent.input(slider, { target: { value: '0.01' } });
+    expect(settingsForm.otlp_sampling_ratio).toBe(0.01);
+  });
+});

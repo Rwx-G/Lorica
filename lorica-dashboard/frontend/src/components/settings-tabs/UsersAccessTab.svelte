@@ -159,9 +159,24 @@
     await load();
   }
 
-  async function changeRole(user: UserResponse, e: Event) {
+  // A role change takes effect on the account's next request, so it is
+  // confirmed first; until it is, the select shows the stored role.
+  let pendingRole: { user: UserResponse; role: Role; select: HTMLSelectElement } | null = $state(null);
+
+  function requestRoleChange(user: UserResponse, e: Event) {
     const select = e.currentTarget as HTMLSelectElement;
-    const role = select.value as Role;
+    pendingRole = { user, role: select.value as Role, select };
+  }
+
+  function cancelRoleChange() {
+    if (pendingRole) pendingRole.select.value = pendingRole.user.role;
+    pendingRole = null;
+  }
+
+  async function confirmRoleChange() {
+    if (pendingRole === null) return;
+    const { user, role, select } = pendingRole;
+    pendingRole = null;
     const res = await api.updateUser(user.id, { role });
     if (res.error) {
       showToast(res.error.message, 'error');
@@ -255,10 +270,16 @@
                     {#if user.username === ownUsername}<span class="you-badge">you</span>{/if}
                   </td>
                   <td>
+                    <!--
+                      Your own role is not changed from here: a super admin
+                      demoting themselves loses this page on the next request.
+                    -->
                     <select
                       value={user.role}
-                      onchange={(e) => changeRole(user, e)}
+                      onchange={(e) => requestRoleChange(user, e)}
                       aria-label={`Role of ${user.username}`}
+                      disabled={user.username === ownUsername}
+                      title={user.username === ownUsername ? 'You cannot change your own role' : undefined}
                     >
                       <option value="super_admin">Super admin</option>
                       <option value="operator">Operator</option>
@@ -416,6 +437,17 @@
       </div>
     </form>
   </div>
+{/if}
+
+{#if pendingRole !== null}
+  <ConfirmDialog
+    title={`Change the role of ${pendingRole.user.username}?`}
+    message={`${pendingRole.user.username} becomes ${roleLabels[pendingRole.role]} (was ${roleLabels[pendingRole.user.role]}). The change applies to their next request.`}
+    confirmLabel="Change role"
+    confirmStyle="primary"
+    onconfirm={confirmRoleChange}
+    oncancel={cancelRoleChange}
+  />
 {/if}
 
 {#if deleteTarget !== null}

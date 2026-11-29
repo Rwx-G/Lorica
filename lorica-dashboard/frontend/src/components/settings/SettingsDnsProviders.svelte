@@ -66,8 +66,11 @@
     dnsProviderEditing = p;
     dnsProviderName = p.name;
     dnsProviderType = p.provider_type;
-    // Credentials are write-only, fields start empty on edit
-    dpOvhEndpoint = 'eu.api.ovh.com';
+    // Credentials are write-only, fields start empty on edit. The stored
+    // OVH endpoint is not shown back either, and an update replaces the
+    // whole configuration: preselecting one would move a provider to it
+    // silently, so the operator picks it again.
+    dpOvhEndpoint = '';
     dpOvhAppKey = '';
     dpOvhAppSecret = '';
     dpOvhConsumerKey = '';
@@ -86,6 +89,11 @@
 
     if (!dnsProviderName.trim()) {
       dnsProviderError = 'Name is required';
+      dnsProviderSaving = false;
+      return;
+    }
+    if (dnsProviderType === 'ovh' && dpOvhEndpoint === '') {
+      dnsProviderError = 'Choose the OVH API endpoint: the stored one is not shown back, and the update replaces it.';
       dnsProviderSaving = false;
       return;
     }
@@ -239,8 +247,11 @@
           <input id="dp-ovh-ck" type="password" bind:value={dpOvhConsumerKey} placeholder="OVH Consumer Key" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-ovh-endpoint">API Endpoint</label>
+          <label for="dp-ovh-endpoint">API Endpoint <span class="settings-required">*</span></label>
           <select id="dp-ovh-endpoint" bind:value={dpOvhEndpoint}>
+            {#if dpOvhEndpoint === ''}
+              <option value="" disabled>Choose the endpoint</option>
+            {/if}
             <option value="eu.api.ovh.com">Europe (eu.api.ovh.com)</option>
             <option value="ca.api.ovh.com">Canada (ca.api.ovh.com)</option>
             <option value="api.us.ovhcloud.com">US (api.us.ovhcloud.com)</option>

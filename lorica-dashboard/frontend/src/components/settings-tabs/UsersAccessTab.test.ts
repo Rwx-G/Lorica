@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { ComponentProps } from 'svelte';
 
@@ -39,7 +39,9 @@ beforeEach(() => {
   vi.restoreAllMocks();
   auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
   clusterStatus.set(null);
-  vi.spyOn(api, 'listUsers').mockResolvedValue({ data: [user()] });
+  vi.spyOn(api, 'listUsers').mockResolvedValue({
+    data: [user(), user({ id: 'u-2', username: 'jdoe', role: 'operator' })],
+  });
 });
 
 afterEach(() => {
@@ -101,5 +103,34 @@ describe('UsersAccessTab password policy', () => {
     await fireEvent.input(field, { target: { value: '16' } });
     expect(settingsForm.password_min_length).toBe(16);
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+});
+
+describe('UsersAccessTab role changes', () => {
+  it('does not let the signed-in admin change their own role', async () => {
+    render(UsersAccessTab, { props: props() });
+    expect(await screen.findByLabelText('Role of admin')).toBeDisabled();
+    expect(screen.getByLabelText('Role of jdoe')).toBeEnabled();
+  });
+
+  it('asks before changing a role, and keeps the stored one on cancel', async () => {
+    const update = vi.spyOn(api, 'updateUser');
+    render(UsersAccessTab, { props: props() });
+    const select = (await screen.findByLabelText('Role of jdoe')) as HTMLSelectElement;
+    await fireEvent.change(select, { target: { value: 'super_admin' } });
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent('jdoe becomes Super admin (was Operator)');
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(update).not.toHaveBeenCalled();
+    expect(select.value).toBe('operator');
+  });
+
+  it('changes the role once confirmed', async () => {
+    const update = vi.spyOn(api, 'updateUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, { props: props() });
+    await fireEvent.change(await screen.findByLabelText('Role of jdoe'), { target: { value: 'viewer' } });
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Change role' }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith('u-2', { role: 'viewer' }));
   });
 });
