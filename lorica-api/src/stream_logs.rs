@@ -46,7 +46,9 @@ use strum::VariantArray as _;
 
 use crate::db::log_db_blocking;
 use crate::error::{json_data, ApiError};
-use crate::log_store::{like_operand, LogStore, RetentionOutcome, LIKE_ESCAPE};
+use crate::log_store::{
+    like_operand, LogStore, RetentionOutcome, RowCappedTable, LIKE_ESCAPE, LOG_RETENTION_CHUNK,
+};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -669,12 +671,6 @@ impl StreamLogFilter {
     }
 }
 
-/// The `(MIN, MAX)` ids of `stream_access_logs` as two scalar subqueries,
-/// each one seek at an end of the rowid (see `LogStore`'s access-log
-/// span for why not one select).
-const STREAM_LOG_SPAN_SQL: &str = "SELECT (SELECT MIN(id) FROM stream_access_logs), \
-    (SELECT MAX(id) FROM stream_access_logs)";
-
 fn select_rows(
     conn: &Connection,
     sql: &str,
@@ -848,53 +844,30 @@ impl LogStore {
 
     /// Trim `stream_access_logs` to its newest `max_entries` rows
     /// (`stream_access_log_retention`; the caller skips `0`, unlimited),
-    /// touching no other table. The same span estimate as
-    /// [`LogStore::enforce_retention`]: `MAX - MIN + 1` from two seeks,
-    /// which over-counts after gaps and so trims at worst slightly more,
-    /// never a whole-table `COUNT(*)` under the writers' lock.
-    /// `undrained` counts the deleted rows above `drain_cursor`, the
-    /// fleet drain's position once it ships stream rows.
+    /// touching no other table, as [`LogStore::trim_oldest_rows`]
+    /// describes for every row-capped log table: sized once from the id
+    /// span, deleted oldest first in chunks with the connection released
+    /// between them. `undrained` counts the deleted rows above
+    /// `drain_cursor`, the fleet drain's position once it ships stream
+    /// rows. Blocking: call it from a blocking thread, never on an async
+    /// runtime's worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQLite error text on a read or delete failure.
+    /// Chunks deleted before the failure stay deleted.
     pub fn enforce_stream_retention(
         &self,
         max_entries: u64,
         drain_cursor: Option<u64>,
     ) -> Result<RetentionOutcome, String> {
-        let conn = self.stream_conn();
-        let span: Option<(i64, i64)> = conn
-            .query_row(STREAM_LOG_SPAN_SQL, [], |row| {
-                let low: Option<i64> = row.get(0)?;
-                let high: Option<i64> = row.get(1)?;
-                Ok(low.zip(high))
-            })
-            .map_err(|e| format!("failed to compute stream log bounds: {e}"))?;
-        let approx_count = span.map_or(0, |(low, high)| u64::try_from(high - low + 1).unwrap_or(0));
-        if approx_count <= max_entries {
-            return Ok(RetentionOutcome::default());
-        }
-        let to_delete = sql_int(approx_count - max_entries);
-        let undrained = match drain_cursor {
-            Some(cursor) => conn
-                .query_row(
-                    "SELECT COUNT(*) FROM stream_access_logs
-                     WHERE id > ?1
-                       AND id IN (SELECT id FROM stream_access_logs ORDER BY id ASC LIMIT ?2)",
-                    params![sql_int(cursor), to_delete],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|e| format!("failed to count undrained stream rows: {e}"))?,
-            None => 0,
-        };
-        let deleted = conn
-            .execute(
-                "DELETE FROM stream_access_logs
-                 WHERE id IN (SELECT id FROM stream_access_logs ORDER BY id ASC LIMIT ?1)",
-                params![to_delete],
-            )
-            .map_err(|e| format!("failed to enforce stream log retention: {e}"))?;
-        Ok(RetentionOutcome {
-            deleted: deleted as u64,
-            undrained: u64::try_from(undrained).unwrap_or(0),
-        })
+        self.trim_oldest_rows(
+            RowCappedTable::Stream,
+            max_entries,
+            drain_cursor,
+            LOG_RETENTION_CHUNK,
+            || {},
+        )
     }
 }
 

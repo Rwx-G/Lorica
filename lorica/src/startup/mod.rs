@@ -419,6 +419,10 @@ fn follower_identity() -> lorica_config::models::ClusterIdentity {
 /// on any node whose log store was missing, which is exactly the
 /// degraded node where stale rows accumulate unnoticed.
 ///
+/// Every log-store job runs on the blocking pool and deletes in chunks
+/// that release the store's connection between them: the runtime this
+/// loop shares, on the supervisor, answers the workers' breaker RPCs.
+///
 /// The loop ends with `shutdown`, the process's shutdown signal: a hot
 /// upgrade's outgoing generation leaves retention to the new one
 /// (Story 12.11 D-b). Must be called from within a tokio runtime
@@ -470,10 +474,20 @@ pub(crate) fn spawn_retention_loop(
                 let s = retention_config_store.lock().await;
                 FanInDrainCursors::read(&s)
             };
+            // Off the runtime, like every log-store job below: a busy node
+            // owes millions of rows to this pass, and on the supervisor
+            // this runtime also answers the workers' breaker RPCs, which
+            // every HTTP request waits on. Held here, the delete stalled
+            // traffic for seconds once an hour.
             if let Some(logs) = &retention_log_store {
                 if retention > 0 {
-                    match logs.enforce_retention(retention as u64, access_cursor) {
-                        Ok(outcome) => {
+                    let logs = Arc::clone(logs);
+                    let trimmed = tokio::task::spawn_blocking(move || {
+                        logs.enforce_retention(retention as u64, access_cursor)
+                    })
+                    .await;
+                    match trimmed {
+                        Ok(Ok(outcome)) => {
                             if outcome.undrained > 0 {
                                 tracing::warn!(
                                     rows = outcome.undrained,
@@ -488,8 +502,11 @@ pub(crate) fn spawn_retention_loop(
                                 );
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             tracing::warn!(error = %e, "access log retention cleanup failed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "access log retention task failed");
                         }
                     }
                 }
@@ -498,8 +515,13 @@ pub(crate) fn spawn_retention_loop(
                 // unlimited. Counted against the fleet drain's stream
                 // cursor as the access rows are against theirs (D-i).
                 if let Ok(max @ 1..) = u64::try_from(stream_retention) {
-                    match logs.enforce_stream_retention(max, stream_cursor) {
-                        Ok(outcome) => {
+                    let logs = Arc::clone(logs);
+                    let trimmed = tokio::task::spawn_blocking(move || {
+                        logs.enforce_stream_retention(max, stream_cursor)
+                    })
+                    .await;
+                    match trimmed {
+                        Ok(Ok(outcome)) => {
                             if outcome.undrained > 0 {
                                 tracing::warn!(
                                     rows = outcome.undrained,
@@ -514,8 +536,11 @@ pub(crate) fn spawn_retention_loop(
                                 );
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             tracing::warn!(error = %e, "stream log retention cleanup failed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "stream log retention task failed");
                         }
                     }
                 }
@@ -698,8 +723,13 @@ pub(crate) fn spawn_retention_loop(
             }
             if let Some(logs) = &retention_log_store {
                 if waf_retention > 0 {
-                    match logs.enforce_waf_retention(waf_retention as u64, waf_cursor) {
-                        Ok(outcome) => {
+                    let logs = Arc::clone(logs);
+                    let trimmed = tokio::task::spawn_blocking(move || {
+                        logs.enforce_waf_retention(waf_retention as u64, waf_cursor)
+                    })
+                    .await;
+                    match trimmed {
+                        Ok(Ok(outcome)) => {
                             if outcome.undrained > 0 {
                                 tracing::warn!(
                                     rows = outcome.undrained,
@@ -714,8 +744,11 @@ pub(crate) fn spawn_retention_loop(
                                 );
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             tracing::warn!(error = %e, "WAF event retention cleanup failed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "WAF event retention task failed");
                         }
                     }
                 }
