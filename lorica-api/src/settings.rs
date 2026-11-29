@@ -597,10 +597,22 @@ pub struct UpdateSettingsRequest {
     pub cert_export_enabled: Option<bool>,
     /// Absolute path of the export directory.
     pub cert_export_dir: Option<String>,
-    /// Owner uid applied to exported files.
-    pub cert_export_owner_uid: Option<u32>,
-    /// Group gid applied to exported files.
-    pub cert_export_group_gid: Option<u32>,
+    /// Owner uid applied to exported files. Absent keeps the stored
+    /// value; `null` clears it, so the export keeps the process uid.
+    #[serde(
+        default,
+        deserialize_with = "absent_or_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cert_export_owner_uid: Option<Option<u32>>,
+    /// Group gid applied to exported files. Absent keeps the stored
+    /// value; `null` clears it, so the export keeps the process gid.
+    #[serde(
+        default,
+        deserialize_with = "absent_or_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cert_export_group_gid: Option<Option<u32>>,
     /// Octal file mode for exported `.pem` files.
     pub cert_export_file_mode: Option<u32>,
     /// Octal directory mode for the export root + per-hostname dirs.
@@ -696,6 +708,21 @@ pub struct UpdateSettingsRequest {
     /// never availability. Per process: under `--workers N` the
     /// effective fleet ceiling is N times this value.
     pub waf_body_scan_max_inflight_bytes: Option<u64>,
+}
+
+/// Read a field that tells an absent key from a JSON `null`: with
+/// `#[serde(default)]` an absent key stays `None`, and this makes a
+/// present key `Some`, `null` included (`Some(None)`).
+///
+/// Plain `Option<T>` cannot do it: serde reads `null` as `None`, the
+/// same as absent, which is why a stored owner uid could never be
+/// cleared.
+fn absent_or_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// PUT /api/v1/settings - patch the global settings document and trigger a proxy reload.
@@ -1086,11 +1113,11 @@ pub(crate) async fn update_settings_as(
         // NOTE: bound drift - uid/gid persisted without any range or
         // existence check.
         apply_plain(
-            body.cert_export_owner_uid.map(Some),
+            body.cert_export_owner_uid,
             &mut settings.cert_export_owner_uid,
         );
         apply_plain(
-            body.cert_export_group_gid.map(Some),
+            body.cert_export_group_gid,
             &mut settings.cert_export_group_gid,
         );
         apply_mode_u32(
@@ -2638,6 +2665,79 @@ mod tests {
         let lifted =
             parse_data(put(serde_json::json!({ "connection_limits_per_ip": 0 })).await).await;
         assert!(lifted["connection_limits_per_ip"].is_null(), "{lifted}");
+    }
+
+    #[tokio::test]
+    async fn the_cert_export_owner_and_group_are_cleared_by_null_and_kept_when_absent() {
+        // Review B10: `null` used to read as absent, so a stored uid or
+        // gid could be changed and never removed.
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |body: serde_json::Value| {
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(body),
+            )
+        };
+        let set = parse_data(
+            put(serde_json::json!({
+                "cert_export_owner_uid": 1001,
+                "cert_export_group_gid": 2001,
+            }))
+            .await,
+        )
+        .await;
+        assert_eq!(set["cert_export_owner_uid"], 1001);
+        assert_eq!(set["cert_export_group_gid"], 2001);
+
+        let other = parse_data(put(serde_json::json!({ "max_active_probes": 7 })).await).await;
+        assert_eq!(other["cert_export_owner_uid"], 1001, "absent keeps");
+        assert_eq!(other["cert_export_group_gid"], 2001, "absent keeps");
+
+        let uid_cleared =
+            parse_data(put(serde_json::json!({ "cert_export_owner_uid": null })).await).await;
+        assert!(
+            uid_cleared["cert_export_owner_uid"].is_null(),
+            "{uid_cleared}"
+        );
+        assert_eq!(
+            uid_cleared["cert_export_group_gid"], 2001,
+            "only the named one"
+        );
+
+        let gid_cleared =
+            parse_data(put(serde_json::json!({ "cert_export_group_gid": null })).await).await;
+        assert!(
+            gid_cleared["cert_export_group_gid"].is_null(),
+            "{gid_cleared}"
+        );
+        let stored = {
+            let store = state.store.lock().await;
+            store.get_global_settings().expect("settings read")
+        };
+        assert_eq!(stored.cert_export_owner_uid, None);
+        assert_eq!(stored.cert_export_group_gid, None);
+    }
+
+    #[test]
+    fn the_settings_audit_payload_tells_a_cleared_uid_from_an_absent_one() {
+        // The request is hashed into the audit row; a clear and a write
+        // that never named the field must not hash alike.
+        let absent: super::UpdateSettingsRequest =
+            serde_json::from_value(serde_json::json!({})).expect("parses");
+        let cleared: super::UpdateSettingsRequest =
+            serde_json::from_value(serde_json::json!({ "cert_export_owner_uid": null }))
+                .expect("parses");
+        let absent = serde_json::to_value(&absent).expect("serialises");
+        let cleared = serde_json::to_value(&cleared).expect("serialises");
+        assert!(absent.get("cert_export_owner_uid").is_none(), "{absent}");
+        assert_eq!(cleared["cert_export_owner_uid"], serde_json::Value::Null);
+        assert!(cleared.get("cert_export_owner_uid").is_some(), "{cleared}");
     }
 
     #[tokio::test]
