@@ -501,6 +501,42 @@ impl CanonicalGlobalSettings {
     }
 }
 
+/// The [`GlobalSettings`] fields that never replicate, by the name the
+/// settings document gives them, sorted: every key of that document
+/// [`CanonicalGlobalSettings`] does not carry.
+///
+/// Read off the two serialised shapes rather than listed, so the
+/// answer is the split the replication actually applies. A field moved
+/// to either side moves here with it, and a list a caller publishes
+/// from this cannot fall behind the blob.
+///
+/// # Examples
+///
+/// ```
+/// let node_local = lorica_config::canonical::node_local_setting_fields();
+/// assert!(node_local.iter().any(|field| field == "log_level"));
+/// assert!(!node_local.iter().any(|field| field == "waf_ban_threshold"));
+/// ```
+pub fn node_local_setting_fields() -> Vec<String> {
+    let settings = GlobalSettings::default();
+    let replicated = serialised_field_names(&CanonicalGlobalSettings::from(&settings));
+    let mut node_local: Vec<String> = serialised_field_names(&settings)
+        .into_iter()
+        .filter(|field| !replicated.contains(field))
+        .collect();
+    node_local.sort_unstable();
+    node_local
+}
+
+/// The top-level keys `value` serialises to, or none for a value that
+/// is not a JSON object.
+fn serialised_field_names<T: Serialize>(value: &T) -> Vec<String> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::Object(fields)) => fields.into_iter().map(|(name, _)| name).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The canonical, byte-stable snapshot of everything the cluster
 /// replicates. Users and user preferences are deliberately absent
 /// (follower-local per the Epic 9 PRD), as are load tests, sessions,
@@ -3223,6 +3259,59 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             // property of where the node sits, not of fleet policy.
             automation_allowed_cidrs: _,
         } = GlobalSettings::default();
+    }
+
+    #[test]
+    fn the_node_local_list_and_the_blob_split_the_settings_document_exactly() {
+        // The list the API publishes and the fields the blob carries
+        // must partition the document: a field on neither side would be
+        // one the dashboard labels fleet-wide while no node receives it.
+        let settings = GlobalSettings::default();
+        let document = serialised_field_names(&settings);
+        let replicated = serialised_field_names(&CanonicalGlobalSettings::from(&settings));
+        let node_local = node_local_setting_fields();
+        assert!(
+            !node_local.is_empty() && !replicated.is_empty(),
+            "a side came back empty; the serialisation went blind"
+        );
+        for field in &replicated {
+            assert!(
+                document.contains(field),
+                "the blob carries `{field}`, which the settings document does not name: \
+                 a rename on one side splits the document wrongly"
+            );
+            assert!(!node_local.contains(field), "`{field}` is on both sides");
+        }
+        for field in &document {
+            assert!(
+                replicated.contains(field) != node_local.contains(field),
+                "`{field}` is on neither side or on both"
+            );
+        }
+
+        // And the split is the one replication applies, run on every
+        // toggle: flipping a node-local one leaves the projection as it
+        // was, flipping a replicated one moves it.
+        let baseline = CanonicalGlobalSettings::from(&settings);
+        let document_value = serde_json::to_value(&settings).expect("settings serialise");
+        let mut toggles = 0;
+        for (field, value) in document_value.as_object().expect("an object") {
+            let Some(flag) = value.as_bool() else {
+                continue;
+            };
+            toggles += 1;
+            let mut flipped = document_value.clone();
+            flipped[field] = serde_json::json!(!flag);
+            let flipped: GlobalSettings =
+                serde_json::from_value(flipped).expect("settings deserialise");
+            let moved = CanonicalGlobalSettings::from(&flipped) != baseline;
+            assert_eq!(
+                moved,
+                replicated.contains(field),
+                "`{field}`: the projection and the node-local list disagree"
+            );
+        }
+        assert!(toggles > 0, "no boolean setting found; the walk went blind");
     }
 
     #[test]
