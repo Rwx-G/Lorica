@@ -164,10 +164,16 @@
   }
 
   async function create(): Promise<void> {
-    saving = true;
     formError = '';
     const lifetime = formLifetimeDays.trim();
     const maxTtl = formMaxTtlSeconds.trim();
+    // Text inputs, not number ones: a number input hands the binding a
+    // number (or null), and the trims below would throw on it.
+    if (![lifetime, maxTtl].every((value) => value === '' || /^\d+$/.test(value))) {
+      formError = 'Lifetime and TTL ceiling take a whole number, or nothing for the default.';
+      return;
+    }
+    saving = true;
     // Omitted fields are omitted, never sent as null: the API takes an
     // absent field as "use the model's default", and the model owns
     // every cap. The form restates none of them, so a refusal here is
@@ -439,7 +445,8 @@
         <label for="automation-token-lifetime">Lifetime (days)</label>
         <input
           id="automation-token-lifetime"
-          type="number"
+          type="text"
+          inputmode="numeric"
           bind:value={formLifetimeDays}
           placeholder="365"
           autocomplete="off"
@@ -451,7 +458,8 @@
         <label for="automation-token-max-ttl">Environment TTL ceiling (seconds)</label>
         <input
           id="automation-token-max-ttl"
-          type="number"
+          type="text"
+          inputmode="numeric"
           bind:value={formMaxTtlSeconds}
           placeholder="604800"
           autocomplete="off"
