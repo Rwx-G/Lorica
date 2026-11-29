@@ -121,6 +121,33 @@ fn openapi_spec_matches_routes() {
 }
 
 #[test]
+fn the_settings_write_documents_exactly_the_fields_its_request_reads() {
+    // The settings page sends any of these, and the document listed a
+    // third of them until the 1.11.0 settings review: the rest were
+    // writable and undocumented.
+    let openapi_src: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.yaml"));
+    let body = extract_request_body_refs(openapi_src)
+        .remove(&("PUT".to_string(), "/api/v1/settings".to_string()))
+        .expect("PUT /api/v1/settings documents its request body by $ref");
+    let documented = extract_schema_properties(openapi_src, &body);
+    let (file, src) = source_declaring("UpdateSettingsRequest")
+        .expect("`pub struct UpdateSettingsRequest` is declared in a source this test reads");
+    let accepted = serde_field_names(src, "UpdateSettingsRequest");
+    assert!(
+        !accepted.is_empty() && !documented.is_empty(),
+        "an extraction came back empty; the parse went blind"
+    );
+    let undocumented: Vec<&String> = accepted.difference(&documented).collect();
+    let unread: Vec<&String> = documented.difference(&accepted).collect();
+    assert!(
+        undocumented.is_empty() && unread.is_empty(),
+        "\nPUT /api/v1/settings: `{body}` in openapi.yaml and `UpdateSettingsRequest` in {file} \
+         disagree.\n  read and not documented: {undocumented:?}\n  documented and not read: \
+         {unread:?}\n"
+    );
+}
+
+#[test]
 fn automation_openapi_matches_automation_routes() {
     let spec_src: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
