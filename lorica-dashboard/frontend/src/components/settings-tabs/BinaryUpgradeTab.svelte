@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { isSuperAdmin } from '../../lib/auth';
+  import { validateAbsolutePath } from '../../lib/validators';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import {
     api,
     isValidUpgradeSignatureHex,
@@ -12,12 +14,35 @@
   import { formatBytes } from '../../lib/format';
   import { modalFocus } from '../../lib/modal-focus';
 
+  /** The one global setting this section edits: the verifying key file. */
+  interface SigningKeyForm {
+    upgrade_signing_pubkey_path: string;
+  }
+
   interface Props {
     expanded: boolean;
     toggleSection: () => void;
+    /** The settings form, or null while the settings are not loaded. */
+    settingsForm?: SigningKeyForm | null;
+    settingsSaving?: boolean;
+    settingsError?: string;
+    dirty?: boolean;
+    onSave?: () => void | Promise<void>;
   }
 
-  let { expanded, toggleSection }: Props = $props();
+  let {
+    expanded,
+    toggleSection,
+    settingsForm = $bindable(null),
+    settingsSaving = false,
+    settingsError = '',
+    dirty = false,
+    onSave = () => {},
+  }: Props = $props();
+
+  const keyPathErr = $derived(
+    settingsForm ? validateAbsolutePath(settingsForm.upgrade_signing_pubkey_path) : null,
+  );
 
   let proxy: ProxyInfo | null = $state(null);
   let proxyError = $state('');
@@ -175,6 +200,28 @@
         <p class="hint">Loading...</p>
       {/if}
 
+      {#if settingsForm}
+        <h3>Signing key</h3>
+        <div class="settings-form-row">
+          <label for="upgrade-signing-key">Verifying key path</label>
+          <input
+            id="upgrade-signing-key"
+            type="text"
+            bind:value={settingsForm.upgrade_signing_pubkey_path}
+            placeholder="/etc/lorica/upgrade-signing.pub"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          {#if keyPathErr}<span class="field-error" role="alert">{keyPathErr}</span>{/if}
+          <span class="hint">
+            Absolute path to the file holding the 64-hex-character Ed25519
+            verifying key every uploaded binary is checked against. Empty
+            disables hot binary upgrade: every upload is refused.
+          </span>
+        </div>
+        <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={keyPathErr !== null} {onSave} />
+      {/if}
+
       {#if $isSuperAdmin}
       <h3>New binary</h3>
       <div class="settings-form-row">
@@ -227,9 +274,8 @@
           {uploadError}
           {#if noSigningKey}
             <p class="key-hint">
-              Set <code>upgrade_signing_pubkey_path</code> in the Lorica
-              configuration to the file holding the 64-hex-char Ed25519
-              verifying key, then reload, before staging an upgrade.
+              Set the verifying key path under Signing key above and save it,
+              then stage the upgrade again.
             </p>
           {/if}
         </div>

@@ -1,7 +1,12 @@
 <script lang="ts">
   import type { SettingsSchemaResponse } from '../../lib/api';
   import { cidrListError } from '../../lib/settings-form';
-  import { integerInRange, settingsBound, type SettingsBound } from '../../lib/validators';
+  import {
+    integerInRange,
+    settingsBound,
+    validateAbsolutePath,
+    type SettingsBound,
+  } from '../../lib/validators';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
 
   interface SettingsFormShape {
@@ -32,6 +37,8 @@
     loadtest_max_concurrency: number;
     loadtest_max_duration_s: number;
     loadtest_max_rps: number;
+    management_cert_pem_path: string;
+    management_key_pem_path: string;
   }
 
   interface Props {
@@ -142,8 +149,17 @@
   const loadDurationErr = $derived(integerInRange(settingsForm.loadtest_max_duration_s, c.loadDuration));
   const loadRpsErr = $derived(integerInRange(settingsForm.loadtest_max_rps, c.loadRps));
 
+  const managementCertErr = $derived(validateAbsolutePath(settingsForm.management_cert_pem_path));
+  const managementKeyErr = $derived(validateAbsolutePath(settingsForm.management_key_pem_path));
+  // Not an error: the server stores either path alone. The override only
+  // takes effect with both, so one alone is worth saying.
+  const managementTlsHalfSet = $derived(
+    (settingsForm.management_cert_pem_path.trim() === '') !== (settingsForm.management_key_pem_path.trim() === ''),
+  );
+
   const hasFieldError = $derived(
     [
+      managementCertErr, managementKeyErr,
       hcIntervalErr, healthProbesErr, certWarnErr, certCritErr, maxGlobalErr, floodErr,
       floodStrictErr, headerTimeoutErr, idleTimeoutErr, drainTimeoutErr, streamSocketCapErr,
       wafBanThresholdErr, wafBanDurErr, wafScanBudgetErr, wafWhitelistErr, logRetErr, wafRetErr,
@@ -163,6 +179,21 @@
         <label for="mgmt-port">Management Port</label>
         <input id="mgmt-port" type="number" bind:value={settingsForm.management_port} min="1" max="65535" disabled />
         <span class="hint">Read-only - requires restart to change</span>
+      </div>
+      <div class="settings-form-row">
+        <label for="mgmt-cert-path">Management TLS certificate path</label>
+        <input id="mgmt-cert-path" type="text" bind:value={settingsForm.management_cert_pem_path} placeholder="/etc/lorica/management/fullchain.pem" autocomplete="off" spellcheck="false" />
+        {#if managementCertErr}<span class="field-error" role="alert">{managementCertErr}</span>{/if}
+        <span class="hint">Absolute path to the PEM certificate chain the management listener serves instead of its self-signed certificate. Empty = the self-signed one.</span>
+      </div>
+      <div class="settings-form-row">
+        <label for="mgmt-key-path">Management TLS private key path</label>
+        <input id="mgmt-key-path" type="text" bind:value={settingsForm.management_key_pem_path} placeholder="/etc/lorica/management/privkey.pem" autocomplete="off" spellcheck="false" />
+        {#if managementKeyErr}<span class="field-error" role="alert">{managementKeyErr}</span>{/if}
+        <span class="hint">Absolute path to the PEM private key paired with the certificate. The listener reads both when it starts, so a change takes effect at the next restart.</span>
+        {#if managementTlsHalfSet}
+          <span class="hint" role="note">Only one of the two paths is set: the listener keeps its self-signed certificate until both are.</span>
+        {/if}
       </div>
       <div class="settings-form-row">
         <label for="log-level">Log Level</label>

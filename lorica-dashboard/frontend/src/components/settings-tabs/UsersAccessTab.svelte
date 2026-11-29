@@ -4,17 +4,62 @@
   // error doubles as the access notice; the Settings page only
   // mounts it for SuperAdmin anyway.
   import { onMount } from 'svelte';
-  import { api, type UserResponse, type Role } from '../../lib/api';
+  import { api, type UserResponse, type Role, type SettingsSchemaResponse } from '../../lib/api';
+  import { integerInRange, settingsBound } from '../../lib/validators';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { auth } from '../../lib/auth';
   import { showToast } from '../../lib/toast';
   import ConfirmDialog from '../ConfirmDialog.svelte';
 
+  /** The policy the server applies where a password is set. */
+  interface PasswordPolicy {
+    minLength: number;
+    requireComplexity: boolean;
+  }
+
+  /** The two global settings this section edits beside the accounts. */
+  interface PasswordPolicyForm {
+    password_min_length: number;
+    password_require_complexity: boolean;
+  }
+
   interface Props {
     expanded: boolean;
     toggleSection: () => void;
+    /**
+     * The saved policy, which a new password is checked against before
+     * it is sent; null while the settings are not loaded, and then the
+     * server's answer is the only check.
+     */
+    passwordPolicy?: PasswordPolicy | null;
+    /** The settings form, or null while the settings are not loaded. */
+    settingsForm?: PasswordPolicyForm | null;
+    schema?: SettingsSchemaResponse;
+    settingsSaving?: boolean;
+    settingsError?: string;
+    dirty?: boolean;
+    onSave?: () => void | Promise<void>;
   }
 
-  let { expanded, toggleSection }: Props = $props();
+  let {
+    expanded,
+    toggleSection,
+    passwordPolicy = null,
+    settingsForm = $bindable(null),
+    schema = {},
+    settingsSaving = false,
+    settingsError = '',
+    dirty = false,
+    onSave = () => {},
+  }: Props = $props();
+
+  // The server's ceiling is a fixed 128 bytes (`password_policy.rs`);
+  // the floor is the schema's, with a UI fallback before it loads.
+  const PASSWORD_MAX_BYTES = 128;
+  const minLengthBound = $derived(settingsBound(schema, 'password_min_length', 1, PASSWORD_MAX_BYTES));
+  const minLengthErr = $derived(
+    settingsForm ? integerInRange(settingsForm.password_min_length, minLengthBound) : null,
+  );
 
   let users: UserResponse[] = $state([]);
   let loadError = $state('');
@@ -60,18 +105,33 @@
 
   onMount(load);
 
+  /**
+   * The saved policy's verdict on `pw`, the way `validate_password` in
+   * `lorica-api/src/password_policy.rs` reads it: a length in
+   * characters, a ceiling in bytes, and Unicode letter classes.
+   */
   function validatePassword(pw: string): string {
-    if ([...pw].length < 14) return 'Password must be at least 14 characters';
+    if (passwordPolicy === null) return '';
+    if ([...pw].length < passwordPolicy.minLength) {
+      return `Password must be at least ${passwordPolicy.minLength} characters`;
+    }
+    if (new TextEncoder().encode(pw).length > PASSWORD_MAX_BYTES) {
+      return `Password must not exceed ${PASSWORD_MAX_BYTES} bytes`;
+    }
     if (
-      !/[A-Z]/.test(pw) ||
-      !/[a-z]/.test(pw) ||
-      !/[0-9]/.test(pw) ||
-      !/[^a-zA-Z0-9]/.test(pw)
+      passwordPolicy.requireComplexity &&
+      !(/\p{Lu}/u.test(pw) && /\p{Ll}/u.test(pw) && /[0-9]/.test(pw) && /[^\p{L}\p{N}]/u.test(pw))
     ) {
       return 'Password must contain an uppercase letter, a lowercase letter, a digit, and a symbol';
     }
     return '';
   }
+
+  const passwordRule = $derived(
+    passwordPolicy === null
+      ? 'The password policy could not be read; the server checks the password.'
+      : `At least ${passwordPolicy.minLength} characters${passwordPolicy.requireComplexity ? ', with an uppercase and a lowercase letter, a digit and a symbol' : ''}.`,
+  );
 
   async function submitCreate(e: Event) {
     e.preventDefault();
@@ -253,10 +313,10 @@
                 type="password"
                 bind:value={newPassword}
                 required
-                minlength="14"
+                minlength={passwordPolicy?.minLength}
                 autocomplete="new-password"
               />
-              <span class="hint">Min 14 chars with upper, lower, digit and symbol.</span>
+              <span class="hint">{passwordRule}</span>
             </div>
             <div class="settings-form-row">
               <label for="new-user-role">Role</label>
@@ -282,6 +342,33 @@
           <button class="btn btn-primary" onclick={() => (creating = true)}>Add user</button>
         {/if}
       {/if}
+
+      {#if settingsForm}
+        <h3 class="policy-title">Password policy</h3>
+        <p class="hint">
+          Applied wherever a password is set: a new account, a reset and a
+          password change. Existing passwords keep working until they are next
+          changed.
+        </p>
+        <div class="settings-form-row">
+          <label for="password-min-length">Minimum length (characters)</label>
+          <input
+            id="password-min-length"
+            type="number"
+            bind:value={settingsForm.password_min_length}
+            min={minLengthBound.min}
+            max={minLengthBound.max}
+          />
+          {#if minLengthErr}<span class="field-error" role="alert">{minLengthErr}</span>{/if}
+        </div>
+        <div class="settings-form-row">
+          <label class="policy-toggle" for="password-complexity">
+            <input id="password-complexity" type="checkbox" bind:checked={settingsForm.password_require_complexity} />
+            Require an uppercase and a lowercase letter, a digit and a symbol
+          </label>
+        </div>
+        <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={minLengthErr !== null} {onSave} />
+      {/if}
     </div>
   {/if}
 </section>
@@ -301,9 +388,10 @@
           type="password"
           bind:value={resetPassword}
           required
-          minlength="14"
+          minlength={passwordPolicy?.minLength}
           autocomplete="new-password"
         />
+        <span class="hint">{passwordRule}</span>
       </div>
       {#if resetError}
         <div class="settings-form-error">{resetError}</div>
@@ -386,6 +474,21 @@
   .btn-small {
     font-size: 0.75rem;
     padding: 0.25rem 0.5rem;
+  }
+
+  .policy-title {
+    margin: var(--space-4) 0 var(--space-2);
+    font-size: var(--text-md);
+    color: var(--color-text-heading);
+    border-top: 1px solid var(--color-border);
+    padding-top: var(--space-4);
+  }
+
+  .policy-toggle {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
   }
 
   .create-form {

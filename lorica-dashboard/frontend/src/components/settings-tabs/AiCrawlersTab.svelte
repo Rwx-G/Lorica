@@ -2,10 +2,13 @@
   import { onMount } from 'svelte';
   import {
     api,
+    type AiBotSpoofedFallback,
     type BuiltinCrawler,
     type CustomCrawler,
     type AiCrawlerTestResponse,
+    type SettingsSchemaResponse,
   } from '../../lib/api';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import {
     crawlerToEdit,
     editToBody,
@@ -19,12 +22,42 @@
   import { showToast } from '../../lib/toast';
   import { canWrite } from '../../lib/auth';
 
+  /** The two global settings this section edits beside the registry. */
+  interface AiCrawlerPolicyForm {
+    ai_bot_treat_spoofed_as: AiBotSpoofedFallback;
+    ai_bot_inject_headers: boolean;
+  }
+
   interface Props {
     expanded: boolean;
     toggleSection: () => void;
+    /** The settings form, or null while the settings are not loaded. */
+    settingsForm?: AiCrawlerPolicyForm | null;
+    schema?: SettingsSchemaResponse;
+    settingsSaving?: boolean;
+    settingsError?: string;
+    dirty?: boolean;
+    onSave?: () => void | Promise<void>;
   }
 
-  let { expanded, toggleSection }: Props = $props();
+  let {
+    expanded,
+    toggleSection,
+    settingsForm = $bindable(null),
+    schema = {},
+    settingsSaving = false,
+    settingsError = '',
+    dirty = false,
+    onSave = () => {},
+  }: Props = $props();
+
+  // The choices the server publishes, so a fallback it gains is offered
+  // here; before the schema loads, the stored value is the only one.
+  const spoofedChoices = $derived.by((): string[] => {
+    const published = schema.ai_bot_treat_spoofed_as?.choices ?? [];
+    const current = settingsForm?.ai_bot_treat_spoofed_as;
+    return current && !published.includes(current) ? [...published, current] : published;
+  });
 
   let builtins = $state<BuiltinCrawler[]>([]);
   let customs = $state<CustomCrawler[]>([]);
@@ -182,6 +215,36 @@
         let you classify additional bots. The per-route action lives in
         Routes &gt; Advanced Configuration &gt; Protection &gt; AI crawler policy.
       </p>
+
+      {#if settingsForm}
+        <h3>Global policy</h3>
+        <div class="settings-form-row">
+          <label for="ai-bot-spoofed">Spoofed crawler fallback</label>
+          <select id="ai-bot-spoofed" bind:value={settingsForm.ai_bot_treat_spoofed_as}>
+            {#each spoofedChoices as choice (choice)}
+              <option value={choice}>{choice}</option>
+            {/each}
+          </select>
+          <span class="settings-hint">
+            What a request gets when its User-Agent names a crawler whose rDNS or
+            IP range verification then fails: <code>deny</code> refuses it,
+            <code>log</code> serves it and counts it as spoofed, <code>allow</code>
+            serves it silently. A route's AI crawler policy can override it.
+          </span>
+        </div>
+        <div class="settings-form-row">
+          <label class="toggle-cell" for="ai-bot-inject">
+            <input id="ai-bot-inject" type="checkbox" bind:checked={settingsForm.ai_bot_inject_headers} />
+            <span>Tell backends about verified crawlers</span>
+          </label>
+          <span class="settings-hint">
+            Adds <code>X-Lorica-Verified-Bot</code> and
+            <code>X-Lorica-Bot-Verification</code> to the upstream request when a
+            crawler's verification passes.
+          </span>
+        </div>
+        <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={false} {onSave} />
+      {/if}
 
       {#if loadError}
         <div class="settings-form-error">{loadError}</div>

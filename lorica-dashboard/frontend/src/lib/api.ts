@@ -1272,6 +1272,25 @@ export interface GlobalSettingsResponse {
   // default true server-side.
   syslog_stream_enabled?: boolean;
   otlp_logs_stream_enabled?: boolean;
+  // AI crawler global policy (Story 8.2): what a crawler whose
+  // verification fails is answered, and whether a verified one is
+  // announced to the backend in headers.
+  ai_bot_treat_spoofed_as: AiBotSpoofedFallback;
+  ai_bot_inject_headers: boolean;
+  // Ed25519 verifying key file of the hot binary upgrade (Story 8.4);
+  // null = upgrade disabled.
+  upgrade_signing_pubkey_path: string | null;
+  // `/metrics` access (Story 8.8 AC #4). SECRET: the token comes back
+  // as "**REDACTED**" when one is stored.
+  metrics_require_auth: boolean;
+  prometheus_scrape_token: string | null;
+  // Operator certificate of the management listener (Story 8.8 AC #2),
+  // read when the listener starts.
+  management_cert_pem_path: string | null;
+  management_key_pem_path: string | null;
+  // Password policy applied where a password is set (Story 8.3 AC #8).
+  password_min_length: number;
+  password_require_complexity: boolean;
 }
 
 export interface UpdateSettingsRequest {
@@ -1358,6 +1377,18 @@ export interface UpdateSettingsRequest {
   otlp_logs_capture_enabled?: boolean;
   syslog_stream_enabled?: boolean;
   otlp_logs_stream_enabled?: boolean;
+  ai_bot_treat_spoofed_as?: AiBotSpoofedFallback;
+  ai_bot_inject_headers?: boolean;
+  // "" clears the path, which disables hot binary upgrade.
+  upgrade_signing_pubkey_path?: string;
+  metrics_require_auth?: boolean;
+  // "" clears the token; the "**REDACTED**" sentinel leaves it unchanged.
+  prometheus_scrape_token?: string;
+  // "" clears a path.
+  management_cert_pem_path?: string;
+  management_key_pem_path?: string;
+  password_min_length?: number;
+  password_require_complexity?: boolean;
 }
 
 /**

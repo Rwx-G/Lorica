@@ -1,0 +1,105 @@
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { ComponentProps } from 'svelte';
+
+import { api, type UserResponse } from '../../lib/api';
+import { auth } from '../../lib/auth';
+import { clusterStatus } from '../../lib/cluster';
+import { reactive } from '../../test-reactive.svelte';
+import UsersAccessTab from './UsersAccessTab.svelte';
+
+type TabProps = ComponentProps<typeof UsersAccessTab>;
+
+function user(overrides: Partial<UserResponse> = {}): UserResponse {
+  return {
+    id: 'u-1',
+    username: 'admin',
+    role: 'super_admin',
+    must_change_password: false,
+    created_at: '2026-01-01T00:00:00Z',
+    last_login_at: null,
+    disabled: false,
+    created_by: null,
+    ...overrides,
+  };
+}
+
+function props(overrides: Partial<TabProps> = {}): TabProps {
+  return { expanded: true, toggleSection: vi.fn(), ...overrides };
+}
+
+async function submitNewUser(password: string): Promise<void> {
+  await fireEvent.click(await screen.findByRole('button', { name: 'Add user' }));
+  await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'jdoe' } });
+  await fireEvent.input(screen.getByLabelText('Initial password'), { target: { value: password } });
+  await fireEvent.submit(screen.getByRole('button', { name: 'Create user' }).closest('form') as HTMLFormElement);
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
+  clusterStatus.set(null);
+  vi.spyOn(api, 'listUsers').mockResolvedValue({ data: [user()] });
+});
+
+afterEach(() => {
+  auth.set({ status: 'unauthenticated' });
+  clusterStatus.set(null);
+});
+
+describe('UsersAccessTab password policy', () => {
+  it('refuses a password shorter than the saved minimum, not a fixed 14', async () => {
+    const create = vi.spyOn(api, 'createUser');
+    render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 20, requireComplexity: false } }) });
+
+    await submitNewUser('abcdefghijklmnop');
+    expect(await screen.findByText('Password must be at least 20 characters')).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+    expect(screen.getAllByText('At least 20 characters.').length).toBeGreaterThan(0);
+  });
+
+  it('accepts a long password without character classes when complexity is off', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: false } }) });
+
+    await submitNewUser('onlylowercaseletters');
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+  });
+
+  it('asks for the four character classes when complexity is on', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: true } }) });
+
+    await submitNewUser('abcdefgh');
+    expect(await screen.findByText(/must contain an uppercase letter/)).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('leaves the check to the server when the policy could not be read', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, { props: props({ passwordPolicy: null }) });
+
+    await submitNewUser('short');
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+  });
+
+  it('edits the policy within the bounds the server publishes', async () => {
+    const settingsForm = reactive({ password_min_length: 14, password_require_complexity: true });
+    render(UsersAccessTab, {
+      props: props({
+        settingsForm,
+        schema: { password_min_length: { type: 'integer', min: 8, max: 128 } },
+        dirty: true,
+      }),
+    });
+
+    const field = (await screen.findByLabelText('Minimum length (characters)')) as HTMLInputElement;
+    expect(field.min).toBe('8');
+    await fireEvent.input(field, { target: { value: '6' } });
+    expect(field.parentElement?.querySelector('[role="alert"]')?.textContent).toContain('8..128');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    await fireEvent.input(field, { target: { value: '16' } });
+    expect(settingsForm.password_min_length).toBe(16);
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+});

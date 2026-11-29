@@ -39,6 +39,8 @@ function form(overrides: Partial<FormShape> = {}): FormShape {
     loadtest_max_concurrency: 100,
     loadtest_max_duration_s: 60,
     loadtest_max_rps: 1000,
+    management_cert_pem_path: '',
+    management_key_pem_path: '',
     ...overrides,
   });
 }
@@ -227,5 +229,23 @@ describe('GlobalConfigTab, the stream access log retention (Story 12.9)', () => 
     expect(field.min).toBe('0');
     await fireEvent.input(field, { target: { value: '-1' } });
     expect(field.parentElement?.querySelector('[role="alert"]')).not.toBeNull();
+  });
+});
+
+describe('GlobalConfigTab, the management TLS paths', () => {
+  it('edits both paths and refuses a relative one', async () => {
+    const settingsForm = form();
+    render(GlobalConfigTab, { props: props({ settingsForm }) });
+    const cert = screen.getByLabelText('Management TLS certificate path');
+    await fireEvent.input(cert, { target: { value: 'certs/fullchain.pem' } });
+    expect(cert.parentElement?.querySelector('[role="alert"]')).not.toBeNull();
+    await fireEvent.input(cert, { target: { value: '/etc/lorica/management/fullchain.pem' } });
+    expect(cert.parentElement?.querySelector('[role="alert"]')).toBeNull();
+    expect(settingsForm.management_cert_pem_path).toBe('/etc/lorica/management/fullchain.pem');
+  });
+
+  it('says that one path alone leaves the self-signed certificate in use', async () => {
+    render(GlobalConfigTab, { props: props({ settingsForm: form({ management_cert_pem_path: '/etc/c.pem' }) }) });
+    expect(screen.getByText(/Only one of the two paths is set/)).toBeInTheDocument();
   });
 });

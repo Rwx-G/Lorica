@@ -5,6 +5,7 @@ import { auth } from '../../lib/auth';
 import { clusterStatus } from '../../lib/cluster';
 import { api, type SystemResponse, type UpgradePreview, type UpgradePreviewStream } from '../../lib/api';
 import BinaryUpgradeTab from './BinaryUpgradeTab.svelte';
+import { reactive } from '../../test-reactive.svelte';
 
 function stream(overrides: Partial<UpgradePreviewStream> = {}): UpgradePreviewStream {
   return {
@@ -130,5 +131,32 @@ describe('BinaryUpgradeTab confirm dialog', () => {
     const dialog = await openConfirm();
     expect(within(dialog).getByTestId('upgrade-preview-error')).toHaveTextContent('requires super_admin role');
     expect(within(dialog).getByRole('button', { name: 'Start upgrade' })).toBeEnabled();
+  });
+});
+
+describe('BinaryUpgradeTab signing key', () => {
+  it('edits the verifying key path the upload is checked against', async () => {
+    const settingsForm = reactive({ upgrade_signing_pubkey_path: '' });
+    render(BinaryUpgradeTab, {
+      props: { expanded: true, toggleSection: vi.fn(), settingsForm, dirty: true, onSave: vi.fn() },
+    });
+    const field = screen.getByLabelText('Verifying key path');
+    await fireEvent.input(field, { target: { value: 'keys/upgrade.pub' } });
+    expect(field.parentElement?.querySelector('[role="alert"]')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    await fireEvent.input(field, { target: { value: '/etc/lorica/upgrade.pub' } });
+    expect(settingsForm.upgrade_signing_pubkey_path).toBe('/etc/lorica/upgrade.pub');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+
+  it('points a refused upload at the field rather than at a configuration file', async () => {
+    served(preview());
+    vi.spyOn(api, 'uploadUpgradeBinary').mockResolvedValue({
+      error: { code: 'bad_request', message: 'no upgrade signing key configured' },
+    });
+    const dialog = await openConfirm();
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Start upgrade' }));
+    expect(await screen.findByText(/Set the verifying key path under Signing key above/)).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(/in the Lorica\s+configuration/);
   });
 });

@@ -12,6 +12,7 @@
  */
 
 import type {
+  AiBotSpoofedFallback,
   GlobalSettingsResponse,
   ProxyProtocolMode,
   UpdateSettingsRequest,
@@ -98,7 +99,20 @@ export interface SettingsForm {
   /** Octal, as the operator types it ("640"). */
   cert_export_file_mode: string;
   cert_export_dir_mode: string;
+  management_cert_pem_path: string;
+  management_key_pem_path: string;
+  metrics_require_auth: boolean;
+  /** The `**REDACTED**` sentinel while a stored token is left alone. */
+  prometheus_scrape_token: string;
+  ai_bot_treat_spoofed_as: AiBotSpoofedFallback;
+  ai_bot_inject_headers: boolean;
+  upgrade_signing_pubkey_path: string;
+  password_min_length: number;
+  password_require_complexity: boolean;
 }
+
+/** What the server answers in place of a stored secret, and takes back as "unchanged". */
+export const REDACTED_SECRET = '**REDACTED**';
 
 export type SettingsFormField = keyof SettingsForm;
 
@@ -136,6 +150,8 @@ export const SETTINGS_FORM_SECTIONS = {
     'loadtest_max_concurrency',
     'loadtest_max_duration_s',
     'loadtest_max_rps',
+    'management_cert_pem_path',
+    'management_key_pem_path',
   ],
   network: [
     'trusted_proxies',
@@ -156,7 +172,14 @@ export const SETTINGS_FORM_SECTIONS = {
     'mirror_max_concurrent_per_route',
     'mirror_max_concurrent_global',
   ],
-  observability: ['otlp_endpoint', 'otlp_protocol', 'otlp_service_name', 'otlp_sampling_ratio'],
+  observability: [
+    'otlp_endpoint',
+    'otlp_protocol',
+    'otlp_service_name',
+    'otlp_sampling_ratio',
+    'metrics_require_auth',
+    'prometheus_scrape_token',
+  ],
   log_export: [
     'syslog_endpoint',
     'syslog_transport',
@@ -189,6 +212,9 @@ export const SETTINGS_FORM_SECTIONS = {
     'cert_export_file_mode',
     'cert_export_dir_mode',
   ],
+  ai_crawlers: ['ai_bot_treat_spoofed_as', 'ai_bot_inject_headers'],
+  binary_upgrade: ['upgrade_signing_pubkey_path'],
+  users_access: ['password_min_length', 'password_require_complexity'],
 } as const satisfies Record<string, readonly SettingsFormField[]>;
 
 export type SettingsFormSection = keyof typeof SETTINGS_FORM_SECTIONS;
@@ -283,6 +309,15 @@ export function settingsToForm(s: GlobalSettingsResponse): SettingsForm {
     cert_export_group_gid: s.cert_export_group_gid != null ? String(s.cert_export_group_gid) : '',
     cert_export_file_mode: octal(s.cert_export_file_mode, '640'),
     cert_export_dir_mode: octal(s.cert_export_dir_mode, '750'),
+    management_cert_pem_path: s.management_cert_pem_path ?? '',
+    management_key_pem_path: s.management_key_pem_path ?? '',
+    metrics_require_auth: s.metrics_require_auth,
+    prometheus_scrape_token: s.prometheus_scrape_token ?? '',
+    ai_bot_treat_spoofed_as: s.ai_bot_treat_spoofed_as,
+    ai_bot_inject_headers: s.ai_bot_inject_headers,
+    upgrade_signing_pubkey_path: s.upgrade_signing_pubkey_path ?? '',
+    password_min_length: s.password_min_length,
+    password_require_complexity: s.password_require_complexity,
   };
 }
 
@@ -362,6 +397,10 @@ const WIRE: { [K in SettingsFormField]?: (value: SettingsForm[K]) => unknown } =
   syslog_extra_sd: trimmed,
   otlp_logs_auth_header: trimmed,
   cert_export_dir: trimmed,
+  management_cert_pem_path: trimmed,
+  management_key_pem_path: trimmed,
+  prometheus_scrape_token: trimmed,
+  upgrade_signing_pubkey_path: trimmed,
   connection_limits_per_ip: (text) => (text.trim() === '' ? 0 : Number(text.trim())),
   cert_export_owner_uid: optionalId,
   cert_export_group_gid: optionalId,

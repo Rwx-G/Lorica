@@ -84,6 +84,15 @@ export function settingsDocument(overrides: Partial<GlobalSettingsResponse> = {}
     otlp_logs_audit_enabled: true,
     otlp_logs_capture_enabled: true,
     otlp_logs_stream_enabled: true,
+    ai_bot_treat_spoofed_as: 'deny',
+    ai_bot_inject_headers: true,
+    upgrade_signing_pubkey_path: null,
+    metrics_require_auth: true,
+    prometheus_scrape_token: null,
+    management_cert_pem_path: null,
+    management_key_pem_path: null,
+    password_min_length: 14,
+    password_require_complexity: true,
     ...overrides,
   };
 }

@@ -331,6 +331,7 @@
 
       <ObservabilityTab
         bind:settingsForm
+        scrapeTokenStored={settings?.prometheus_scrape_token != null}
         expanded={expandedSections.observability}
         toggleSection={() => toggleSection('observability')}
         settingsSaving={sectionSave.observability.saving}
@@ -374,8 +375,14 @@
     />
 
     <AiCrawlersTab
+      bind:settingsForm
+      schema={settingsSchema}
       expanded={expandedSections.ai_crawlers}
       toggleSection={() => toggleSection('ai_crawlers')}
+      settingsSaving={sectionSave.ai_crawlers.saving}
+      settingsError={sectionSave.ai_crawlers.error}
+      dirty={dirty.ai_crawlers}
+      onSave={() => saveSection('ai_crawlers')}
     />
 
     <SettingsDnsProviders bind:dnsProviders loadError={dnsError} {expandedSections} {toggleSection} onReload={reloadDnsProviders} />
@@ -414,8 +421,13 @@
     />
 
     <BinaryUpgradeTab
+      bind:settingsForm
       expanded={expandedSections.binary_upgrade}
       toggleSection={() => toggleSection('binary_upgrade')}
+      settingsSaving={sectionSave.binary_upgrade.saving}
+      settingsError={sectionSave.binary_upgrade.error}
+      dirty={dirty.binary_upgrade}
+      onSave={() => saveSection('binary_upgrade')}
     />
 
     <!--
@@ -459,8 +471,17 @@
     -->
     {#if $isSuperAdminRole}
       <UsersAccessTab
+        bind:settingsForm
+        schema={settingsSchema}
+        passwordPolicy={settings
+          ? { minLength: settings.password_min_length, requireComplexity: settings.password_require_complexity }
+          : null}
         expanded={expandedSections.users_access}
         toggleSection={() => toggleSection('users_access')}
+        settingsSaving={sectionSave.users_access.saving}
+        settingsError={sectionSave.users_access.error}
+        dirty={dirty.users_access}
+        onSave={() => saveSection('users_access')}
       />
     {/if}
   {/if}
