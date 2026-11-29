@@ -131,6 +131,11 @@ const SYSLOG_SEVERITY_MAX: u32 = 7;
 /// validator only enforces a lower bound omit `max` (the server sets
 /// no ceiling; the dashboard supplies a UI-only cap).
 ///
+/// Two more keys describe the document rather than a field:
+/// [`BUILTIN_SECURITY_PRESETS_KEY`], the built-in presets with their
+/// headers, and [`NODE_LOCAL_FIELDS_KEY`], the settings that never
+/// replicate.
+///
 /// # Examples
 ///
 /// ```
@@ -139,7 +144,7 @@ const SYSLOG_SEVERITY_MAX: u32 = 7;
 /// ```
 pub fn settings_schema() -> serde_json::Value {
     let d: lorica_config::models::GlobalSettings = lorica_config::models::GlobalSettings::default();
-    serde_json::json!({
+    let mut schema: serde_json::Value = serde_json::json!({
         "management_port": {
             "type": "integer",
             "min": 0,
@@ -382,8 +387,33 @@ pub fn settings_schema() -> serde_json::Value {
             "max": SYSLOG_SEVERITY_MAX,
             "default": d.syslog_severity_audit,
         },
-    })
+    });
+    // Two keys that describe the document rather than one field of it.
+    // No setting carries either name, which a test holds.
+    if let Some(fields) = schema.as_object_mut() {
+        fields.insert(
+            BUILTIN_SECURITY_PRESETS_KEY.to_string(),
+            serde_json::to_value(lorica_config::models::builtin_security_presets())
+                .unwrap_or_default(),
+        );
+        fields.insert(
+            NODE_LOCAL_FIELDS_KEY.to_string(),
+            serde_json::json!(lorica_config::canonical::node_local_setting_fields()),
+        );
+    }
+    schema
 }
+
+/// The schema key carrying the built-in security header presets, each
+/// as `{ name, headers }` with the headers it emits (review B13): read
+/// from the presets the proxy applies, so a label cannot describe a
+/// header set the proxy does not send.
+pub const BUILTIN_SECURITY_PRESETS_KEY: &str = "builtin_security_presets";
+
+/// The schema key carrying the settings that never replicate, from
+/// [`lorica_config::canonical::node_local_setting_fields`] (review I3).
+/// Every other setting is fleet-wide.
+pub const NODE_LOCAL_FIELDS_KEY: &str = "node_local_fields";
 
 /// GET /api/v1/settings/schema - return the operator-tunable global
 /// settings field bounds (Story 8.10 AC #7).
@@ -2984,6 +3014,52 @@ mod tests {
         let stored = parse_data(written).await;
         for field in ranged_settings() {
             assert_eq!(stored[field], schema[field]["max"], "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_schema_publishes_the_builtin_presets_and_the_node_local_fields_as_the_code_holds_them(
+    ) {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let schema = parse_data(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/settings/schema",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+
+        let published: Vec<lorica_config::models::SecurityHeaderPreset> =
+            serde_json::from_value(schema[super::BUILTIN_SECURITY_PRESETS_KEY].clone())
+                .expect("the presets read back as the model");
+        assert_eq!(published, lorica_config::models::builtin_security_presets());
+
+        let node_local: Vec<String> =
+            serde_json::from_value(schema[super::NODE_LOCAL_FIELDS_KEY].clone())
+                .expect("a list of names");
+        assert_eq!(
+            node_local,
+            lorica_config::canonical::node_local_setting_fields()
+        );
+        let document = serde_json::to_value(lorica_config::models::GlobalSettings::default())
+            .expect("settings serialise");
+        for field in &node_local {
+            assert!(document.get(field).is_some(), "`{field}` is not a setting");
+        }
+
+        // Neither key can be mistaken for a setting's bounds.
+        for key in [
+            super::BUILTIN_SECURITY_PRESETS_KEY,
+            super::NODE_LOCAL_FIELDS_KEY,
+        ] {
+            assert!(document.get(key).is_none(), "`{key}` names a setting");
         }
     }
 

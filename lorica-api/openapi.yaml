@@ -724,6 +724,19 @@ paths:
         Numeric bounds are the same values the `PUT /api/v1/settings`
         validator enforces. Read-only metadata, Viewer+ like
         `GET /api/v1/settings`.
+
+        Two keys describe the document rather than one field, and no
+        setting carries either name:
+
+        - `builtin_security_presets`: every built-in security header
+          preset as `{ name, headers }`, `headers` mapping each response
+          header the preset emits to its value. Read from the presets the
+          proxy applies; a custom preset with the same name replaces the
+          built-in one on the routes that use it.
+        - `node_local_fields`: the names of the settings that are
+          node-local and never replicate to the other nodes of a fleet,
+          sorted. Derived from the replication projection itself; every
+          setting absent from it is fleet-wide.
       security:
         - sessionCookie: []
       responses:
@@ -736,6 +749,15 @@ paths:
                 properties:
                   data:
                     type: object
+                    properties:
+                      builtin_security_presets:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/SecurityHeaderPreset"
+                      node_local_fields:
+                        type: array
+                        items:
+                          type: string
                     additionalProperties:
                       $ref: "#/components/schemas/SettingsFieldSchema"
         "401":
@@ -10593,6 +10615,21 @@ components:
             type: string
           description: Allowed values (enum fields only).
       required: [type]
+
+    SecurityHeaderPreset:
+      type: object
+      description: |
+        A named set of HTTP response headers a route applies by naming it
+        in `security_headers`. Unknown keys are refused.
+      properties:
+        name:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Response header name to the value the preset sends.
+      required: [name, headers]
 
     # v1.5.1 audit L-14 : richer schemas for the
     # Notification + Preference endpoints that previously
