@@ -1671,15 +1671,25 @@ export interface SettingChange {
   new_value: string;
 }
 
+/// What `POST /config/import/preview` answers: `ConfigDiff` in
+/// `lorica-config/src/diff.rs`, one `EntityDiff` per table, flattened
+/// beside `warnings`. The dashboard renders every `EntityDiff` it finds
+/// in the answer rather than a list of its own, so a table the diff
+/// gains is shown without a dashboard change.
 export interface ImportDiffResponse {
   routes: EntityDiff;
   backends: EntityDiff;
   certificates: EntityDiff;
   route_backends: EntityDiff;
+  streams: EntityDiff;
+  stream_backends: EntityDiff;
   notification_configs: EntityDiff;
   user_preferences: EntityDiff;
   users: EntityDiff;
   global_settings: { changes: SettingChange[] };
+  /// The nodes whose fd budget the preview could not check, which the
+  /// import would report too. Absent when there is none.
+  warnings?: string[];
 }
 
 /// Result of an applied import. `warnings` lists what the import

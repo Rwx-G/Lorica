@@ -163,6 +163,8 @@ describe('Settings load', () => {
         backends: { added: [], modified: [], removed: [] },
         certificates: { added: ['example.com'], modified: [], removed: [] },
         route_backends: { added: [], modified: [], removed: [] },
+        streams: { added: [], modified: [], removed: [] },
+        stream_backends: { added: [], modified: [], removed: [] },
         notification_configs: { added: [], modified: [], removed: [] },
         user_preferences: { added: [], modified: [], removed: [] },
         users: { added: [], modified: [], removed: [] },
