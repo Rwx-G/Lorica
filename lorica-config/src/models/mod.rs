@@ -94,7 +94,11 @@ pub use oidc_issuer::{
     OIDC_ISSUER_DEFAULT_JWKS_PATH, OIDC_ISSUER_URL_MAX_LEN, OIDC_OWNERSHIP_BOUND_CLAIMS,
 };
 pub use preferences::{User, UserPreference, CREATABLE_PREFERENCE_KEYS};
-pub use probes::{ProbeConfig, ProbeResultRow};
+pub use probes::{
+    ProbeConfig, ProbeResultRow, PROBE_EXPECTED_STATUS_MAX, PROBE_EXPECTED_STATUS_MIN,
+    PROBE_INTERVAL_S_MAX, PROBE_INTERVAL_S_MIN, PROBE_METHODS, PROBE_PATH_MAX_BYTES,
+    PROBE_REQUEST_TIMEOUT_MS_MAX, PROBE_REQUEST_TIMEOUT_MS_MIN,
+};
 pub use route::{
     organizations_admitted, validate_node_selector_names, AiBotPolicy, BotBypassRules,
     BotProtectionConfig, BotProtectionMode, ForwardAuthConfig, GeoIpConfig, GeoIpMode, HeaderRule,
