@@ -308,6 +308,16 @@ replication into an arbitrary-path file write on every edge. Users,
 sessions and preferences are never touched either: operator accounts
 stay node-local.
 
+A backend's health state is node-local too, though the backend row
+replicates: every node runs its own health checks, and a backend down
+from the control plane's network may be up from a follower's. The blob
+carries every backend at `unknown`; a follower applying it keeps the
+state it probed itself, and lands a backend new to it at `unknown`
+until its first probe. A probe flip therefore moves no fleet hash and
+starts no replication round. A backend's drain (`lifecycle_state`
+`closing`) does replicate: deleting a backend is the operator's
+decision, and every node stops sending it new traffic.
+
 The exact list of node-local settings is not kept in this page:
 `GET /api/v1/settings/schema` answers it as `node_local_fields`, read
 off the canonical settings type, and the dashboard labels each setting
