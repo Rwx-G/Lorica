@@ -356,8 +356,8 @@ the authority's defaults for this certificate, plus its auto-renew
 setting.
 
 A certificate issued here is **not bound to any route**. The renewal
-loop only renews certificates a route uses, so it is renewed once a
-route uses it; the form says so.
+loop only renews certificates a route or a stream uses, so it is
+renewed once one uses it; the form says so.
 
 ### From the route form
 
@@ -492,8 +492,9 @@ when all of these hold:
 - it is an AD CS certificate (issued by Lorica, or adopted);
 - its **Auto-renew** setting is on;
 - it has 30 days or less left;
-- **a route uses it.** An unbound certificate is never renewed, since
-  it is never served.
+- **a route or a stream uses it** (a stream it terminates with, or one
+  presenting it to its backends). An unbound certificate is never
+  renewed, since it is never served.
 
 A renewal is an issuance at the authority, and it is **in place**: the
 certificate keeps its id and its route bindings, and the new one

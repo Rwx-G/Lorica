@@ -241,6 +241,10 @@ curl -s -H "Cookie: <session>" \
 The `/test`, `/robots-preview`, and `/stats` endpoints are
 follow-ups to the v1.6.0 base CRUD release ; for the long-range
 view, scrape `/metrics` for `lorica_ai_bot_total` into Prometheus.
+`route_id` is optional on `/test`: without it the answer is the
+classification alone, with `would_apply_policy` at `off`. Under
+`--workers` the 5-minute window behind `/stats` lives in each worker,
+so the endpoint answers 503 and `/metrics` is the source.
 
 ## Operator tunables
 
