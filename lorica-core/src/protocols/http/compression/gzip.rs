@@ -209,20 +209,32 @@ mod tests_flushing {
     #[test]
     fn each_chunk_is_readable_before_the_body_ends() {
         let mut compressor = Compressor::flushing(6);
+        // flate2's write-side decoder keeps what it decoded until its next
+        // write or a flush, which `Decompressor` only does at the end: it
+        // is flushed here after every chunk, as a client's decoder hands
+        // over what it decoded as it comes.
+        let mut decoder = GzDecoder::new(Vec::new());
+        let mut encoded = Vec::new();
+        let mut expected = Vec::new();
+        for chunk in [&b"first event\n"[..], &b"second event\n"[..]] {
+            let out = compressor.encode(chunk, false).unwrap();
+            assert!(
+                out.ends_with(&[0, 0, 0xff, 0xff]),
+                "the chunk ends on a sync flush"
+            );
+            decoder.write_all(&out).unwrap();
+            decoder.flush().unwrap();
+            expected.extend_from_slice(chunk);
+            assert_eq!(&decoder.get_ref()[..], &expected[..]);
+            encoded.extend_from_slice(&out);
+        }
+        encoded.extend_from_slice(&compressor.encode(b"", true).unwrap());
         let mut decompressor = Decompressor::new();
-        let first = compressor.encode(b"first event\n", false).unwrap();
-        assert!(!first.is_empty(), "the chunk is not held");
         assert_eq!(
-            &decompressor.encode(&first, false).unwrap()[..],
-            b"first event\n"
+            &decompressor.encode(&encoded, true).unwrap()[..],
+            &expected[..],
+            "the flushed chunks and the end form one complete stream"
         );
-        let second = compressor.encode(b"second event\n", false).unwrap();
-        assert_eq!(
-            &decompressor.encode(&second, false).unwrap()[..],
-            b"second event\n"
-        );
-        let last = compressor.encode(b"", true).unwrap();
-        assert!(decompressor.encode(&last, true).unwrap().is_empty());
     }
 
     #[test]

@@ -1296,4 +1296,28 @@ mod tests_flush_each_chunk {
             assert_eq!(!out.is_empty(), emits, "flush = {flush}");
         }
     }
+
+    /// The encoders' own `tests_flushing` prove a flushing compressor's
+    /// output decodes chunk by chunk; this proves a flushing context
+    /// compresses with one, whatever the algorithm.
+    #[test]
+    fn a_flushing_context_compresses_with_the_flushing_compressor_of_each_algorithm() {
+        for algorithm in [Algorithm::Gzip, Algorithm::Brotli, Algorithm::Zstd] {
+            let mut ctx = ResponseCompressionCtx::new(6, false, false);
+            ctx.negotiated_encoding(Some(algorithm));
+            ctx.adjust_flush_each_chunk(true);
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "text/plain").unwrap();
+            ctx.response_header_filter(&mut resp, false);
+            let chunk = Bytes::from_static(b"one line of a log tail\n");
+            let out = ctx.response_body_filter(Some(&chunk), false).unwrap();
+            let mut flushing = algorithm.flushing_compressor(6).unwrap();
+            assert_eq!(
+                out,
+                flushing.encode(&chunk, false).unwrap(),
+                "{}",
+                algorithm.as_str()
+            );
+        }
+    }
 }
