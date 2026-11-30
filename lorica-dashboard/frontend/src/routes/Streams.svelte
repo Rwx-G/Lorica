@@ -19,6 +19,7 @@
     bindSummary,
     describeBindFailure,
     ratesBetween,
+    reasonTotals,
     streamBackendCounts,
     streamBadges,
     streamEndpoint,
@@ -37,6 +38,8 @@
   let lastSamples: Record<string, CounterSample> = {};
   let drainTimeoutS: number | null = $state(null);
   let error = $state('');
+  /** Why the bind states and counters could not be read, if they could not. */
+  let statusError = $state('');
   let loading = $state(true);
 
   let searchQuery = $state('');
@@ -55,6 +58,13 @@
   async function openDrawer(stream: StreamReadResponse | null) {
     editing = stream;
     const [backendsRes, certsRes] = await Promise.all([api.listBackends(), api.listCertificates()]);
+    // An unreadable list must not read as an empty one: the TLS tab
+    // would say no certificate is stored, the Backends tab offer none.
+    const failed = backendsRes.error ?? certsRes.error;
+    if (failed) {
+      showToast(`Could not read the ${backendsRes.error ? 'backends' : 'certificates'} this stream links: ${failed.message}`, 'error');
+      return;
+    }
     backends = backendsRes.data?.backends ?? [];
     certificates = certsRes.data?.certificates ?? [];
     showDrawer = true;
@@ -74,7 +84,13 @@
 
   async function loadStatus() {
     const res = await api.getStreamStatus();
-    if (!res.data) return;
+    if (!res.data) {
+      // Kept on screen rather than read as "not bound": the last states
+      // stay, under a banner saying they are no longer current.
+      statusError = res.error?.message ?? 'no answer';
+      return;
+    }
+    statusError = '';
     const now = Date.now();
     const nextStatuses: Record<string, StreamStatus> = {};
     const nextRates: Record<string, StreamRates> = {};
@@ -253,6 +269,12 @@
   {#if error}
     <div class="error-banner" role="alert">{error}</div>
   {/if}
+  {#if statusError}
+    <div class="error-banner" role="alert">
+      Could not read the bind states and counters: {statusError}. What the table
+      shows for them is the last reading, not the current one.
+    </div>
+  {/if}
 
   {#if loading}
     <p class="loading">Loading...</p>
@@ -335,11 +357,19 @@
               </td>
               <td class="traffic">
                 {#if counters}
+                  {@const refused = reasonTotals(counters.refused)}
+                  {@const ended = reasonTotals(counters.ended)}
+                  {@const dropped = reasonTotals(counters.datagrams_dropped)}
                   <div>{counters.active} active{counters.pending > 0 ? `, ${counters.pending} pending` : ''}</div>
                   <div class="text-muted">
                     {perSecond(rates[stream.id]?.accepted_per_s, 'count')} new,
                     up {perSecond(rates[stream.id]?.upload_bytes_per_s, 'bytes')},
                     down {perSecond(rates[stream.id]?.download_bytes_per_s, 'bytes')}
+                  </div>
+                  <div class="text-muted outcomes">
+                    <span title={refused.detail || 'Nothing refused'}>{refused.total} refused</span>,
+                    <span title={ended.detail || 'Nothing ended'}>{ended.total} ended</span>{#if stream.protocol === 'udp'},
+                      <span title={dropped.detail || 'Nothing dropped'}>{dropped.total} datagrams dropped</span>{/if}
                   </div>
                 {:else}
                   <span class="text-muted" title="Nothing has counted this stream on this node yet">-</span>
@@ -415,6 +445,7 @@
   }
   .failure { font-size: var(--text-xs); color: var(--color-red-text); margin-top: var(--space-1); cursor: help; }
   .traffic { font-size: var(--text-sm); white-space: nowrap; }
+  .outcomes span { cursor: help; }
   .enabled-indicator { color: var(--color-text-muted); }
   .enabled-indicator.on { color: var(--color-green); }
   tr.row-disabled td { opacity: 0.7; }

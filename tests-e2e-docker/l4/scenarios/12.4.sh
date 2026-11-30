@@ -205,3 +205,32 @@ scenario_12_4_ac4_upstream_mtls() {
     esac
     pass "the backend verified Lorica's stored client certificate and saw: ${seen%% fp=*}"
 }
+
+# An edit that changes a stream's shape carries the new shape's fields
+# only (end-to-end audit, Streams B1): the server resets what the old
+# shape stored. Passthrough with a rule, then mode none with stream-level
+# backends, then UDP: each edit answers 2xx and the stream binds after
+# it. Before the reset, the first edit was refused for the rules it left
+# stored, and the second for every TLS and TCP-only field.
+scenario_12_4_x_edit_changes_shape() {
+    local b id code
+    trap 'l4s_cleanup_streams l4d-shape-' EXIT
+    l4s_cleanup_streams l4d-shape-
+    b=$(l4s_backend "$(l4s_ip tls-raw-1):9443" nocheck) || fail "backend: ${b}"
+    id=$(l4s_create_stream "{\"name\":\"l4d-shape-edit\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":7510,\"tls_mode\":\"passthrough\",\"clienthello_timeout_ms\":3000,\"match_rules\":[
+        {\"name\":\"one\",\"matcher\":{\"kind\":\"tls\",\"server_names\":[\"one.l4d.test\"]},\"backend_ids\":[\"${b}\"]}]}") \
+        || fail "stream create refused: ${id}"
+    l4s_wait_bind "$id" bound 5 >/dev/null || fail "the passthrough stream did not bind"
+
+    code=$(l4_api_status PUT "/api/v1/streams/${id}" "{\"tls_mode\":\"none\",\"backend_ids\":[\"${b}\"]}" | tr -d '\r' | tail -n 1)
+    case "$code" in 2??) ;; *) fail "the switch to mode none answered ${code}" ;; esac
+    l4s_wait_bind "$id" bound 5 >/dev/null || fail "the stream did not bind after the switch to mode none"
+
+    # 64 is the most sessions per source an exposed UDP address takes
+    # without an allowlist, as in 12.2.sh.
+    code=$(l4_api_status PUT "/api/v1/streams/${id}" "{\"protocol\":\"udp\",\"udp\":{\"source_session_cap\":64},\"backend_ids\":[\"${b}\"]}" | tr -d '\r' | tail -n 1)
+    case "$code" in 2??) ;; *) fail "the switch to UDP answered ${code}" ;; esac
+    l4s_wait_bind "$id" bound 5 >/dev/null || fail "the stream did not bind after the switch to UDP"
+    pass "passthrough with a rule, then mode none, then UDP, each edit carrying its new shape only: accepted and bound each time"
+}
+

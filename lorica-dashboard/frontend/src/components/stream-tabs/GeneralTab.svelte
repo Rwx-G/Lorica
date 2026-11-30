@@ -19,8 +19,10 @@
   <ScalarFields bind:draft keys={KEYS} {fields} {protocol} {creating} />
   {#if !creating}
     <p class="hint">
-      Switching the protocol resets the stream's protocol settings to the new
-      protocol's defaults on save.
+      Switching the protocol or the TLS mode resets, on save, every setting
+      the old shape held that the new one does not take: the UDP settings,
+      the TLS rules and termination, and the TCP settings UDP keeps at their
+      default.
     </p>
   {/if}
 </div>

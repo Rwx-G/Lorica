@@ -132,6 +132,11 @@ paths:
                         $ref: "#/components/schemas/Role"
                       must_change_password:
                         type: boolean
+                        description: >-
+                          When `true`, the session may only change the
+                          password (`PUT /api/v1/auth/password`), read
+                          `GET /api/v1/auth/me` and log out; every other
+                          call answers 403 `password_change_required`.
                       session_expires_at:
                         type: string
                         format: date-time
@@ -144,6 +149,12 @@ paths:
     get:
       tags: [Auth]
       summary: Identity and role behind the current session
+      description: >-
+        Reachable by a session that owes a password change, which reads
+        `must_change_password` here to know it does, and the policy the new
+        password must meet.
+      security:
+        - sessionCookie: []
       responses:
         "200":
           description: Session identity
@@ -162,6 +173,29 @@ paths:
                       session_expires_at:
                         type: string
                         format: date-time
+                      must_change_password:
+                        type: boolean
+                        description: >-
+                          `true` while the account must change its
+                          password; every call of this session other than
+                          the change, this one and logout answers 403
+                          `password_change_required`.
+                      password_policy:
+                        type: object
+                        description: The policy `PUT /api/v1/auth/password` enforces.
+                        properties:
+                          min_length:
+                            type: integer
+                            description: Fewest characters (Unicode scalar values).
+                          max_length_bytes:
+                            type: integer
+                            description: Most bytes of UTF-8, whatever the settings.
+                          require_complexity:
+                            type: boolean
+                            description: >-
+                              An uppercase letter, a lowercase letter, an
+                              ASCII digit and a character that is neither a
+                              letter nor a number are required.
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -221,7 +255,13 @@ paths:
   /api/v1/auth/password:
     put:
       tags: [Auth]
-      summary: Change admin password
+      summary: Change the signed-in account's password (every role)
+      description: >-
+        Verifies the current password, applies the policy to the new one,
+        then ends every session of the account, this one included, and
+        answers with a fresh session cookie. Reachable by a session that owes
+        a password change (first run, admin reset), which may do nothing
+        else until it is made.
       security:
         - sessionCookie: []
       requestBody:
@@ -243,14 +283,29 @@ paths:
       responses:
         "200":
           description: Password updated
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: >-
+                The new session cookie. The previous session is ended, so a
+                client that keeps the old cookie gets 401 on its next call.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/MessageResponse"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: >-
+            The current password is wrong, or the new one fails the policy.
+            The session stays valid: a wrong current password is not a 401.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 
   # ---------------------------------------------------------------------------
   # Users (SuperAdmin only, Story 8.3)
@@ -1571,13 +1626,24 @@ paths:
         source pool) is never refused for that node's budget, so a
         stream on a node over its budget or past its session ceiling
         can still be renamed, moved, narrowed, lowered or disabled. A
-        switch of protocol replaces `udp` with the new protocol's: the
-        defaults on a switch to UDP, under the `udp` object the body
-        carries. On a TLS stream `match_rules` replaces the rules and
-        every link with the backends its rules carry, and left out
-        keeps both; a stream leaving TLS sends `match_rules: []` and its
-        new `backend_ids`, since a link serving a rule is refused on a
-        stream that reads no ClientHello (422). `null` on
+        change of `protocol` or `tls_mode` first resets what the old shape
+        stored and the new one refuses, then applies the body over it, so
+        the body carries the new shape's fields only: a switch of protocol
+        replaces `udp` with the new protocol's (the defaults on a switch
+        to UDP, under the `udp` object the body carries); a switch to UDP
+        also clears every TLS field, puts every TCP setting UDP keeps at
+        its default back there, drops `peak_ewma` and PROXY v1, and takes
+        UDP's idle timeout where the stream held TCP's default or a value
+        UDP refuses; a switch of `tls_mode` clears what the new mode
+        refuses (`none`: the rules, `clienthello_timeout_ms`,
+        `tls_terminate` and `no_sni_acknowledged`; `passthrough`:
+        `tls_terminate` and `upstream_tls`; any mode but `terminate`: an
+        upstream `server_name` of `client`). A value the body sends is
+        kept over the reset and judged as sent. On a TLS stream
+        `match_rules` replaces the rules and every link with the backends
+        its rules carry, and left out keeps both; a stream leaving TLS
+        sends its new `backend_ids`, which replace the links its rules
+        carried. `null` on
         `clienthello_timeout_ms` restores the default, on
         `tls_terminate` or `upstream_tls` removes the object.
       security:
@@ -6099,9 +6165,13 @@ paths:
       summary: This node's fleet role and connection state (Viewer+)
       description: >-
         Story 9.3 AC #14. `role` is `standalone`, `control_plane` or
-        `follower`. A control plane returns the roster in `fleet`; a
-        follower returns its node id, the control plane it dials and its
-        connection state. `applied_config_generation` is 0 until Story 9.4.
+        `follower`. A control plane returns the roster in `fleet` and the
+        address joining nodes dial in `control_plane` (and `enrollment` when
+        it is not the next port); a follower returns its node id, the
+        control plane it dials and its connection state. A follower that
+        left the fleet answers `standalone` at once. `applied_config_generation`
+        is the generation this node applied (a control plane: the one it
+        owns).
       security:
         - sessionCookie: []
       responses:
@@ -6157,13 +6227,18 @@ paths:
           application/json:
             schema:
               type: object
+              required: [node_name]
               properties:
                 ttl_seconds:
                   type: integer
-                  description: Lifetime in seconds (default 3600, max 86400).
+                  minimum: 1
+                  description: Lifetime in seconds (default 3600, from 1 to 86400).
                 node_name:
                   type: string
-                  description: When set, only a node presenting exactly this name may redeem.
+                  description: >-
+                    Required (Story 9.5 D15): only a node presenting exactly
+                    this name may redeem, because the name is what route
+                    selectors resolve against. Absent, the mint answers 400.
                 source_cidr:
                   type: string
                   description: When set, only a connection from this CIDR may redeem.
@@ -6243,6 +6318,8 @@ paths:
                       $ref: "#/components/schemas/ClusterNode"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           description: This node is not a control plane
   /api/v1/cluster/nodes/{id}:
@@ -6269,6 +6346,8 @@ paths:
                     $ref: "#/components/schemas/ClusterNode"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -6282,7 +6361,10 @@ paths:
         ended synchronously. The registry row stays, marked `revoked`.
         Idempotent: revoking an already revoked node answers 200 and
         re-runs the CRL rebuild and the session kill, so a first attempt
-        that failed half-way (500) can simply be retried.
+        whose refresh failed (`revocation_list_refreshed: false`) can simply
+        be retried. That failure is answered 200 with the flag rather than
+        an error status, because the certificates to re-issue are listed on
+        the first call only.
 
         Revocation cuts the node's access. It does not take back the
         certificate private keys the node already holds (Story 9.5), so
@@ -6319,6 +6401,14 @@ paths:
                         description: >-
                           Certificate ids whose private key the node was
                           entitled to at the moment of revocation.
+                      revocation_list_refreshed:
+                        type: boolean
+                        description: >-
+                          `false` when the revocation list and the acceptor
+                          could not be rebuilt: the node is revoked and its
+                          session ended, and the roster refuses it, but its
+                          certificate may still pass TLS until a retry
+                          succeeds.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -6369,7 +6459,11 @@ paths:
         (which revokes, audits and alerts on its side), then wipes this
         node's fleet identity and audits locally. When the control plane
         could not be reached, `control_plane_notified` is `false` and the
-        operator must revoke the node on the control plane.
+        operator must revoke the node on the control plane. The node is
+        standalone when this answers, with no restart: `/cluster/status`
+        reports `standalone`, configuration writes are accepted again, and
+        the dialer and the follower's background tasks are stopped. A second
+        call answers 409.
       security:
         - sessionCookie: []
       responses:
@@ -6420,6 +6514,8 @@ paths:
                     $ref: "#/components/schemas/ReplicationStatus"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           description: This node is not a control plane
   /api/v1/cluster/drift:
@@ -6447,6 +6543,8 @@ paths:
                     $ref: "#/components/schemas/DriftReport"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           description: This node is not a control plane
   /api/v1/cluster/bans:
@@ -6730,6 +6828,12 @@ components:
       type: apiKey
       in: cookie
       name: lorica_session
+      description: >-
+        The session expires after 30 minutes without a request the user
+        made. Every authenticated request slides that window, except one
+        sent with `X-Lorica-Background: 1`, which is checked and does not
+        renew it: the dashboard sets it on the requests no click or key
+        press caused (its polls), so a tab left open lets its session expire.
 
   parameters:
     LogRoute:
@@ -7240,6 +7344,19 @@ components:
         control_plane:
           type: string
           nullable: true
+          description: >-
+            `host:port`. On a follower, the control plane it dials; on a
+            control plane, the address it advertises to joining nodes
+            (`--cluster-advertise` host, `--cluster-listen` port), null when
+            it advertises no dialable host (a wildcard bind without
+            `--cluster-advertise`).
+        enrollment:
+          type: string
+          nullable: true
+          description: >-
+            Control plane only: the enrollment listener's `host:port` when it
+            is not the operational port + 1 that `lorica cluster join`
+            derives, which the join command then passes as `--enrollment`.
         connection_state:
           type: string
           nullable: true
@@ -11829,7 +11946,10 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     Forbidden:
-      description: Authenticated but the session role is insufficient
+      description: >-
+        Authenticated but the session role is insufficient (`forbidden`), or
+        the session owes a password change and may only make it
+        (`password_change_required`)
       content:
         application/json:
           schema:

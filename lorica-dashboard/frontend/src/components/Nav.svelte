@@ -3,6 +3,9 @@
   import { api } from '../lib/api';
   import { auth, canWriteRole } from '../lib/auth';
   import { clusterStatus, isClustered } from '../lib/cluster';
+  import { modalFocus } from '../lib/modal-focus';
+  import { showToast } from '../lib/toast';
+  import PasswordChangeForm from './PasswordChangeForm.svelte';
 
   // `cluster: true` hides the entry on a standalone install: an
   // operator who never clustered must not see fleet navigation.
@@ -56,12 +59,28 @@
     await api.logout();
     auth.set({ status: 'unauthenticated' });
   }
+
+  /** The build this node runs, from the fleet status every role reads. */
+  const version = $derived($clusterStatus?.build_version ?? null);
+  const username = $derived($auth.status === 'authenticated' ? $auth.username : null);
+
+  // Self-service password change (every role: the server's floor on
+  // `PUT /auth/password` is Viewer). The server rotates the session
+  // cookie on success, so the dialog closes on a live session.
+  let changingPassword = $state(false);
+  function passwordChanged() {
+    changingPassword = false;
+    showToast('Password changed');
+  }
 </script>
 
 <nav class="sidebar">
   <div class="sidebar-header">
     <img src="/logo.png" alt="Lorica" class="sidebar-logo" />
     <span class="sidebar-title">Lorica</span>
+    {#if version}
+      <span class="sidebar-version" title="The version this node runs">v{version}</span>
+    {/if}
   </div>
 
   <ul class="nav-list">
@@ -85,6 +104,14 @@
   </ul>
 
   <div class="sidebar-footer">
+    {#if username}
+      <p class="signed-in" title="Signed in as {username}">{username}</p>
+      <button class="nav-item" onclick={() => (changingPassword = true)}>
+        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+        <span class="nav-icon">{@html getIcon('lock')}</span>
+        <span>Change password</span>
+      </button>
+    {/if}
     <button class="nav-item logout-btn" onclick={handleLogout}>
       <!-- eslint-disable-next-line svelte/no-at-html-tags -->
       <span class="nav-icon">{@html getIcon('logout')}</span>
@@ -92,6 +119,27 @@
     </button>
   </div>
 </nav>
+
+{#if changingPassword}
+  <div
+    class="overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="change-password-title"
+    tabindex="-1"
+    onkeydown={(e) => { if (e.key === 'Escape') changingPassword = false; }}
+    {@attach modalFocus}
+  >
+    <div class="modal" role="document">
+      <h2 id="change-password-title">Change your password</h2>
+      <PasswordChangeForm
+        idPrefix="self"
+        onchanged={passwordChanged}
+        oncancel={() => (changingPassword = false)}
+      />
+    </div>
+  </div>
+{/if}
 
 <script lang="ts" module>
   function getIcon(name: string): string {
@@ -218,9 +266,25 @@
     opacity: 1;
   }
 
+  .sidebar-version {
+    margin-left: auto;
+    font-size: var(--text-xs);
+    color: var(--color-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
   .sidebar-footer {
     border-top: 1px solid var(--color-border);
     padding: var(--space-2);
+  }
+
+  .signed-in {
+    margin: var(--space-1) var(--space-3) var(--space-2);
+    font-size: var(--text-xs);
+    color: var(--color-text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .logout-btn:hover {

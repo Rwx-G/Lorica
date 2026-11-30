@@ -98,6 +98,27 @@ fn extract_session_cookie(response: &http::Response<Body>) -> Option<String> {
     None
 }
 
+/// The first-run admin, with the forced password change already made,
+/// as an operator leaves the account after the first sign-in. Returns
+/// its password.
+///
+/// A first-run session may do nothing but change its password (the
+/// authorize layer's `password_change_admits`), and the tests that use
+/// this exercise everything else. The tests of the first-run path call
+/// `ensure_admin_user` themselves.
+pub(crate) fn bootstrap_admin(store: &lorica_config::ConfigStore) -> String {
+    let password = ensure_admin_user(store)
+        .expect("test setup: admin bootstrap")
+        .expect("test setup: a fresh store has no admin yet");
+    let mut admin = store
+        .get_user_by_username("admin")
+        .expect("test setup: admin read")
+        .expect("test setup: admin exists");
+    admin.must_change_password = false;
+    store.update_user(&admin).expect("test setup: admin update");
+    password
+}
+
 /// Helper: create admin user and login, returning session cookie string.
 pub(crate) async fn setup_admin_and_login(
     state: &AppState,
@@ -106,9 +127,7 @@ pub(crate) async fn setup_admin_and_login(
 ) -> String {
     let password = {
         let store = state.store.lock().await;
-        ensure_admin_user(&store)
-            .expect("test setup")
-            .expect("test setup")
+        bootstrap_admin(&store)
     };
 
     let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
@@ -506,6 +525,131 @@ async fn test_auth_me_returns_identity_and_role() {
     assert_eq!(json["data"]["username"], "admin");
     assert_eq!(json["data"]["role"], "super_admin");
     assert!(json["data"]["session_expires_at"].is_string());
+}
+
+#[tokio::test]
+async fn test_a_first_run_session_may_only_change_its_password() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let password = {
+        let store = state.store.lock().await;
+        ensure_admin_user(&store)
+            .expect("test setup")
+            .expect("test setup")
+    };
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"username": "admin", "password": password}).to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = format!(
+        "lorica_session={}",
+        extract_session_cookie(&response).expect("test setup")
+    );
+
+    // Anything but the change and `me` is refused, reads included, with
+    // a code of its own: a client that skips the change screen (or a
+    // page refresh that used to) gets nothing.
+    for (method, path) in [
+        ("GET", "/api/v1/routes"),
+        ("GET", "/api/v1/settings"),
+        ("POST", "/api/v1/backends"),
+    ] {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            method,
+            path,
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(
+            body_json(resp).await["error"]["code"],
+            crate::middleware::authorize::PASSWORD_CHANGE_REQUIRED,
+            "{method} {path}"
+        );
+    }
+
+    // `me` says so, and carries the policy the change must meet.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let me = body_json(resp).await;
+    assert_eq!(me["data"]["must_change_password"], true);
+    let defaults = lorica_config::models::GlobalSettings::default();
+    assert_eq!(
+        me["data"]["password_policy"]["min_length"],
+        defaults.password_min_length
+    );
+    assert_eq!(
+        me["data"]["password_policy"]["require_complexity"],
+        defaults.password_require_complexity
+    );
+    assert_eq!(
+        me["data"]["password_policy"]["max_length_bytes"],
+        lorica_config::models::GlobalSettings::PASSWORD_MAX_LENGTH
+    );
+
+    // The same session changes the password, and the session it gets
+    // back reaches everything its role allows.
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/auth/password")
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .body(Body::from(
+            serde_json::json!({
+                "current_password": password,
+                "new_password": "Rotated-first-run-42!"
+            })
+            .to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let rotated = format!(
+        "lorica_session={}",
+        extract_session_cookie(&response).expect("a fresh session")
+    );
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/routes",
+        &rotated,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &rotated,
+        None,
+    )
+    .await;
+    assert_eq!(body_json(resp).await["data"]["must_change_password"], false);
 }
 
 #[tokio::test]
@@ -4522,6 +4666,7 @@ async fn test_session_purge_expired() {
                 role: lorica_config::models::Role::SuperAdmin,
                 created_at: chrono::Utc::now() - chrono::Duration::hours(2),
                 expires_at: chrono::Utc::now() - chrono::Duration::hours(1),
+                must_change_password: false,
             },
         );
     }
@@ -4975,7 +5120,7 @@ async fn test_change_password_too_short_returns_400() {
 }
 
 #[tokio::test]
-async fn test_change_password_wrong_current_returns_401() {
+async fn test_change_password_wrong_current_returns_400_and_keeps_the_session() {
     let (state, session_store, rate_limiter) = test_state().await;
     let known_password = "test_password_123";
 
@@ -5009,7 +5154,7 @@ async fn test_change_password_wrong_current_returns_401() {
         extract_session_cookie(&response).expect("test setup")
     );
 
-    let router = app(state, session_store, rate_limiter);
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
     let body = serde_json::json!({
         "current_password": "wrong_password",
         "new_password": "New_secure_password_456"
@@ -5019,14 +5164,31 @@ async fn test_change_password_wrong_current_returns_401() {
         .method("PUT")
         .uri("/api/v1/auth/password")
         .header("Content-Type", "application/json")
-        .header("Cookie", cookie)
+        .header("Cookie", &cookie)
         .body(Body::from(
             serde_json::to_string(&body).expect("test setup"),
         ))
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // A 400, not a 401: the dashboard reads 401 as a session that ended
+    // and would sign the user out for a typo.
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the session survives a wrong current password"
+    );
 }
 
 #[tokio::test]
@@ -7870,17 +8032,20 @@ pub(crate) fn test_control_plane() -> (
         std::sync::Arc::new(config),
     ));
     let (liveness_tx, liveness_rx) = tokio::sync::watch::channel(0u32);
-    let control = std::sync::Arc::new(lorica_cluster::ControlPlane::new(
-        ca,
-        &leaf_cert,
-        &leaf_key,
-        acceptor,
-        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        liveness_tx,
-        false,
-        "cp.internal",
-        "test",
-    ));
+    let control = std::sync::Arc::new(
+        lorica_cluster::ControlPlane::new(
+            ca,
+            &leaf_cert,
+            &leaf_key,
+            acceptor,
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            liveness_tx,
+            false,
+            "cp.internal",
+            "test",
+        )
+        .with_join_endpoints(lorica_cluster::JoinEndpoints::of("cp.internal", 9444, 9445)),
+    );
     (
         std::sync::Arc::new(crate::cluster::ControlPlaneRuntime::new(control)),
         liveness_rx,
@@ -8235,6 +8400,10 @@ async fn test_cluster_tokens_and_nodes_on_a_control_plane() {
     let status = body_json(resp).await;
     assert_eq!(status["data"]["role"], "control_plane");
     assert_eq!(status["data"]["fleet"][0]["status"], "revoked");
+    // The address a joining node dials, for the dashboard's join
+    // command; the enrollment port is the derived one, so not named.
+    assert_eq!(status["data"]["control_plane"], "cp.internal:9444");
+    assert!(status["data"]["enrollment"].is_null());
 }
 
 // ---- Story 9.4: replication, drift, break-glass, follower read-only ----
@@ -8483,6 +8652,115 @@ async fn test_follower_read_only_gate_and_break_glass_window() {
         .await;
         assert_eq!(resp.status(), StatusCode::CONFLICT, "{path}");
     }
+}
+
+#[tokio::test]
+async fn test_cluster_reads_do_not_spend_the_mutation_bucket() {
+    let (mut state, session_store, rate_limiter) = test_state().await;
+    state.cluster = crate::cluster::ClusterRuntime::Follower(test_follower_runtime());
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    // Past the mutation bucket's ceiling: a read in that bucket would
+    // answer 429 before the loop ends.
+    for i in 0..=crate::server::RL_CLUSTER {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "GET",
+            "/api/v1/cluster/break-glass",
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "read {i}");
+    }
+}
+
+#[tokio::test]
+async fn test_leaving_the_fleet_makes_the_node_standalone_without_a_restart() {
+    let (mut state, session_store, rate_limiter) = test_state().await;
+    let follower = test_follower_runtime();
+    state.cluster = crate::cluster::ClusterRuntime::Follower(std::sync::Arc::clone(&follower));
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let (reload_tx, reload_rx) = tokio::sync::watch::channel(0u64);
+    state.config_reload_tx = Some(reload_tx);
+
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &admin,
+        Some(a_valid_route("before-leave.example.com")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "still a follower");
+
+    // No live session: the control plane cannot be told, the node
+    // leaves anyway.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/cluster/leave",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await["data"]["control_plane_notified"],
+        false
+    );
+    assert!(follower.has_left());
+    assert!(
+        *reload_rx.borrow() > 0,
+        "the leave starts a reload pass, so the stream plane re-binds for its new role"
+    );
+
+    // The same process, the same boot-time state: the write is accepted
+    // right after the leave.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &admin,
+        Some(a_valid_route("after-leave.example.com")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/cluster/status",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let status = body_json(resp).await;
+    assert_eq!(status["data"]["role"], "standalone");
+    assert!(status["data"]["control_plane"].is_null());
+
+    // A node that left has nothing left to leave.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/cluster/leave",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
 }
 
 // ---------------------------------------------------------------------------

@@ -69,7 +69,14 @@
     path = v;
   });
 
+  /** The path the page on screen was loaded for, so a second call for it loads nothing. */
+  let loadedPath: string | null = null;
+
   async function loadRoute(p: string) {
+    // Called from the mount and from the path effect, which both run
+    // on the first render: one load, not two.
+    if (p === loadedPath) return;
+    loadedPath = p;
     const loader = routeLoaders[p];
     if (!loader) {
       CurrentRoute = null;
@@ -93,6 +100,8 @@
       }
       loadError = message;
       CurrentRoute = null;
+      // A failed load may be retried by navigating back to the path.
+      loadedPath = null;
     }
   }
 
@@ -158,11 +167,14 @@
     </div>
   {/if}
   {#if loadError}
-    <Placeholder title={`Failed to load: ${loadError}`} />
+    <Placeholder
+      title="This page could not be loaded"
+      message={`${loadError}. Reload the dashboard; if it persists, the build on the server may not match this tab.`}
+    />
   {:else if CurrentRoute}
     <CurrentRoute />
   {:else if !routeLoaders[path]}
-    <Placeholder title="Not Found" />
+    <Placeholder title="Not Found" message="No dashboard page has this address. Pick one in the sidebar." />
   {/if}
 </main>
 

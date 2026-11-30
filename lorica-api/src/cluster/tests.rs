@@ -113,6 +113,7 @@ fn super_admin() -> Session {
         role: Role::SuperAdmin,
         created_at: Utc::now(),
         expires_at: Utc::now() + chrono::Duration::hours(1),
+        must_change_password: false,
     }
 }
 
@@ -939,4 +940,42 @@ fn a_cut_list_vouches_for_no_unlisted_stream() {
         state_on(&states, &pg),
         vec![("edge-1".to_string(), BindStateKind::Unknown)]
     );
+}
+
+#[test]
+fn a_revocation_whose_refresh_failed_still_names_the_certificates_to_reissue() {
+    // A retry lists nothing (a revoked node is entitled to nothing), so
+    // the first answer is the only one that can carry the list, and an
+    // error status used to lose it.
+    let now = Utc::now();
+    let outcome = lorica_fleet::runtime::RevokeOutcome {
+        node: lorica_config::models::ClusterNode {
+            node_id: "n0".to_string(),
+            name: "edge-01".to_string(),
+            cert_fingerprint: "fp".to_string(),
+            cert_serial: "01".to_string(),
+            prev_cert_fingerprint: None,
+            prev_cert_serial: None,
+            address: String::new(),
+            version: String::new(),
+            schema_version: 0,
+            status: NodeStatus::Active,
+            enrolled_at: now,
+            last_seen_at: None,
+            applied_config_generation: 0,
+            applied_config_hash: String::new(),
+            cert_not_after: now,
+            revoked_at: None,
+            reserved_ports: None,
+        },
+        newly_revoked: true,
+        session_ended: true,
+        certificates_to_reissue: vec!["cert-a".to_string()],
+        refresh_error: Some(lorica_fleet::ClusterRuntimeError::StoreTask(
+            "injected".to_string(),
+        )),
+    };
+    let response = super::RevokeNodeResponse::of("n0".to_string(), outcome);
+    assert_eq!(response.certificates_to_reissue, vec!["cert-a".to_string()]);
+    assert!(!response.revocation_list_refreshed);
 }

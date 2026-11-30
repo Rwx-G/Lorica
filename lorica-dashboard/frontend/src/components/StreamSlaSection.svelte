@@ -54,8 +54,12 @@
    */
   const cards = $derived(overview.filter((s) => s.window === '24h'));
   const selected = $derived(streams.find((s) => s.id === selectedId) ?? null);
-  /** A UDP stream has no connect: no latency column, no latency bound. */
-  const measuresConnect = $derived(selected?.protocol !== 'udp');
+  /**
+   * A UDP stream has no connect: no latency column, no latency bound.
+   * Only a stream known to be TCP measures one; one missing from the
+   * list is not assumed to.
+   */
+  const measuresConnect = $derived(selected?.protocol === 'tcp');
 
   function nameOf(id: string): string {
     return streams.find((s) => s.id === id)?.name ?? id;

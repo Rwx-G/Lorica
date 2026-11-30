@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { BackendResponse } from '../../lib/api';
+  import type { BackendResponse, StreamProtocol } from '../../lib/api';
   import type { StreamDraft } from '../../lib/stream-form';
   import LinkSet from './LinkSet.svelte';
 
@@ -8,9 +8,10 @@
     backends: BackendResponse[];
     /** A TLS stream links its backends per rule, not at the stream level. */
     perRule: boolean;
+    protocol: StreamProtocol;
   }
 
-  let { draft = $bindable(), backends, perRule }: Props = $props();
+  let { draft = $bindable(), backends, perRule, protocol }: Props = $props();
 </script>
 
 <div class="tab-content">
@@ -39,9 +40,11 @@
       bind:caps={draft.backend_max_active}
     />
     <p class="hint">
-      A backend of a UDP stream serves no route and no TCP stream, and has its
-      health check disabled. A local backend needs "Allow a local backend" on
-      the Connection tab.
+      {#if protocol === 'udp'}
+        A backend of a UDP stream serves no route and no TCP stream, and has its
+        health check disabled.
+      {/if}
+      A local backend needs "Allow a local backend" on the Connection tab.
     </p>
   {/if}
 </div>

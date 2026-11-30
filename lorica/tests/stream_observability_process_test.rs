@@ -128,6 +128,14 @@ fn seed(data_dir: &Path, ports: &Ports, backend: SocketAddr) -> String {
     let password = lorica_api::auth::ensure_admin_user(&store)
         .expect("test setup: admin")
         .expect("test setup: a fresh store has no admin yet");
+    // The forced first-run change, made as an operator would: a session
+    // that still owes it may do nothing else.
+    let mut admin = store
+        .get_user_by_username("admin")
+        .expect("test setup: admin read")
+        .expect("test setup: admin exists");
+    admin.must_change_password = false;
+    store.update_user(&admin).expect("test setup: admin update");
     let mut settings = store.get_global_settings().expect("test setup: settings");
     settings.worker_drain_timeout_s = DRAIN_S;
     store

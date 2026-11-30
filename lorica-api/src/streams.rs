@@ -1893,14 +1893,19 @@ pub(crate) async fn update_stream_as(
         if let Some(group_name) = group_name {
             stream.group_name = group_name;
         }
+        // A change of protocol or TLS mode resets what the old shape set
+        // and the new one refuses (the UDP settings, the TLS fields, the
+        // settings UDP keeps at their default), before the body's own
+        // fields are applied over it: an edit is judged on its new shape
+        // alone, whichever surface sent it.
+        let (from_protocol, from_mode) = (stream.protocol, stream.tls_mode);
         if let Some(protocol) = protocol {
-            if protocol != stream.protocol {
-                // The UDP settings exist on a UDP stream only: a switch
-                // takes the new protocol's (Story 12.5 D-l).
-                stream.udp = Stream::default_udp_settings(protocol);
-            }
             stream.protocol = protocol;
         }
+        if let Some(mode) = tls.tls_mode {
+            stream.tls_mode = mode;
+        }
+        stream.reset_for_shape(from_protocol, from_mode);
         if let Some(enabled) = enabled {
             stream.enabled = enabled;
         }

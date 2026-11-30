@@ -10,8 +10,11 @@
 
   let { nodes }: Props = $props();
 
+  // Both engines declare a ceiling for every stream a node stores; a
+  // null one is a UDP stream without its settings, which validation
+  // never stores. Kept so such a row shows its sockets rather than a 0.
   const NO_CEILING =
-    'No ceiling declared: the stream engine declares none yet, so the stream counts only its listening sockets.';
+    'No ceiling declared for this stream (a UDP stream stored without its settings): it counts only its listening sockets.';
 
   const UDP_SHARE = "This UDP stream's share of the node's session ceiling (udp.max_sessions).";
 

@@ -1018,6 +1018,11 @@ pub struct TcpEngineField {
     pub name: &'static str,
     /// Whether the stream leaves it at its default for its protocol.
     pub at_default: fn(&Stream) -> bool,
+    /// Put it back at its default for the stream's protocol, after which
+    /// `at_default` holds (a test pins that for every entry). What an
+    /// edit that switches a stream to UDP does with the settings UDP
+    /// refuses away from their default ([`Stream::reset_for_shape`]).
+    pub reset: fn(&mut Stream),
     /// What a UDP stream may do with it.
     pub on_udp: OnUdp,
 }
@@ -1031,26 +1036,31 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
     TcpEngineField {
         name: "load_balancing",
         at_default: |s| s.load_balancing == LoadBalancing::RoundRobin,
+        reset: |s| s.load_balancing = LoadBalancing::RoundRobin,
         on_udp: OnUdp::Applies,
     },
     TcpEngineField {
         name: "connect_timeout_ms",
         at_default: |s| s.connect_timeout_ms == Stream::DEFAULT_CONNECT_TIMEOUT_MS,
+        reset: |s| s.connect_timeout_ms = Stream::DEFAULT_CONNECT_TIMEOUT_MS,
         on_udp: OnUdp::KeepsDefault("a UDP session opens no connection to time"),
     },
     TcpEngineField {
         name: "idle_timeout_s",
         at_default: |s| s.idle_timeout_s == Stream::default_idle_timeout_s(s.protocol),
+        reset: |s| s.idle_timeout_s = Stream::default_idle_timeout_s(s.protocol),
         on_udp: OnUdp::Applies,
     },
     TcpEngineField {
         name: "total_timeout_s",
         at_default: |s| s.total_timeout_s.is_none(),
+        reset: |s| s.total_timeout_s = None,
         on_udp: OnUdp::Applies,
     },
     TcpEngineField {
         name: "max_connect_attempts",
         at_default: |s| s.max_connect_attempts == Stream::DEFAULT_MAX_CONNECT_ATTEMPTS,
+        reset: |s| s.max_connect_attempts = Stream::DEFAULT_MAX_CONNECT_ATTEMPTS,
         on_udp: OnUdp::KeepsDefault(
             "a UDP session is never retried once its first datagram is sent",
         ),
@@ -1058,16 +1068,19 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
     TcpEngineField {
         name: "backend_keepalive",
         at_default: |s| s.backend_keepalive == Stream::DEFAULT_BACKEND_KEEPALIVE,
+        reset: |s| s.backend_keepalive = Stream::DEFAULT_BACKEND_KEEPALIVE,
         on_udp: OnUdp::KeepsDefault("TCP keepalive has no UDP counterpart"),
     },
     TcpEngineField {
         name: "backend_keepalive_idle_s",
         at_default: |s| s.backend_keepalive_idle_s == Stream::DEFAULT_BACKEND_KEEPALIVE_IDLE_S,
+        reset: |s| s.backend_keepalive_idle_s = Stream::DEFAULT_BACKEND_KEEPALIVE_IDLE_S,
         on_udp: OnUdp::KeepsDefault("TCP keepalive has no UDP counterpart"),
     },
     TcpEngineField {
         name: "close_on_backend_down",
         at_default: |s| !s.close_on_backend_down,
+        reset: |s| s.close_on_backend_down = false,
         // Audit finding C20: what closes a session is a backend marked
         // down, only an active check marks one, and a UDP stream's
         // backends carry none (`AttachmentRule::UdpWithActiveChecks`).
@@ -1079,11 +1092,13 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
     TcpEngineField {
         name: "proxy_protocol_send",
         at_default: |s| s.proxy_protocol_send == StreamProxyProtocol::Off,
+        reset: |s| s.proxy_protocol_send = StreamProxyProtocol::Off,
         on_udp: OnUdp::Applies,
     },
     TcpEngineField {
         name: "proxy_protocol_accept",
         at_default: |s| !s.proxy_protocol_accept,
+        reset: |s| s.proxy_protocol_accept = false,
         on_udp: OnUdp::KeepsDefault(
             "a UDP source address is spoofable, so a trusted PROXY source means nothing on UDP",
         ),
@@ -1091,26 +1106,31 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
     TcpEngineField {
         name: "proxy_protocol_trusted_cidrs",
         at_default: |s| s.proxy_protocol_trusted_cidrs.is_empty(),
+        reset: |s| s.proxy_protocol_trusted_cidrs.clear(),
         on_udp: OnUdp::KeepsDefault("PROXY accept is refused on UDP, so there is no peer to trust"),
     },
     TcpEngineField {
         name: "source_addresses",
         at_default: |s| s.source_addresses.is_empty(),
+        reset: |s| s.source_addresses.clear(),
         on_udp: OnUdp::Applies,
     },
     TcpEngineField {
         name: "allow_local_backend",
         at_default: |s| !s.allow_local_backend,
+        reset: |s| s.allow_local_backend = false,
         on_udp: OnUdp::Applies,
     },
     TcpEngineField {
         name: "upload_rate_bps",
         at_default: |s| s.upload_rate_bps.is_none(),
+        reset: |s| s.upload_rate_bps = None,
         on_udp: OnUdp::KeepsDefault("a UDP stream is bounded per source by udp.source_byte_rate"),
     },
     TcpEngineField {
         name: "download_rate_bps",
         at_default: |s| s.download_rate_bps.is_none(),
+        reset: |s| s.download_rate_bps = None,
         on_udp: OnUdp::KeepsDefault(
             "a UDP stream's responses are bounded by udp.response_bytes_ratio",
         ),
@@ -1118,16 +1138,19 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
     TcpEngineField {
         name: "max_connections",
         at_default: |s| s.max_connections == Stream::DEFAULT_MAX_CONNECTIONS,
+        reset: |s| s.max_connections = Stream::DEFAULT_MAX_CONNECTIONS,
         on_udp: OnUdp::KeepsDefault("a UDP stream's session cap is udp.max_sessions"),
     },
     TcpEngineField {
         name: "source_max_connections",
         at_default: |s| s.source_max_connections.is_none(),
+        reset: |s| s.source_max_connections = None,
         on_udp: OnUdp::KeepsDefault("a UDP stream's per-source cap is udp.source_session_cap"),
     },
     TcpEngineField {
         name: "max_pending_connections",
         at_default: |s| s.max_pending_connections == Stream::DEFAULT_MAX_PENDING_CONNECTIONS,
+        reset: |s| s.max_pending_connections = Stream::DEFAULT_MAX_PENDING_CONNECTIONS,
         on_udp: OnUdp::KeepsDefault("a UDP session has no pre-forwarding reads to wait in"),
     },
 ];
@@ -1475,6 +1498,82 @@ impl Stream {
                 }
             }
         }
+    }
+
+    /// Reset what the stream's previous shape (`from_protocol`,
+    /// `from_mode`) set and its current one refuses, so an edit that
+    /// changes the protocol or the TLS mode is judged on the new shape
+    /// alone.
+    ///
+    /// Call it after the new protocol and mode are on the stream and
+    /// before the edit's own fields are applied: a value the edit sends
+    /// is then kept over the reset. Without it every surface (the
+    /// dashboard, the automation plane, MCP) had to send the reset value
+    /// of every field the old shape held, and an edit that did not was
+    /// refused by [`Stream::validate`] for a field it never touched.
+    ///
+    /// - A switch of protocol takes the new protocol's `udp` settings.
+    ///   To UDP, it also clears every TLS field (no TLS over UDP), puts
+    ///   every setting UDP keeps at its default back there
+    ///   ([`TCP_ENGINE_FIELDS`]), drops the two values UDP refuses
+    ///   (`peak_ewma`, PROXY v1), and takes UDP's idle timeout where the
+    ///   stream held TCP's default or a value outside UDP's range.
+    /// - A switch of TLS mode clears what the new mode refuses: the rules,
+    ///   the ClientHello deadline, termination and the no-SNI
+    ///   acknowledgement for `none`; termination and upstream TLS for
+    ///   `passthrough`; and the `client` upstream server name for any
+    ///   mode but `terminate`.
+    pub fn reset_for_shape(&mut self, from_protocol: StreamProtocol, from_mode: StreamTlsMode) {
+        if self.protocol != from_protocol {
+            self.udp = Self::default_udp_settings(self.protocol);
+            if self.protocol == StreamProtocol::Udp {
+                self.tls_mode = StreamTlsMode::None;
+                self.clear_client_hello_fields();
+                self.upstream_tls = None;
+                for field in TCP_ENGINE_FIELDS {
+                    if matches!(field.on_udp, OnUdp::KeepsDefault(_)) {
+                        (field.reset)(self);
+                    }
+                }
+                if self.load_balancing == LoadBalancing::PeakEwma {
+                    self.load_balancing = LoadBalancing::RoundRobin;
+                }
+                if self.proxy_protocol_send == StreamProxyProtocol::V1 {
+                    self.proxy_protocol_send = StreamProxyProtocol::Off;
+                }
+            }
+            if self.idle_timeout_s == Self::default_idle_timeout_s(from_protocol)
+                || !Self::idle_timeout_s_range(self.protocol).contains(&self.idle_timeout_s)
+            {
+                self.idle_timeout_s = Self::default_idle_timeout_s(self.protocol);
+            }
+        }
+        if self.tls_mode != from_mode {
+            match self.tls_mode {
+                StreamTlsMode::None => self.clear_client_hello_fields(),
+                StreamTlsMode::Passthrough => {
+                    self.tls_terminate = None;
+                    self.upstream_tls = None;
+                }
+                StreamTlsMode::Terminate => {}
+            }
+            if self.tls_mode != StreamTlsMode::Terminate
+                && self
+                    .upstream_tls
+                    .as_ref()
+                    .is_some_and(|u| matches!(u.server_name, UpstreamServerName::Client {}))
+            {
+                self.upstream_tls = None;
+            }
+        }
+    }
+
+    /// Clear the fields only a stream that reads a ClientHello holds.
+    fn clear_client_hello_fields(&mut self) {
+        self.match_rules.clear();
+        self.no_sni_acknowledged = false;
+        self.clienthello_timeout_ms = None;
+        self.tls_terminate = None;
     }
 
     /// The UDP settings a new stream of `protocol` holds: the defaults
@@ -4154,6 +4253,69 @@ pub(crate) mod tests {
 
     fn tls_refusal(s: &Stream) -> String {
         s.validate().expect_err("refused")
+    }
+
+    #[test]
+    fn every_engine_field_reset_puts_it_back_at_its_default() {
+        for protocol in [StreamProtocol::Tcp, StreamProtocol::Udp] {
+            let mut s = every_engine_setting_off_default(stream("s", "edge", protocol, 5000));
+            for field in TCP_ENGINE_FIELDS {
+                (field.reset)(&mut s);
+                assert!((field.at_default)(&s), "{protocol:?}: {}", field.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_switch_to_udp_resets_what_udp_refuses_and_validates() {
+        // A terminating TCP stream with every engine setting moved: the
+        // shape an edit to UDP starts from in the worst case.
+        let mut s = every_engine_setting_off_default(terminating());
+        s.load_balancing = LoadBalancing::PeakEwma;
+        s.proxy_protocol_send = StreamProxyProtocol::V1;
+        s.clienthello_timeout_ms = Some(2_000);
+        s.protocol = StreamProtocol::Udp;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Terminate);
+        if let Some(udp) = &mut s.udp {
+            // The exposed-address rule the fixture meets on a create.
+            udp.source_session_cap = Some(UDP_EXPOSED_SOURCE_SESSION_CAP_MAX);
+        }
+        s.validate().expect("the UDP shape alone is judged");
+        assert_eq!(s.tls_mode, StreamTlsMode::None);
+        assert!(s.match_rules.is_empty() && s.tls_terminate.is_none());
+        assert_eq!(s.idle_timeout_s, 30, "a value valid on UDP is kept");
+
+        // Back to TCP: the UDP settings go.
+        s.protocol = StreamProtocol::Tcp;
+        s.reset_for_shape(StreamProtocol::Udp, StreamTlsMode::None);
+        assert!(s.udp.is_none());
+        s.validate().expect("a plain TCP stream");
+    }
+
+    #[test]
+    fn a_switch_of_tls_mode_clears_what_the_new_mode_refuses() {
+        let mut s = terminating();
+        s.clienthello_timeout_ms = Some(2_000);
+        s.tls_mode = StreamTlsMode::None;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Terminate);
+        s.validate()
+            .expect("mode none, nothing of the old mode left");
+        assert!(s.match_rules.is_empty());
+        assert!(s.clienthello_timeout_ms.is_none() && s.tls_terminate.is_none());
+
+        let mut s = terminating();
+        s.tls_mode = StreamTlsMode::Passthrough;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Terminate);
+        s.validate()
+            .expect("passthrough keeps the rules and drops termination");
+        assert_eq!(s.match_rules.len(), 1);
+        assert!(s.tls_terminate.is_none());
+
+        // No switch, no reset: a refused field the edit itself left in
+        // place is still refused.
+        let mut s = terminating();
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Terminate);
+        assert!(s.tls_terminate.is_some());
     }
 
     #[test]

@@ -423,7 +423,9 @@ pub struct FollowerRuntime {
     /// The dialer's connection slot.
     pub connection: ClusterConnection,
     /// Flipped to `true` by `POST /api/v1/cluster/leave`; the follower
-    /// runtime stops dialing when it sees it.
+    /// runtime stops dialing and its background tasks when it sees it,
+    /// and [`ClusterRuntime::current`] reads the node as standalone
+    /// from then on.
     pub left: watch::Sender<bool>,
     /// What this node currently runs (generation, hash, break-glass),
     /// shared with the replica handler that updates it.
@@ -443,6 +445,13 @@ impl FollowerRuntime {
     /// Whether local mutations are allowed right now (AC #10/#11).
     pub fn break_glass_active(&self) -> bool {
         self.break_glass_until().is_some()
+    }
+
+    /// Whether this node has left the fleet (`POST /api/v1/cluster/leave`
+    /// completed). Its identity is wiped by then, so it is a follower
+    /// of nothing.
+    pub fn has_left(&self) -> bool {
+        *self.left.borrow()
     }
 
     /// What this node currently runs.
@@ -765,6 +774,21 @@ impl ClusterRuntime {
             Self::Follower(_) => "follower",
         }
     }
+
+    /// The role this process holds now.
+    ///
+    /// The role is chosen at boot, but a follower can leave the fleet
+    /// while the process runs, and from that moment it is standalone:
+    /// its identity is gone, its dialer is stopped, and nothing owns its
+    /// configuration but its own operators. Everything that decides on
+    /// the role after boot reads it through here, so leaving takes
+    /// effect without a restart.
+    pub fn current(&self) -> ClusterRuntime {
+        match self {
+            Self::Follower(follower) if follower.has_left() => Self::Standalone,
+            other => other.clone(),
+        }
+    }
 }
 
 /// Build the roster the transport crate consults from the registry:
@@ -1003,6 +1027,28 @@ mod tests {
             revoked_at: None,
             reserved_ports: None,
         }
+    }
+
+    #[test]
+    fn a_follower_that_left_is_standalone_from_then_on() {
+        let follower = Arc::new(FollowerRuntime {
+            node_id: "n1".to_string(),
+            node_name: "edge-01".to_string(),
+            control_plane: "cp.internal:7443".to_string(),
+            connection: ClusterConnection::disconnected(),
+            left: watch::channel(false).0,
+            applied: Arc::new(StdMutex::new(AppliedConfig::default())),
+            break_glass: watch::channel(None).0,
+        });
+        let runtime = ClusterRuntime::Follower(Arc::clone(&follower));
+        assert_eq!(runtime.current().role_name(), "follower");
+        follower.left.send_replace(true);
+        assert!(follower.has_left());
+        assert_eq!(runtime.current().role_name(), "standalone");
+        assert_eq!(
+            ClusterRuntime::Standalone.current().role_name(),
+            "standalone"
+        );
     }
 
     #[test]

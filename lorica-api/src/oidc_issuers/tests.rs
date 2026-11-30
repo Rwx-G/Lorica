@@ -34,7 +34,7 @@ use tower::ServiceExt;
 
 use lorica_config::models::Role;
 
-use crate::auth::{ensure_admin_user, hash_password};
+use crate::auth::hash_password;
 use crate::automation::oidc::test_support::{
     gitlab_claims, sign_hs256, MockIssuer, TestKey, AUDIENCE, ISSUER_URL,
 };
@@ -135,9 +135,7 @@ async fn super_admin(
 ) -> String {
     let password = {
         let store = state.store.lock().await;
-        ensure_admin_user(&store)
-            .expect("test setup: admin bootstrap")
-            .expect("test setup: admin password returned")
+        crate::tests::bootstrap_admin(&store)
     };
     login(state, session_store, rate_limiter, "admin", &password).await
 }

@@ -1,16 +1,19 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
 
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import ClusterFleetHealth from '../components/ClusterFleetHealth.svelte';
+  import ClusterTokens from '../components/ClusterTokens.svelte';
   import { api } from '../lib/api';
   import type { CertificateResponse, MintedTokenResponse, NodeStreamPlane } from '../lib/api';
-  import { isSuperAdmin, isSuperAdminRole } from '../lib/auth';
+  import { canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import {
     clusterStatus,
     breakGlassActive,
     gaugePercent,
     joinCommand,
     secondsUntil,
+    versionSkew,
     type ClusterNodeResponse,
     type FleetBanRow,
     type FleetWafRow,
@@ -28,6 +31,8 @@
   let timer: ReturnType<typeof setInterval> | null = null;
 
   let selected = $state<ClusterNodeResponse | null>(null);
+  /** Bumped after a mint, so the token list re-reads. */
+  let tokensVersion = $state(0);
   let revoking = $state<ClusterNodeResponse | null>(null);
   /**
    * The last revocation that left keys behind. A revoked node keeps
@@ -73,7 +78,9 @@
     drawerBans = bans.data ?? [];
   }
 
+  let certificatesLoaded = false;
   async function loadCertificates() {
+    certificatesLoaded = true;
     const res = await api.listCertificates();
     if (res.data) certificates = res.data.certificates;
   }
@@ -131,9 +138,30 @@
   let mintCidr = $state('');
   let minting = $state(false);
   let minted = $state<MintedTokenResponse | null>(null);
+  /**
+   * The address the join command dials. Prefilled from what this
+   * control plane advertises (`--cluster-advertise` and its operational
+   * port) and editable, because a node may reach it through a name or a
+   * NAT the control plane cannot know.
+   */
+  let joinAddress = $state('');
+  /** Ticks while a minted token is on screen, so its countdown moves. */
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!minted) return;
+    const tick = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(tick);
+  });
 
   const status = $derived($clusterStatus);
   const superAdmin = $derived($isSuperAdmin);
+  /**
+   * Whether this session reads the roster: it lives on the control
+   * plane, and every fleet read sits at the Operator floor. Anywhere
+   * else the page makes no roster request at all, rather than polling
+   * one the server refuses (409 on a follower, 403 for a Viewer).
+   */
+  const readsRoster = $derived(status?.role === 'control_plane' && $canWriteRole);
   /**
    * Role alone, ignoring read-only mode. Break-glass and leave are the
    * two ways out of read-only mode, so gating them on it would lock
@@ -150,7 +178,30 @@
   let leaving = $state(false);
   let confirmLeave = $state(false);
 
+  /**
+   * Re-read the fleet state after an action that changes it.
+   *
+   * `Dashboard.svelte` polls the status and owns the store; this page
+   * reads it. But break-glass and leave change the very role and window
+   * every control here derives from, so waiting up to a poll interval
+   * would leave the page offering the action just taken, or hiding the
+   * one now open. One read, the same store.
+   */
+  async function refreshStatus() {
+    const res = await api.getClusterStatus();
+    if (res.data) clusterStatus.set(res.data);
+  }
+
+  /** The longest window the server accepts (`MAX_BREAK_GLASS_SECS`), as the input states it. */
+  const GLASS_MAX_S = 86_400;
+
   async function openGlass() {
+    // An emptied number input binds `null`, which the server's JSON
+    // extractor refuses with a body this client cannot read.
+    if (!Number.isInteger(glassDuration) || glassDuration < 1 || glassDuration > GLASS_MAX_S) {
+      showToast(`The window must be a whole number of seconds from 1 to ${GLASS_MAX_S}`, 'error');
+      return;
+    }
     glassBusy = true;
     const res = await api.openBreakGlass(glassDuration);
     glassBusy = false;
@@ -159,7 +210,7 @@
       return;
     }
     showToast('Break-glass open; local edits are allowed until it closes');
-    await load();
+    await refreshStatus();
   }
 
   async function closeGlass() {
@@ -171,7 +222,7 @@
       return;
     }
     showToast('Break-glass closed; this node will reconcile with the control plane');
-    await load();
+    await refreshStatus();
   }
 
   async function leaveFleet() {
@@ -183,23 +234,25 @@
       showToast(res.error.message, 'error');
       return;
     }
-    // A node that left is no longer a follower, so the whole cluster
-    // surface should disappear. Reload rather than patch the store:
-    // every derived predicate on the page depends on the role.
+    // The node is standalone as soon as the leave answers, no restart:
+    // re-reading the status takes the read-only banner and the follower
+    // controls away and re-enables editing on every page.
     showToast(
       res.data?.control_plane_notified === false
-        ? 'Left the fleet, but the control plane could not be told: revoke this node there'
-        : 'Left the fleet',
+        ? 'Left the fleet; this node is standalone. The control plane could not be told: revoke this node there'
+        : 'Left the fleet; this node is standalone',
     );
-    await load();
+    await refreshStatus();
   }
 
   async function load() {
-    // The status is polled once, by `Dashboard.svelte`, which owns the
-    // store; this page reads it. Two writers on one store meant two
-    // requests per cycle and a window where the slower of two
-    // overlapping responses landed last, briefly re-enabling or
-    // hiding the mutation controls that derive from it.
+    if (!readsRoster) {
+      nodes = [];
+      loadError = null;
+      loading = false;
+      return;
+    }
+    if (!certificatesLoaded) void loadCertificates();
     const nodesRes = await api.listClusterNodes();
     if (nodesRes.error) {
       loadError = nodesRes.error.message;
@@ -216,9 +269,15 @@
   }
 
   onMount(() => {
-    void load();
-    void loadCertificates();
     timer = setInterval(() => void load(), REFRESH_MS);
+  });
+
+  // The status arrives from the shell's poll, possibly after this page
+  // mounted: the first roster read waits for it rather than guessing,
+  // and runs again only when the answer to "may this session read it"
+  // changes, not on every status poll.
+  $effect(() => {
+    if (readsRoster) untrack(() => void load());
   });
 
   onDestroy(() => {
@@ -254,6 +313,16 @@
     } else {
       showToast(`${node.name} revoked`);
     }
+    if (res.data && !res.data.revocation_list_refreshed) {
+      // The node is revoked and its session ended, but its certificate
+      // may still pass TLS until the revocation list is rebuilt; the
+      // list above is kept on screen, since a retry would not repeat it.
+      showToast(
+        `${node.name}: the revocation list could not be rebuilt; revoke it again until this clears`,
+        'error',
+        10_000,
+      );
+    }
     if (selected?.node_id === node.node_id) selected = null;
     await load();
   }
@@ -271,6 +340,12 @@
       return;
     }
     minted = res.data ?? null;
+    tokensVersion += 1;
+  }
+
+  function openMint() {
+    joinAddress = status?.control_plane ?? '';
+    showMint = true;
   }
 
   function closeMint() {
@@ -306,7 +381,11 @@
     return `${n} ${word}${n === 1 ? '' : 's'}`;
   }
 
-  /** The heartbeat's totals; the fd figures are absent for a Viewer. */
+  /**
+   * The heartbeat's totals. The server withholds the fd figures from a
+   * Viewer; the roster itself is Operator+, so this page always has
+   * them, and the other branch serves a caller that does not.
+   */
   function streamSummary(plane: NodeStreamPlane): string {
     const totals = `${plane.bound_count} bound, ${plural(plane.listen_sockets_used, 'listening socket')}`;
     if (plane.fd_limit === undefined || plane.worker_count === undefined) return totals;
@@ -323,7 +402,8 @@
     return `${Math.floor(secs / 3600)}h ago`;
   }
 
-  const controlPlaneAddress = $derived(status?.control_plane ?? 'cp.example.com:9444');
+  const joinCmd = $derived(joinCommand(joinAddress.trim(), status?.enrollment));
+  const nodeNames = $derived(Object.fromEntries(nodes.map((n) => [n.node_id, n.name])));
 </script>
 
 <div class="page">
@@ -343,7 +423,7 @@
       </p>
     </div>
     {#if status?.role === 'control_plane' && superAdmin}
-      <button class="btn btn-primary" onclick={() => (showMint = true)}>Add node</button>
+      <button class="btn btn-primary" onclick={openMint}>Add node</button>
     {/if}
   </header>
 
@@ -370,15 +450,22 @@
     </div>
   {/if}
 
-  {#if loading}
+  {#if status?.role !== 'control_plane'}
+    {#if status?.role === 'follower'}
+      <p class="muted">
+        The node roster is held by the control plane. Open this page there to see
+        the fleet.
+      </p>
+    {/if}
+  {:else if !readsRoster}
+    <p class="muted">
+      The roster names each node's address and the certificates it holds, so it
+      is shown to Operators and above.
+    </p>
+  {:else if loading}
     <p class="muted">Loading the fleet…</p>
   {:else if loadError}
     <p class="error-text">{loadError}</p>
-  {:else if status?.role !== 'control_plane'}
-    <p class="muted">
-      The node roster is held by the control plane. Open this page there to see
-      the fleet.
-    </p>
   {:else if nodes.length === 0}
     <p class="muted">
       No node has enrolled yet. Use <strong>Add node</strong> to mint a join
@@ -414,12 +501,25 @@
                 <span class="badge badge-gray">offline</span>
               {/if}
             </td>
-            <td>{n.version || '-'}</td>
+            <td>
+              {n.version || '-'}
+              {#if versionSkew(n.version, status?.build_version)}
+                <span
+                  class="badge badge-orange"
+                  title="Runs {n.version}; this control plane runs {status?.build_version}"
+                >
+                  skew
+                </span>
+              {/if}
+            </td>
             <td>{n.schema_version}</td>
             <td>
-              {n.applied_config_generation}
+              {n.applied_generation}
               {#if driftedFrom(n)}
-                <span class="badge badge-orange" title="Behind the control plane's generation">
+                <span
+                  class="badge badge-orange"
+                  title="Its applied generation or configuration hash differs from what the control plane expects this node to hold"
+                >
                   drift
                 </span>
               {/if}
@@ -447,6 +547,14 @@
       </tbody>
     </table>
   {/if}
+
+  {#if readsRoster}
+    <ClusterFleetHealth names={nodeNames} />
+  {/if}
+
+  {#if status?.role === 'control_plane' && superAdmin}
+    <ClusterTokens version={tokensVersion} />
+  {/if}
 </div>
 
 {#if selected}
@@ -467,11 +575,22 @@
       <dt>Session</dt>
       <dd>{node.connected ? (node.session_peer ?? 'connected') : 'not connected'}</dd>
       <dt>Version</dt>
-      <dd>{node.version || '-'} (schema {node.schema_version})</dd>
+      <dd>
+        {node.version || '-'} (schema {node.schema_version})
+        {#if versionSkew(node.version, status?.build_version)}
+          <span class="badge badge-orange">this control plane runs {status?.build_version}</span>
+        {/if}
+      </dd>
       <dt>Applied generation</dt>
-      <dd>{node.applied_config_generation}</dd>
+      <dd>{node.applied_generation}</dd>
       <dt>Applied hash</dt>
-      <dd class="mono">{node.applied_config_hash || '-'}</dd>
+      <dd class="mono">{node.applied_hash || '-'}</dd>
+      <dt>Reported by</dt>
+      <dd>
+        {node.from_live_session
+          ? 'its live session'
+          : 'the registry row, written every 30 s, so it can lag a node that converged'}
+      </dd>
       <dt>Enrolled</dt>
       <dd>{node.enrolled_at}</dd>
       <dt>Last seen</dt>
@@ -788,7 +907,7 @@
         </div>
         <div class="form-group">
           <label for="mint-ttl">Valid for (seconds)</label>
-          <input id="mint-ttl" type="number" bind:value={mintTtl} min="60" max="86400" />
+          <input id="mint-ttl" type="number" bind:value={mintTtl} min="1" max="86400" />
         </div>
         <div class="form-group">
           <label for="mint-cidr">Source CIDR (optional)</label>
@@ -820,16 +939,35 @@
         <h2>Token for {token.bound_node_name}</h2>
         <p class="warn-text">
           This is shown once and is not recoverable. It expires in
-          {secondsUntil(token.expires_at)} seconds.
+          {secondsUntil(token.expires_at, new Date(now))} seconds.
         </p>
+
+        <div class="form-group">
+          <label for="join-address">Control plane address the new node dials</label>
+          <input
+            id="join-address"
+            type="text"
+            bind:value={joinAddress}
+            placeholder="host:port"
+            autocomplete="off"
+          />
+          {#if !status?.control_plane}
+            <p class="text-muted">
+              This control plane advertises no address a node can dial (it binds a
+              wildcard without <code>--cluster-advertise</code>): enter the
+              <code>host:port</code> the new node reaches it at.
+            </p>
+          {/if}
+        </div>
 
         <div class="form-group">
           <label for="join-cmd">1. Run this on the new node</label>
           <div class="copy-row">
-            <code id="join-cmd" class="mono block">{joinCommand(controlPlaneAddress)}</code>
+            <code id="join-cmd" class="mono block">{joinCmd}</code>
             <button
               class="btn btn-cancel"
-              onclick={() => void copy(joinCommand(controlPlaneAddress), 'Command')}
+              disabled={joinAddress.trim() === ''}
+              onclick={() => void copy(joinCmd, 'Command')}
             >
               Copy
             </button>
@@ -906,8 +1044,10 @@
 
     <p class="muted">
       Leaving tells the control plane over the live session, then wipes this
-      node's fleet identity. If the control plane cannot be reached the node
-      still leaves and must be revoked there by hand.
+      node's fleet identity, and the node is standalone at once, no restart:
+      it keeps the configuration it last applied, as its own. If the control
+      plane cannot be reached the node still leaves and must be revoked there
+      by hand.
     </p>
     <button class="btn btn-danger" disabled={leaving} onclick={() => (confirmLeave = true)}>
       Leave the fleet

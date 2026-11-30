@@ -256,6 +256,7 @@
     placeholder="Filter by Client IP..."
     bind:value={filterClientIp}
     onkeydown={(e) => { if (e.key === 'Enter') void loadRows(); }}
+    onchange={() => void loadRows()}
   />
   <select class="filter-select" aria-label="Time range" bind:value={filterTimeRange} onchange={() => void loadRows()}>
     {#each TIME_RANGES as tr (tr.value)}
@@ -278,7 +279,7 @@
 
 {#if loading}
   <p class="loading">Loading...</p>
-{:else if entries.length === 0}
+{:else if entries.length === 0 && !error}
   <div class="empty-state">
     <p>No stream log entries. A row is written when a stream connection or UDP session ends, or is refused.</p>
   </div>

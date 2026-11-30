@@ -229,14 +229,40 @@ pub fn required_role(method: &http::Method, path: &str) -> Role {
     Role::Operator
 }
 
+/// What a session that owes a password change may still reach: the
+/// change itself, and `me`, which tells the dashboard to show the
+/// change screen. Logout is a public route and needs no admission.
+///
+/// Everything else is refused, so a first-run or admin-reset password
+/// cannot be used for anything but its own rotation, whatever client
+/// holds the session (the dashboard's screen used to be the only
+/// thing standing in the way, and a page refresh walked past it).
+pub fn password_change_admits(path: &str) -> bool {
+    path == "/api/v1/auth/password" || path == "/api/v1/auth/me"
+}
+
+/// The `code` of the 403 a session owing a password change receives
+/// anywhere else, so a client can tell it from a role refusal.
+pub const PASSWORD_CHANGE_REQUIRED: &str = "password_change_required";
+
 /// Axum middleware enforcing [`required_role`] against the session
 /// role. 403 on insufficient role; the message names the required
-/// role so the dashboard can render a meaningful toast.
+/// role so the dashboard can render a meaningful toast. Before the
+/// role, a session that owes a password change is held to
+/// [`password_change_admits`].
 pub async fn authorize(req: Request, next: Next) -> Result<Response, ApiError> {
     let session = req
         .extensions()
         .get::<Session>()
         .ok_or_else(|| ApiError::Internal("session missing in authorize middleware".into()))?;
+
+    if session.must_change_password && !password_change_admits(req.uri().path()) {
+        return Err(ApiError::coded(
+            http::StatusCode::FORBIDDEN,
+            PASSWORD_CHANGE_REQUIRED,
+            "this account must change its password first (PUT /api/v1/auth/password)",
+        ));
+    }
 
     let min_role = required_role(req.method(), req.uri().path());
     if session.role < min_role {
@@ -786,6 +812,22 @@ mod tests {
             required_role(&Method::GET, "/api/v1/audit/verify"),
             Role::SuperAdmin
         );
+    }
+
+    #[test]
+    fn a_session_owing_a_password_change_reaches_only_the_change_and_me() {
+        assert!(password_change_admits("/api/v1/auth/password"));
+        assert!(password_change_admits("/api/v1/auth/me"));
+        for path in [
+            "/api/v1/routes",
+            "/api/v1/settings",
+            "/api/v1/users",
+            "/api/v1/auth/password/extra",
+            "/api/v1/auth/me2",
+            "/api/v1/cluster/status",
+        ] {
+            assert!(!password_change_admits(path), "{path}");
+        }
     }
 
     #[test]

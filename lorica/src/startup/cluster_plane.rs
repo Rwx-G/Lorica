@@ -2007,17 +2007,24 @@ pub(crate) async fn spawn_cluster_plane(
     let acceptor = Arc::new(SwappableAcceptor::new(Arc::new(operational_config)));
     let fleet_size = Arc::new(AtomicU32::new(0));
     let (token_liveness, liveness_rx) = watch::channel(0u32);
-    let control = Arc::new(ControlPlane::new(
-        ca,
-        &server_cert,
-        &server_key,
-        Arc::clone(&acceptor),
-        Arc::clone(&fleet_size),
-        token_liveness,
-        opts.auto_activate,
-        host,
-        env!("CARGO_PKG_VERSION"),
-    ));
+    let control = Arc::new(
+        ControlPlane::new(
+            ca,
+            &server_cert,
+            &server_key,
+            Arc::clone(&acceptor),
+            Arc::clone(&fleet_size),
+            token_liveness,
+            opts.auto_activate,
+            host,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_join_endpoints(lorica_cluster::JoinEndpoints::of(
+            host,
+            binds.operational.port(),
+            binds.enrollment.port(),
+        )),
+    );
     refresh_control_plane(&control, store)
         .await
         .map_err(|e| format!("cluster plane: {e}"))?;

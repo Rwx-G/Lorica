@@ -15,14 +15,15 @@
 //! The environment reaper (Story 10.4 AC #7): the sweep that removes
 //! environments past their `expires_at`.
 //!
-//! It runs on a standalone node or a control plane and never on a
+//! It sweeps on a standalone node or a control plane and never on a
 //! follower. A follower's configuration is replaced by replication;
 //! a delete it performed locally would be undone on the next round,
 //! and the control plane's own sweep removes the rows for the whole
-//! fleet. The gate is checked twice: at spawn, on the fleet role the
-//! process started with, and at every tick, on the stored identity,
-//! so a node that joins a fleet after boot stops sweeping without a
-//! restart. Both checks answer to `ConfigStore::is_follower`, which
+//! fleet. The gate is the stored identity, read at every tick, and
+//! not the role the process started with: a node that joins a fleet
+//! after boot stops sweeping without a restart, and a follower that
+//! leaves starts sweeping without one, since the leave wipes the
+//! identity. The check answers to `ConfigStore::is_follower`, which
 //! owns the one fail-closed disposition a read failure gets.
 //!
 //! The sweep itself lives in `lorica_api::automation`, beside the
@@ -36,7 +37,6 @@ use std::time::Duration;
 use lorica_api::db::db_blocking;
 use lorica_api::error::ApiError;
 use lorica_config::ConfigStore;
-use lorica_fleet::ClusterRuntime;
 use tokio::sync::{watch, Mutex};
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
@@ -46,25 +46,21 @@ use tracing::{info, warn};
 /// removal is invisible to it and cheap for the store.
 pub const ENVIRONMENT_REAPER_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Spawn the reaper, or return `None` on a follower. It ends when the
-/// process's shutdown begins (`lorica_api::shutdown`).
+/// Spawn the reaper, on every node: on a follower it ticks without
+/// sweeping until the node leaves the fleet. It ends when the process's
+/// shutdown begins (`lorica_api::shutdown`).
 ///
 /// `config_reload` is bumped after a sweep that removed something, so
 /// the proxy drops the routes and, on a control plane, the fleet gets
 /// the generation without them.
 pub fn spawn_environment_reaper(
-    cluster: &ClusterRuntime,
     store: Arc<Mutex<ConfigStore>>,
     log_store: lorica_api::server::LogStoreSlot,
     config_reload: watch::Sender<u64>,
     tracker: &TaskTracker,
     interval: Duration,
-) -> Option<tokio::task::JoinHandle<()>> {
-    if matches!(cluster, ClusterRuntime::Follower(_)) {
-        info!("environment reaper not started: this node is a follower");
-        return None;
-    }
-    Some(tracker.spawn(async move {
+) -> tokio::task::JoinHandle<()> {
+    tracker.spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.tick().await; // skip the immediate tick
         while lorica_api::shutdown::tick(&mut ticker).await {
@@ -87,7 +83,7 @@ pub fn spawn_environment_reaper(
             let next = *config_reload.borrow() + 1;
             let _ = config_reload.send(next);
         }
-    }))
+    })
 }
 
 /// Whether the store now holds a follower identity, read off the
@@ -146,21 +142,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_standalone_node_spawns_the_reaper() {
+    async fn the_reaper_spawns_and_stops_on_abort() {
         let store = Arc::new(Mutex::new(
             ConfigStore::open_in_memory().expect("test store opens"),
         ));
         let (tx, _rx) = watch::channel(0u64);
         let tracker = TaskTracker::new();
         let handle = spawn_environment_reaper(
-            &ClusterRuntime::Standalone,
             store,
             lorica_api::server::LogStoreSlot::default(),
             tx,
             &tracker,
             Duration::from_secs(3600),
         );
-        assert!(handle.is_some());
-        handle.expect("spawned").abort();
+        handle.abort();
     }
 }

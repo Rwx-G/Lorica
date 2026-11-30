@@ -112,6 +112,23 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(screen.getByLabelText('Max sessions (per node)')).toBeInTheDocument();
   });
 
+  it('shows a refusal naming a field on a tab this shape hides on General', async () => {
+    // A UDP stream has no TLS tab: a refusal of a TLS field (one the
+    // stored row still held) used to select a tab that is not rendered,
+    // so nothing at all was shown.
+    vi.spyOn(api, 'updateStream').mockResolvedValue({
+      error: {
+        code: 'unprocessable',
+        message: 'stream `dns`: tls_terminate is refused on a UDP stream',
+        status: 422,
+      },
+    });
+    render(StreamDrawer, { props: props({ editing: stream({ protocol: 'udp', udp: udpSettings() }) }) });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('tls_terminate is refused'));
+    expect(tab('General')).toHaveAttribute('aria-selected', 'true');
+  });
+
   it('suspends the two response bounds while responses are unbounded', async () => {
     render(StreamDrawer, {
       props: props({ editing: stream({ protocol: 'udp', udp: udpSettings({ unbounded_responses: true }) }) }),

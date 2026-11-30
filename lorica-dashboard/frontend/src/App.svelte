@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { auth, type AuthState } from './lib/auth';
-  import { api } from './lib/api';
+  import { api, trackUserActivity } from './lib/api';
+  import { clusterStatus } from './lib/cluster';
   import { loadTheme } from './lib/theme';
   import Login from './routes/Login.svelte';
   import PasswordChange from './routes/PasswordChange.svelte';
@@ -34,16 +35,30 @@
       void ensureTheme(authState.username);
     } else if (authState.status === 'unauthenticated') {
       themeLoadedFor = null;
+      // The fleet state belongs to the session that read it: the next
+      // sign-in must not start from the last one's role or banner.
+      clusterStatus.set(null);
     }
   });
 
-  onMount(async () => {
+  onMount(() => {
+    // Clicks and key presses mark the requests that follow as the
+    // user's, which renew the session; polls do not (backlog #96).
+    const stopTracking = trackUserActivity();
+    void restoreSession();
+    return stopTracking;
+  });
+
+  async function restoreSession() {
     // Check if we already have a valid session cookie (survives F5).
     // /auth/me also restores the username + role the RBAC-aware UI
-    // needs (Story 8.3).
+    // needs (Story 8.3), and says whether the account still owes its
+    // password change: a refresh lands on that screen, not past it.
     try {
       const res = await api.getMe();
-      if (res.data) {
+      if (res.data?.must_change_password) {
+        auth.set({ status: 'must_change_password' });
+      } else if (res.data) {
         auth.set({
           status: 'authenticated',
           username: res.data.username,
@@ -55,7 +70,7 @@
       // Backend unreachable - stay on login screen
     }
     checking = false;
-  });
+  }
 </script>
 
 {#if checking}

@@ -43,9 +43,12 @@ export function sanitizeFilenameFromHeader(
 import type {
   ClusterNodeResponse,
   ClusterStatus,
+  DriftReport,
   FleetAccessRow,
   FleetBanRow,
   FleetWafRow,
+  JoinTokenResponse,
+  ReplicationStatus,
   RevokeNodeResponse,
 } from './cluster';
 import type {
@@ -168,16 +171,63 @@ export interface ApiResponse<T> {
   error?: ApiError;
 }
 
+/**
+ * The header that marks a request no user action caused, so the server
+ * checks the session without renewing it (`BACKGROUND_REQUEST_HEADER`
+ * in `lorica-api/src/middleware/auth.rs`). Without it every poll slid
+ * the 30-minute idle window and a tab left open never signed out.
+ */
+export const BACKGROUND_REQUEST_HEADER = 'X-Lorica-Background';
+
+/**
+ * How long after a click or a key press a request still counts as the
+ * user's. A page a click opens fetches at once, and a save answers and
+ * reloads within a few seconds; a timer that fires later is a poll.
+ */
+export const USER_ACTIVITY_WINDOW_MS = 10_000;
+
+let lastUserActivity = Number.NEGATIVE_INFINITY;
+
+/** Record a user action now; the requests of the next few seconds renew the session. */
+export function markUserActivity(now: number = Date.now()): void {
+  lastUserActivity = now;
+}
+
+/** Whether a request sent at `now` is a background one. */
+export function isBackgroundRequest(now: number = Date.now()): boolean {
+  return now - lastUserActivity > USER_ACTIVITY_WINDOW_MS;
+}
+
+/**
+ * Listen for the user's clicks and key presses on `target`, so a
+ * request sent shortly after one renews the session and a poll does
+ * not. Returns the function that stops listening.
+ */
+export function trackUserActivity(target: EventTarget = window): () => void {
+  const mark = () => markUserActivity();
+  target.addEventListener('pointerdown', mark, { capture: true });
+  target.addEventListener('keydown', mark, { capture: true });
+  return () => {
+    target.removeEventListener('pointerdown', mark, { capture: true });
+    target.removeEventListener('keydown', mark, { capture: true });
+  };
+}
+
+/** The `code` of the 403 a session owing a password change gets anywhere else. */
+export const PASSWORD_CHANGE_REQUIRED = 'password_change_required';
+
 async function request<T>(
   method: string,
   path: string,
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<ApiResponse<T>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (isBackgroundRequest()) headers[BACKGROUND_REQUEST_HEADER] = '1';
   const opts: RequestInit = {
     method,
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
   };
   if (body !== undefined) {
     opts.body = JSON.stringify(body);
@@ -194,17 +244,15 @@ async function request<T>(
     return { error: { code: 'network_error', message: 'Unable to reach the server. Is Lorica running?' } };
   }
 
-  // Session expired or invalid - redirect to login
+  // Session expired or invalid - back to the sign-in screen, which
+  // says why. A wrong current password on a password change is a 400,
+  // so a typo there does not land here.
   if (res.status === 401 && path !== '/auth/login') {
     const { auth } = await import('./auth');
-    auth.set({ status: 'unauthenticated' });
-    return { error: { code: 'unauthorized', message: 'Session expired. Please log in again.' } };
-  }
-
-  // Insufficient role (Story 8.3): surface a toast, keep the session.
-  if (res.status === 403) {
-    const { showToast } = await import('./toast');
-    showToast('Your role does not allow this action.', 'error');
+    auth.set({ status: 'unauthenticated', reason: 'expired' });
+    return {
+      error: { code: 'unauthorized', message: 'Session expired. Please sign in again.', status: 401 },
+    };
   }
 
   let json: Record<string, unknown>;
@@ -225,9 +273,34 @@ async function request<T>(
     const err = json.error && typeof json.error === 'object' && 'code' in json.error
       ? (json.error as ApiError)
       : { code: 'unknown', message: res.statusText };
+    if (res.status === 403) return { error: await forbidden(err) };
     return { error: { ...err, status: res.status } };
   }
   return { data: json.data as T };
+}
+
+/**
+ * A 403, as the page that asked shows it.
+ *
+ * A session that owes a password change is sent to the change screen:
+ * the server refuses it everything else. A role refusal keeps the
+ * server's reason (which role the action needs) in the message the
+ * page toasts; there is no second, generic toast on top of it, and a
+ * background poll a Viewer cannot make stays silent.
+ */
+async function forbidden(err: ApiError): Promise<ApiError> {
+  if (err.code === PASSWORD_CHANGE_REQUIRED) {
+    const { auth } = await import('./auth');
+    auth.set({ status: 'must_change_password' });
+    return { ...err, status: 403 };
+  }
+  const reason = err.message.replace(/^forbidden:\s*/, '');
+  // The authorize layer's refusal reads `requires <role> role`; any
+  // other 403 keeps its own reason.
+  const message = reason.startsWith('requires ')
+    ? `Your role does not allow this action: it ${reason}.`
+    : reason || 'This action is not allowed.';
+  return { ...err, message, status: 403 };
 }
 
 export interface LoginRequest {
@@ -244,10 +317,23 @@ export interface LoginResponse {
   session_expires_at: string;
 }
 
+/** The policy a new password must meet, as `/auth/me` serves it. */
+export interface PasswordPolicy {
+  /** Fewest characters (code points). */
+  min_length: number;
+  /** Most bytes of UTF-8. */
+  max_length_bytes: number;
+  /** Upper, lower, digit and symbol required. */
+  require_complexity: boolean;
+}
+
 export interface MeResponse {
   username: string;
   role: Role;
   session_expires_at: string;
+  /** Every call but the change, `me` and logout answers 403 while set. */
+  must_change_password: boolean;
+  password_policy: PasswordPolicy;
 }
 
 export interface UserResponse {
@@ -1876,9 +1962,6 @@ export const api = {
 
   listClusterNodes: () => request<ClusterNodeResponse[]>('GET', '/cluster/nodes'),
 
-  getClusterNode: (id: string) =>
-    request<ClusterNodeResponse>('GET', `/cluster/nodes/${encodeURIComponent(id)}`),
-
   activateClusterNode: (id: string) =>
     request<ClusterNodeResponse>(
       'POST',
@@ -1890,6 +1973,19 @@ export const api = {
 
   mintClusterToken: (body: MintTokenRequest) =>
     request<MintedTokenResponse>('POST', '/cluster/tokens', body),
+
+  /** Every join token's public facts, newest first (SuperAdmin, control plane). */
+  listClusterTokens: () => request<JoinTokenResponse[]>('GET', '/cluster/tokens'),
+
+  /** Withdraw an unused join token (SuperAdmin, control plane). */
+  revokeClusterToken: (publicId: string) =>
+    request<void>('DELETE', `/cluster/tokens/${encodeURIComponent(publicId)}`),
+
+  /** The last replication round and the generation in flight (Operator+, control plane). */
+  getClusterReplication: () => request<ReplicationStatus>('GET', '/cluster/replication'),
+
+  /** The nodes whose applied configuration differs (Operator+, control plane). */
+  getClusterDrift: () => request<DriftReport>('GET', '/cluster/drift'),
 
   /**
    * The fleet's access logs (Story 9.6 AC #9).
@@ -1913,9 +2009,6 @@ export const api = {
    * are how an operator gets out of read-only mode, so gating them on
    * read-only mode would lock the door from the inside.
    */
-  getBreakGlass: () =>
-    request<BreakGlassState>('GET', '/cluster/break-glass'),
-
   openBreakGlass: (duration_s: number) =>
     request<BreakGlassState>('POST', '/cluster/break-glass', { duration_s }),
 
@@ -3019,8 +3112,9 @@ export interface StreamBudgetShare {
   listen_sockets: number;
   /**
    * The connection cap of a TCP stream or the session ceiling of a UDP
-   * one. `null` while the stream's engine declares none, which is not a
-   * ceiling of 0: the stream then counts only its listening sockets.
+   * one. `null` only for a UDP stream stored without its settings, which
+   * validation never stores: both engines declare a ceiling. Not a
+   * ceiling of 0; such a stream counts only its listening sockets.
    */
   ceiling: number | null;
   /** Fds each connection or session holds; `null` as `ceiling`. */

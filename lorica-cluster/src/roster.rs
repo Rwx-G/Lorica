@@ -687,6 +687,11 @@ pub struct ControlPlane {
     pub auto_activate: bool,
     /// The name followers dial (the leaf SAN).
     pub advertise_host: String,
+    /// Where a joining node dials, as `lorica cluster join` takes it;
+    /// `None` when this control plane cannot name an address a joiner
+    /// could use (no `--cluster-advertise` over a wildcard bind). Set
+    /// by [`ControlPlane::with_join_endpoints`].
+    pub join_endpoints: Option<JoinEndpoints>,
     /// This control plane's build version (reported in `cluster
     /// status`).
     pub build_version: String,
@@ -708,6 +713,39 @@ pub struct ControlPlane {
     /// deliberately unserialized: two orders for different hostnames
     /// have no reason to queue behind each other.
     pub challenges: ChallengeFanout,
+}
+
+/// The addresses `lorica cluster join` dials, as this control plane
+/// advertises them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinEndpoints {
+    /// The operational listener, `host:port` (`--control-plane`).
+    pub control_plane: String,
+    /// The enrollment listener, `host:port` (`--enrollment`), only when
+    /// it is not the operational port + 1 the join command derives.
+    pub enrollment: Option<String>,
+}
+
+impl JoinEndpoints {
+    /// The endpoints for `advertise_host` serving the operational
+    /// listener on `operational_port` and enrollment on
+    /// `enrollment_port`; `None` when `advertise_host` is an unspecified
+    /// address (`0.0.0.0`, `::`), which no joiner can dial.
+    pub fn of(advertise_host: &str, operational_port: u16, enrollment_port: u16) -> Option<Self> {
+        let ip = advertise_host.parse::<std::net::IpAddr>().ok();
+        if ip.is_some_and(|ip| ip.is_unspecified()) {
+            return None;
+        }
+        let with_port = |port: u16| match ip {
+            Some(std::net::IpAddr::V6(_)) => format!("[{advertise_host}]:{port}"),
+            _ => format!("{advertise_host}:{port}"),
+        };
+        Some(JoinEndpoints {
+            control_plane: with_port(operational_port),
+            enrollment: (operational_port.checked_add(1) != Some(enrollment_port))
+                .then(|| with_port(enrollment_port)),
+        })
+    }
 }
 
 impl ControlPlane {
@@ -738,12 +776,19 @@ impl ControlPlane {
             token_liveness,
             auto_activate,
             advertise_host: advertise_host.to_string(),
+            join_endpoints: None,
             build_version: build_version.to_string(),
             accepted: AcceptedConfig::new(),
             replication: Replicator::new(),
             distribution: CertDistributor::new(),
             challenges: ChallengeFanout::new(),
         }
+    }
+
+    /// Name the addresses a joining node dials (see [`JoinEndpoints`]).
+    pub fn with_join_endpoints(mut self, endpoints: Option<JoinEndpoints>) -> Self {
+        self.join_endpoints = endpoints;
+        self
     }
 
     /// The configuration version the fleet must converge on.
@@ -1016,6 +1061,32 @@ impl ControlPlane {
 mod tests {
     use super::*;
     use crate::limits::cluster_rpc_limits;
+
+    #[test]
+    fn the_join_endpoints_are_what_lorica_cluster_join_takes() {
+        assert_eq!(
+            JoinEndpoints::of("cp.example.com", 9444, 9445),
+            Some(JoinEndpoints {
+                control_plane: "cp.example.com:9444".to_string(),
+                enrollment: None,
+            }),
+            "the next port is what the join command derives"
+        );
+        assert_eq!(
+            JoinEndpoints::of("cp.example.com", 9444, 9500)
+                .and_then(|e| e.enrollment)
+                .as_deref(),
+            Some("cp.example.com:9500")
+        );
+        assert_eq!(
+            JoinEndpoints::of("2001:db8::1", 9444, 9445)
+                .map(|e| e.control_plane)
+                .as_deref(),
+            Some("[2001:db8::1]:9444")
+        );
+        assert_eq!(JoinEndpoints::of("0.0.0.0", 9444, 9445), None);
+        assert_eq!(JoinEndpoints::of("::", 9444, 9445), None);
+    }
 
     fn identity(id: &str, state: NodeState) -> NodeIdentity {
         NodeIdentity {

@@ -7,6 +7,7 @@ import {
   bindSummary,
   nodeStreamRows,
   ratesBetween,
+  reasonTotals,
   streamBackendCounts,
   streamBackendIds,
   streamBadges,
@@ -126,6 +127,7 @@ describe('bindSummary', () => {
   it('counts the nodes bound on a control plane', () => {
     const summary = bindSummary(
       status({
+        bind: null,
         nodes: [
           { node_id: 'n1', node_name: 'host01', state: 'bound' },
           { node_id: 'n2', node_name: 'host02', state: 'failed', kind: 'fd_budget' },
@@ -135,12 +137,38 @@ describe('bindSummary', () => {
     expect(summary).toEqual({ state: 'failed', label: 'bound on 1 of 2 nodes' });
   });
 
+  it('counts the control plane itself when it binds the stream', () => {
+    // A fleet-wide stream with no follower yet: the control plane binds
+    // it, and the column used to show nothing at all.
+    expect(bindSummary(status({ nodes: [] }))).toEqual({ state: 'bound', label: 'bound on 1 of 1 node' });
+    expect(
+      bindSummary(
+        status({
+          bind: { state: 'failed', kind: 'address_in_use' },
+          nodes: [{ node_id: 'n1', node_name: 'host01', state: 'bound' }],
+        }),
+      ),
+    ).toEqual({ state: 'failed', label: 'bound on 1 of 2 nodes' });
+  });
+
   it('reads this node elsewhere, naming workers that have not acknowledged', () => {
     expect(bindSummary(status())?.label).toBe('bound');
     expect(bindSummary(status({ bind: { state: 'bound', workers_serving: 1, workers: 2 } }))?.label).toBe(
       'bound (1/2 workers)',
     );
     expect(bindSummary(status({ bind: null }))).toBeNull();
+  });
+});
+
+describe('reasonTotals', () => {
+  it('sums a family and lists its reasons, largest first', () => {
+    expect(
+      reasonTotals([
+        { reason: 'source_denied', count: 2 },
+        { reason: 'max_connections', count: 5 },
+      ]),
+    ).toEqual({ total: 7, detail: 'max_connections: 5, source_denied: 2' });
+    expect(reasonTotals([])).toEqual({ total: 0, detail: '' });
   });
 });
 

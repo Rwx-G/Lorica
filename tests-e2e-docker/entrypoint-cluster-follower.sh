@@ -148,6 +148,25 @@ if [ ! -f "/shared/${NODE_NAME}_admin_password" ]; then
     exit 1
 fi
 
+# The runners log in to this node and go straight to work, which a
+# first-run session may not do: rotate the bootstrap password once the
+# API answers, and publish the current one (rotate-bootstrap-password.sh).
+for i in $(seq 1 60); do
+    code=$(curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:19443/api/v1/status" 2>/dev/null || true)
+    if [ -n "$code" ] && [ "$code" != "000" ]; then
+        break
+    fi
+    code=""
+    sleep 1
+done
+if [ -z "$code" ]; then
+    say "this node's management API never answered"
+    exit 1
+fi
+. /rotate-bootstrap-password.sh
+rotate_bootstrap_password https://127.0.0.1:19443 || exit 1
+cat "$DATA_DIR/initial-admin-password" > "/shared/${NODE_NAME}_admin_password"
+
 echo ready > "/shared/${NODE_NAME}_ready"
 say "ready"
 

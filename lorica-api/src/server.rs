@@ -680,6 +680,30 @@ async fn adopt_recovered_log_store(
     next.run(req).await
 }
 
+/// Give a request's `AppState` the fleet role this process holds now.
+///
+/// The router clones one `AppState` into every request, taken at boot,
+/// so a follower that left the fleet would otherwise keep answering as
+/// one until a restart: `/cluster/status` would still say `follower`
+/// and the read-only gate would keep refusing writes on a node nothing
+/// replicates to any more. Every handler and gate below reads the role
+/// from the patched clone, so they all switch together.
+async fn adopt_current_cluster_role(
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if let Some(state) = req.extensions_mut().get_mut::<AppState>() {
+        adopt_cluster_role(state);
+    }
+    next.run(req).await
+}
+
+/// Replace `state`'s fleet role with the one it holds now; see
+/// [`lorica_fleet::ClusterRuntime::current`].
+pub(crate) fn adopt_cluster_role(state: &mut AppState) {
+    state.cluster = state.cluster.current();
+}
+
 /// Fill the empty log-store handles of `state` from `slot`.
 ///
 /// The management router runs it from [`adopt_recovered_log_store`],
@@ -812,9 +836,11 @@ pub fn build_router(
         )
         .route(
             "/api/v1/cluster/nodes/{id}",
-            get(crate::cluster::get_node)
-                .delete(crate::cluster::revoke_node)
-                .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
+            get(crate::cluster::get_node).layer(rl("cluster_read", RL_CLUSTER_READ, RL_WINDOW_S)),
+        )
+        .route(
+            "/api/v1/cluster/nodes/{id}",
+            delete(crate::cluster::revoke_node).layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )
         .route(
             "/api/v1/cluster/nodes/{id}/activate",
@@ -841,11 +867,17 @@ pub fn build_router(
         // Telemetry fan-in (Story 9.6 AC #9). Cursor-paginated with no
         // total: a COUNT(*) per page on an aggregated table is a full
         // scan under the store lock, which would stall ingest.
+        // The reads of this path and the two below sit in the read
+        // bucket like every other cluster read: the Security bans tab
+        // polls the fan-in every ten seconds, which would spend the
+        // mutation bucket's 30 a minute on its own.
         .route(
             "/api/v1/cluster/bans",
-            get(crate::cluster::fleet_bans)
-                .post(crate::cluster::fleet_ban)
-                .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
+            get(crate::cluster::fleet_bans).layer(rl("cluster_read", RL_CLUSTER_READ, RL_WINDOW_S)),
+        )
+        .route(
+            "/api/v1/cluster/bans",
+            post(crate::cluster::fleet_ban).layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )
         .route(
             "/api/v1/cluster/logs",
@@ -861,8 +893,15 @@ pub fn build_router(
         )
         .route(
             "/api/v1/cluster/break-glass",
-            get(crate::cluster::get_break_glass)
-                .post(crate::cluster::open_break_glass)
+            get(crate::cluster::get_break_glass).layer(rl(
+                "cluster_read",
+                RL_CLUSTER_READ,
+                RL_WINDOW_S,
+            )),
+        )
+        .route(
+            "/api/v1/cluster/break-glass",
+            post(crate::cluster::open_break_glass)
                 .delete(crate::cluster::close_break_glass)
                 .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )
@@ -1749,6 +1788,7 @@ pub fn build_router(
         // Inside the `AppState` extension below, so it patches the
         // clone that layer has just inserted.
         .layer(middleware::from_fn(adopt_recovered_log_store))
+        .layer(middleware::from_fn(adopt_current_cluster_role))
         .layer(axum::Extension(state.clone()))
         .layer(axum::Extension(session_store))
         .layer(axum::Extension(rate_limiter))

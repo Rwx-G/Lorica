@@ -45,6 +45,10 @@ pub(crate) struct StreamPlaneHandle<L> {
     caps: SharedCaps,
     store: Arc<Mutex<ConfigStore>>,
     role: Arc<PlaneRole>,
+    /// The follower's leave flag, when this node starts as one: once it
+    /// is set the plane binds as a standalone node (see
+    /// [`StreamPlaneHandle::with_fleet_exit`]).
+    left: Option<tokio::sync::watch::Receiver<bool>>,
     audit: Option<lorica_api::server::LogStoreSlot>,
     alerts: lorica_notify::AlertSender,
     watch: Option<Arc<PlaneWatch>>,
@@ -57,6 +61,7 @@ impl<L> Clone for StreamPlaneHandle<L> {
             caps: Arc::clone(&self.caps),
             store: Arc::clone(&self.store),
             role: Arc::clone(&self.role),
+            left: self.left.clone(),
             audit: self.audit.clone(),
             alerts: self.alerts.clone(),
             watch: self.watch.clone(),
@@ -80,9 +85,30 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
             plane: Arc::new(Mutex::new(plane)),
             store,
             role: Arc::new(role),
+            left: None,
             audit,
             alerts,
             watch: None,
+        }
+    }
+
+    /// Bind as a standalone node once `left` turns true: a follower that
+    /// leaves the fleet is standalone without a restart, and the passes
+    /// after its leave bind every enabled stream as a standalone node
+    /// does, rather than only those whose selector names it.
+    /// A no-op on a node that does not start as a follower.
+    pub(crate) fn with_fleet_exit(mut self, runtime: &lorica_fleet::ClusterRuntime) -> Self {
+        if let lorica_fleet::ClusterRuntime::Follower(follower) = runtime {
+            self.left = Some(follower.left.subscribe());
+        }
+        self
+    }
+
+    /// The role this pass binds for.
+    fn role(&self) -> PlaneRole {
+        match &self.left {
+            Some(left) if *left.borrow() => PlaneRole::Standalone,
+            _ => PlaneRole::clone(&self.role),
         }
     }
 
@@ -146,7 +172,7 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
             .plane
             .lock()
             .await
-            .release_stale(&streams, self.role.as_node_role(), pass)
+            .release_stale(&streams, self.role().as_node_role(), pass)
             .await;
         self.record(events).await;
         self.publish_table().await;
@@ -166,7 +192,7 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
             .plane
             .lock()
             .await
-            .bind_desired(&streams, &links, self.role.as_node_role(), pass, trigger)
+            .bind_desired(&streams, &links, self.role().as_node_role(), pass, trigger)
             .await;
         self.record(events).await;
         self.publish_table().await;
@@ -307,7 +333,8 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
     }
 
     async fn record(&self, events: Vec<PlaneEvent>) {
-        let node = self.role.label();
+        let role = self.role();
+        let node = role.label();
         for event in events {
             let (action, key, payload) = audit_row(node, &event);
             match &event {
@@ -354,6 +381,26 @@ mod tests {
 
     use super::*;
     use crate::startup::stream_plane::test_support::{free_ports, plane, reserved, tcp, FakeLink};
+
+    #[tokio::test]
+    async fn a_follower_that_leaves_binds_as_a_standalone_node_from_its_next_pass() {
+        let (w0, _) = FakeLink::new(&[]);
+        let (plane, _states) = plane(vec![w0]);
+        let (left_tx, left_rx) = tokio::sync::watch::channel(false);
+        let mut handle: StreamPlaneHandle<FakeLink> = StreamPlaneHandle::new(
+            plane,
+            Arc::new(Mutex::new(
+                ConfigStore::open_in_memory().expect("test setup: store"),
+            )),
+            PlaneRole::Follower("edge01".into()),
+            None,
+            lorica_notify::AlertSender::new(16),
+        );
+        handle.left = Some(left_rx);
+        assert_eq!(handle.role(), PlaneRole::Follower("edge01".into()));
+        left_tx.send_replace(true);
+        assert_eq!(handle.role(), PlaneRole::Standalone);
+    }
 
     #[tokio::test]
     async fn a_failed_bind_raises_one_alert_per_entry_never_per_retry() {

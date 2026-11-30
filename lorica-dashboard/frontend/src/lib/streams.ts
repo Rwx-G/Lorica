@@ -11,6 +11,7 @@ import type {
   StreamBindStateKind,
   StreamLiveCounters,
   StreamPortsEntry,
+  StreamReasonCount,
   StreamResponse,
   StreamStatus,
 } from './api';
@@ -266,22 +267,26 @@ export function streamBackendIds(stream: StreamResponse): string[] {
 
 /**
  * Where a stream is bound: on a control plane, how many of the nodes
- * that should bind it hold it; elsewhere, this node's state. `null`
- * when nothing binds it here and no node is listed.
+ * that should bind it hold it, the control plane itself counted when it
+ * binds the stream (a fleet-wide one); elsewhere, this node's state.
+ * `null` when nothing binds it here and no node is listed.
  */
 export function bindSummary(
   status: StreamStatus | null,
 ): { state: StreamBindStateKind; label: string } | null {
   if (!status) return null;
   if (status.nodes !== null) {
-    const total = status.nodes.length;
-    const bound = status.nodes.filter((n) => n.state === 'bound').length;
+    // `bind` is this node's own state: on a control plane, the streams
+    // with an empty selector it binds beside every follower.
+    const states = [...status.nodes.map((n) => n.state), ...(status.bind ? [status.bind.state] : [])];
+    const total = states.length;
+    const bound = states.filter((state) => state === 'bound').length;
     if (total === 0) return null;
-    const worst: StreamBindStateKind = status.nodes.some((n) => n.state === 'failed')
+    const worst: StreamBindStateKind = states.includes('failed')
       ? 'failed'
       : bound === total
         ? 'bound'
-        : status.nodes.some((n) => n.state === 'pending')
+        : states.includes('pending')
           ? 'pending'
           : 'unknown';
     return { state: worst, label: `bound on ${bound} of ${total} node${total === 1 ? '' : 's'}` };
@@ -292,6 +297,20 @@ export function bindSummary(
     return { state, label: `bound (${workers_serving}/${workers} workers)` };
   }
   return { state, label: state };
+}
+
+/**
+ * One family of per-reason totals (`refused`, `ended`,
+ * `datagrams_dropped`) as a line: the total, and each reason in the
+ * tooltip. The server lists the non-zero reasons only.
+ */
+export function reasonTotals(counts: readonly StreamReasonCount[]): { total: number; detail: string } {
+  const total = counts.reduce((sum, c) => sum + c.count, 0);
+  const detail = [...counts]
+    .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason))
+    .map((c) => `${c.reason}: ${c.count}`)
+    .join(', ');
+  return { total, detail };
 }
 
 /** One reading of a stream's counters and when it was taken. */

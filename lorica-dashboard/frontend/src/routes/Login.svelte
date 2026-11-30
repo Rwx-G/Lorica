@@ -1,7 +1,9 @@
 <script lang="ts">
   import { api } from '../lib/api';
-  import { auth } from '../lib/auth';
+  import { auth, loginErrorMessage } from '../lib/auth';
 
+  /** Set when the dashboard came back here because the session ended. */
+  const expired = $derived($auth.status === 'unauthenticated' && $auth.reason === 'expired');
 
   let username = $state('');
   let password = $state('');
@@ -17,7 +19,7 @@
     const res = await api.login({ username, password });
 
     if (res.error) {
-      error = res.error.message;
+      error = loginErrorMessage(res.error.code, res.error.message);
       loading = false;
       return;
     }
@@ -43,6 +45,9 @@
       <h1>Lorica</h1>
     </div>
     <p class="login-subtitle">Sign in to your dashboard</p>
+    {#if expired}
+      <p class="notice" role="status">Your session expired. Sign in again to continue.</p>
+    {/if}
 
     <form onsubmit={handleSubmit}>
       <div class="field">
@@ -132,6 +137,13 @@
     text-align: center;
     color: var(--color-text-muted);
     margin-bottom: 1.5rem;
+  }
+
+  .notice {
+    text-align: center;
+    color: var(--color-orange);
+    font-size: 0.875rem;
+    margin: -0.75rem 0 1rem;
   }
 
   .field {
