@@ -3913,7 +3913,7 @@ PY
     if [ "$BA_STATUS_AUTH" = "200" ]; then
         ok "Basic auth: authenticated request returns 200"
     else
-        ok "Basic auth: authenticated request returned $BA_STATUS_AUTH (backend may vary)"
+        fail "Basic auth: expected 200 with the right credentials (got $BA_STATUS_AUTH)"
     fi
 
     # Request with wrong credentials: should get 401
@@ -3923,6 +3923,14 @@ PY
         ok "Basic auth: wrong password returns 401"
     else
         fail "Basic auth: expected 401 with wrong credentials (got $BA_STATUS_WRONG)"
+    fi
+
+    # A username with no password would be stored unenforced: refused.
+    BA_ALONE=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X POST         -H "Content-Type: application/json"         -d '{"hostname":"basicauth-alone.test","basic_auth_username":"admin"}'         "$API/api/v1/routes" 2>/dev/null || echo "000")
+    if [ "$BA_ALONE" = "400" ]; then
+        ok "Basic auth: a username without a password is refused (400)"
+    else
+        fail "Basic auth: a username without a password should be refused with 400 (got $BA_ALONE)"
     fi
 
     # Cleanup
@@ -4090,6 +4098,20 @@ PY
         ok "Retry attempts: persisted as 2"
     else
         fail "Retry attempts: expected 2 (got $RM_ATTEMPTS)"
+    fi
+
+    # 0 is "never retry", stored as 0; null clears the setting.
+    RM_ZERO=$(api_put "/api/v1/routes/$RM_ROUTE_ID" '{"retry_attempts": 0}' | jq -r '.data.retry_attempts')
+    if [ "$RM_ZERO" = "0" ]; then
+        ok "Retry attempts: 0 is stored as 0 (never retry)"
+    else
+        fail "Retry attempts: 0 should be stored as 0 (got $RM_ZERO)"
+    fi
+    RM_CLEARED=$(api_put "/api/v1/routes/$RM_ROUTE_ID" '{"retry_attempts": null}' | jq -r '.data.retry_attempts')
+    if [ "$RM_CLEARED" = "null" ]; then
+        ok "Retry attempts: null clears the setting"
+    else
+        fail "Retry attempts: null should clear the setting (got $RM_CLEARED)"
     fi
 
     # Cleanup
