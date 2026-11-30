@@ -17,6 +17,10 @@ use crate::server::AppState;
 /// per-route purge is not feasible without a secondary index. This endpoint
 /// clears **all** cached entries as a pragmatic alternative and resets the
 /// hit/miss counters.
+///
+/// Under `--workers` each worker holds its own cache and this API runs in
+/// the supervisor, which holds none, so there is nothing here to clear:
+/// the purge is refused with 503 rather than reported done.
 pub async fn purge_route_cache(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -24,6 +28,12 @@ pub async fn purge_route_cache(
     Extension(session): Extension<Session>,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    if matches!(state.mode, crate::server::Mode::Supervisor { .. }) {
+        return Err(ApiError::ServiceUnavailable(
+            "the response cache is per worker and this node runs --workers; the management API runs in the supervisor, which holds no cache to purge. Restart the workers to empty their caches"
+                .to_string(),
+        ));
+    }
     let entries_cleared = state
         .cache_backend()
         .map(|backend| backend.clear_all())

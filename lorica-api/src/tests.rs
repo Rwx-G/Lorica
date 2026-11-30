@@ -10463,3 +10463,37 @@ async fn test_route_security_headers_must_name_a_preset() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(route["security_headers"], "house");
 }
+
+#[tokio::test]
+async fn test_route_cache_purge_is_refused_where_there_is_no_cache_to_purge() {
+    // Single process: the purge clears the shared cache and says so.
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "DELETE",
+        "/api/v1/cache/routes/r1",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Under --workers the supervisor holds no cache: refusing beats a
+    // 200 that cleared nothing.
+    let (state, session_store, rate_limiter) = test_state_with_workers().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "DELETE",
+        "/api/v1/cache/routes/r1",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

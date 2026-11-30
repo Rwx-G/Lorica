@@ -2297,20 +2297,39 @@ paths:
       - $ref: "#/components/parameters/ResourceId"
     delete:
       tags: [Cache]
-      summary: Purge cached entries for a route
+      summary: Purge the response cache (requested for a route)
+      description: |
+        Cache keys are built from the host, path and query, not from the
+        route, so this clears every cached entry, every route's, and
+        resets the hit and miss counters. The route id is recorded in the
+        audit row; it is not checked against the routes.
+
+        Under `--workers` each worker holds its own cache and this API
+        runs in the supervisor, which holds none: the purge is refused
+        with 503 rather than reported done.
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: Cache purged for route
+          description: The cache was cleared.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [message, entries_cleared]
+                    properties:
+                      message:
+                        type: string
+                      entries_cleared:
+                        type: integer
+                        description: Entries removed, across every route.
         "401":
           $ref: "#/components/responses/Unauthorized"
-        "404":
-          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/cache/stats:
     get:
