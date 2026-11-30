@@ -2287,39 +2287,33 @@ fn test_basic_auth_cache_key_changes_on_password() {
 // ---- Retry on methods filtering ----
 
 #[test]
-fn test_retry_on_methods_empty_allows_all() {
+fn a_route_without_retry_attempts_leaves_the_proxy_fail_safe() {
     let route = make_route("r1", "example.com", "/", true);
-    // retry_on_methods is empty by default - all methods eligible
-    assert!(route.retry_on_methods.is_empty());
-    // With retry_attempts set, max_request_retries should return Some
-    let mut r = route;
-    r.retry_attempts = Some(3);
-    assert_eq!(r.retry_attempts, Some(3));
+    assert_eq!(route_upstream_attempts(&route, "GET"), None);
 }
 
 #[test]
-fn test_retry_on_methods_filters_post() {
+fn retry_attempts_counts_retries_after_the_first_attempt() {
+    let mut route = make_route("r1", "example.com", "/", true);
+    // 0 is "never retry": one attempt, not the proxy's default.
+    route.retry_attempts = Some(0);
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(1));
+    // N retries are N + 1 attempts.
+    route.retry_attempts = Some(2);
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(3));
+    // An empty method list lists every method.
+    assert_eq!(route_upstream_attempts(&route, "POST"), Some(3));
+}
+
+#[test]
+fn a_method_the_route_does_not_list_is_never_retried() {
     let mut route = make_route("r1", "example.com", "/", true);
     route.retry_attempts = Some(2);
-    route.retry_on_methods = vec!["GET".to_string(), "HEAD".to_string()];
-
-    // POST is not in the list - should be filtered out
-    let method = "POST";
-    let eligible = route.retry_on_methods.is_empty()
-        || route
-            .retry_on_methods
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(method));
-    assert!(!eligible, "POST should not be eligible for retry");
-
-    // GET is in the list - should be eligible
-    let method = "GET";
-    let eligible = route.retry_on_methods.is_empty()
-        || route
-            .retry_on_methods
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(method));
-    assert!(eligible, "GET should be eligible for retry");
+    route.retry_on_methods = vec!["GET".to_string(), "head".to_string()];
+    // Not listed: one attempt, not the proxy's default.
+    assert_eq!(route_upstream_attempts(&route, "POST"), Some(1));
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(3));
+    assert_eq!(route_upstream_attempts(&route, "HEAD"), Some(3));
 }
 
 // ---- Stale cache config per route ----
@@ -4900,8 +4894,8 @@ mod proxy_protocol_client_address {
 
 /// Route stages driven through the `ProxyHttp` hooks on a real HTTP/1
 /// session, for the decisions a pure helper cannot show on its own:
-/// where the mirror is set up in `request_filter` and the headers
-/// `response_filter` writes.
+/// where the mirror is set up in `request_filter`, the headers
+/// `response_filter` writes, and what the retry hooks hand the proxy.
 mod route_stage_hooks {
     use super::*;
     use lorica_core::protocols::l4::stream::Stream as L4Stream;
@@ -5094,5 +5088,42 @@ mod route_stage_hooks {
         let response =
             response_headers(&allowed, Some("https://a.example.com"), Some("origin")).await;
         assert_eq!(header_values(&response, "vary"), vec!["origin"]);
+    }
+
+    #[tokio::test]
+    async fn the_retry_hooks_follow_the_route_budget() {
+        let mut route = make_route("r-retry", "retry.example.com", "/", true);
+        route.retry_on_methods = vec!["GET".into()];
+        let proxy = proxy(vec![], vec![]);
+        let peer = HttpPeer::new("127.0.0.1:1", false, String::new()).expect("literal");
+
+        for (retries, method, attempts, connect_retried) in [
+            // 0: one attempt, and a failed connect is final.
+            (Some(0), "GET", Some(1), false),
+            // 2 retries on a listed method: three attempts, connect retried.
+            (Some(2), "GET", Some(3), true),
+            // An unlisted method: one attempt, connect final.
+            (Some(2), "POST", Some(1), false),
+            // Unset: the proxy's own default, connect final as before.
+            (None, "GET", None, false),
+        ] {
+            route.retry_attempts = retries;
+            let request = format!("{method} / HTTP/1.1\r\nHost: retry.example.com\r\n\r\n");
+            let (mut session, _client) = open_session(&request).await;
+            let mut ctx = proxy.new_ctx();
+            ctx.route_snapshot = Some(Arc::new(route.clone()));
+            assert_eq!(
+                proxy.max_request_retries(&session, &ctx),
+                attempts,
+                "{retries:?} retries, {method}"
+            );
+            let e = proxy.fail_to_connect(
+                &mut session,
+                &peer,
+                &mut ctx,
+                Error::new(ErrorType::ConnectRefused),
+            );
+            assert_eq!(e.retry(), connect_retried, "{retries:?} retries, {method}");
+        }
     }
 }

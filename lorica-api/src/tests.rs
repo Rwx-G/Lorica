@@ -10131,3 +10131,110 @@ async fn test_route_waf_body_scan_max_bytes_over_the_api() {
     .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+// ---- Route write contract fixes (1.11.0 end-to-end audit) ----
+
+/// `PUT /api/v1/routes/{id}` with `body`, answering the status and the
+/// stored route as the API reads it back.
+async fn put_route_and_read(
+    state: &AppState,
+    session_store: &SessionStore,
+    rate_limiter: &RateLimiter,
+    cookie: &str,
+    id: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let uri = format!("/api/v1/routes/{id}");
+    let response = send(
+        state,
+        session_store,
+        rate_limiter,
+        "PUT",
+        &uri,
+        cookie,
+        Some(body),
+    )
+    .await;
+    let status = response.status();
+    let read = send(
+        state,
+        session_store,
+        rate_limiter,
+        "GET",
+        &uri,
+        cookie,
+        None,
+    )
+    .await;
+    (status, parse_data(read).await)
+}
+
+#[tokio::test]
+async fn test_update_route_zero_retries_and_max_age_are_values_and_null_clears() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "retry-zero.example.com",
+    )
+    .await;
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": 3, "cors_max_age_s": 600 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 3);
+    assert_eq!(route["cors_max_age_s"], 600);
+
+    // 0 is "never retry" and "preflight not cached": stored as 0, not
+    // read as the clear sentinel the other numeric fields use.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": 0, "cors_max_age_s": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 0);
+    assert_eq!(route["cors_max_age_s"], 0);
+
+    // Absent leaves both alone.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "read_timeout_s": 30 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 0);
+    assert_eq!(route["cors_max_age_s"], 0);
+
+    // `null` clears.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": null, "cors_max_age_s": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["retry_attempts"].is_null(), "{route}");
+    assert!(route["cors_max_age_s"].is_null(), "{route}");
+}

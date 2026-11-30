@@ -771,7 +771,12 @@ pub struct Route {
     /// The zstd level, within [`CompressionEncoding::levels`].
     #[serde(default = "default_compression_level")]
     pub compression_zstd_level: u32,
-    /// Number of upstream retry attempts on idempotent methods.
+    /// Retries after a failed upstream attempt: `N` makes up to `N + 1`
+    /// attempts and `0` never retries. A failed connection is retried
+    /// for any listed method; a reused keep-alive connection the backend
+    /// closed before answering, only for an idempotent one. A response,
+    /// 5xx included, and a timeout after the request was sent are never
+    /// retried. `None` leaves the proxy's own fail-safe.
     #[serde(default)]
     pub retry_attempts: Option<u32>,
     /// Enables the in-proxy response cache on this route.
@@ -830,8 +835,8 @@ pub struct Route {
     /// Cache-Control `stale-if-error` window in seconds.
     #[serde(default = "default_stale_if_error_s")]
     pub stale_if_error_s: i32,
-    /// HTTP methods the retry logic is allowed to re-issue. Defaults
-    /// to `GET` / `HEAD` / `OPTIONS` when empty.
+    /// HTTP methods `retry_attempts` applies to; a method not listed
+    /// is never retried. Empty lists every method.
     #[serde(default)]
     pub retry_on_methods: Vec<String>,
     /// When true, the route returns 503 on every request without

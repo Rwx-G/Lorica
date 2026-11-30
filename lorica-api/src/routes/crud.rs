@@ -3318,6 +3318,19 @@ pub struct CreateRouteRequest {
     pub managed_by: Option<serde_json::Value>,
 }
 
+/// Read a route patch field that tells an absent key from a JSON
+/// `null`: with `#[serde(default)]` an absent key stays `None`, and
+/// this makes a present key `Some`, `null` included (`Some(None)`).
+/// For the fields where 0 is a value in its own right, so it cannot
+/// also be the "clear" sentinel the other numeric fields use.
+fn absent_or_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// JSON body for `PUT /api/v1/routes/:id`. Only supplied fields are
 /// mutated ; every field is optional. Semantics mirror the matching
 /// [`lorica_config::models::Route`] field.
@@ -3400,8 +3413,10 @@ pub struct UpdateRouteRequest {
     pub cors_allowed_origins: Option<Vec<String>>,
     /// CORS `Access-Control-Allow-Methods` values.
     pub cors_allowed_methods: Option<Vec<String>>,
-    /// CORS `Access-Control-Max-Age` (s).
-    pub cors_max_age_s: Option<i32>,
+    /// CORS `Access-Control-Max-Age` (s). Absent leaves it alone,
+    /// `null` clears it and `0` stores 0 (preflight not cached).
+    #[serde(default, deserialize_with = "absent_or_nullable")]
+    pub cors_max_age_s: Option<Option<i32>>,
     /// Compress eligible responses (`Route.compression_enabled`).
     /// `None` leaves alone.
     pub compression_enabled: Option<bool>,
@@ -3414,8 +3429,10 @@ pub struct UpdateRouteRequest {
     pub compression_brotli_level: Option<u32>,
     /// `Route.compression_zstd_level`. `None` leaves alone.
     pub compression_zstd_level: Option<u32>,
-    /// Idempotent-method retry count.
-    pub retry_attempts: Option<u32>,
+    /// Retries after a failed attempt (`Route.retry_attempts`). Absent
+    /// leaves it alone, `null` clears it and `0` stores "never retry".
+    #[serde(default, deserialize_with = "absent_or_nullable")]
+    pub retry_attempts: Option<Option<u32>>,
     /// Enable in-proxy response cache.
     pub cache_enabled: Option<bool>,
     /// Default cache TTL (s).
@@ -4530,10 +4547,10 @@ fn apply_route_patch(
         body.auto_ban_threshold,
         body.auto_ban_duration_s,
         body.return_status,
-        body.retry_attempts,
+        body.retry_attempts.flatten(),
         body.stale_while_revalidate_s,
         body.stale_if_error_s,
-        body.cors_max_age_s,
+        body.cors_max_age_s.flatten(),
         body.max_request_body_bytes,
     )?;
     validate_rate_limit_bounds(body.rate_limit_rps, body.rate_limit_burst)?;
@@ -4709,11 +4726,7 @@ fn apply_route_patch(
         route.cors_allowed_methods = cors_allowed_methods;
     }
     if let Some(cors_max_age_s) = body.cors_max_age_s {
-        route.cors_max_age_s = if cors_max_age_s == 0 {
-            None
-        } else {
-            Some(cors_max_age_s)
-        };
+        route.cors_max_age_s = cors_max_age_s;
     }
     if let Some(compression_enabled) = body.compression_enabled {
         route.compression_enabled = compression_enabled;
@@ -4731,11 +4744,7 @@ fn apply_route_patch(
         route.compression_zstd_level = level;
     }
     if let Some(retry_attempts) = body.retry_attempts {
-        route.retry_attempts = if retry_attempts == 0 {
-            None
-        } else {
-            Some(retry_attempts)
-        };
+        route.retry_attempts = retry_attempts;
     }
     if let Some(cache_enabled) = body.cache_enabled {
         route.cache_enabled = cache_enabled;

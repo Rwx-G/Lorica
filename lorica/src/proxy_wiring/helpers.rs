@@ -405,6 +405,26 @@ pub(crate) fn vary_covers(vary: &str, name: &str) -> bool {
         .any(|token| token == "*" || token.eq_ignore_ascii_case(name))
 }
 
+/// How many attempts the proxy makes at the upstream for a `method`
+/// request on `route`: the first one plus `retry_attempts` retries, so
+/// `0` is a single attempt, never retried. A method the route's
+/// `retry_on_methods` does not list (an empty list lists every method)
+/// gets a single attempt too. `None` when the route sets no
+/// `retry_attempts`, which leaves the proxy's own fail-safe.
+pub(crate) fn route_upstream_attempts(route: &Route, method: &str) -> Option<usize> {
+    let retries = route.retry_attempts?;
+    let method_listed = route.retry_on_methods.is_empty()
+        || route
+            .retry_on_methods
+            .iter()
+            .any(|m| m.trim().eq_ignore_ascii_case(method));
+    if method_listed {
+        Some(retries as usize + 1)
+    } else {
+        Some(1)
+    }
+}
+
 /// Pick a backend index using the Ketama consistent-hash ring keyed
 /// by `client_ip`. Each input is a `(address, weight)` pair extracted
 /// from the route's healthy backends, in the order the caller wants

@@ -297,7 +297,8 @@ pub mod helpers;
 pub(crate) use helpers::{
     cache_vary_for_request, cors_allow_origin, downstream_ssl_digest, extract_host,
     forwarded_client, forwarded_proto, host_without_port, path_after_strip, pick_consistent_hash,
-    request_host, sanitize_html, upstream_forwarded_for, vary_covers, ForwardedClient,
+    request_host, route_upstream_attempts, sanitize_html, upstream_forwarded_for, vary_covers,
+    ForwardedClient,
 };
 pub use helpers::{
     canary_bucket, evaluate_mtls, mtls_refusal_status, route_client_cert, HandshakeName,
@@ -2794,21 +2795,30 @@ impl ProxyHttp for LoricaProxy {
     }
 
     fn max_request_retries(&self, session: &Session, ctx: &Self::CTX) -> Option<usize> {
-        ctx.route_snapshot.as_ref().and_then(|r| {
-            let attempts = r.retry_attempts?;
-            // If retry_on_methods is configured, only retry for listed methods
-            if !r.retry_on_methods.is_empty() {
-                let method = session.req_header().method.as_str();
-                if !r
-                    .retry_on_methods
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case(method))
-                {
-                    return None; // method not eligible for retry
-                }
-            }
-            Some(attempts as usize)
-        })
+        let route = ctx.route_snapshot.as_ref()?;
+        route_upstream_attempts(route, session.req_header().method.as_str())
+    }
+
+    /// A failed connection to the backend is retried when the route
+    /// asks for retries and the request's method may be retried: no
+    /// byte of the request reached the backend, so sending it again,
+    /// to the same or another backend, cannot apply it twice. The
+    /// proxy's default leaves a connect error final.
+    fn fail_to_connect(
+        &self,
+        session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        let retries_connect = ctx.route_snapshot.as_ref().is_some_and(|route| {
+            route_upstream_attempts(route, session.req_header().method.as_str())
+                .is_some_and(|attempts| attempts > 1)
+        });
+        if retries_connect && !session.as_ref().retry_buffer_truncated() {
+            e.set_retry(true);
+        }
+        e
     }
 
     #[tracing::instrument(
