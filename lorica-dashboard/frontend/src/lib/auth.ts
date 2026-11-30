@@ -60,6 +60,16 @@ export const isSuperAdminRole = derived(
 );
 
 /**
+ * Whether the session is a Viewer, the role `GET /settings` withholds
+ * the log sinks' topology from (`withhold_sink_topology`), so a page
+ * can say a blank field there is withheld rather than empty.
+ */
+export const isViewerRole = derived(
+  auth,
+  (a) => a.status === 'authenticated' && a.role === 'viewer',
+);
+
+/**
  * Write permission from the role alone, ignoring read-only mode.
  *
  * The counterpart of [`isSuperAdminRole`], for the actions the server

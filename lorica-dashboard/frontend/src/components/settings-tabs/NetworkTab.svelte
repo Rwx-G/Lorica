@@ -1,5 +1,6 @@
 <script module lang="ts">
-  import type { ProxyProtocolMode, UpdateSettingsRequest } from '../../lib/api';
+  import type { ProxyProtocolMode } from '../../lib/api';
+  import { listEntries } from '../../lib/settings-form';
   import { validateCidr } from '../../lib/validators';
 
   /** The form's three PROXY protocol fields; the list is one entry per line. */
@@ -7,25 +8,6 @@
     proxy_protocol_http: ProxyProtocolMode;
     proxy_protocol_https: ProxyProtocolMode;
     proxy_protocol_trusted_cidrs: string;
-  }
-
-  function lines(text: string): string[] {
-    return text.split('\n').map((s) => s.trim()).filter((s) => s.length > 0);
-  }
-
-  /**
-   * The settings write's PROXY protocol fields. All three always ride,
-   * since the server judges the mode and the list together on the merged
-   * result.
-   */
-  export function proxyProtocolPayload(
-    form: ProxyProtocolForm,
-  ): Required<Pick<UpdateSettingsRequest, 'proxy_protocol_http' | 'proxy_protocol_https' | 'proxy_protocol_trusted_cidrs'>> {
-    return {
-      proxy_protocol_http: form.proxy_protocol_http,
-      proxy_protocol_https: form.proxy_protocol_https,
-      proxy_protocol_trusted_cidrs: lines(form.proxy_protocol_trusted_cidrs),
-    };
   }
 
   /**
@@ -37,13 +19,12 @@
    * trusted entry, or no peer could ever send a header.
    */
   export function proxyProtocolError(form: ProxyProtocolForm): string | null {
-    const entries = lines(form.proxy_protocol_trusted_cidrs);
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      const invalid = validateCidr(entry);
-      if (invalid) return `line ${i + 1} (${entry}): ${invalid}`;
-      if (/\/0+$/.test(entry)) {
-        return `line ${i + 1} (${entry}) trusts every address to name its own client; list the load balancers that send the header`;
+    const entries = listEntries(form.proxy_protocol_trusted_cidrs);
+    for (const { line, value } of entries) {
+      const invalid = validateCidr(value);
+      if (invalid) return `line ${line} (${value}): ${invalid}`;
+      if (/\/0+$/.test(value)) {
+        return `line ${line} (${value}) trusts every address to name its own client; list the load balancers that send the header`;
       }
     }
     if (entries.length > 0) return null;
@@ -62,19 +43,11 @@
 
 <script lang="ts">
   import { integerInRange, settingsBound } from '../../lib/validators';
-  import { isSuperAdmin } from '../../lib/auth';
-  import type { SettingsSchemaResponse } from '../../lib/api';
-
-  function cidrListErr(text: string): string | null {
-    const raw = text.trim();
-    if (raw === '') return null;
-    const entries = raw.split(/[,\n]/).map((s) => s.trim()).filter((s) => s.length > 0);
-    for (let i = 0; i < entries.length; i++) {
-      const e = validateCidr(entries[i]);
-      if (e) return `line ${i + 1} (${entries[i]}): ${e}`;
-    }
-    return null;
-  }
+  import { cidrListError } from '../../lib/settings-form';
+  import type { SettingsFieldBounds } from '../../lib/api';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   interface NetworkFormShape extends ProxyProtocolForm {
     trusted_proxies: string;
@@ -104,13 +77,14 @@
      * before the schema loads, so every input falls back to its UI
      * default via `settingsBound()`.
      */
-    schema: SettingsSchemaResponse;
+    schema: SettingsFieldBounds;
     expanded: boolean;
     toggleSection: () => void;
     onSave: () => void | Promise<void>;
     settingsSaving: boolean;
-    settingsMsg: string;
     settingsError: string;
+    /** Whether this section holds a change the page has not saved. */
+    dirty: boolean;
   }
 
   let {
@@ -120,18 +94,16 @@
     toggleSection,
     onSave,
     settingsSaving,
-    settingsMsg,
     settingsError,
+    dirty,
   }: Props = $props();
 
-  let trustedProxiesErr = $state<string | null>(null);
-  let denyCidrsErr = $state<string | null>(null);
-  let allowCidrsErr = $state<string | null>(null);
-  function checkTrustedProxies() { trustedProxiesErr = cidrListErr(settingsForm.trusted_proxies); }
-  function checkDenyCidrs() { denyCidrsErr = cidrListErr(settingsForm.connection_deny_cidrs); }
-  function checkAllowCidrs() { allowCidrsErr = cidrListErr(settingsForm.connection_allow_cidrs); }
-  let automationCidrsErr = $state<string | null>(null);
-  function checkAutomationCidrs() { automationCidrsErr = cidrListErr(settingsForm.automation_allowed_cidrs); }
+  // Derived rather than set on blur: a value the form holds is judged
+  // whatever put it there, and a section with an error cannot save.
+  const trustedProxiesErr = $derived(cidrListError(settingsForm.trusted_proxies));
+  const denyCidrsErr = $derived(cidrListError(settingsForm.connection_deny_cidrs));
+  const allowCidrsErr = $derived(cidrListError(settingsForm.connection_allow_cidrs));
+  const automationCidrsErr = $derived(cidrListError(settingsForm.automation_allowed_cidrs));
   // Derived rather than checked on an event: the rule spans three
   // fields, and a mode switched on is as much a cause as a list emptied.
   // The stored values passed the same rule server-side, so a freshly
@@ -150,18 +122,19 @@
     mirrorRoute: settingsBound(schema, 'mirror_max_concurrent_per_route', 1, 1_000_000),
     mirrorGlobal: settingsBound(schema, 'mirror_max_concurrent_global', 1, 1_000_000),
   });
-  let auditRetentionErr = $state<string | null>(null);
-  let connLimitErr = $state<string | null>(null);
-  let botStashMaxErr = $state<string | null>(null);
-  let botStashPrefixErr = $state<string | null>(null);
-  let mirrorRouteErr = $state<string | null>(null);
-  let mirrorGlobalErr = $state<string | null>(null);
-  function checkAuditRetention() { auditRetentionErr = integerInRange(settingsForm.audit_log_retention_days, c.auditRetention); }
-  function checkConnLimit() { connLimitErr = integerInRange(settingsForm.connection_limits_per_ip, c.connLimit); }
-  function checkBotStashMax() { botStashMaxErr = integerInRange(settingsForm.bot_stash_max_entries, c.botStashMax); }
-  function checkBotStashPrefix() { botStashPrefixErr = integerInRange(settingsForm.bot_stash_per_prefix_max, c.botStashPrefix); }
-  function checkMirrorRoute() { mirrorRouteErr = integerInRange(settingsForm.mirror_max_concurrent_per_route, c.mirrorRoute); }
-  function checkMirrorGlobal() { mirrorGlobalErr = integerInRange(settingsForm.mirror_max_concurrent_global, c.mirrorGlobal); }
+  const auditRetentionErr = $derived(integerInRange(settingsForm.audit_log_retention_days, c.auditRetention));
+  const connLimitErr = $derived(integerInRange(settingsForm.connection_limits_per_ip, c.connLimit));
+  const botStashMaxErr = $derived(integerInRange(settingsForm.bot_stash_max_entries, c.botStashMax));
+  const botStashPrefixErr = $derived(integerInRange(settingsForm.bot_stash_per_prefix_max, c.botStashPrefix));
+  const mirrorRouteErr = $derived(integerInRange(settingsForm.mirror_max_concurrent_per_route, c.mirrorRoute));
+  const mirrorGlobalErr = $derived(integerInRange(settingsForm.mirror_max_concurrent_global, c.mirrorGlobal));
+
+  const hasFieldError = $derived(
+    [
+      trustedProxiesErr, denyCidrsErr, allowCidrsErr, automationCidrsErr, proxyProtocolErr,
+      auditRetentionErr, connLimitErr, botStashMaxErr, botStashPrefixErr, mirrorRouteErr, mirrorGlobalErr,
+    ].some((err) => err !== null),
+  );
 </script>
 
 <section class="settings-section">
@@ -171,7 +144,12 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="section-hint">
+      {#if $settingsReadOnlyReason}
+        <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+      {/if}
+      <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+        <legend class="sr-only">Network</legend>
+      <p class="settings-hint">
         Network-level request filtering and IP intelligence databases.
         Trusted-proxy / allow / deny rules gate connections at accept time.
         GeoIP and ASN databases enrich the request with country and ASN
@@ -179,16 +157,18 @@
         rules. All settings hot-reload on save.
       </p>
 
-      <h3>Proxy trust &amp; connection filter</h3>
+      <h3 class="settings-subheading">Proxy trust &amp; connection filter</h3>
 
       <div class="settings-form-row">
-        <label for="trusted-proxies">Trusted Proxies (CIDR)</label>
+        <div class="settings-field-head">
+          <label for="trusted-proxies">Trusted proxies (CIDR)</label>
+          <ScopeBadge field="trusted_proxies" />
+        </div>
         <textarea
           id="trusted-proxies"
           rows="4"
           bind:value={settingsForm.trusted_proxies}
           placeholder="192.168.0.0/16&#10;10.0.0.0/8&#10;172.16.0.0/12"
-          onblur={checkTrustedProxies} oninput={checkTrustedProxies}
         ></textarea>
         {#if trustedProxiesErr}<span class="field-error" role="alert">{trustedProxiesErr}</span>{/if}
         <span class="hint">
@@ -204,13 +184,15 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="conn-deny">Connection Deny CIDRs</label>
+        <div class="settings-field-head">
+          <label for="conn-deny">Connection deny CIDRs</label>
+          <ScopeBadge field="connection_deny_cidrs" />
+        </div>
         <textarea
           id="conn-deny"
           rows="3"
           bind:value={settingsForm.connection_deny_cidrs}
           placeholder="198.51.100.0/24&#10;2001:db8::/32"
-          onblur={checkDenyCidrs} oninput={checkDenyCidrs}
         ></textarea>
         {#if denyCidrsErr}<span class="field-error" role="alert">{denyCidrsErr}</span>{/if}
         <span class="hint">
@@ -221,13 +203,15 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="conn-allow">Connection Allow CIDRs</label>
+        <div class="settings-field-head">
+          <label for="conn-allow">Connection allow CIDRs</label>
+          <ScopeBadge field="connection_allow_cidrs" />
+        </div>
         <textarea
           id="conn-allow"
           rows="3"
           bind:value={settingsForm.connection_allow_cidrs}
           placeholder="10.0.0.0/8&#10;192.168.0.0/16"
-          onblur={checkAllowCidrs} oninput={checkAllowCidrs}
         ></textarea>
         {#if allowCidrsErr}<span class="field-error" role="alert">{allowCidrsErr}</span>{/if}
         <span class="hint">
@@ -238,13 +222,15 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="automation-allowed">Automation Listener Allowed CIDRs</label>
+        <div class="settings-field-head">
+          <label for="automation-allowed">Automation listener allowed CIDRs</label>
+          <ScopeBadge field="automation_allowed_cidrs" />
+        </div>
         <textarea
           id="automation-allowed"
           rows="3"
           bind:value={settingsForm.automation_allowed_cidrs}
           placeholder="10.0.0.0/8&#10;192.0.2.10"
-          onblur={checkAutomationCidrs} oninput={checkAutomationCidrs}
         ></textarea>
         {#if automationCidrsErr}<span class="field-error" role="alert">{automationCidrsErr}</span>{/if}
         <span class="hint">
@@ -256,15 +242,15 @@
         </span>
       </div>
 
-      <h3>PROXY protocol</h3>
-      <p class="section-hint">
+      <h3 class="settings-subheading">PROXY protocol</h3>
+      <p class="settings-hint">
         Take the client address from a PROXY protocol header (v1 or v2) that a
         layer-4 load balancer in front of this node sends ahead of each
         connection. Node-local: never replicated, so each node is set on its
         own (a follower before it enrolls, or inside a break-glass window).
         Changes apply to connections accepted after the save.
       </p>
-      <p class="section-hint">
+      <p class="settings-hint">
         Not the same as Trusted Proxies above: those are HTTP proxies whose
         <code>X-Forwarded-For</code> is believed. Use PROXY protocol when the
         balancer passes TCP through (TLS included) and cannot add a header;
@@ -273,7 +259,10 @@
       </p>
 
       <div class="settings-form-row">
-        <label for="proxy-protocol-http">HTTP listener</label>
+        <div class="settings-field-head">
+          <label for="proxy-protocol-http">HTTP listener</label>
+          <ScopeBadge field="proxy_protocol_http" />
+        </div>
         <select id="proxy-protocol-http" bind:value={settingsForm.proxy_protocol_http}>
           <option value="off">off</option>
           <option value="required">required</option>
@@ -282,7 +271,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="proxy-protocol-https">HTTPS listener</label>
+        <div class="settings-field-head">
+          <label for="proxy-protocol-https">HTTPS listener</label>
+          <ScopeBadge field="proxy_protocol_https" />
+        </div>
         <select id="proxy-protocol-https" bind:value={settingsForm.proxy_protocol_https}>
           <option value="off">off</option>
           <option value="required">required</option>
@@ -298,7 +290,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="proxy-protocol-cidrs">PROXY Protocol Trusted Peers (CIDR)</label>
+        <div class="settings-field-head">
+          <label for="proxy-protocol-cidrs">PROXY protocol trusted peers (CIDR)</label>
+          <ScopeBadge field="proxy_protocol_trusted_cidrs" />
+        </div>
         <textarea
           id="proxy-protocol-cidrs"
           rows="3"
@@ -313,10 +308,13 @@
         </span>
       </div>
 
-      <h3>GeoIP (country database)</h3>
+      <h3 class="settings-subheading">GeoIP (country database)</h3>
 
       <div class="settings-form-row">
-        <label for="geoip-db-path">GeoIP database path</label>
+        <div class="settings-field-head">
+          <label for="geoip-db-path">GeoIP database path</label>
+          <ScopeBadge field="geoip_db_path" />
+        </div>
         <input
           id="geoip-db-path"
           type="text"
@@ -332,14 +330,17 @@
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-label" for="geoip-auto-update">
-          <input
-            id="geoip-auto-update"
-            type="checkbox"
-            bind:checked={settingsForm.geoip_auto_update_enabled}
-          />
-          Auto-update weekly
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle" for="geoip-auto-update">
+            <input
+              id="geoip-auto-update"
+              type="checkbox"
+              bind:checked={settingsForm.geoip_auto_update_enabled}
+            />
+            Auto-update weekly
+          </label>
+          <ScopeBadge field="geoip_auto_update_enabled" />
+        </div>
         <span class="hint">
           Downloads the current month's DB-IP Lite weekly, validates via a
           sanity probe, and atomic-renames onto <code>geoip_db_path</code>.
@@ -348,10 +349,13 @@
         </span>
       </div>
 
-      <h3>ASN database</h3>
+      <h3 class="settings-subheading">ASN database</h3>
 
       <div class="settings-form-row">
-        <label for="asn-db-path">ASN database path</label>
+        <div class="settings-field-head">
+          <label for="asn-db-path">ASN database path</label>
+          <ScopeBadge field="asn_db_path" />
+        </div>
         <input
           id="asn-db-path"
           type="text"
@@ -368,14 +372,17 @@
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-label" for="asn-auto-update">
-          <input
-            id="asn-auto-update"
-            type="checkbox"
-            bind:checked={settingsForm.asn_auto_update_enabled}
-          />
-          Auto-update weekly
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle" for="asn-auto-update">
+            <input
+              id="asn-auto-update"
+              type="checkbox"
+              bind:checked={settingsForm.asn_auto_update_enabled}
+            />
+            Auto-update weekly
+          </label>
+          <ScopeBadge field="asn_auto_update_enabled" />
+        </div>
         <span class="hint">
           Downloads the current month's DB-IP ASN Lite weekly, validates via a
           sanity probe, and atomic-renames onto <code>asn_db_path</code>.
@@ -384,29 +391,34 @@
         </span>
       </div>
 
-      <h3>Defense in depth</h3>
-      <p class="section-hint">
+      <h3 class="settings-subheading">Defense in depth</h3>
+      <p class="settings-hint">
         Data-plane hardening bounds. Caps on connection fan-out,
         bot-challenge memory, request-mirroring concurrency, and
         audit-log retention. All hot-reload on save.
       </p>
 
       <div class="settings-form-row">
-        <label for="audit-retention">Audit log retention (days)</label>
+        <div class="settings-field-head">
+          <label for="audit-retention">Audit log retention (days)</label>
+          <ScopeBadge field="audit_log_retention_days" />
+        </div>
         <input
           id="audit-retention"
           type="number"
           min={c.auditRetention.min}
           max={c.auditRetention.max}
           bind:value={settingsForm.audit_log_retention_days}
-          onblur={checkAuditRetention} oninput={checkAuditRetention}
         />
         {#if auditRetentionErr}<span class="field-error" role="alert">{auditRetentionErr}</span>{/if}
         <span class="hint">Operator audit records older than this are purged. 0 = kept forever. Default 90.</span>
       </div>
 
       <div class="settings-form-row">
-        <label for="conn-limit-per-ip">Connection limit per IP</label>
+        <div class="settings-field-head">
+          <label for="conn-limit-per-ip">Connection limit per IP</label>
+          <ScopeBadge field="connection_limits_per_ip" />
+        </div>
         <input
           id="conn-limit-per-ip"
           type="text"
@@ -414,7 +426,6 @@
           bind:value={settingsForm.connection_limits_per_ip}
           placeholder="(no cap)"
           autocomplete="off"
-          onblur={checkConnLimit} oninput={checkConnLimit}
         />
         {#if connLimitErr}<span class="field-error" role="alert">{connLimitErr}</span>{/if}
         <span class="hint">
@@ -427,100 +438,72 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="bot-stash-max">Bot challenge stash - max entries</label>
+        <div class="settings-field-head">
+          <label for="bot-stash-max">Bot challenge stash - max entries</label>
+          <ScopeBadge field="bot_stash_max_entries" />
+        </div>
         <input
           id="bot-stash-max"
           type="number"
           min={c.botStashMax.min}
           max={c.botStashMax.max}
           bind:value={settingsForm.bot_stash_max_entries}
-          onblur={checkBotStashMax} oninput={checkBotStashMax}
         />
         {#if botStashMaxErr}<span class="field-error" role="alert">{botStashMaxErr}</span>{/if}
         <span class="hint">Global cap on stored bot-protection challenge entries. Default 10000.</span>
       </div>
 
       <div class="settings-form-row">
-        <label for="bot-stash-prefix">Bot challenge stash - per-prefix max</label>
+        <div class="settings-field-head">
+          <label for="bot-stash-prefix">Bot challenge stash - per-prefix max</label>
+          <ScopeBadge field="bot_stash_per_prefix_max" />
+        </div>
         <input
           id="bot-stash-prefix"
           type="number"
           min={c.botStashPrefix.min}
           max={c.botStashPrefix.max}
           bind:value={settingsForm.bot_stash_per_prefix_max}
-          onblur={checkBotStashPrefix} oninput={checkBotStashPrefix}
         />
         {#if botStashPrefixErr}<span class="field-error" role="alert">{botStashPrefixErr}</span>{/if}
         <span class="hint">Per source-prefix cap on bot-protection challenge entries. Default 100.</span>
       </div>
 
       <div class="settings-form-row">
-        <label for="mirror-per-route">Mirror concurrency - per route</label>
+        <div class="settings-field-head">
+          <label for="mirror-per-route">Mirror concurrency - per route</label>
+          <ScopeBadge field="mirror_max_concurrent_per_route" />
+        </div>
         <input
           id="mirror-per-route"
           type="number"
           min={c.mirrorRoute.min}
           max={c.mirrorRoute.max}
           bind:value={settingsForm.mirror_max_concurrent_per_route}
-          onblur={checkMirrorRoute} oninput={checkMirrorRoute}
         />
         {#if mirrorRouteErr}<span class="field-error" role="alert">{mirrorRouteErr}</span>{/if}
         <span class="hint">Cap on in-flight mirrored requests per route. Default 32.</span>
       </div>
 
       <div class="settings-form-row">
-        <label for="mirror-global">Mirror concurrency - global</label>
+        <div class="settings-field-head">
+          <label for="mirror-global">Mirror concurrency - global</label>
+          <ScopeBadge field="mirror_max_concurrent_global" />
+        </div>
         <input
           id="mirror-global"
           type="number"
           min={c.mirrorGlobal.min}
           max={c.mirrorGlobal.max}
           bind:value={settingsForm.mirror_max_concurrent_global}
-          onblur={checkMirrorGlobal} oninput={checkMirrorGlobal}
         />
         {#if mirrorGlobalErr}<span class="field-error" role="alert">{mirrorGlobalErr}</span>{/if}
         <span class="hint">Global cap on in-flight mirrored requests. Default 4096.</span>
       </div>
 
-      {#if settingsError}
-        <div class="settings-form-error">{settingsError}</div>
-      {/if}
-      {#if $isSuperAdmin}
-        <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={onSave} disabled={settingsSaving}>
-            {settingsSaving ? 'Saving...' : 'Save Network Settings'}
-          </button>
-        </div>
-      {/if}
+      </fieldset>
+
+      <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasFieldError} {onSave} />
     </div>
   {/if}
 </section>
-
-<style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
-  .toggle-label {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-sm);
-    color: var(--color-text-muted);
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-</style>

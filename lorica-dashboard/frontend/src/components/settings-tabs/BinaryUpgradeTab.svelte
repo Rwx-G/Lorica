@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { isSuperAdmin } from '../../lib/auth';
+  import { validateAbsolutePath } from '../../lib/validators';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
   import {
     api,
     isValidUpgradeSignatureHex,
@@ -12,12 +16,35 @@
   import { formatBytes } from '../../lib/format';
   import { modalFocus } from '../../lib/modal-focus';
 
+  /** The one global setting this section edits: the verifying key file. */
+  interface SigningKeyForm {
+    upgrade_signing_pubkey_path: string;
+  }
+
   interface Props {
     expanded: boolean;
     toggleSection: () => void;
+    /** The settings form, or null while the settings are not loaded. */
+    settingsForm?: SigningKeyForm | null;
+    settingsSaving?: boolean;
+    settingsError?: string;
+    dirty?: boolean;
+    onSave?: () => void | Promise<void>;
   }
 
-  let { expanded, toggleSection }: Props = $props();
+  let {
+    expanded,
+    toggleSection,
+    settingsForm = $bindable(null),
+    settingsSaving = false,
+    settingsError = '',
+    dirty = false,
+    onSave = () => {},
+  }: Props = $props();
+
+  const keyPathErr = $derived(
+    settingsForm ? validateAbsolutePath(settingsForm.upgrade_signing_pubkey_path) : null,
+  );
 
   let proxy: ProxyInfo | null = $state(null);
   let proxyError = $state('');
@@ -148,12 +175,12 @@
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Binary Upgrade</h2>
+    <h2>Binary upgrade</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="section-hint">
+      <p class="settings-hint">
         Upload a new, signed <code>lorica</code> executable to upgrade in
         place with no downtime. The server verifies the detached Ed25519
         signature against the configured signing key before staging the
@@ -163,7 +190,7 @@
         shows this node's delay and the streams holding connections.
       </p>
 
-      <h3>Running version</h3>
+      <h3 class="settings-subheading">Running version</h3>
       {#if proxyError}
         <div class="settings-form-error">{proxyError}</div>
       {:else if proxy}
@@ -175,15 +202,46 @@
         <p class="hint">Loading...</p>
       {/if}
 
+      {#if settingsForm}
+        <h3 class="settings-subheading">Signing key</h3>
+        {#if $settingsReadOnlyReason}
+          <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+        {/if}
+        <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+          <legend class="sr-only">Signing key</legend>
+        <div class="settings-form-row">
+          <div class="settings-field-head">
+            <label for="upgrade-signing-key">Verifying key path</label>
+            <ScopeBadge field="upgrade_signing_pubkey_path" />
+          </div>
+          <input
+            id="upgrade-signing-key"
+            type="text"
+            bind:value={settingsForm.upgrade_signing_pubkey_path}
+            placeholder="/etc/lorica/upgrade-signing.pub"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          {#if keyPathErr}<span class="field-error" role="alert">{keyPathErr}</span>{/if}
+          <span class="hint">
+            Absolute path to the file holding the 64-hex-character Ed25519
+            verifying key every uploaded binary is checked against. Empty
+            disables hot binary upgrade: every upload is refused.
+          </span>
+        </div>
+        </fieldset>
+        <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={keyPathErr !== null} {onSave} />
+      {/if}
+
       {#if $isSuperAdmin}
-      <h3>New binary</h3>
+      <h3 class="settings-subheading">New binary</h3>
       <div class="settings-form-row">
         <label for="upgrade-binary">Binary file</label>
         <input id="upgrade-binary" type="file" onchange={onBinaryChange} />
         <span class="hint">The new <code>lorica</code> executable.</span>
       </div>
 
-      <h3>Signature</h3>
+      <h3 class="settings-subheading">Signature</h3>
       <div class="settings-form-row">
         <div class="mode-toggle" role="radiogroup" aria-label="Signature input mode">
           <label>
@@ -227,9 +285,8 @@
           {uploadError}
           {#if noSigningKey}
             <p class="key-hint">
-              Set <code>upgrade_signing_pubkey_path</code> in the Lorica
-              configuration to the file holding the 64-hex-char Ed25519
-              verifying key, then reload, before staging an upgrade.
+              Set the verifying key path under Signing key above and save it,
+              then stage the upgrade again.
             </p>
           {/if}
         </div>
@@ -357,24 +414,6 @@
 {/if}
 
 <style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
   .running-info {
     display: flex;
     gap: var(--space-6);
@@ -396,7 +435,7 @@
     font-weight: 600;
   }
   .mono {
-    font-family: var(--font-mono, ui-monospace, monospace);
+    font-family: var(--mono);
     font-weight: 400;
     word-break: break-all;
   }
@@ -411,14 +450,8 @@
     font-size: var(--text-sm);
     color: var(--color-text-muted);
   }
-  .field-error {
-    display: block;
-    color: var(--color-red);
-    font-size: var(--text-xs);
-    margin-top: 0.25rem;
-  }
   .stage-success {
-    border: 1px solid var(--color-green, #16a34a);
+    border: 1px solid var(--color-green);
     border-radius: 0.5rem;
     padding: 0.75rem 1rem;
     margin-top: var(--space-3);
@@ -457,16 +490,5 @@
     font-size: var(--text-xs);
     color: var(--color-text-muted);
     margin-left: 0.25rem;
-  }
-  .upgrade-confirm .btn-warning {
-    background: var(--color-orange, #f59e0b);
-    color: white;
-  }
-  .upgrade-confirm .btn-warning:hover:not(:disabled) {
-    background: #d97706;
-  }
-  .upgrade-confirm .btn-warning:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
   }
 </style>

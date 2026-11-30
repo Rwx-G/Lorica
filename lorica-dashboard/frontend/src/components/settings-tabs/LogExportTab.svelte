@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { api } from '../../lib/api';
-  import { validateHostPort, validateExtraSd } from '../../lib/validators';
-  import { isSuperAdmin } from '../../lib/auth';
+  import { api, type SettingsFieldBounds } from '../../lib/api';
+  import { integerInRange, settingsBound, validateHostPort, validateExtraSd } from '../../lib/validators';
+  import { isSuperAdminRole, isViewerRole } from '../../lib/auth';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   interface LogExportFormShape {
     syslog_endpoint: string;
@@ -30,33 +33,54 @@
 
   interface Props {
     settingsForm: LogExportFormShape;
+    /**
+     * Server-authoritative field bounds (Story 8.10 AC #7). Empty
+     * before the schema loads, so every input falls back to its UI
+     * default via `settingsBound()`.
+     */
+    schema: SettingsFieldBounds;
     expanded: boolean;
     toggleSection: () => void;
     onSave: () => void | Promise<void>;
     settingsSaving: boolean;
-    settingsMsg: string;
     settingsError: string;
+    /** Whether this section holds a change the page has not saved. */
+    dirty: boolean;
   }
 
   let {
     settingsForm = $bindable(),
+    schema,
     expanded,
     toggleSection,
     onSave,
     settingsSaving,
-    settingsMsg,
     settingsError,
+    dirty,
   }: Props = $props();
 
-  // --- Blur-time field validators ---
-  let endpointError = $state<string | null>(null);
-  let extraSdError = $state<string | null>(null);
-  function checkEndpoint() {
-    endpointError = validateHostPort(settingsForm.syslog_endpoint);
-  }
-  function checkExtraSd() {
-    extraSdError = validateExtraSd(settingsForm.syslog_extra_sd);
-  }
+  // The RFC 5424 ranges, as the server publishes them; the fallbacks
+  // apply before the schema loads.
+  const c = $derived({
+    facility: settingsBound(schema, 'syslog_facility', 0, 23),
+    sevAccess: settingsBound(schema, 'syslog_severity_access', 0, 7),
+    sevWaf: settingsBound(schema, 'syslog_severity_waf', 0, 7),
+    sevAudit: settingsBound(schema, 'syslog_severity_audit', 0, 7),
+  });
+
+  // Derived rather than set on blur: a value the form holds is judged
+  // whatever put it there, and a section with an error cannot save.
+  const endpointError = $derived(validateHostPort(settingsForm.syslog_endpoint));
+  const extraSdError = $derived(validateExtraSd(settingsForm.syslog_extra_sd));
+  const facilityError = $derived(integerInRange(settingsForm.syslog_facility, c.facility));
+  const sevAccessError = $derived(integerInRange(settingsForm.syslog_severity_access, c.sevAccess));
+  const sevWafError = $derived(integerInRange(settingsForm.syslog_severity_waf, c.sevWaf));
+  const sevAuditError = $derived(integerInRange(settingsForm.syslog_severity_audit, c.sevAudit));
+  const hasFieldError = $derived(
+    [endpointError, extraSdError, facilityError, sevAccessError, sevWafError, sevAuditError].some(
+      (err) => err !== null,
+    ),
+  );
 
   // --- Test connection state: one state machine per sink, one
   // shared runner (the two handlers used to be ~30 duplicated lines
@@ -113,12 +137,24 @@
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Log Export</h2>
+    <h2>Log export</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="section-hint">
+      {#if $isViewerRole}
+        <p class="settings-readonly-note" role="note">
+          The sink topology (endpoint, certificates, structured data) is
+          withheld from the Viewer role: an empty field here does not mean the
+          setting is empty.
+        </p>
+      {/if}
+      {#if $settingsReadOnlyReason}
+        <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+      {/if}
+      <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+        <legend class="sr-only">Log export</legend>
+      <p class="settings-hint">
         Stream access, WAF, and audit logs to an external syslog
         receiver (RFC 5424) and/or an OTLP logs collector. Sinks
         hot-reload on save - no proxy restart needed. Leave the syslog
@@ -126,14 +162,16 @@
       </p>
 
       <div class="settings-form-row">
-        <label for="syslog-endpoint">Syslog endpoint</label>
+        <div class="settings-field-head">
+          <label for="syslog-endpoint">Syslog endpoint</label>
+          <ScopeBadge field="syslog_endpoint" />
+        </div>
         <input
           id="syslog-endpoint"
           type="text"
           bind:value={settingsForm.syslog_endpoint}
           placeholder="e.g. syslog.example.com:514 or [::1]:6514"
           autocomplete="off"
-          onblur={checkEndpoint} oninput={checkEndpoint}
         />
         {#if endpointError}<span class="field-error" role="alert">{endpointError}</span>{/if}
         <span class="hint">
@@ -144,7 +182,10 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-transport">Transport</label>
+        <div class="settings-field-head">
+          <label for="syslog-transport">Transport</label>
+          <ScopeBadge field="syslog_transport" />
+        </div>
         <select id="syslog-transport" bind:value={settingsForm.syslog_transport}>
           <option value="udp">UDP (default)</option>
           <option value="tcp">TCP</option>
@@ -161,95 +202,129 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-facility">Facility</label>
+        <div class="settings-field-head">
+          <label for="syslog-facility">Facility</label>
+          <ScopeBadge field="syslog_facility" />
+        </div>
         <input
           id="syslog-facility"
           type="number"
           bind:value={settingsForm.syslog_facility}
-          min="0"
-          max="23"
+          min={c.facility.min}
+          max={c.facility.max}
         />
+        {#if facilityError}<span class="field-error" role="alert">{facilityError}</span>{/if}
         <span class="hint">
-          RFC 5424 facility code (0-23). 16 = <code>local0</code>,
+          RFC 5424 facility code ({c.facility.min}-{c.facility.max}). 16 = <code>local0</code>,
           the default.
         </span>
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-sev-access">Access log severity</label>
+        <div class="settings-field-head">
+          <label for="syslog-sev-access">Access log severity</label>
+          <ScopeBadge field="syslog_severity_access" />
+        </div>
         <input
           id="syslog-sev-access"
           type="number"
           bind:value={settingsForm.syslog_severity_access}
-          min="0"
-          max="7"
+          min={c.sevAccess.min}
+          max={c.sevAccess.max}
         />
-        <span class="hint">RFC 5424 severity (0-7). Default 6 = informational.</span>
+        {#if sevAccessError}<span class="field-error" role="alert">{sevAccessError}</span>{/if}
+        <span class="hint">RFC 5424 severity ({c.sevAccess.min}-{c.sevAccess.max}). Default 6 = informational.</span>
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-sev-waf">WAF event severity</label>
+        <div class="settings-field-head">
+          <label for="syslog-sev-waf">WAF event severity</label>
+          <ScopeBadge field="syslog_severity_waf" />
+        </div>
         <input
           id="syslog-sev-waf"
           type="number"
           bind:value={settingsForm.syslog_severity_waf}
-          min="0"
-          max="7"
+          min={c.sevWaf.min}
+          max={c.sevWaf.max}
         />
-        <span class="hint">RFC 5424 severity (0-7). Default 4 = warning.</span>
+        {#if sevWafError}<span class="field-error" role="alert">{sevWafError}</span>{/if}
+        <span class="hint">RFC 5424 severity ({c.sevWaf.min}-{c.sevWaf.max}). Default 4 = warning.</span>
       </div>
 
       <div class="settings-form-row">
-        <label for="syslog-sev-audit">Audit log severity</label>
+        <div class="settings-field-head">
+          <label for="syslog-sev-audit">Audit log severity</label>
+          <ScopeBadge field="syslog_severity_audit" />
+        </div>
         <input
           id="syslog-sev-audit"
           type="number"
           bind:value={settingsForm.syslog_severity_audit}
-          min="0"
-          max="7"
+          min={c.sevAudit.min}
+          max={c.sevAudit.max}
         />
-        <span class="hint">RFC 5424 severity (0-7). Default 5 = notice.</span>
+        {#if sevAuditError}<span class="field-error" role="alert">{sevAuditError}</span>{/if}
+        <span class="hint">RFC 5424 severity ({c.sevAudit.min}-{c.sevAudit.max}). Default 5 = notice.</span>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_access_enabled} />
-          Export access logs
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.syslog_access_enabled} />
+            Export access logs
+          </label>
+          <ScopeBadge field="syslog_access_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_waf_enabled} />
-          Export WAF events
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.syslog_waf_enabled} />
+            Export WAF events
+          </label>
+          <ScopeBadge field="syslog_waf_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_audit_enabled} />
-          Export audit logs
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.syslog_audit_enabled} />
+            Export audit logs
+          </label>
+          <ScopeBadge field="syslog_audit_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_capture_enabled} />
-          Export capture records
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.syslog_capture_enabled} />
+            Export capture records
+          </label>
+          <ScopeBadge field="syslog_capture_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.syslog_stream_enabled} />
-          Export stream access logs
-        </label>
-        <span class="hint">One message per stream connection, UDP session or refusal, MSGID <code>stream</code>, at the access log severity. This node only.</span>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.syslog_stream_enabled} />
+            Export stream access logs
+          </label>
+          <ScopeBadge field="syslog_stream_enabled" />
+        </div>
+        <span class="hint">One message per stream connection, UDP session or refusal, MSGID <code>stream</code>, at the access log severity.</span>
       </div>
 
       {#if settingsForm.syslog_transport === 'tcp-tls'}
         <div class="settings-form-row">
-          <label for="syslog-tls-ca">TLS CA bundle (PEM)</label>
+          <div class="settings-field-head">
+            <label for="syslog-tls-ca">TLS CA bundle (PEM)</label>
+            <ScopeBadge field="syslog_tls_ca_pem" />
+          </div>
           <textarea
             id="syslog-tls-ca"
             rows="4"
@@ -265,7 +340,10 @@
         </div>
 
         <div class="settings-form-row">
-          <label for="syslog-tls-cert">TLS client certificate (PEM)</label>
+          <div class="settings-field-head">
+            <label for="syslog-tls-cert">TLS client certificate (PEM)</label>
+            <ScopeBadge field="syslog_tls_client_cert_pem" />
+          </div>
           <textarea
             id="syslog-tls-cert"
             rows="4"
@@ -281,7 +359,10 @@
         </div>
 
         <div class="settings-form-row">
-          <label for="syslog-tls-key">TLS client key (PEM)</label>
+          <div class="settings-field-head">
+            <label for="syslog-tls-key">TLS client key (PEM)</label>
+            <ScopeBadge field="syslog_tls_client_key_pem" />
+          </div>
           <textarea
             id="syslog-tls-key"
             rows="4"
@@ -299,14 +380,16 @@
       {/if}
 
       <div class="settings-form-row">
-        <label for="syslog-extra-sd">Extra structured data</label>
+        <div class="settings-field-head">
+          <label for="syslog-extra-sd">Extra structured data</label>
+          <ScopeBadge field="syslog_extra_sd" />
+        </div>
         <input
           id="syslog-extra-sd"
           type="text"
           bind:value={settingsForm.syslog_extra_sd}
           placeholder="e.g. env=prod,region=eu-west"
           autocomplete="off"
-          onblur={checkExtraSd} oninput={checkExtraSd}
         />
         {#if extraSdError}<span class="field-error" role="alert">{extraSdError}</span>{/if}
         <span class="hint">
@@ -315,13 +398,16 @@
         </span>
       </div>
 
-      <h3 class="subsection-title">OTLP logs</h3>
+      <h3 class="settings-subheading">OTLP logs</h3>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_enabled} />
-          Export logs via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_enabled} />
+            Export logs via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_enabled" />
+        </div>
         <span class="hint">
           Reuses the OTLP collector endpoint and protocol configured in
           the Observability section. Requires a Lorica binary built
@@ -330,43 +416,60 @@
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_access_enabled} />
-          Export access logs via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_access_enabled} />
+            Export access logs via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_access_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_waf_enabled} />
-          Export WAF events via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_waf_enabled} />
+            Export WAF events via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_waf_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_audit_enabled} />
-          Export audit logs via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_audit_enabled} />
+            Export audit logs via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_audit_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_capture_enabled} />
-          Export capture records via OTLP
-        </label>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_capture_enabled} />
+            Export capture records via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_capture_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={settingsForm.otlp_logs_stream_enabled} />
-          Export stream access logs via OTLP
-        </label>
-        <span class="hint">This node only.</span>
+        <div class="settings-field-head">
+          <label class="settings-toggle">
+            <input type="checkbox" bind:checked={settingsForm.otlp_logs_stream_enabled} />
+            Export stream access logs via OTLP
+          </label>
+          <ScopeBadge field="otlp_logs_stream_enabled" />
+        </div>
       </div>
 
       <div class="settings-form-row">
-        <label for="otlp-logs-auth">OTLP logs authorization header</label>
+        <div class="settings-field-head">
+          <label for="otlp-logs-auth">OTLP logs authorization header</label>
+          <ScopeBadge field="otlp_logs_auth_header" />
+        </div>
         <input
           id="otlp-logs-auth"
           type="text"
@@ -382,9 +485,11 @@
         </span>
       </div>
 
-      {#if $isSuperAdmin}
-        <div class="settings-form-row test-connection-row">
-          <div class="test-connection-inner">
+      </fieldset>
+
+      {#if $isSuperAdminRole}
+        <div class="settings-form-row settings-test-row">
+          <div class="settings-test-inner">
             <button
               type="button"
               class="btn btn-secondary"
@@ -394,7 +499,7 @@
               {syslogTest.testing ? 'Testing...' : 'Test syslog'}
             </button>
             {#if syslogTest.msg}
-              <span class="test-msg {syslogTest.ok ? 'test-ok' : 'test-err'}" role="status">
+              <span class="settings-test-msg {syslogTest.ok ? 'settings-test-ok' : 'settings-test-err'}" role="status">
                 {syslogTest.msg}
               </span>
             {/if}
@@ -407,7 +512,7 @@
               {otlpTest.testing ? 'Testing...' : 'Test OTLP logs'}
             </button>
             {#if otlpTest.msg}
-              <span class="test-msg {otlpTest.ok ? 'test-ok' : 'test-err'}" role="status">
+              <span class="settings-test-msg {otlpTest.ok ? 'settings-test-ok' : 'settings-test-err'}" role="status">
                 {otlpTest.msg}
               </span>
             {/if}
@@ -419,68 +524,7 @@
         </div>
       {/if}
 
-      {#if settingsError}
-        <div class="settings-form-error">{settingsError}</div>
-      {/if}
-      {#if $isSuperAdmin}
-        <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={onSave} disabled={settingsSaving}>
-            {settingsSaving ? 'Saving...' : 'Save Log Export Settings'}
-          </button>
-        </div>
-      {/if}
+      <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={hasFieldError} {onSave} />
     </div>
   {/if}
 </section>
-
-<style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .subsection-title {
-    font-size: 0.9375rem;
-    margin: 1.25rem 0 0.5rem;
-    padding-top: 0.75rem;
-    border-top: 1px solid var(--color-border);
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  .toggle-row {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-weight: 500;
-  }
-  .test-connection-row {
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-    margin-top: var(--space-4);
-  }
-  .test-connection-inner {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 0.75rem;
-    margin-bottom: 0.25rem;
-  }
-  .test-msg {
-    font-size: 0.8125rem;
-    padding: 0.25rem 0.5rem;
-    border-radius: 4px;
-  }
-  .test-ok {
-    color: var(--color-green, #1a7f37);
-    background: var(--color-green-subtle, rgba(26, 127, 55, 0.1));
-  }
-  .test-err {
-    color: var(--color-danger, #b32);
-    background: var(--color-danger-subtle, rgba(187, 51, 51, 0.1));
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-</style>

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { auth, type AuthState } from './lib/auth';
   import { api } from './lib/api';
+  import { loadTheme } from './lib/theme';
   import Login from './routes/Login.svelte';
   import PasswordChange from './routes/PasswordChange.svelte';
   import Dashboard from './routes/Dashboard.svelte';
@@ -18,25 +19,23 @@
     authState = v;
   });
 
-  function applyTheme(t: 'dark' | 'light') {
-    document.documentElement.setAttribute('data-theme', t);
+  // The stored theme is read once per signed-in session: on a reload
+  // with a live session cookie, and after a sign-in, which a reload does
+  // not follow.
+  let themeLoadedFor: string | null = null;
+  async function ensureTheme(username: string): Promise<void> {
+    if (themeLoadedFor === username) return;
+    themeLoadedFor = username;
+    await loadTheme();
   }
 
-  async function loadTheme() {
-    const res = await api.listPreferences();
-    if (res.data) {
-      const themePref = res.data.preferences.find(
-        (p) => p.preference_key === 'theme',
-      );
-      if (themePref) {
-        const t = themePref.value === 'always' ? 'light' : 'dark';
-        applyTheme(t);
-        return;
-      }
+  $effect(() => {
+    if (authState.status === 'authenticated') {
+      void ensureTheme(authState.username);
+    } else if (authState.status === 'unauthenticated') {
+      themeLoadedFor = null;
     }
-    // No preference saved yet - ensure light is explicit
-    applyTheme('light');
-  }
+  });
 
   onMount(async () => {
     // Check if we already have a valid session cookie (survives F5).
@@ -50,7 +49,7 @@
           username: res.data.username,
           role: res.data.role,
         });
-        await loadTheme();
+        await ensureTheme(res.data.username);
       }
     } catch {
       // Backend unreachable - stay on login screen

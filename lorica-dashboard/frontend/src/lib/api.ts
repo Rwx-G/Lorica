@@ -1286,6 +1286,25 @@ export interface GlobalSettingsResponse {
   // default true server-side.
   syslog_stream_enabled?: boolean;
   otlp_logs_stream_enabled?: boolean;
+  // AI crawler global policy (Story 8.2): what a crawler whose
+  // verification fails is answered, and whether a verified one is
+  // announced to the backend in headers.
+  ai_bot_treat_spoofed_as: AiBotSpoofedFallback;
+  ai_bot_inject_headers: boolean;
+  // Ed25519 verifying key file of the hot binary upgrade (Story 8.4);
+  // null = upgrade disabled.
+  upgrade_signing_pubkey_path: string | null;
+  // `/metrics` access (Story 8.8 AC #4). SECRET: the token comes back
+  // as "**REDACTED**" when one is stored.
+  metrics_require_auth: boolean;
+  prometheus_scrape_token: string | null;
+  // Operator certificate of the management listener (Story 8.8 AC #2),
+  // read when the listener starts.
+  management_cert_pem_path: string | null;
+  management_key_pem_path: string | null;
+  // Password policy applied where a password is set (Story 8.3 AC #8).
+  password_min_length: number;
+  password_require_complexity: boolean;
 }
 
 export interface UpdateSettingsRequest {
@@ -1372,6 +1391,18 @@ export interface UpdateSettingsRequest {
   otlp_logs_capture_enabled?: boolean;
   syslog_stream_enabled?: boolean;
   otlp_logs_stream_enabled?: boolean;
+  ai_bot_treat_spoofed_as?: AiBotSpoofedFallback;
+  ai_bot_inject_headers?: boolean;
+  // "" clears the path, which disables hot binary upgrade.
+  upgrade_signing_pubkey_path?: string;
+  metrics_require_auth?: boolean;
+  // "" clears the token; the "**REDACTED**" sentinel leaves it unchanged.
+  prometheus_scrape_token?: string;
+  // "" clears a path.
+  management_cert_pem_path?: string;
+  management_key_pem_path?: string;
+  password_min_length?: number;
+  password_require_complexity?: boolean;
 }
 
 /**
@@ -1388,11 +1419,26 @@ export interface SettingsFieldSchema {
   choices?: string[];
 }
 
+/** Field name -> bounds: what the settings forms render constraints from. */
+export type SettingsFieldBounds = Record<string, SettingsFieldSchema>;
+
+/** A security header preset the server ships, as the schema publishes it. */
+export interface BuiltinSecurityPreset {
+  name: string;
+  headers: Record<string, string>;
+}
+
 /**
- * `GET /settings/schema` payload: field name -> bounds. Consumed by the
- * settings forms to render input constraints from the server.
+ * `GET /settings/schema` payload: field name -> bounds, beside two
+ * lists the dashboard reads instead of restating them: the built-in
+ * security header presets, and the settings that are node-local (never
+ * replicated). Split by `splitSettingsSchema` in `lib/settings-form.ts`.
  */
-export type SettingsSchemaResponse = Record<string, SettingsFieldSchema>;
+export interface SettingsSchemaResponse {
+  [field: string]: SettingsFieldSchema | BuiltinSecurityPreset[] | string[] | undefined;
+  builtin_security_presets?: BuiltinSecurityPreset[];
+  node_local_fields?: string[];
+}
 
 export interface CertExportAclResponse {
   id: string;
@@ -1685,15 +1731,25 @@ export interface SettingChange {
   new_value: string;
 }
 
+/// What `POST /config/import/preview` answers: `ConfigDiff` in
+/// `lorica-config/src/diff.rs`, one `EntityDiff` per table, flattened
+/// beside `warnings`. The dashboard renders every `EntityDiff` it finds
+/// in the answer rather than a list of its own, so a table the diff
+/// gains is shown without a dashboard change.
 export interface ImportDiffResponse {
   routes: EntityDiff;
   backends: EntityDiff;
   certificates: EntityDiff;
   route_backends: EntityDiff;
+  streams: EntityDiff;
+  stream_backends: EntityDiff;
   notification_configs: EntityDiff;
   user_preferences: EntityDiff;
   users: EntityDiff;
   global_settings: { changes: SettingChange[] };
+  /// The nodes whose fd budget the preview could not check, which the
+  /// import would report too. Absent when there is none.
+  warnings?: string[];
 }
 
 /// Result of an applied import. `warnings` lists what the import

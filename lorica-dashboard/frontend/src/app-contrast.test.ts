@@ -9,9 +9,10 @@ import { describe, it, expect } from 'vitest';
 // environment gives `import.meta.url` its file: scheme; jsdom does not.
 const appCss = readFileSync(new URL('./app.css', import.meta.url), 'utf8');
 
-// Badge text contrast, computed from the theme tokens in app.css rather
-// than from values copied here, so a token change that drops a badge
-// under WCAG AA fails this file.
+// Text contrast, computed from the theme tokens in app.css rather than
+// from values copied here, so a token change that drops a pair under
+// WCAG AA fails this file: badge text on its tint, muted text on every
+// surface, and the text of every solid button on its fill.
 
 type Rgba = [number, number, number, number];
 
@@ -74,8 +75,8 @@ const toastCss = readFileSync(new URL('./components/Toast.svelte', import.meta.u
 
 /** The declarations of `selector`'s rule in `css`. */
 function cssRule(css: string, selector: string): string {
-  const escaped = selector.replace(/[.]/g, '\\$&');
-  const block = new RegExp(`${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+  const escaped = selector.replace(/[.:()]/g, '\\$&');
+  const block = new RegExp(`(?:^|[}\\s,])${escaped}\\s*\\{([^}]*)\\}`, 'm').exec(css);
   if (!block) throw new Error(`no ${selector} rule`);
   return block[1];
 }
@@ -113,6 +114,35 @@ describe.each(Object.entries(THEMES))('badge text contrast, %s theme', (_, theme
     const text = token(theme, '--color-text-on-solid');
     expect(contrast(text, token(theme, `--color-${family}`))).toBeGreaterThanOrEqual(AA);
   });
+
+  it('--color-text-muted holds AA on every surface, row hover included', () => {
+    // Every settings label and hint is muted text at 12-13px.
+    const text = token(theme, '--color-text-muted');
+    for (const surface of surfaces(theme)) {
+      expect(contrast(text, surface)).toBeGreaterThanOrEqual(AA);
+    }
+  });
+
+  it.each(['primary', 'red', 'orange'])(
+    '--color-text-on-fill holds AA on --color-%s-fill and its hover',
+    (family) => {
+      const text = token(theme, '--color-text-on-fill');
+      for (const fill of [`--color-${family}-fill`, `--color-${family}-fill-hover`]) {
+        expect(contrast(text, token(theme, fill)), fill).toBeGreaterThanOrEqual(AA);
+      }
+    },
+  );
+
+  it.each(['.btn-primary', '.btn-warning', '.btn-danger-solid'])(
+    '%s sets its text on a fill that holds AA, at rest and on hover',
+    (button) => {
+      const [text] = declaredTokens(cssRule(appCss, button), 'color');
+      for (const rule of [button, `${button}:hover:not(:disabled)`]) {
+        const [fill] = declaredTokens(cssRule(appCss, rule), 'background');
+        expect(contrast(token(theme, text), token(theme, fill)), rule).toBeGreaterThanOrEqual(AA);
+      }
+    },
+  );
 
   it('--color-text holds AA on the neutral badge surface', () => {
     const text = token(theme, '--color-text');

@@ -7,15 +7,15 @@
     type UserPreferenceResponse,
     type SecurityHeaderPreset,
     type DnsProviderResponse,
-    type SettingsSchemaResponse,
-    type ProxyProtocolMode,
+    type BuiltinSecurityPreset,
+    type SettingsFieldBounds,
   } from '../lib/api';
   import { showToast } from '../lib/toast';
   import SettingsDnsProviders from '../components/settings/SettingsDnsProviders.svelte';
   import SettingsNotifications from '../components/settings/SettingsNotifications.svelte';
   import AppearanceTab from '../components/settings-tabs/AppearanceTab.svelte';
   import GlobalConfigTab from '../components/settings-tabs/GlobalConfigTab.svelte';
-  import NetworkTab, { proxyProtocolPayload } from '../components/settings-tabs/NetworkTab.svelte';
+  import NetworkTab from '../components/settings-tabs/NetworkTab.svelte';
   import ObservabilityTab from '../components/settings-tabs/ObservabilityTab.svelte';
   import LogExportTab from '../components/settings-tabs/LogExportTab.svelte';
   import SecurityPresetsTab from '../components/settings-tabs/SecurityPresetsTab.svelte';
@@ -31,104 +31,60 @@
   import RouteProtectionRecordsTab from '../components/settings-tabs/RouteProtectionRecordsTab.svelte';
   import AdcsAuthorityTab from '../components/settings-tabs/AdcsAuthorityTab.svelte';
   import { canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
-  import { parseOctalMode } from '../lib/validators';
+  import { clusterStatus, isClustered, isReadOnlyNode } from '../lib/cluster';
+  import { nodeLocalSettings } from '../lib/settings-access';
+  import {
+    applyTheme,
+    currentTheme,
+    saveTheme,
+    themeFromPreference,
+    themePreference,
+    type Theme,
+  } from '../lib/theme';
+  import {
+    SETTINGS_FORM_SECTIONS,
+    SETTINGS_FORM_SECTION_NAMES,
+    changedFields,
+    rebaseForm,
+    settingsPatch,
+    settingsToForm,
+    splitSettingsSchema,
+    type SettingsForm,
+    type SettingsFormField,
+    type SettingsFormSection,
+  } from '../lib/settings-form';
 
-  // Global settings
+  // Global settings: the document as last loaded or saved, and the form
+  // over it. Every section saves its own changed fields against
+  // `settings` and nothing else (`lib/settings-form.ts`).
   let settings: GlobalSettingsResponse | null = $state(null);
   // Story 8.10 AC #7. Server-authoritative field bounds; empty until
   // loaded, so the child components fall back to their UI defaults.
-  let settingsSchema = $state<SettingsSchemaResponse>({});
-  let settingsForm = $state({
-    management_port: 9443,
-    log_level: 'info',
-    default_health_check_interval_s: 10,
-    health_max_concurrent_probes: 32,
-    cert_warning_days: 30,
-    cert_critical_days: 7,
-    max_global_connections: 0,
-    flood_threshold_rps: 0,
-    flood_strict_rps: 0,
-    header_timeout_s: 10,
-    downstream_idle_timeout_s: 75,
-    worker_drain_timeout_s: 30,
-    stream_listen_socket_cap: 2048,
-    waf_ban_threshold: 5,
-    waf_ban_duration_s: 3600,
-    waf_body_scan_max_inflight_bytes: 268435456,
-    access_log_retention: 100000,
-    waf_event_retention: 100000,
-    stream_access_log_retention: 100000,
-    sla_purge_enabled: false,
-    sla_purge_retention_days: 90,
-    sla_purge_schedule: 'first_of_month',
-    max_active_probes: 50,
-    loadtest_max_concurrency: 100,
-    loadtest_max_duration_s: 60,
-    loadtest_max_rps: 1000,
-    trusted_proxies: '',
-    // PROXY protocol (Story 12.8). The list is held one entry per line.
-    proxy_protocol_http: 'off' as ProxyProtocolMode,
-    proxy_protocol_https: 'off' as ProxyProtocolMode,
-    proxy_protocol_trusted_cidrs: '',
-    waf_whitelist_ips: '',
-    connection_deny_cidrs: '',
-    connection_allow_cidrs: '',
-    automation_allowed_cidrs: '',
-    // Observability (v1.4.0)
-    otlp_endpoint: '',
-    otlp_protocol: 'http-proto',
-    otlp_service_name: 'lorica',
-    otlp_sampling_ratio: 0.1,
-    geoip_db_path: '',
-    geoip_auto_update_enabled: false,
-    asn_db_path: '',
-    asn_auto_update_enabled: false,
-    // Log-export sinks (Story 9.8). Strings are non-nullable in the
-    // form: '' = unset / sink disabled.
-    syslog_endpoint: '',
-    syslog_transport: 'udp',
-    syslog_facility: 16,
-    syslog_severity_access: 6,
-    syslog_severity_waf: 4,
-    syslog_severity_audit: 5,
-    syslog_access_enabled: true,
-    syslog_waf_enabled: true,
-    syslog_audit_enabled: true,
-    syslog_capture_enabled: true,
-    syslog_stream_enabled: true,
-    syslog_tls_ca_pem: '',
-    syslog_tls_client_cert_pem: '',
-    syslog_tls_client_key_pem: '',
-    syslog_extra_sd: '',
-    otlp_logs_enabled: false,
-    otlp_logs_auth_header: '',
-    otlp_logs_access_enabled: true,
-    otlp_logs_waf_enabled: true,
-    otlp_logs_audit_enabled: true,
-    otlp_logs_capture_enabled: true,
-    otlp_logs_stream_enabled: true,
-    // Defense-in-depth data-plane bounds (Story 8.9).
-    // connection_limits_per_ip is held as a string so an empty
-    // input maps to "no cap" (sent as 0), the way the cert export
-    // uid / gid below are held.
-    audit_log_retention_days: 90,
-    connection_limits_per_ip: '',
-    bot_stash_max_entries: 10000,
-    bot_stash_per_prefix_max: 100,
-    mirror_max_concurrent_per_route: 32,
-    mirror_max_concurrent_global: 4096,
-    // Cert export (v1.4.1). Modes are held as user-facing octal
-    // strings so the input shows "640" rather than decimal 416.
-    cert_export_enabled: false,
-    cert_export_dir: '',
-    cert_export_owner_uid: '',
-    cert_export_group_gid: '',
-    cert_export_file_mode: '640',
-    cert_export_dir_mode: '750',
-  });
-  let settingsSaving = $state(false);
-  let settingsMsg = $state('');
-  let settingsError = $state('');
+  let settingsSchema = $state<SettingsFieldBounds>({});
+  // The server's built-in presets, from the schema; null until read.
+  let builtinPresets = $state<BuiltinSecurityPreset[] | null>(null);
+  let settingsForm = $state<SettingsForm | null>(null);
+  const baseline = $derived(settings ? settingsToForm(settings) : null);
+
+  interface SectionSaveState {
+    saving: boolean;
+    error: string;
+  }
+  let sectionSave = $state(
+    Object.fromEntries(
+      SETTINGS_FORM_SECTION_NAMES.map((section) => [section, { saving: false, error: '' }]),
+    ) as Record<SettingsFormSection, SectionSaveState>,
+  );
+  const dirty = $derived(
+    Object.fromEntries(
+      SETTINGS_FORM_SECTION_NAMES.map((section) => [
+        section,
+        settingsForm !== null &&
+          baseline !== null &&
+          changedFields(settingsForm, baseline, SETTINGS_FORM_SECTIONS[section]).length > 0,
+      ]),
+    ) as Record<SettingsFormSection, boolean>,
+  );
 
   // Security header presets
   let customPresets: SecurityHeaderPreset[] = $state([]);
@@ -151,10 +107,8 @@
   }
   let notifHistory: NotifEvent[] = $state([]);
 
-  // Theme
-  let theme = $state<'dark' | 'light'>(
-    (document.documentElement.getAttribute('data-theme') as 'dark' | 'light') || 'light'
-  );
+  // Theme, stored on the server as the `theme` preference.
+  let theme = $state<Theme>(currentTheme());
 
   // Collapsible sections
   const SECTIONS_KEY = 'lorica_settings_sections';
@@ -190,287 +144,152 @@
 
   function toggleSection(key: string) {
     expandedSections[key] = !expandedSections[key];
-    localStorage.setItem(SECTIONS_KEY, JSON.stringify(expandedSections));
+    try {
+      localStorage.setItem(SECTIONS_KEY, JSON.stringify(expandedSections));
+    } catch {
+      // Storage refused: the sections stay as toggled for this visit.
+    }
   }
 
+  // Page-wide `loading` covers the first load only. A later reload is
+  // scoped to what changed, so it neither unmounts the sections (their
+  // own state and timers) nor replaces an edit the operator has not
+  // saved. Each list keeps its own load error, so a failed read shows
+  // as a failure and not as an empty list.
   let loading = $state(true);
-  let error = $state('');
+  let settingsLoadError = $state('');
+  let notificationsError = $state('');
+  let historyError = $state('');
+  let dnsError = $state('');
+  let preferencesError = $state('');
 
-  async function loadAll() {
-    loading = true;
-    error = '';
-    const [settingsRes, notifRes, prefRes, histRes, dnsRes, schemaRes] = await Promise.all([
-      api.getSettings(),
-      api.listNotifications(),
-      api.listPreferences(),
-      api.notificationHistory(),
-      api.listDnsProviders(),
-      api.getSettingsSchema(),
-    ]);
+  async function loadSettings() {
+    const [settingsRes, schemaRes] = await Promise.all([api.getSettings(), api.getSettingsSchema()]);
     if (schemaRes.data) {
-      settingsSchema = schemaRes.data;
+      const parts = splitSettingsSchema(schemaRes.data);
+      settingsSchema = parts.fields;
+      builtinPresets = parts.builtinPresets;
+      nodeLocalSettings.set(parts.nodeLocalFields);
     }
     if (settingsRes.error) {
-      error = settingsRes.error.message;
+      settingsLoadError = settingsRes.error.message;
     } else if (settingsRes.data) {
-      settings = settingsRes.data;
-      settingsForm = {
-        ...settingsRes.data,
-        trusted_proxies: (settingsRes.data.trusted_proxies ?? []).join('\n'),
-        proxy_protocol_trusted_cidrs: (settingsRes.data.proxy_protocol_trusted_cidrs ?? []).join('\n'),
-        waf_whitelist_ips: (settingsRes.data.waf_whitelist_ips ?? []).join('\n'),
-        connection_deny_cidrs: (settingsRes.data.connection_deny_cidrs ?? []).join('\n'),
-        connection_allow_cidrs: (settingsRes.data.connection_allow_cidrs ?? []).join('\n'),
-        automation_allowed_cidrs: (settingsRes.data.automation_allowed_cidrs ?? []).join('\n'),
-        otlp_endpoint: settingsRes.data.otlp_endpoint ?? '',
-        otlp_protocol: settingsRes.data.otlp_protocol ?? 'http-proto',
-        otlp_service_name: settingsRes.data.otlp_service_name ?? 'lorica',
-        otlp_sampling_ratio: settingsRes.data.otlp_sampling_ratio ?? 0.1,
-        geoip_db_path: settingsRes.data.geoip_db_path ?? '',
-        geoip_auto_update_enabled:
-          settingsRes.data.geoip_auto_update_enabled ?? false,
-        asn_db_path: settingsRes.data.asn_db_path ?? '',
-        asn_auto_update_enabled:
-          settingsRes.data.asn_auto_update_enabled ?? false,
-        syslog_endpoint: settingsRes.data.syslog_endpoint ?? '',
-        syslog_transport: settingsRes.data.syslog_transport ?? 'udp',
-        syslog_facility: settingsRes.data.syslog_facility ?? 16,
-        syslog_severity_access: settingsRes.data.syslog_severity_access ?? 6,
-        syslog_severity_waf: settingsRes.data.syslog_severity_waf ?? 4,
-        syslog_severity_audit: settingsRes.data.syslog_severity_audit ?? 5,
-        syslog_access_enabled: settingsRes.data.syslog_access_enabled ?? true,
-        syslog_waf_enabled: settingsRes.data.syslog_waf_enabled ?? true,
-        syslog_audit_enabled: settingsRes.data.syslog_audit_enabled ?? true,
-        syslog_capture_enabled: settingsRes.data.syslog_capture_enabled ?? true,
-        syslog_stream_enabled: settingsRes.data.syslog_stream_enabled ?? true,
-        syslog_tls_ca_pem: settingsRes.data.syslog_tls_ca_pem ?? '',
-        syslog_tls_client_cert_pem:
-          settingsRes.data.syslog_tls_client_cert_pem ?? '',
-        syslog_tls_client_key_pem:
-          settingsRes.data.syslog_tls_client_key_pem ?? '',
-        syslog_extra_sd: settingsRes.data.syslog_extra_sd ?? '',
-        otlp_logs_enabled: settingsRes.data.otlp_logs_enabled ?? false,
-        otlp_logs_auth_header: settingsRes.data.otlp_logs_auth_header ?? '',
-        otlp_logs_access_enabled: settingsRes.data.otlp_logs_access_enabled ?? true,
-        otlp_logs_waf_enabled: settingsRes.data.otlp_logs_waf_enabled ?? true,
-        otlp_logs_audit_enabled: settingsRes.data.otlp_logs_audit_enabled ?? true,
-        otlp_logs_capture_enabled: settingsRes.data.otlp_logs_capture_enabled ?? true,
-        otlp_logs_stream_enabled: settingsRes.data.otlp_logs_stream_enabled ?? true,
-        connection_limits_per_ip:
-          settingsRes.data.connection_limits_per_ip != null
-            ? String(settingsRes.data.connection_limits_per_ip)
-            : '',
-        cert_export_enabled: settingsRes.data.cert_export_enabled ?? false,
-        cert_export_dir: settingsRes.data.cert_export_dir ?? '',
-        cert_export_owner_uid:
-          settingsRes.data.cert_export_owner_uid != null
-            ? String(settingsRes.data.cert_export_owner_uid)
-            : '',
-        cert_export_group_gid:
-          settingsRes.data.cert_export_group_gid != null
-            ? String(settingsRes.data.cert_export_group_gid)
-            : '',
-        cert_export_file_mode:
-          settingsRes.data.cert_export_file_mode != null
-            ? (settingsRes.data.cert_export_file_mode as number).toString(8)
-            : '640',
-        cert_export_dir_mode:
-          settingsRes.data.cert_export_dir_mode != null
-            ? (settingsRes.data.cert_export_dir_mode as number).toString(8)
-            : '750',
-      };
-      customPresets = settingsRes.data.custom_security_presets ?? [];
+      settingsLoadError = '';
+      adoptSettings(settingsRes.data);
     }
-    if (notifRes.data) {
-      notifications = notifRes.data.notifications;
-    }
-    if (histRes.data) {
-      notifHistory = histRes.data.events;
-    }
-    if (dnsRes.data) {
-      dnsProviders = dnsRes.data.dns_providers;
-    }
-    if (prefRes.data) {
-      preferences = prefRes.data.preferences;
-      const themePref = prefRes.data.preferences.find((p) => p.preference_key === 'theme');
-      if (themePref && (themePref.value === 'always' || themePref.value === 'never')) {
-        theme = themePref.value === 'always' ? 'light' : 'dark';
-        applyTheme(theme);
-      }
-    }
-    loading = false;
   }
 
-  onMount(loadAll);
+  async function reloadNotifications() {
+    const res = await api.listNotifications();
+    if (res.error) {
+      notificationsError = res.error.message;
+    } else if (res.data) {
+      notifications = res.data.notifications;
+      notificationsError = '';
+    }
+  }
+
+  async function reloadHistory() {
+    const res = await api.notificationHistory();
+    if (res.error) {
+      historyError = res.error.message;
+    } else if (res.data) {
+      notifHistory = res.data.events;
+      historyError = '';
+    }
+  }
+
+  async function reloadDnsProviders() {
+    const res = await api.listDnsProviders();
+    if (res.error) {
+      dnsError = res.error.message;
+    } else if (res.data) {
+      dnsProviders = res.data.dns_providers;
+      dnsError = '';
+    }
+  }
+
+  async function reloadPreferences() {
+    const res = await api.listPreferences();
+    if (res.error) {
+      preferencesError = res.error.message;
+      return;
+    }
+    if (res.data) {
+      preferences = res.data.preferences;
+      preferencesError = '';
+      const stored = themePreference(res.data.preferences);
+      const storedTheme = stored ? themeFromPreference(stored.value) : null;
+      if (storedTheme) {
+        theme = storedTheme;
+        applyTheme(storedTheme);
+      }
+    }
+  }
+
+  /** Everything the page reads itself, after an import replaced it. */
+  async function reloadAll() {
+    await Promise.all([
+      loadSettings(),
+      reloadNotifications(),
+      reloadHistory(),
+      reloadDnsProviders(),
+      reloadPreferences(),
+    ]);
+  }
+
+  onMount(async () => {
+    await reloadAll();
+    loading = false;
+  });
 
   // ---- Theme ----
 
-  function applyTheme(t: 'dark' | 'light') {
-    document.documentElement.setAttribute('data-theme', t);
-  }
-
   async function toggleTheme() {
-    theme = theme === 'dark' ? 'light' : 'dark';
-    applyTheme(theme);
-    const themePref = preferences.find((p) => p.preference_key === 'theme');
-    if (themePref) {
-      await api.updatePreference(themePref.id, theme === 'light' ? 'always' : 'never');
+    const next: Theme = theme === 'dark' ? 'light' : 'dark';
+    theme = next;
+    applyTheme(next);
+    const res = await saveTheme(next, preferences);
+    if (res.error) {
+      showToast(`The theme could not be saved: ${res.error.message}`, 'error');
+      return;
     }
+    await reloadPreferences();
   }
 
   // ---- Settings ----
 
-  async function saveSettings() {
-    settingsSaving = true;
-    settingsMsg = '';
-    settingsError = '';
-    // Peel the user-facing string-typed cert_export fields off
-    // `settingsForm` before spreading so the payload has backend
-    // types (number / bool / string) rather than the text inputs.
-    const {
-      cert_export_enabled,
-      cert_export_dir,
-      cert_export_owner_uid,
-      cert_export_group_gid,
-      cert_export_file_mode,
-      cert_export_dir_mode,
-      connection_limits_per_ip,
-      ...formRest
-    } = settingsForm;
-    // Convert textarea fields (newline-separated) to string arrays
-    const payload = {
-      ...formRest,
-      trusted_proxies: settingsForm.trusted_proxies
-        .split('\n')
-        .map((s: string) => s.trim())
-        .filter((s: string) => s.length > 0),
-      ...proxyProtocolPayload(settingsForm),
-      waf_whitelist_ips: settingsForm.waf_whitelist_ips
-        .split('\n')
-        .map((s: string) => s.trim())
-        .filter((s: string) => s.length > 0),
-      connection_deny_cidrs: settingsForm.connection_deny_cidrs
-        .split('\n')
-        .map((s: string) => s.trim())
-        .filter((s: string) => s.length > 0),
-      connection_allow_cidrs: settingsForm.connection_allow_cidrs
-        .split('\n')
-        .map((s: string) => s.trim())
-        .filter((s: string) => s.length > 0),
-      automation_allowed_cidrs: settingsForm.automation_allowed_cidrs
-        .split('\n')
-        .map((s: string) => s.trim())
-        .filter((s: string) => s.length > 0),
-      // Observability string fields: always send the trimmed value
-      // (including empty string) so the backend can distinguish
-      // "clear" (Some("")) from "do not touch" (field absent). A
-      // plain `null` would round-trip to `None` in axum and the
-      // backend would treat it as "leave unchanged", which is NOT
-      // what the user wants when they wipe the field.
-      otlp_endpoint: settingsForm.otlp_endpoint.trim(),
-      geoip_db_path: settingsForm.geoip_db_path.trim(),
-      asn_db_path: settingsForm.asn_db_path.trim(),
-      // Log-export sinks (Story 9.8): same convention. Secrets carry
-      // the "**REDACTED**" sentinel round-trip to mean "unchanged";
-      // an empty string clears them.
-      syslog_endpoint: settingsForm.syslog_endpoint.trim(),
-      syslog_tls_ca_pem: settingsForm.syslog_tls_ca_pem.trim(),
-      syslog_tls_client_cert_pem: settingsForm.syslog_tls_client_cert_pem.trim(),
-      syslog_tls_client_key_pem: settingsForm.syslog_tls_client_key_pem.trim(),
-      syslog_extra_sd: settingsForm.syslog_extra_sd.trim(),
-      otlp_logs_auth_header: settingsForm.otlp_logs_auth_header.trim(),
-      // Per-IP connection cap: an empty input means "no cap", which the
-      // request spells 0 (a null would read as "leave it as stored").
-      connection_limits_per_ip:
-        connection_limits_per_ip.trim() === '' ? 0 : Number(connection_limits_per_ip.trim()),
-      // Cert export: the enable flag + directory always ride, and
-      // uid / gid / modes are only sent when the operator supplied
-      // a valid value (empty input => leave backend unchanged).
-      cert_export_enabled,
-      cert_export_dir: cert_export_dir.trim(),
-      ...(cert_export_owner_uid.trim() !== ''
-        ? { cert_export_owner_uid: Number(cert_export_owner_uid.trim()) }
-        : {}),
-      ...(cert_export_group_gid.trim() !== ''
-        ? { cert_export_group_gid: Number(cert_export_group_gid.trim()) }
-        : {}),
-      ...(parseOctalMode(cert_export_file_mode) !== null
-        ? { cert_export_file_mode: parseOctalMode(cert_export_file_mode)! }
-        : {}),
-      ...(parseOctalMode(cert_export_dir_mode) !== null
-        ? { cert_export_dir_mode: parseOctalMode(cert_export_dir_mode)! }
-        : {}),
-    };
-    const res = await api.updateSettings(payload);
+  /**
+   * Take a document the server answered: it becomes the baseline, and
+   * the form follows it except where the operator holds an unsaved edit.
+   * `taken` are the fields the answering save wrote, which follow the
+   * answer even though they differ from the old baseline.
+   */
+  function adoptSettings(next: GlobalSettingsResponse, taken: readonly SettingsFormField[] = []) {
+    const previous = baseline;
+    settings = next;
+    customPresets = next.custom_security_presets ?? [];
+    settingsForm =
+      settingsForm !== null && previous !== null
+        ? rebaseForm(settingsForm, previous, settingsToForm(next), taken)
+        : settingsToForm(next);
+  }
+
+  async function saveSection(section: SettingsFormSection) {
+    if (settingsForm === null || baseline === null) return;
+    const fields = SETTINGS_FORM_SECTIONS[section];
+    const patch = settingsPatch(settingsForm, baseline, fields);
+    if (Object.keys(patch).length === 0) return;
+    sectionSave[section] = { saving: true, error: '' };
+    const res = await api.updateSettings(patch);
     if (res.error) {
-      settingsError = res.error.message;
+      sectionSave[section] = { saving: false, error: res.error.message };
       showToast(`Failed to save settings: ${res.error.message}`, 'error');
-    } else if (res.data) {
-      settings = res.data;
-      settingsForm = {
-        ...res.data,
-        trusted_proxies: (res.data.trusted_proxies ?? []).join('\n'),
-        proxy_protocol_trusted_cidrs: (res.data.proxy_protocol_trusted_cidrs ?? []).join('\n'),
-        waf_whitelist_ips: (res.data.waf_whitelist_ips ?? []).join('\n'),
-        connection_deny_cidrs: (res.data.connection_deny_cidrs ?? []).join('\n'),
-        connection_allow_cidrs: (res.data.connection_allow_cidrs ?? []).join('\n'),
-        automation_allowed_cidrs: (res.data.automation_allowed_cidrs ?? []).join('\n'),
-        otlp_endpoint: res.data.otlp_endpoint ?? '',
-        otlp_protocol: res.data.otlp_protocol ?? 'http-proto',
-        otlp_service_name: res.data.otlp_service_name ?? 'lorica',
-        otlp_sampling_ratio: res.data.otlp_sampling_ratio ?? 0.1,
-        geoip_db_path: res.data.geoip_db_path ?? '',
-        geoip_auto_update_enabled: res.data.geoip_auto_update_enabled ?? false,
-        asn_db_path: res.data.asn_db_path ?? '',
-        asn_auto_update_enabled: res.data.asn_auto_update_enabled ?? false,
-        syslog_endpoint: res.data.syslog_endpoint ?? '',
-        syslog_transport: res.data.syslog_transport ?? 'udp',
-        syslog_facility: res.data.syslog_facility ?? 16,
-        syslog_severity_access: res.data.syslog_severity_access ?? 6,
-        syslog_severity_waf: res.data.syslog_severity_waf ?? 4,
-        syslog_severity_audit: res.data.syslog_severity_audit ?? 5,
-        syslog_access_enabled: res.data.syslog_access_enabled ?? true,
-        syslog_waf_enabled: res.data.syslog_waf_enabled ?? true,
-        syslog_audit_enabled: res.data.syslog_audit_enabled ?? true,
-        syslog_capture_enabled: res.data.syslog_capture_enabled ?? true,
-        syslog_stream_enabled: res.data.syslog_stream_enabled ?? true,
-        syslog_tls_ca_pem: res.data.syslog_tls_ca_pem ?? '',
-        syslog_tls_client_cert_pem: res.data.syslog_tls_client_cert_pem ?? '',
-        syslog_tls_client_key_pem: res.data.syslog_tls_client_key_pem ?? '',
-        syslog_extra_sd: res.data.syslog_extra_sd ?? '',
-        otlp_logs_enabled: res.data.otlp_logs_enabled ?? false,
-        otlp_logs_auth_header: res.data.otlp_logs_auth_header ?? '',
-        otlp_logs_access_enabled: res.data.otlp_logs_access_enabled ?? true,
-        otlp_logs_waf_enabled: res.data.otlp_logs_waf_enabled ?? true,
-        otlp_logs_audit_enabled: res.data.otlp_logs_audit_enabled ?? true,
-        otlp_logs_capture_enabled: res.data.otlp_logs_capture_enabled ?? true,
-        otlp_logs_stream_enabled: res.data.otlp_logs_stream_enabled ?? true,
-        connection_limits_per_ip:
-          res.data.connection_limits_per_ip != null
-            ? String(res.data.connection_limits_per_ip)
-            : '',
-        cert_export_enabled: res.data.cert_export_enabled ?? false,
-        cert_export_dir: res.data.cert_export_dir ?? '',
-        cert_export_owner_uid:
-          res.data.cert_export_owner_uid != null
-            ? String(res.data.cert_export_owner_uid)
-            : '',
-        cert_export_group_gid:
-          res.data.cert_export_group_gid != null
-            ? String(res.data.cert_export_group_gid)
-            : '',
-        cert_export_file_mode:
-          res.data.cert_export_file_mode != null
-            ? (res.data.cert_export_file_mode as number).toString(8)
-            : '640',
-        cert_export_dir_mode:
-          res.data.cert_export_dir_mode != null
-            ? (res.data.cert_export_dir_mode as number).toString(8)
-            : '750',
-      };
-      showToast('Settings saved.', 'success');
+      return;
     }
-    settingsSaving = false;
+    if (res.data) adoptSettings(res.data, fields);
+    sectionSave[section] = { saving: false, error: '' };
+    showToast('Settings saved.', 'success');
   }
 </script>
 
@@ -479,8 +298,35 @@
     <h1>Settings</h1>
   </div>
 
-  {#if error}
-    <div class="error-banner">{error}</div>
+  <!--
+    Settings has no node filter: every value is read from and written to
+    this node. In a fleet, the page says which node that is and how its
+    values relate to the others; each field carries its own scope badge.
+  -->
+  {#if isClustered($clusterStatus)}
+    <p class="settings-scope-banner" role="note" data-testid="settings-node-banner">
+      {#if $clusterStatus?.role === 'follower'}
+        This node{$clusterStatus.node_name ? ` (${$clusterStatus.node_name})` : ''} is a follower. Its
+        fleet-wide settings are replicated from the control plane{isReadOnlyNode($clusterStatus)
+          ? ' and are read-only here outside a break-glass window'
+          : ', which replaces a change made here at its next replication'}; its node-local settings are its own.
+      {:else}
+        This node{$clusterStatus?.node_name ? ` (${$clusterStatus.node_name})` : ''} is the control plane. A
+        fleet-wide setting saved here replicates to every follower; a node-local one applies to this node
+        only.
+      {/if}
+    </p>
+  {/if}
+
+  {#if settingsLoadError}
+    <div class="error-banner" role="alert">
+      The settings could not be loaded: {settingsLoadError}.
+      {#if settingsForm}
+        The sections below show the values last read.
+      {:else}
+        Their sections are not shown, so nothing is saved over values this page never read.
+      {/if}
+    </div>
   {/if}
 
   {#if loading}
@@ -493,62 +339,68 @@
       onToggleTheme={toggleTheme}
     />
 
-    <GlobalConfigTab
-      bind:settingsForm
-      schema={settingsSchema}
-      expanded={expandedSections.global}
-      toggleSection={() => toggleSection('global')}
-      {settingsSaving}
-      {settingsMsg}
-      {settingsError}
-      onSave={saveSettings}
-    />
+    {#if settingsForm}
+      <GlobalConfigTab
+        bind:settingsForm
+        schema={settingsSchema}
+        expanded={expandedSections.global}
+        toggleSection={() => toggleSection('global')}
+        settingsSaving={sectionSave.global.saving}
+        settingsError={sectionSave.global.error}
+        dirty={dirty.global}
+        onSave={() => saveSection('global')}
+      />
 
-    <NetworkTab
-      bind:settingsForm
-      schema={settingsSchema}
-      expanded={expandedSections.network}
-      toggleSection={() => toggleSection('network')}
-      {settingsSaving}
-      {settingsMsg}
-      {settingsError}
-      onSave={saveSettings}
-    />
+      <NetworkTab
+        bind:settingsForm
+        schema={settingsSchema}
+        expanded={expandedSections.network}
+        toggleSection={() => toggleSection('network')}
+        settingsSaving={sectionSave.network.saving}
+        settingsError={sectionSave.network.error}
+        dirty={dirty.network}
+        onSave={() => saveSection('network')}
+      />
 
-    <ObservabilityTab
-      bind:settingsForm
-      expanded={expandedSections.observability}
-      toggleSection={() => toggleSection('observability')}
-      onSave={saveSettings}
-      {settingsSaving}
-      {settingsMsg}
-      {settingsError}
-    />
+      <ObservabilityTab
+        bind:settingsForm
+        scrapeTokenStored={settings?.prometheus_scrape_token != null}
+        expanded={expandedSections.observability}
+        toggleSection={() => toggleSection('observability')}
+        settingsSaving={sectionSave.observability.saving}
+        settingsError={sectionSave.observability.error}
+        dirty={dirty.observability}
+        onSave={() => saveSection('observability')}
+      />
 
-    <LogExportTab
-      bind:settingsForm
-      expanded={expandedSections.log_export}
-      toggleSection={() => toggleSection('log_export')}
-      onSave={saveSettings}
-      {settingsSaving}
-      {settingsMsg}
-      {settingsError}
-    />
+      <LogExportTab
+        bind:settingsForm
+        schema={settingsSchema}
+        expanded={expandedSections.log_export}
+        toggleSection={() => toggleSection('log_export')}
+        settingsSaving={sectionSave.log_export.saving}
+        settingsError={sectionSave.log_export.error}
+        dirty={dirty.log_export}
+        onSave={() => saveSection('log_export')}
+      />
 
-    <CertExportTab
-      bind:settingsForm
-      expanded={expandedSections.cert_export}
-      toggleSection={() => toggleSection('cert_export')}
-      onSave={saveSettings}
-      {settingsSaving}
-      {settingsMsg}
-      {settingsError}
-    />
+      <CertExportTab
+        bind:settingsForm
+        expanded={expandedSections.cert_export}
+        toggleSection={() => toggleSection('cert_export')}
+        settingsSaving={sectionSave.cert_export.saving}
+        settingsError={sectionSave.cert_export.error}
+        dirty={dirty.cert_export}
+        onSave={() => saveSection('cert_export')}
+      />
+    {/if}
 
     <SecurityPresetsTab
       bind:customPresets
+      {builtinPresets}
       expanded={expandedSections.presets}
       toggleSection={() => toggleSection('presets')}
+      onSaved={(next) => adoptSettings(next)}
     />
 
     <BanRulesTab
@@ -557,11 +409,17 @@
     />
 
     <AiCrawlersTab
+      bind:settingsForm
+      schema={settingsSchema}
       expanded={expandedSections.ai_crawlers}
       toggleSection={() => toggleSection('ai_crawlers')}
+      settingsSaving={sectionSave.ai_crawlers.saving}
+      settingsError={sectionSave.ai_crawlers.error}
+      dirty={dirty.ai_crawlers}
+      onSave={() => saveSection('ai_crawlers')}
     />
 
-    <SettingsDnsProviders bind:dnsProviders {expandedSections} {toggleSection} onReload={loadAll} />
+    <SettingsDnsProviders bind:dnsProviders loadError={dnsError} {expandedSections} {toggleSection} onReload={reloadDnsProviders} />
 
     <!--
       Every role sees it: reads are Viewer server-side. The tab gates
@@ -573,30 +431,37 @@
       toggleSection={() => toggleSection('adcs_authority')}
     />
 
-    <SettingsNotifications bind:notifications {expandedSections} {toggleSection} onReload={loadAll} />
+    <SettingsNotifications bind:notifications loadError={notificationsError} {expandedSections} {toggleSection} onReload={reloadNotifications} />
 
     <NotificationHistoryTab
       {notifHistory}
+      loadError={historyError}
       expanded={expandedSections.history}
       toggleSection={() => toggleSection('history')}
     />
 
     <PreferencesTab
       {preferences}
+      loadError={preferencesError}
       expanded={expandedSections.preferences}
       toggleSection={() => toggleSection('preferences')}
-      onReload={loadAll}
+      onReload={reloadPreferences}
     />
 
     <ExportImportTab
       expanded={expandedSections.export}
       toggleSection={() => toggleSection('export')}
-      onReload={loadAll}
+      onReload={reloadAll}
     />
 
     <BinaryUpgradeTab
+      bind:settingsForm
       expanded={expandedSections.binary_upgrade}
       toggleSection={() => toggleSection('binary_upgrade')}
+      settingsSaving={sectionSave.binary_upgrade.saving}
+      settingsError={sectionSave.binary_upgrade.error}
+      dirty={dirty.binary_upgrade}
+      onSave={() => saveSection('binary_upgrade')}
     />
 
     <!--
@@ -640,8 +505,17 @@
     -->
     {#if $isSuperAdminRole}
       <UsersAccessTab
+        bind:settingsForm
+        schema={settingsSchema}
+        passwordPolicy={settings
+          ? { minLength: settings.password_min_length, requireComplexity: settings.password_require_complexity }
+          : null}
         expanded={expandedSections.users_access}
         toggleSection={() => toggleSection('users_access')}
+        settingsSaving={sectionSave.users_access.saving}
+        settingsError={sectionSave.users_access.error}
+        dirty={dirty.users_access}
+        onSave={() => saveSection('users_access')}
       />
     {/if}
   {/if}

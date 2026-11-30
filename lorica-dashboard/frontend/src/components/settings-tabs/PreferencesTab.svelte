@@ -2,9 +2,14 @@
   import { api, type UserPreferenceResponse } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { canWrite } from '../../lib/auth';
+  import { operatorReadOnlyReason } from '../../lib/settings-access';
+  import { showToast } from '../../lib/toast';
+  import { THEME_PREFERENCE_KEY } from '../../lib/theme';
 
   interface Props {
     preferences: UserPreferenceResponse[];
+    /** Why the preferences could not be read, or ''; shown instead of an empty list. */
+    loadError?: string;
     expanded: boolean;
     toggleSection: () => void;
     onReload: () => Promise<void>;
@@ -12,6 +17,7 @@
 
   let {
     preferences,
+    loadError = '',
     expanded,
     toggleSection,
     onReload,
@@ -20,45 +26,76 @@
   const HELPER_KEY = 'lorica_helper_dismissed';
   const SS_PREF_KEY = 'lorica_self_signed_pref';
 
-  let helperGuideVisible = $state(localStorage.getItem(HELPER_KEY) !== 'true');
-  let selfSignedPrefValue = $state<string | null>(localStorage.getItem(SS_PREF_KEY));
+  // Browser storage may be refused (a private window, a blocked site):
+  // the toggles then work for the visit and are not remembered.
+  function stored(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function remember(key: string, value: string | null): void {
+    try {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch {
+      // Not remembered; the choice still holds for this visit.
+    }
+  }
+
+  let helperGuideVisible = $state(stored(HELPER_KEY) !== 'true');
+  let selfSignedPrefValue = $state<string | null>(stored(SS_PREF_KEY));
   let deletingPref: UserPreferenceResponse | null = $state(null);
 
   function toggleHelperGuide() {
     helperGuideVisible = !helperGuideVisible;
-    if (helperGuideVisible) {
-      localStorage.removeItem(HELPER_KEY);
-    } else {
-      localStorage.setItem(HELPER_KEY, 'true');
-    }
+    remember(HELPER_KEY, helperGuideVisible ? null : 'true');
   }
 
   function setSelfSignedPref(value: 'never' | 'always' | 'once') {
-    localStorage.setItem(SS_PREF_KEY, value);
+    remember(SS_PREF_KEY, value);
     selfSignedPrefValue = value;
   }
 
   async function changePrefValue(pref: UserPreferenceResponse, newVal: string) {
-    await api.updatePreference(pref.id, newVal);
+    const res = await api.updatePreference(pref.id, newVal);
+    if (res.error) {
+      showToast(`Failed to update ${pref.preference_key}: ${res.error.message}`, 'error');
+    } else {
+      showToast(`Preference ${pref.preference_key} updated`, 'success');
+    }
+    // Reloaded either way: a refused change must show the stored value
+    // again, not the one the select was moved to.
     await onReload();
   }
 
   async function confirmDeletePref() {
     if (!deletingPref) return;
-    await api.deletePreference(deletingPref.id);
+    const target = deletingPref;
     deletingPref = null;
+    const res = await api.deletePreference(target.id);
+    if (res.error) {
+      showToast(`Failed to delete ${target.preference_key}: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast(`Preference ${target.preference_key} deleted`, 'success');
     await onReload();
   }
 </script>
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Preference Memory</h2>
+    <h2>Preference memory</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
     <div class="settings-section-body">
       <p class="settings-hint">Stored decisions for prompts and UI preferences.</p>
+      {#if $operatorReadOnlyReason}
+        <p class="settings-readonly-note" role="note">The stored preferences below are read-only. {$operatorReadOnlyReason}</p>
+      {/if}
 
       <div class="pref-row">
         <div class="pref-info">
@@ -67,7 +104,7 @@
         </div>
         <label class="toggle-label">
           <span>{helperGuideVisible ? 'Visible' : 'Hidden'}</span>
-          <button class="toggle" class:on={helperGuideVisible} onclick={toggleHelperGuide} aria-label="Toggle helper guide visibility">
+          <button class="toggle" class:on={helperGuideVisible} onclick={toggleHelperGuide} aria-label="Show the getting started guide" aria-pressed={helperGuideVisible}>
             <span class="toggle-knob"></span>
           </button>
         </label>
@@ -78,18 +115,20 @@
           <code>self_signed_cert</code>
           <span class="pref-hint">Self-signed certificate generation prompt preference</span>
         </div>
-        <div class="toggle-triple">
-          <button class:active={selfSignedPrefValue === 'never'} onclick={() => setSelfSignedPref('never')}>Never</button>
-          <button class:active={selfSignedPrefValue === 'once' || !selfSignedPrefValue} onclick={() => setSelfSignedPref('once')}>Ask</button>
-          <button class:active={selfSignedPrefValue === 'always'} onclick={() => setSelfSignedPref('always')}>Always</button>
+        <div class="toggle-triple" role="group" aria-label="Self-signed certificate prompt">
+          <button class:active={selfSignedPrefValue === 'never'} aria-pressed={selfSignedPrefValue === 'never'} onclick={() => setSelfSignedPref('never')}>Never</button>
+          <button class:active={selfSignedPrefValue === 'once' || !selfSignedPrefValue} aria-pressed={selfSignedPrefValue === 'once' || !selfSignedPrefValue} onclick={() => setSelfSignedPref('once')}>Ask</button>
+          <button class:active={selfSignedPrefValue === 'always'} aria-pressed={selfSignedPrefValue === 'always'} onclick={() => setSelfSignedPref('always')}>Always</button>
         </div>
       </div>
 
-      {#if preferences.length === 0}
+      {#if loadError}
+        <div class="settings-form-error" role="alert">The stored preferences could not be loaded: {loadError}</div>
+      {:else if preferences.length === 0}
         <p class="settings-empty-text">No other stored preferences.</p>
       {:else}
         <div class="settings-table-wrap">
-          <table>
+          <table class="settings-table settings-table-wide">
             <thead>
               <tr>
                 <th>Key</th>
@@ -105,16 +144,23 @@
                     <select
                       value={pref.value}
                       disabled={!$canWrite}
+                      aria-label={`Value of ${pref.preference_key}`}
                       onchange={(e) => changePrefValue(pref, (e.target as HTMLSelectElement).value)}
                     >
-                      <option value="never">never</option>
-                      <option value="always">always</option>
-                      <option value="once">once</option>
+                      {#if pref.preference_key === THEME_PREFERENCE_KEY}
+                        <!-- The theme reuses the prompt vocabulary (lib/theme.ts). -->
+                        <option value="always">Light</option>
+                        <option value="never">Dark</option>
+                      {:else}
+                        <option value="never">never</option>
+                        <option value="always">always</option>
+                        <option value="once">once</option>
+                      {/if}
                     </select>
                   </td>
                   <td class="settings-actions-cell">
                     {#if $canWrite}
-                      <button class="btn-link danger" onclick={() => deletingPref = pref}>Delete</button>
+                      <button class="settings-btn-action settings-btn-delete" onclick={() => deletingPref = pref}>Delete</button>
                     {/if}
                   </td>
                 </tr>
@@ -137,37 +183,6 @@
 {/if}
 
 <style>
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.875rem;
-  }
-
-  th {
-    text-align: left;
-    padding: 0.625rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    color: var(--color-text-muted);
-    font-weight: 500;
-    font-size: 0.8125rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-
-  td {
-    padding: 0.625rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    vertical-align: middle;
-  }
-
-  td code {
-    font-family: var(--mono);
-    font-size: 0.8125rem;
-    background: var(--color-bg-input);
-    padding: 0.125rem 0.375rem;
-    border-radius: 0.25rem;
-  }
-
   td select {
     padding: 0.25rem 0.5rem;
     background: var(--color-bg-input);
@@ -177,27 +192,12 @@
     font-size: 0.8125rem;
   }
 
-  .btn-link {
-    background: none;
-    border: none;
-    color: var(--color-primary);
-    font-size: 0.8125rem;
-    padding: 0;
-    cursor: pointer;
-  }
-
-  .btn-link:hover {
-    text-decoration: underline;
-  }
-
-  .btn-link.danger {
-    color: var(--color-red);
-  }
-
   .pref-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-3);
     padding: var(--space-3) var(--space-4);
     background: var(--color-bg-card);
     border: 1px solid var(--color-border);
@@ -242,7 +242,7 @@
   }
 
   .toggle.on {
-    background: var(--color-green);
+    background: var(--color-primary-fill);
   }
 
   .toggle-knob {
@@ -252,7 +252,7 @@
     width: 16px;
     height: 16px;
     border-radius: 50%;
-    background: white;
+    background: var(--color-text-on-fill);
     transition: transform var(--transition-fast);
   }
 
@@ -282,8 +282,8 @@
   }
 
   .toggle-triple button.active {
-    background: var(--color-primary);
-    color: white;
+    background: var(--color-primary-fill);
+    color: var(--color-text-on-fill);
     font-weight: 600;
   }
 
