@@ -718,7 +718,8 @@ else
     fail "Workers: an inverted SLA success range should be refused (got $SLA_REFUSED)"
 fi
 sleep 3
-SLA_FROM=$(date -u -d '-2 minutes' +%Y-%m-%dT%H:%M:%SZ)
+# busybox date (the runner is Alpine) takes "@epoch", not "-2 minutes".
+SLA_FROM=$(date -u -d "@$(( $(date +%s) - 120 ))" +%Y-%m-%dT%H:%M:%SZ)
 for i in $(seq 1 20); do
     curl -s -o /dev/null -H "Host: app1.test" "$PROXY/" 2>/dev/null || true
 done
