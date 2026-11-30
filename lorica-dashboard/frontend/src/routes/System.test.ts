@@ -15,7 +15,7 @@ const SYSTEM: SystemResponse = {
     disk_root: null,
     disk_data: null,
   },
-  process: { memory_bytes: 100_000_000, cpu_usage_percent: 1 },
+  process: { memory_bytes: 100_000_000, cpu_usage_percent: 1, process_count: 1 },
   proxy: {
     version: '1.11.0',
     uptime_seconds: 60,
@@ -81,7 +81,7 @@ describe('System page, stream fd budget', () => {
     // Asking anyway would raise the role toast on every five-second refresh.
     signIn('viewer');
     render(System);
-    await waitFor(() => expect(screen.getByText('Lorica Process')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Lorica Processes')).toBeInTheDocument());
     expect(screen.queryByText('Stream fd budget')).toBeNull();
     expect(api.getStreamBudget).not.toHaveBeenCalled();
   });
@@ -95,5 +95,18 @@ describe('System page, stream fd budget', () => {
     await waitFor(() =>
       expect(screen.getByText(/Could not read the stream fd budget: the store is not open/)).toBeInTheDocument(),
     );
+  });
+});
+
+describe('System page, Lorica processes', () => {
+  it('says the figures cover the supervisor and its workers, CPU summed over cores', async () => {
+    signIn('viewer');
+    vi.mocked(api.getSystem).mockResolvedValue({
+      data: { ...SYSTEM, process: { memory_bytes: 300_000_000, cpu_usage_percent: 180, process_count: 3 } },
+    });
+    render(System);
+    expect(await screen.findByText(/3 Lorica processes, the supervisor and its workers/)).toBeInTheDocument();
+    expect(screen.getByText('CPU (100% = one core)')).toBeInTheDocument();
+    expect(screen.getByText('180.0%')).toBeInTheDocument();
   });
 });

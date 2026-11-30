@@ -1094,9 +1094,13 @@ export interface HostMetrics {
   disk_data: DiskUsage | null;
 }
 
+/** Lorica's own usage, summed over the API's process and, under `--workers`, every worker. */
 export interface ProcessMetrics {
   memory_bytes: number;
+  /** Summed over the processes and over cores: 100 is one core fully busy. */
   cpu_usage_percent: number;
+  /** How many processes the figures cover. */
+  process_count: number;
 }
 
 export interface ProxyInfo {
