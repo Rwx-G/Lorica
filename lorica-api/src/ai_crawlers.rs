@@ -550,7 +550,8 @@ pub async fn ai_crawler_stats(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if matches!(state.mode, crate::server::Mode::Supervisor { .. }) {
         return Err(ApiError::ServiceUnavailable(
-            "with --workers the 5-minute window is held by each worker, not by this process;              read lorica_ai_bot_total from /metrics instead"
+            "with --workers the 5-minute window is held by each worker, not by this process; \
+             read lorica_ai_bot_total from /metrics instead"
                 .into(),
         ));
     }
@@ -1105,7 +1106,9 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            ApiError::ServiceUnavailable(msg) => assert!(msg.contains("lorica_ai_bot_total")),
+            ApiError::ServiceUnavailable(msg) => {
+                assert!(msg.contains("this process; read lorica_ai_bot_total"));
+            }
             other => panic!("expected ServiceUnavailable, got {other:?}"),
         }
     }
