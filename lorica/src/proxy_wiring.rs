@@ -339,6 +339,8 @@ pub use filters::{ip_to_shmem_key, RateLimitBan, RateLimitBanQueue};
 pub mod waf_body_budget;
 pub use waf_body_budget::{waf_body_budget, WAF_BODY_SCAN_DEFAULT_INFLIGHT_BYTES};
 
+pub mod sla_outcome;
+
 pub mod worker_rpc;
 #[cfg(test)]
 pub(crate) use worker_rpc::handle_config_reload_commit;
@@ -3117,14 +3119,18 @@ impl ProxyHttp for LoricaProxy {
             .or_insert_with(|| AtomicU64::new(0))
             .fetch_add(1, Ordering::Relaxed);
 
-        // Record SLA metrics for passive monitoring.
-        // Exclude WebSocket upgrades (status 101), proxy-level rejections
-        // (WAF blocks, bans, rate limits, return_status), and connection
-        // errors (downstream/upstream resets, timeouts) as their latency
-        // is not representative of backend performance.
+        // Record SLA metrics for passive monitoring: what counts and what
+        // is left out is `sla_outcome`'s to say.
         if let Some(ref route_id) = ctx.route_id {
-            if status != 101 && ctx.block_reason.is_none() && !ctx.waf_blocked && e.is_none() {
-                self.sla_collector.record(route_id, status, latency_ms);
+            let refused_by_proxy = ctx.block_reason.is_some() || ctx.waf_blocked;
+            match sla_outcome::sla_outcome(status, refused_by_proxy, e) {
+                sla_outcome::SlaOutcome::Judged => {
+                    self.sla_collector.record(route_id, status, latency_ms)
+                }
+                sla_outcome::SlaOutcome::UpstreamFailure => self
+                    .sla_collector
+                    .record_upstream_failure(route_id, latency_ms),
+                sla_outcome::SlaOutcome::Excluded => {}
             }
         }
 
