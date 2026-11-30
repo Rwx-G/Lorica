@@ -228,6 +228,15 @@ pub(crate) enum DownstreamStateMachine {
     Reading,
     /// no more data to read
     ReadingFinished,
+    /// Writing the request body to the upstream failed (e.g. the upstream reset the request
+    /// stream, or the write timed out), so the rest is no longer read while proxying. The
+    /// downstream itself is healthy: finishing the session may still drain the unread body and
+    /// reuse the connection.
+    ///
+    /// What happens to the unread body depends on the downstream protocol and implementation.
+    /// HTTP/1 drains it, so the connection can be reused. HTTP/2 does not drain: after an early
+    /// response it resets the request stream with `RST_STREAM(NO_ERROR)` (RFC 9113 section 8.1).
+    ReadingStopped,
     /// downstream is already errored or closed
     Errored,
 }
@@ -242,9 +251,13 @@ impl DownstreamStateMachine {
         }
     }
 
-    // Can call read() to read more data or wait on closing
+    /// Whether the downstream can be read: for more body, or to wait for it to close.
+    ///
+    /// Not after [`ReadingStopped`](Self::ReadingStopped): it is done but its body is unread,
+    /// so a read would take the unread body for data past the end and fail. The body is
+    /// drained when the session finishes instead.
     pub fn can_poll(&self) -> bool {
-        !matches!(self, Self::Errored)
+        !matches!(self, Self::ReadingStopped | Self::Errored)
     }
 
     pub fn is_reading(&self) -> bool {
@@ -259,17 +272,32 @@ impl DownstreamStateMachine {
         matches!(self, Self::Errored)
     }
 
-    /// Move the state machine to Finished state if `set` is true
+    /// Move the state machine to Finished state if `set` is true.
+    ///
+    /// No-op when [`ReadingStopped`](Self::ReadingStopped): the unread body must not be polled
+    /// again.
     pub fn maybe_finished(&mut self, set: bool) {
-        if set {
+        if set && !matches!(self, Self::ReadingStopped) {
             *self = Self::ReadingFinished
         }
     }
 
     /// Reset if we should continue reading from the downstream again.
     /// Only used with upgraded connections when body mode changes.
+    ///
+    /// No-op when [`ReadingStopped`](Self::ReadingStopped).
     pub fn reset(&mut self) {
-        *self = Self::Reading;
+        if !matches!(self, Self::ReadingStopped) {
+            *self = Self::Reading;
+        }
+    }
+
+    /// Transition to [`ReadingStopped`](Self::ReadingStopped) because writing the request body
+    /// to the upstream failed. No-op when [`Errored`](Self::Errored).
+    pub fn to_stopped(&mut self) {
+        if !self.is_errored() {
+            *self = Self::ReadingStopped
+        }
     }
 
     pub fn to_errored(&mut self) {
@@ -511,5 +539,34 @@ mod tests {
                 "exact protected/pseudo nomination must be rejected even in lenient mode: {token:?}"
             );
         }
+    }
+
+    /// `ReadingStopped` is done and no longer polled, but not errored, and neither a late
+    /// finish nor a reset makes the unread body pollable again.
+    #[test]
+    fn stopped_is_done_unpolled_and_not_errored() {
+        for finished in [false, true] {
+            let mut ds = DownstreamStateMachine::new(finished);
+            ds.to_stopped();
+            assert!(matches!(ds, DownstreamStateMachine::ReadingStopped));
+            assert!(ds.is_done());
+            assert!(!ds.can_poll());
+            assert!(!ds.is_reading());
+            assert!(!ds.is_errored());
+            ds.maybe_finished(true);
+            ds.reset();
+            assert!(matches!(ds, DownstreamStateMachine::ReadingStopped));
+            ds.to_errored();
+            assert!(ds.is_errored());
+        }
+    }
+
+    /// `to_stopped()` on `Errored` is a no-op.
+    #[test]
+    fn stopped_noop_on_errored() {
+        let mut ds = DownstreamStateMachine::new(false);
+        ds.to_errored();
+        ds.to_stopped();
+        assert!(ds.is_errored());
     }
 }
