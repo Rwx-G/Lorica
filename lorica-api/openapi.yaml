@@ -6991,6 +6991,8 @@ components:
             write sent. Requests are looked up in the same form.
         path_prefix:
           type: string
+          description: >-
+            URL path prefix the route matches; the longest prefix wins among the routes of a hostname.
         case_insensitive_paths:
           type: boolean
           description: >-
@@ -7003,15 +7005,26 @@ components:
           items:
             type: string
             format: uuid
+          description: >-
+            The ids of the backends the route proxies to.
         certificate_id:
           type: string
           format: uuid
           nullable: true
+          description: >-
+            The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
           enum: [round_robin, consistent_hash, random, peak_ewma]
         waf_enabled:
           type: boolean
+          description: >-
+            Inspect requests with the WAF rule set.
+        waf_mode:
+          type: string
+          enum: [detection, blocking]
+          description: >-
+            Detection logs a finding; blocking also refuses the request.
         waf_body_scan_max_bytes:
           type: integer
           format: int64
@@ -7024,7 +7037,151 @@ components:
             `max_request_body_bytes`, which caps what the proxy accepts at all:
             a body the WAF stops reading at this value still reaches the
             upstream whole.
-          example: 8388608
+        enabled:
+          type: boolean
+          description: >-
+            A disabled route serves nothing: requests are matched as if it did not exist, so another route matching them serves them.
+        force_https:
+          type: boolean
+          description: >-
+            Answer a plain-HTTP request with a 301 to its HTTPS URL.
+        redirect_hostname:
+          type: string
+          nullable: true
+          description: >-
+            Answer with a 301 to the same scheme, path and query on this host, unless the request is already on it.
+        redirect_to:
+          type: string
+          nullable: true
+          description: >-
+            Answer with a 301 to this URL, the request path and query appended, instead of proxying.
+        hostname_aliases:
+          type: array
+          items:
+            type: string
+          description: >-
+            More names the route answers on, stored as `hostname` is.
+        proxy_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Headers set on the request sent to the backend.
+        response_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Headers set on the response sent to the client.
+        security_headers:
+          type: string
+          description: >-
+            The security header preset the response carries: a built-in one (`GET /api/v1/settings/schema` lists them) or a custom one from the settings.
+        connect_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds to open the connection to a backend.
+        read_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds between two reads from the backend.
+        send_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds between two writes to the backend.
+        strip_path_prefix:
+          type: string
+          nullable: true
+          description: >-
+            Prefix removed from the request path before it is sent to the backend.
+        add_path_prefix:
+          type: string
+          nullable: true
+          description: >-
+            Prefix added to the request path, after `strip_path_prefix`.
+        path_rewrite_pattern:
+          type: string
+          nullable: true
+          description: >-
+            Regex applied to the request path after the prefix rewrites.
+        path_rewrite_replacement:
+          type: string
+          nullable: true
+          description: >-
+            Replacement for `path_rewrite_pattern`; `$1`... name its groups.
+        access_log_enabled:
+          type: boolean
+          description: >-
+            Write this route's requests to the access log and the dashboard's log. The external log sinks receive them either way.
+        proxy_headers_remove:
+          type: array
+          items:
+            type: string
+          description: >-
+            Headers removed from the request sent to the backend.
+        response_headers_remove:
+          type: array
+          items:
+            type: string
+          description: >-
+            Headers removed from the response sent to the client.
+        max_request_body_bytes:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Largest request body accepted; a bigger one is answered 413. `null` = no limit.
+        websocket_enabled:
+          type: boolean
+          description: >-
+            Let a WebSocket upgrade through; off, an upgrade request is answered 403.
+        rate_limit_rps:
+          type: integer
+          nullable: true
+          description: >-
+            Legacy rate limit, requests per second per client IP. Enforced as `rate_limit` capacity `rate_limit_burst` (or this rate), refilled at this rate, when `rate_limit` is unset. Prefer `rate_limit`.
+        rate_limit_burst:
+          type: integer
+          nullable: true
+          description: >-
+            Legacy burst for `rate_limit_rps`.
+        ip_allowlist:
+          type: array
+          items:
+            type: string
+          description: >-
+            Client addresses (IP or CIDR) admitted. When it has entries, every other client is refused with 403.
+        ip_denylist:
+          type: array
+          items:
+            type: string
+          description: >-
+            Client addresses (IP or CIDR) refused with 403, checked after the allowlist: an address in both is refused.
+        cors_allowed_origins:
+          type: array
+          items:
+            type: string
+          description: >-
+            Origins allowed to read the route's responses. A response carries `Access-Control-Allow-Origin` with the request's `Origin` when it is listed, and `Vary: Origin`; none when it is not. A `*` entry answers `*` to every request.
+        cors_allowed_methods:
+          type: array
+          items:
+            type: string
+          description: >-
+            `Access-Control-Allow-Methods`, sent when listed.
+        cors_max_age_s:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 86400
+          description: >-
+            `Access-Control-Max-Age`; `0` = the preflight is not cached, `null` = the header is not sent.
         compression_enabled:
           type: boolean
           description: >-
@@ -7058,21 +7215,190 @@ components:
           maximum: 19
           description: >-
             The zstd level, from fastest to smallest output.
-        enabled:
-          type: boolean
-        redirect_to:
-          type: string
-          nullable: true
-          description: If set, respond with 301 redirect to this URL instead of proxying. Original path is appended.
-        return_status:
+        retry_attempts:
           type: integer
           nullable: true
-          description: If set, respond with this HTTP status code directly without proxying.
+          minimum: 0
+          maximum: 10
+          description: >-
+            Retries after a failed upstream attempt: N makes up to N + 1
+            attempts, `0` never retries. A failed connection is retried for any
+            method `retry_on_methods` lists; a reused keep-alive connection the
+            backend closed before answering, only for an idempotent one. A
+            response, 5xx included, and a timeout once the request was sent are
+            never retried. `null` leaves the proxy's own fail-safe.
+        retry_on_methods:
+          type: array
+          items:
+            type: string
+          description: >-
+            The methods `retry_attempts` applies to; a method not listed is never retried. Empty lists every method.
+        cache_enabled:
+          type: boolean
+          description: >-
+            Cache responses in memory.
+        cache_ttl_s:
+          type: integer
+          minimum: 0
+          maximum: 31536000
+          description: >-
+            Seconds a cached response stays fresh; `0` stores it already expired, so every hit revalidates.
+        cache_max_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 137438953472
+          description: >-
+            Largest single response cached; a bigger one is served but not stored. `0` = no per-response cap. Not a budget for the route: every route shares one cache.
+        max_connections:
+          type: integer
+          nullable: true
+          description: >-
+            Concurrent requests proxied on this route; past it, a request is answered 503.
+        slowloris_threshold_ms:
+          type: integer
+          minimum: 100
+          maximum: 600000
+          description: >-
+            Milliseconds a client may take to send its request headers.
+        auto_ban_threshold:
+          type: integer
+          nullable: true
+          description: >-
+            Ban a client whose requests this route's rate limit refuses faster than this, per second over the last minute. Needs a rate limit; WAF findings feed the global WAF auto-ban instead.
+        auto_ban_duration_s:
+          type: integer
+          minimum: 1
+          maximum: 31536000
+          description: >-
+            Seconds an auto-ban lasts. A ban refuses the client on every route.
         path_rules:
           type: array
           items:
             $ref: '#/components/schemas/PathRule'
-          description: Ordered list of sub-path overrides. First matching rule wins.
+          description: >-
+            Ordered list of sub-path overrides. First matching rule wins.
+        return_status:
+          type: integer
+          nullable: true
+          description: >-
+            Answer with this status instead of proxying; with `redirect_to`, a redirect with this status.
+        sticky_session:
+          type: boolean
+          description: >-
+            Pin a client to a backend with a cookie.
+        basic_auth_username:
+          type: string
+          nullable: true
+          description: >-
+            HTTP Basic auth user; enforced together with the stored password.
+        stale_while_revalidate_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: >-
+            Seconds a stale cached response is served while it is refreshed.
+        stale_if_error_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: >-
+            Seconds a stale cached response is served when the backend fails.
+        maintenance_mode:
+          type: boolean
+          description: >-
+            Answer every request with 503 and `Retry-After`.
+        error_page_html:
+          type: string
+          nullable: true
+          description: >-
+            HTML for the error pages this route answers; `{{status}}` and `{{message}}` are filled in.
+        cache_vary_headers:
+          type: array
+          items:
+            type: string
+          description: >-
+            Request headers the cache key varies on, beside the response `Vary`.
+        header_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/HeaderRule'
+          description: >-
+            Backend overrides by request header, first match wins.
+        traffic_splits:
+          type: array
+          items:
+            $ref: '#/components/schemas/TrafficSplit'
+          description: >-
+            Weighted backend overrides (canary), at most 100 percent in all.
+        forward_auth:
+          allOf:
+            - $ref: "#/components/schemas/ForwardAuthConfig"
+          nullable: true
+          description: >-
+            An external authorization service asked before proxying. Refused from an automation token.
+        mirror:
+          allOf:
+            - $ref: "#/components/schemas/MirrorConfig"
+          nullable: true
+          description: >-
+            Shadow copies of requests sent to other backends, after every security stage. Refused from an automation token.
+        response_rewrite:
+          allOf:
+            - $ref: "#/components/schemas/ResponseRewriteConfig"
+          nullable: true
+          description: >-
+            Search and replace on response bodies. Skipped while the cache is on.
+        mtls:
+          allOf:
+            - $ref: "#/components/schemas/MtlsConfig"
+          nullable: true
+          description: >-
+            Client certificate verification. Refused from an automation token.
+        rate_limit:
+          allOf:
+            - $ref: "#/components/schemas/RateLimitConfig"
+          nullable: true
+          description: >-
+            Token-bucket rate limit, shared across workers.
+        geoip:
+          allOf:
+            - $ref: "#/components/schemas/GeoIpConfig"
+          nullable: true
+          description: >-
+            Country filter on the client address.
+        bot_protection:
+          allOf:
+            - $ref: "#/components/schemas/BotProtectionConfig"
+          nullable: true
+          description: >-
+            Challenge clients before proxying.
+        group_name:
+          type: string
+          description: >-
+            Free-form classification for the routes list. Empty = ungrouped.
+        node_selector:
+          type: array
+          items:
+            type: string
+          description: >-
+            Cluster node names the route is sent to; empty = every node of the fleet.
+        ai_bot_policy:
+          type: string
+          nullable: true
+          enum: [off, deny, log]
+          description: >-
+            What to do with an AI crawler.
+        ai_bot_spoofed_fallback:
+          type: string
+          nullable: true
+          enum: [deny, log, allow]
+          description: >-
+            What to do with a client claiming an AI crawler it cannot be verified as. `null` = the global default.
+        serve_robots_txt:
+          type: boolean
+          description: >-
+            Answer `/robots.txt` from the AI crawler registry instead of the backend.
         managed_by:
           $ref: "#/components/schemas/ManagedBy"
         created_at:
@@ -7122,10 +7448,11 @@ components:
             (400). On an update, checked only when the hostname changes.
         path_prefix:
           type: string
-          default: "/"
+          description: >-
+            URL path prefix the route matches; the longest prefix wins among the routes of a hostname.
+            Default `/`.
         case_insensitive_paths:
           type: boolean
-          default: false
           description: >-
             Match `path_prefix` and each path rule's `path` with ASCII case
             folded, for a backend that treats paths case-insensitively. On
@@ -7135,19 +7462,27 @@ components:
           items:
             type: string
             format: uuid
+          description: >-
+            The ids of the backends the route proxies to.
         certificate_id:
           type: string
           format: uuid
+          description: >-
+            The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
           enum: [round_robin, consistent_hash, random, peak_ewma]
-          default: round_robin
-        redirect_to:
+          description: >-
+            Default `round_robin`.
+        waf_enabled:
+          type: boolean
+          description: >-
+            Inspect requests with the WAF rule set.
+        waf_mode:
           type: string
-          description: If set, respond with 301 redirect to this URL instead of proxying.
-        return_status:
-          type: integer
-          description: If set, respond with this HTTP status code directly.
+          enum: [detection, blocking]
+          description: >-
+            Detection logs a finding; blocking also refuses the request.
         waf_body_scan_max_bytes:
           type: integer
           format: int64
@@ -7157,53 +7492,389 @@ components:
             Bytes of an inspectable request body the WAF reads on this route
             (Story 10.6). Omit or send `0` for the built-in 1 MiB window. Any
             other value outside 4096..=67108864 is refused with 422.
-          example: 8388608
+        force_https:
+          type: boolean
+          description: >-
+            Answer a plain-HTTP request with a 301 to its HTTPS URL.
+        redirect_hostname:
+          type: string
+          description: >-
+            Answer with a 301 to the same scheme, path and query on this host, unless the request is already on it.
+        redirect_to:
+          type: string
+          description: >-
+            Answer with a 301 to this URL, the request path and query appended, instead of proxying.
+        hostname_aliases:
+          type: array
+          items:
+            type: string
+          description: >-
+            More names the route answers on, stored as `hostname` is.
+        proxy_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Headers set on the request sent to the backend.
+        response_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Headers set on the response sent to the client.
+        security_headers:
+          type: string
+          description: >-
+            The security header preset the response carries: a built-in one (`GET /api/v1/settings/schema` lists them) or a custom one from the settings.
+            Default `moderate`. A name that is no built-in or custom preset is refused with 400.
+        connect_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds to open the connection to a backend.
+            Default 5.
+        read_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds between two reads from the backend.
+            Default 60.
+        send_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds between two writes to the backend.
+            Default 60.
+        strip_path_prefix:
+          type: string
+          description: >-
+            Prefix removed from the request path before it is sent to the backend.
+        add_path_prefix:
+          type: string
+          description: >-
+            Prefix added to the request path, after `strip_path_prefix`.
+        path_rewrite_pattern:
+          type: string
+          description: >-
+            Regex applied to the request path after the prefix rewrites.
+        path_rewrite_replacement:
+          type: string
+          description: >-
+            Replacement for `path_rewrite_pattern`; `$1`... name its groups.
+        access_log_enabled:
+          type: boolean
+          description: >-
+            Write this route's requests to the access log and the dashboard's log. The external log sinks receive them either way.
+            Default true.
+        proxy_headers_remove:
+          type: array
+          items:
+            type: string
+          description: >-
+            Headers removed from the request sent to the backend.
+        response_headers_remove:
+          type: array
+          items:
+            type: string
+          description: >-
+            Headers removed from the response sent to the client.
+        max_request_body_bytes:
+          type: integer
+          format: int64
+          description: >-
+            Largest request body accepted; a bigger one is answered 413. `null` = no limit.
+            `0` or absent = no limit.
+        websocket_enabled:
+          type: boolean
+          description: >-
+            Let a WebSocket upgrade through; off, an upgrade request is answered 403.
+            Default true.
+        rate_limit_rps:
+          type: integer
+          description: >-
+            Legacy rate limit, requests per second per client IP. Enforced as `rate_limit` capacity `rate_limit_burst` (or this rate), refilled at this rate, when `rate_limit` is unset. Prefer `rate_limit`.
+            `0` or absent = none. Prefer `rate_limit`.
+        rate_limit_burst:
+          type: integer
+          description: >-
+            Legacy burst for `rate_limit_rps`.
+            `0` or absent = none.
+        ip_allowlist:
+          type: array
+          items:
+            type: string
+          description: >-
+            Client addresses (IP or CIDR) admitted. When it has entries, every other client is refused with 403.
+            Each entry must be an IP address or a CIDR (400).
+        ip_denylist:
+          type: array
+          items:
+            type: string
+          description: >-
+            Client addresses (IP or CIDR) refused with 403, checked after the allowlist: an address in both is refused.
+            Each entry must be an IP address or a CIDR (400).
+        cors_allowed_origins:
+          type: array
+          items:
+            type: string
+          description: >-
+            Origins allowed to read the route's responses. A response carries `Access-Control-Allow-Origin` with the request's `Origin` when it is listed, and `Vary: Origin`; none when it is not. A `*` entry answers `*` to every request.
+            Each entry is `*`, `null` or an `http(s)://host[:port]` origin (400).
+        cors_allowed_methods:
+          type: array
+          items:
+            type: string
+          description: >-
+            `Access-Control-Allow-Methods`, sent when listed.
+        cors_max_age_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: >-
+            `Access-Control-Max-Age`; `0` = the preflight is not cached, `null` = the header is not sent.
         compression_enabled:
           type: boolean
-          default: false
           description: >-
             Compress eligible responses with one of `compression_encodings`, at
             that encoding's level (`docs/tuning.md`).
+            Default false.
         compression_encodings:
           type: array
           minItems: 1
           uniqueItems: true
           items:
             $ref: '#/components/schemas/CompressionEncoding'
-          default: [gzip, br, zstd]
           description: >-
             The codings compression may use, most preferred first. A response is
             encoded with the first of them the client accepts with a quality
             above zero, whatever order the client lists them in.
-            An empty list, or a coding listed twice, is refused with 422.
+            Default `[gzip, br, zstd]`. An empty list, or a coding listed
+            twice, is refused with 422.
         compression_gzip_level:
           type: integer
           minimum: 1
           maximum: 9
-          default: 6
           description: >-
-            The gzip level, from fastest to smallest output. Any other value is refused with 422.
+            The gzip level, from fastest to smallest output.
+            Default 6. Any other value is refused with 422.
         compression_brotli_level:
           type: integer
           minimum: 1
           maximum: 11
-          default: 6
           description: >-
-            The Brotli quality level, from fastest to smallest output. Any other value is refused with 422.
+            The Brotli quality level, from fastest to smallest output.
+            Default 6. Any other value is refused with 422.
         compression_zstd_level:
           type: integer
           minimum: 1
           maximum: 19
-          default: 6
           description: >-
-            The zstd level, from fastest to smallest output. Any other value is refused with 422.
+            The zstd level, from fastest to smallest output.
+            Default 6. Any other value is refused with 422.
+        retry_attempts:
+          type: integer
+          minimum: 0
+          maximum: 10
+          description: >-
+            Retries after a failed upstream attempt: N makes up to N + 1
+            attempts, `0` never retries. A failed connection is retried for any
+            method `retry_on_methods` lists; a reused keep-alive connection the
+            backend closed before answering, only for an idempotent one. A
+            response, 5xx included, and a timeout once the request was sent are
+            never retried. `null` leaves the proxy's own fail-safe.
+        retry_on_methods:
+          type: array
+          items:
+            type: string
+          description: >-
+            The methods `retry_attempts` applies to; a method not listed is never retried. Empty lists every method.
+        cache_enabled:
+          type: boolean
+          description: >-
+            Cache responses in memory.
+            Default false.
+        cache_ttl_s:
+          type: integer
+          minimum: 0
+          maximum: 31536000
+          description: >-
+            Seconds a cached response stays fresh; `0` stores it already expired, so every hit revalidates.
+            Default 300.
+        cache_max_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 137438953472
+          description: >-
+            Largest single response cached; a bigger one is served but not stored. `0` = no per-response cap. Not a budget for the route: every route shares one cache.
+            Default 52428800.
+        max_connections:
+          type: integer
+          description: >-
+            Concurrent requests proxied on this route; past it, a request is answered 503.
+            `0` or absent = no limit.
+        slowloris_threshold_ms:
+          type: integer
+          minimum: 100
+          maximum: 600000
+          description: >-
+            Milliseconds a client may take to send its request headers.
+            Default 5000.
+        auto_ban_threshold:
+          type: integer
+          description: >-
+            Ban a client whose requests this route's rate limit refuses faster than this, per second over the last minute. Needs a rate limit; WAF findings feed the global WAF auto-ban instead.
+            `0` or absent = off.
+        auto_ban_duration_s:
+          type: integer
+          minimum: 1
+          maximum: 31536000
+          description: >-
+            Seconds an auto-ban lasts. A ban refuses the client on every route.
+            Default 3600.
         path_rules:
           type: array
           items:
             $ref: '#/components/schemas/PathRule'
+          description: >-
+            Ordered list of sub-path overrides. First matching rule wins.
+        return_status:
+          type: integer
+          description: >-
+            Answer with this status instead of proxying; with `redirect_to`, a redirect with this status.
+            `0` or absent = none.
+        sticky_session:
+          type: boolean
+          description: >-
+            Pin a client to a backend with a cookie.
+            Default false.
+        basic_auth_username:
+          type: string
+          description: >-
+            HTTP Basic auth user; enforced together with the stored password.
+            Requires `basic_auth_password` (400).
+        basic_auth_password:
+          type: string
+          format: password
+          writeOnly: true
+          description: >-
+            Hashed (Argon2id) before it is stored; never answered back.
+        stale_while_revalidate_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: >-
+            Seconds a stale cached response is served while it is refreshed.
+            Default 10.
+        stale_if_error_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: >-
+            Seconds a stale cached response is served when the backend fails.
+            Default 60.
+        maintenance_mode:
+          type: boolean
+          description: >-
+            Answer every request with 503 and `Retry-After`.
+        error_page_html:
+          type: string
+          description: >-
+            HTML for the error pages this route answers; `{{status}}` and `{{message}}` are filled in.
+        cache_vary_headers:
+          type: array
+          items:
+            type: string
+          description: >-
+            Request headers the cache key varies on, beside the response `Vary`.
+        header_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/HeaderRule'
+          description: >-
+            Backend overrides by request header, first match wins.
+        traffic_splits:
+          type: array
+          items:
+            $ref: '#/components/schemas/TrafficSplit'
+          description: >-
+            Weighted backend overrides (canary), at most 100 percent in all.
+        forward_auth:
+          allOf:
+            - $ref: "#/components/schemas/ForwardAuthConfig"
+          description: >-
+            An external authorization service asked before proxying. Refused from an automation token.
+        mirror:
+          allOf:
+            - $ref: "#/components/schemas/MirrorConfig"
+          description: >-
+            Shadow copies of requests sent to other backends, after every security stage. Refused from an automation token.
+        response_rewrite:
+          allOf:
+            - $ref: "#/components/schemas/ResponseRewriteConfig"
+          description: >-
+            Search and replace on response bodies. Skipped while the cache is on.
+        mtls:
+          allOf:
+            - $ref: "#/components/schemas/MtlsConfig"
+          description: >-
+            Client certificate verification. Refused from an automation token.
+        rate_limit:
+          allOf:
+            - $ref: "#/components/schemas/RateLimitConfig"
+          description: >-
+            Token-bucket rate limit, shared across workers.
+        geoip:
+          allOf:
+            - $ref: "#/components/schemas/GeoIpConfig"
+          description: >-
+            Country filter on the client address.
+        bot_protection:
+          allOf:
+            - $ref: "#/components/schemas/BotProtectionConfig"
+          description: >-
+            Challenge clients before proxying.
+        group_name:
+          type: string
+          description: >-
+            Free-form classification for the routes list. Empty = ungrouped.
+        node_selector:
+          type: array
+          items:
+            type: string
+          description: >-
+            Cluster node names the route is sent to; empty = every node of the fleet.
+            On a control plane, each name must match exactly one enrolled node (400).
+        ai_bot_policy:
+          type: string
+          enum: [off, deny, log]
+          description: >-
+            What to do with an AI crawler.
+        ai_bot_spoofed_fallback:
+          type: string
+          enum: [deny, log, allow]
+          description: >-
+            What to do with a client claiming an AI crawler it cannot be verified as. `null` = the global default.
+        serve_robots_txt:
+          type: boolean
+          description: >-
+            Answer `/robots.txt` from the AI crawler registry instead of the backend.
+            Default false.
+        managed_by:
+          allOf:
+            - $ref: "#/components/schemas/ManagedBy"
+          description: >-
+            Server-owned: sending it is a 422.
 
     UpdateRouteRequest:
       type: object
+      description: >-
+        Only the fields sent are changed. A numeric field read as
+        "`0` clears it" is cleared with 0; `retry_attempts` and
+        `cors_max_age_s`, where 0 is a value, are cleared with `null`.
       properties:
         hostname:
           type: string
@@ -7217,47 +7888,220 @@ components:
             (400). On an update, checked only when the hostname changes.
         path_prefix:
           type: string
+          description: >-
+            URL path prefix the route matches; the longest prefix wins among the routes of a hostname.
         case_insensitive_paths:
           type: boolean
           description: >-
             Match `path_prefix` and each path rule's `path` with ASCII case
             folded, for a backend that treats paths case-insensitively.
-            Absent leaves it as stored. On the automation API a token may
-            switch it on, never off (403).
+            On the automation API a token may switch it on, never off (403).
         backend_ids:
           type: array
           items:
             type: string
             format: uuid
+          description: >-
+            The ids of the backends the route proxies to; replaced whole.
         certificate_id:
           type: string
           format: uuid
+          nullable: true
+          description: >-
+            The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
           enum: [round_robin, consistent_hash, random, peak_ewma]
-        enabled:
+        waf_enabled:
           type: boolean
-        redirect_to:
+          description: >-
+            Inspect requests with the WAF rule set.
+        waf_mode:
           type: string
-          description: If set, respond with 301 redirect to this URL instead of proxying.
-        return_status:
-          type: integer
-          description: If set, respond with this HTTP status code directly.
+          enum: [detection, blocking]
+          description: >-
+            Detection logs a finding; blocking also refuses the request.
         waf_body_scan_max_bytes:
           type: integer
           format: int64
+          nullable: true
           minimum: 4096
           maximum: 67108864
           description: >-
             Bytes of an inspectable request body the WAF reads on this route
             (Story 10.6). `0` clears the override back to the built-in 1 MiB
             window; any other value outside 4096..=67108864 is refused with 422.
-          example: 8388608
+        enabled:
+          type: boolean
+          description: >-
+            A disabled route serves nothing: requests are matched as if it did not exist, so another route matching them serves them.
+        force_https:
+          type: boolean
+          description: >-
+            Answer a plain-HTTP request with a 301 to its HTTPS URL.
+        redirect_hostname:
+          type: string
+          nullable: true
+          description: >-
+            Answer with a 301 to the same scheme, path and query on this host, unless the request is already on it.
+            Empty clears it.
+        redirect_to:
+          type: string
+          nullable: true
+          description: >-
+            Answer with a 301 to this URL, the request path and query appended, instead of proxying.
+            Empty clears it.
+        hostname_aliases:
+          type: array
+          items:
+            type: string
+          description: >-
+            More names the route answers on, stored as `hostname` is.
+            Replaced whole.
+        proxy_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Headers set on the request sent to the backend.
+            Replaced whole.
+        response_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Headers set on the response sent to the client.
+            Replaced whole.
+        security_headers:
+          type: string
+          description: >-
+            The security header preset the response carries: a built-in one (`GET /api/v1/settings/schema` lists them) or a custom one from the settings.
+            A name that is no built-in or custom preset is refused with 400.
+        connect_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds to open the connection to a backend.
+        read_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds between two reads from the backend.
+        send_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Seconds between two writes to the backend.
+        strip_path_prefix:
+          type: string
+          nullable: true
+          description: >-
+            Prefix removed from the request path before it is sent to the backend.
+            Empty clears it.
+        add_path_prefix:
+          type: string
+          nullable: true
+          description: >-
+            Prefix added to the request path, after `strip_path_prefix`.
+            Empty clears it.
+        path_rewrite_pattern:
+          type: string
+          nullable: true
+          description: >-
+            Regex applied to the request path after the prefix rewrites.
+            Empty clears it.
+        path_rewrite_replacement:
+          type: string
+          nullable: true
+          description: >-
+            Replacement for `path_rewrite_pattern`; `$1`... name its groups.
+            Empty clears it.
+        access_log_enabled:
+          type: boolean
+          description: >-
+            Write this route's requests to the access log and the dashboard's log. The external log sinks receive them either way.
+        proxy_headers_remove:
+          type: array
+          items:
+            type: string
+          description: >-
+            Headers removed from the request sent to the backend.
+            Replaced whole.
+        response_headers_remove:
+          type: array
+          items:
+            type: string
+          description: >-
+            Headers removed from the response sent to the client.
+            Replaced whole.
+        max_request_body_bytes:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Largest request body accepted; a bigger one is answered 413. `null` = no limit.
+            `0` clears it.
+        websocket_enabled:
+          type: boolean
+          description: >-
+            Let a WebSocket upgrade through; off, an upgrade request is answered 403.
+        rate_limit_rps:
+          type: integer
+          nullable: true
+          description: >-
+            Legacy rate limit, requests per second per client IP. Enforced as `rate_limit` capacity `rate_limit_burst` (or this rate), refilled at this rate, when `rate_limit` is unset. Prefer `rate_limit`.
+            `0` clears it. Prefer `rate_limit`.
+        rate_limit_burst:
+          type: integer
+          nullable: true
+          description: >-
+            Legacy burst for `rate_limit_rps`.
+            `0` clears it.
+        ip_allowlist:
+          type: array
+          items:
+            type: string
+          description: >-
+            Client addresses (IP or CIDR) admitted. When it has entries, every other client is refused with 403.
+            Replaced whole. Each entry must be an IP address or a CIDR (400).
+        ip_denylist:
+          type: array
+          items:
+            type: string
+          description: >-
+            Client addresses (IP or CIDR) refused with 403, checked after the allowlist: an address in both is refused.
+            Replaced whole. Each entry must be an IP address or a CIDR (400).
+        cors_allowed_origins:
+          type: array
+          items:
+            type: string
+          description: >-
+            Origins allowed to read the route's responses. A response carries `Access-Control-Allow-Origin` with the request's `Origin` when it is listed, and `Vary: Origin`; none when it is not. A `*` entry answers `*` to every request.
+            Replaced whole. Each entry is `*`, `null` or an `http(s)://host[:port]` origin (400).
+        cors_allowed_methods:
+          type: array
+          items:
+            type: string
+          description: >-
+            `Access-Control-Allow-Methods`, sent when listed.
+            Replaced whole.
+        cors_max_age_s:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 86400
+          description: >-
+            `Access-Control-Max-Age`; `0` = the preflight is not cached, `null` = the header is not sent.
+            Absent leaves it alone, `null` clears it, `0` stores 0.
         compression_enabled:
           type: boolean
           description: >-
             Compress eligible responses with one of `compression_encodings`, at
-            that encoding's level. Absent leaves it as stored.
+            that encoding's level (`docs/tuning.md`).
+            Absent leaves it as stored.
         compression_encodings:
           type: array
           minItems: 1
@@ -7267,30 +8111,461 @@ components:
           description: >-
             The codings compression may use, most preferred first. A response is
             encoded with the first of them the client accepts with a quality
-            above zero, whatever order the client lists them in. Replaced whole; absent leaves it as stored.
-            An empty list, or a coding listed twice, is refused with 422.
+            above zero, whatever order the client lists them in.
+            Replaced whole; absent leaves it as stored. An empty list, or a
+            coding listed twice, is refused with 422.
         compression_gzip_level:
           type: integer
           minimum: 1
           maximum: 9
           description: >-
-            The gzip level, from fastest to smallest output. Absent leaves it as stored. Any other value is refused with 422.
+            The gzip level, from fastest to smallest output.
+            Absent leaves it as stored. Any other value is refused with 422.
         compression_brotli_level:
           type: integer
           minimum: 1
           maximum: 11
           description: >-
-            The Brotli quality level, from fastest to smallest output. Absent leaves it as stored. Any other value is refused with 422.
+            The Brotli quality level, from fastest to smallest output.
+            Absent leaves it as stored. Any other value is refused with 422.
         compression_zstd_level:
           type: integer
           minimum: 1
           maximum: 19
           description: >-
-            The zstd level, from fastest to smallest output. Absent leaves it as stored. Any other value is refused with 422.
+            The zstd level, from fastest to smallest output.
+            Absent leaves it as stored. Any other value is refused with 422.
+        retry_attempts:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 10
+          description: >-
+            Retries after a failed upstream attempt: N makes up to N + 1
+            attempts, `0` never retries. A failed connection is retried for any
+            method `retry_on_methods` lists; a reused keep-alive connection the
+            backend closed before answering, only for an idempotent one. A
+            response, 5xx included, and a timeout once the request was sent are
+            never retried. `null` leaves the proxy's own fail-safe.
+            Absent leaves it alone, `null` clears it, `0` stores "never retry".
+        retry_on_methods:
+          type: array
+          items:
+            type: string
+          description: >-
+            The methods `retry_attempts` applies to; a method not listed is never retried. Empty lists every method.
+            Replaced whole.
+        cache_enabled:
+          type: boolean
+          description: >-
+            Cache responses in memory.
+        cache_ttl_s:
+          type: integer
+          minimum: 0
+          maximum: 31536000
+          description: >-
+            Seconds a cached response stays fresh; `0` stores it already expired, so every hit revalidates.
+        cache_max_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 137438953472
+          description: >-
+            Largest single response cached; a bigger one is served but not stored. `0` = no per-response cap. Not a budget for the route: every route shares one cache.
+        max_connections:
+          type: integer
+          nullable: true
+          description: >-
+            Concurrent requests proxied on this route; past it, a request is answered 503.
+            `0` clears it.
+        slowloris_threshold_ms:
+          type: integer
+          minimum: 100
+          maximum: 600000
+          description: >-
+            Milliseconds a client may take to send its request headers.
+        auto_ban_threshold:
+          type: integer
+          nullable: true
+          description: >-
+            Ban a client whose requests this route's rate limit refuses faster than this, per second over the last minute. Needs a rate limit; WAF findings feed the global WAF auto-ban instead.
+            `0` clears it.
+        auto_ban_duration_s:
+          type: integer
+          minimum: 1
+          maximum: 31536000
+          description: >-
+            Seconds an auto-ban lasts. A ban refuses the client on every route.
         path_rules:
           type: array
           items:
             $ref: '#/components/schemas/PathRule'
+          description: >-
+            Ordered list of sub-path overrides. First matching rule wins.
+            Replaced whole.
+        return_status:
+          type: integer
+          nullable: true
+          description: >-
+            Answer with this status instead of proxying; with `redirect_to`, a redirect with this status.
+            `0` clears it.
+        sticky_session:
+          type: boolean
+          description: >-
+            Pin a client to a backend with a cookie.
+        basic_auth_username:
+          type: string
+          nullable: true
+          description: >-
+            HTTP Basic auth user; enforced together with the stored password.
+            Empty turns Basic auth off. A username with no new and no stored password is refused (400).
+        basic_auth_password:
+          type: string
+          format: password
+          writeOnly: true
+          description: >-
+            Hashed before it is stored; absent keeps the stored one, empty clears it.
+        stale_while_revalidate_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: >-
+            Seconds a stale cached response is served while it is refreshed.
+        stale_if_error_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: >-
+            Seconds a stale cached response is served when the backend fails.
+        maintenance_mode:
+          type: boolean
+          description: >-
+            Answer every request with 503 and `Retry-After`.
+        error_page_html:
+          type: string
+          nullable: true
+          description: >-
+            HTML for the error pages this route answers; `{{status}}` and `{{message}}` are filled in.
+            Empty clears it.
+        cache_vary_headers:
+          type: array
+          items:
+            type: string
+          description: >-
+            Request headers the cache key varies on, beside the response `Vary`.
+            Replaced whole.
+        header_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/HeaderRule'
+          description: >-
+            Backend overrides by request header, first match wins.
+            Replaced whole.
+        traffic_splits:
+          type: array
+          items:
+            $ref: '#/components/schemas/TrafficSplit'
+          description: >-
+            Weighted backend overrides (canary), at most 100 percent in all.
+            Replaced whole.
+        forward_auth:
+          allOf:
+            - $ref: "#/components/schemas/ForwardAuthConfig"
+          description: >-
+            An external authorization service asked before proxying. Refused from an automation token.
+            An empty `address` turns it off. `verdict_cache_ttl_ms` absent reads as 0.
+        mirror:
+          allOf:
+            - $ref: "#/components/schemas/MirrorConfig"
+          description: >-
+            Shadow copies of requests sent to other backends, after every security stage. Refused from an automation token.
+            Empty `backend_ids` turns it off.
+        response_rewrite:
+          allOf:
+            - $ref: "#/components/schemas/ResponseRewriteConfig"
+          description: >-
+            Search and replace on response bodies. Skipped while the cache is on.
+            Empty `rules` turns it off.
+        mtls:
+          allOf:
+            - $ref: "#/components/schemas/MtlsConfig"
+          description: >-
+            Client certificate verification. Refused from an automation token.
+            An empty `ca_cert_pem` turns it off.
+        rate_limit:
+          allOf:
+            - $ref: "#/components/schemas/RateLimitConfig"
+          description: >-
+            Token-bucket rate limit, shared across workers.
+            `capacity` 0 turns it off.
+        geoip:
+          allOf:
+            - $ref: "#/components/schemas/GeoIpConfig"
+          description: >-
+            Country filter on the client address.
+            A denylist with no country turns it off.
+        bot_protection:
+          allOf:
+            - $ref: "#/components/schemas/BotProtectionConfig"
+          description: >-
+            Challenge clients before proxying.
+            Absent leaves it alone; see `bot_protection_disable`.
+        bot_protection_disable:
+          type: boolean
+          description: >-
+            `true` clears `bot_protection`.
+        group_name:
+          type: string
+          description: >-
+            Free-form classification for the routes list. Empty = ungrouped.
+            Empty clears it.
+        node_selector:
+          type: array
+          items:
+            type: string
+          description: >-
+            Cluster node names the route is sent to; empty = every node of the fleet.
+            Replaced whole; empty widens the route to every node. On a control plane, each name must match exactly one enrolled node (400).
+        ai_bot_policy:
+          type: string
+          nullable: true
+          enum: [off, deny, log]
+          description: >-
+            What to do with an AI crawler.
+        ai_bot_spoofed_fallback:
+          type: string
+          nullable: true
+          enum: [deny, log, allow]
+          description: >-
+            What to do with a client claiming an AI crawler it cannot be verified as. `null` = the global default.
+            `null` or absent leaves it alone; see `ai_bot_spoofed_fallback_inherit`.
+        ai_bot_spoofed_fallback_inherit:
+          type: boolean
+          description: >-
+            `true` drops the route override and inherits the global default.
+        serve_robots_txt:
+          type: boolean
+          description: >-
+            Answer `/robots.txt` from the AI crawler registry instead of the backend.
+        managed_by:
+          allOf:
+            - $ref: "#/components/schemas/ManagedBy"
+          description: >-
+            Server-owned: sending it is a 422.
+
+    HeaderRule:
+      type: object
+      required: [header_name, value]
+      properties:
+        header_name:
+          type: string
+        match_type:
+          type: string
+          enum: [exact, prefix, regex]
+          default: exact
+        value:
+          type: string
+        backend_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        disabled:
+          type: boolean
+          readOnly: true
+          description: >-
+            Answered only: the proxy skipped the rule because its regex no
+            longer compiles.
+
+    TrafficSplit:
+      type: object
+      required: [weight_percent, backend_ids]
+      properties:
+        name:
+          type: string
+        weight_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+        backend_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+
+    ForwardAuthConfig:
+      type: object
+      required: [address]
+      properties:
+        address:
+          type: string
+          description: Absolute http(s) URL of the auth service.
+        timeout_ms:
+          type: integer
+          minimum: 1
+          maximum: 60000
+          default: 5000
+        response_headers:
+          type: array
+          items:
+            type: string
+          description: Headers copied from an allow answer onto the upstream request.
+        verdict_cache_ttl_ms:
+          type: integer
+          minimum: 0
+          maximum: 60000
+          default: 0
+          description: >-
+            How long an allow answer is reused for the same session cookie;
+            `0` asks the service on every request. Absent reads as 0.
+
+    MirrorConfig:
+      type: object
+      required: [backend_ids]
+      properties:
+        backend_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        sample_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          default: 100
+        timeout_ms:
+          type: integer
+          minimum: 1
+          maximum: 60000
+          default: 5000
+        max_body_bytes:
+          type: integer
+          minimum: 0
+          maximum: 134217728
+          default: 1048576
+          description: Bodies over this are not mirrored; `0` mirrors headers only.
+
+    ResponseRewriteConfig:
+      type: object
+      required: [rules]
+      properties:
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResponseRewriteRule"
+        max_body_bytes:
+          type: integer
+          minimum: 1
+          maximum: 134217728
+        content_type_prefixes:
+          type: array
+          items:
+            type: string
+
+    ResponseRewriteRule:
+      type: object
+      required: [pattern, replacement]
+      properties:
+        pattern:
+          type: string
+        replacement:
+          type: string
+        is_regex:
+          type: boolean
+          default: false
+        max_replacements:
+          type: integer
+          nullable: true
+          minimum: 1
+          description: '`null` = unlimited.'
+
+    MtlsConfig:
+      type: object
+      required: [ca_cert_pem]
+      properties:
+        ca_cert_pem:
+          type: string
+        required:
+          type: boolean
+          default: false
+        allowed_organizations:
+          type: array
+          items:
+            type: string
+
+    RateLimitConfig:
+      type: object
+      required: [capacity, refill_per_sec]
+      properties:
+        capacity:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+          description: Bucket size (burst).
+        refill_per_sec:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+          description: Tokens added per second; `0` is a one-shot bucket.
+        scope:
+          type: string
+          enum: [per_ip, per_route]
+          default: per_ip
+
+    GeoIpConfig:
+      type: object
+      required: [mode, countries]
+      properties:
+        mode:
+          type: string
+          enum: [allowlist, denylist]
+        countries:
+          type: array
+          items:
+            type: string
+          description: ISO 3166-1 alpha-2 codes.
+
+    BotProtectionConfig:
+      type: object
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [cookie, javascript, captcha]
+        cookie_ttl_s:
+          type: integer
+        pow_difficulty:
+          type: integer
+        captcha_alphabet:
+          type: string
+        bypass:
+          type: object
+          properties:
+            ip_cidrs:
+              type: array
+              items:
+                type: string
+            asns:
+              type: array
+              items:
+                type: integer
+            countries:
+              type: array
+              items:
+                type: string
+            user_agents:
+              type: array
+              items:
+                type: string
+            rdns:
+              type: array
+              items:
+                type: string
+        only_country:
+          type: array
+          nullable: true
+          items:
+            type: string
 
     PathRule:
       type: object
