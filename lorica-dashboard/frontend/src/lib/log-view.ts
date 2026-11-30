@@ -2,9 +2,11 @@
  * What the HTTP and the stream access log tables share: the time-range
  * filter, the timestamp format, and the read of the store a node filter
  * choice names, with responses that are no longer the latest dropped.
+ * Then what the HTTP table alone needs: the export window's defaults,
+ * the fan-in read past one page, and the merge of the live tail.
  */
 
-import type { ApiResponse } from './api';
+import type { ApiResponse, FleetPage, LogEntry } from './api';
 
 /** The time-range filter's choices: `ms` back from now, `0` for no lower bound. */
 export const TIME_RANGES: readonly { value: string; label: string; ms: number }[] = [
@@ -73,4 +75,61 @@ function settle<T>(res: ApiResponse<T>, show: (data: T) => void): ScopedOutcome 
   if (res.error) return { stale: false, error: res.error.message };
   if (res.data !== undefined) show(res.data);
   return { stale: false, error: '' };
+}
+
+/**
+ * A `datetime-local` input's value for `d`, in the browser's own zone.
+ *
+ * The input reads its value as local time, so a UTC rendering such as
+ * `toISOString()` would be read back shifted by the zone's offset.
+ */
+export function toDatetimeLocal(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/**
+ * Up to `limit` fan-in rows, newest first, read page by page.
+ *
+ * The server caps a page and hands back a cursor when there may be
+ * more, so a limit above its cap is met by following the cursor rather
+ * than by stopping, silently, at the first page.
+ */
+export async function readFleetPages<T>(
+  limit: number,
+  readPage: (page: { limit: number; before_id?: number }) => Promise<ApiResponse<FleetPage<T>>>,
+): Promise<ApiResponse<T[]>> {
+  const rows: T[] = [];
+  let before: number | undefined;
+  while (rows.length < limit) {
+    const res = await readPage({ limit: limit - rows.length, ...(before === undefined ? {} : { before_id: before }) });
+    if (res.error) return { error: res.error };
+    if (!res.data) break;
+    rows.push(...res.data.rows);
+    if (res.data.next_cursor === null || res.data.rows.length === 0) break;
+    before = res.data.next_cursor;
+  }
+  return { data: rows.slice(0, limit) };
+}
+
+/**
+ * The key of one row of this node's table.
+ *
+ * The live tail numbers its rows in the in-memory ring and the stored
+ * read numbers them in the database, so the same id can name two
+ * requests once both are on screen. The request id names one request
+ * in both.
+ */
+export function logRowKey(entry: LogEntry): string {
+  return entry.request_id || `id:${entry.id}`;
+}
+
+/**
+ * A stored page with the live-tail rows that arrived while it was read
+ * and are not in it, oldest first, the newest `limit` kept.
+ */
+export function mergeLiveTail(stored: LogEntry[], tail: LogEntry[], limit: number): LogEntry[] {
+  const storedIds = new Set(stored.map((e) => e.request_id).filter((id) => id !== ''));
+  const fresh = tail.filter((e) => e.request_id === '' || !storedIds.has(e.request_id));
+  return [...stored, ...fresh].slice(-limit);
 }
