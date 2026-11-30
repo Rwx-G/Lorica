@@ -9,8 +9,8 @@
   <img src="https://img.shields.io/badge/version-1.11.0-brightgreen.svg" alt="Version">
   <img src="https://img.shields.io/badge/Rust-2024-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/Platform-Linux-0078D6.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/Lorica%20Tests-4849-brightgreen.svg" alt="Lorica Tests">
-  <img src="https://img.shields.io/badge/Pingora%20Tests-921-blue.svg" alt="Inherited Tests">
+  <img src="https://img.shields.io/badge/Lorica%20Tests-5005-brightgreen.svg" alt="Lorica Tests">
+  <img src="https://img.shields.io/badge/Pingora%20Tests-939-blue.svg" alt="Inherited Tests">
 </p>
 
 ---
@@ -771,13 +771,13 @@ cargo test -p lorica-cluster --tests
 cd lorica-dashboard/frontend && pnpm install --frozen-lockfile && pnpm run check && pnpm run lint && pnpm exec vitest run
 ```
 
-At 1.11.0 the two product-crate steps run 4849 Rust tests and the
-forked-crate step 921; the rustls build runs 597 more, most of them the
+At 1.11.0 the two product-crate steps run 5005 Rust tests and the
+forked-crate step 939; the rustls build runs 605 more, most of them the
 default-feature tests of `lorica-core` and `lorica-lb` again with TLS on,
-so they are left out of the forked figure. The frontend suite is 1106
-Vitest cases across 63 files.
+so they are left out of the forked figure. The frontend suite is 1435
+Vitest cases across 94 files.
 
-The `lorica` binary crate carries 34 end-to-end binaries under
+The `lorica` binary crate carries 35 end-to-end binaries under
 `lorica/tests/` that drive a real Pingora `Server` against mock backends
 (mTLS, the certificate for a client dialing an IP, response rewriting, mirroring, forward auth, stale-while-revalidate,
 the connection pre-filter, canary and header routing, config reload, rate
