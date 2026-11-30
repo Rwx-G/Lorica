@@ -57,6 +57,15 @@ pub enum CommandType {
     /// the orphan `Arc<ProxyConfig>` is freed instead of pinning memory
     /// until the next reload (audit M-7).
     ConfigReloadAbort = 14,
+    /// Supervisor -> worker, legacy channel: drop one IP from the
+    /// worker's ban map (`ban_ip` carries it). The operator's unban
+    /// from `DELETE /api/v1/bans/{ip}`, which in supervisor mode has no
+    /// map of its own to remove it from.
+    UnbanIp = 15,
+    /// Supervisor -> worker, legacy channel: fetch the IP blocklist
+    /// again now, as `POST /api/v1/waf/blocklist/reload` asked, rather
+    /// than at the next periodic refresh.
+    BlocklistRefresh = 16,
 }
 
 impl CommandType {
@@ -76,6 +85,8 @@ impl CommandType {
             12 => Self::ConfigReloadPrepare,
             13 => Self::ConfigReloadCommit,
             14 => Self::ConfigReloadAbort,
+            15 => Self::UnbanIp,
+            16 => Self::BlocklistRefresh,
             _ => Self::Unspecified,
         }
     }
@@ -230,6 +241,20 @@ impl Command {
             ban_ip: ip.into(),
             ban_duration_s: duration_s,
             ban_reason,
+            payload: None,
+        }
+    }
+
+    /// Create an UnbanIp command for `ip`, carried in the `ban_ip`
+    /// field the BanIp command uses.
+    pub fn unban_ip(sequence: u64, ip: impl Into<String>) -> Self {
+        Self {
+            command_type: CommandType::UnbanIp as i32,
+            sequence,
+            timestamp_ms: now_ms(),
+            ban_ip: ip.into(),
+            ban_duration_s: 0,
+            ban_reason: 0,
             payload: None,
         }
     }
@@ -927,6 +952,17 @@ mod tests {
             CommandType::Shutdown,
             CommandType::MetricsRequest,
             CommandType::BanIp,
+            CommandType::RateLimitQuery,
+            CommandType::RateLimitDelta,
+            CommandType::VerdictLookup,
+            CommandType::VerdictPush,
+            CommandType::BreakerQuery,
+            CommandType::BreakerReport,
+            CommandType::ConfigReloadPrepare,
+            CommandType::ConfigReloadCommit,
+            CommandType::ConfigReloadAbort,
+            CommandType::UnbanIp,
+            CommandType::BlocklistRefresh,
         ] {
             assert_eq!(CommandType::from_i32(ct as i32), ct);
         }
@@ -991,6 +1027,17 @@ mod tests {
         // Verify protobuf roundtrip
         let encoded = cmd.encode_to_vec();
         let decoded = Command::decode(&encoded[..]).expect("decode failed");
+        assert_eq!(decoded, cmd);
+    }
+
+    #[test]
+    fn test_unban_ip_command() {
+        use prost::Message;
+
+        let cmd = Command::unban_ip(7, "192.0.2.10");
+        assert_eq!(cmd.typed_command(), CommandType::UnbanIp);
+        assert_eq!(cmd.ban_ip, "192.0.2.10");
+        let decoded = Command::decode(&cmd.encode_to_vec()[..]).expect("decode failed");
         assert_eq!(decoded, cmd);
     }
 

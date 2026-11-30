@@ -191,6 +191,10 @@ pub enum Mode {
         /// here after a successful verify+stage to start the zero-downtime
         /// handoff.
         upgrade_trigger: UpgradeTrigger,
+        /// The per-worker command tasks' feed of one-off instructions
+        /// (an unban, a blocklist refetch): the state that answers them
+        /// lives in each worker, not in this process.
+        worker_directives: tokio::sync::broadcast::Sender<crate::workers::WorkerDirective>,
     },
     /// Test harness: no proxy-side handles.
     Test,
@@ -404,6 +408,21 @@ impl AppState {
         } = &self.mode
         {
             metrics_refresher.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Supervisor feed of [`crate::workers::WorkerDirective`]s to every
+    /// worker. `None` outside supervisor mode.
+    pub fn worker_directives(
+        &self,
+    ) -> Option<&tokio::sync::broadcast::Sender<crate::workers::WorkerDirective>> {
+        if let Mode::Supervisor {
+            worker_directives, ..
+        } = &self.mode
+        {
+            Some(worker_directives)
         } else {
             None
         }

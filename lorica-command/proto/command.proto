@@ -16,7 +16,8 @@ message Command {
   uint64 sequence = 2;          // Monotonic sequence for request-response matching
   uint64 timestamp_ms = 3;      // Unix timestamp in milliseconds
 
-  // Legacy BanIp fields (only set when command_type == BAN_IP).
+  // Legacy BanIp fields (only set when command_type == BAN_IP;
+  // `ban_ip` alone also carries the address of an UNBAN_IP).
   string ban_ip = 4;
   uint64 ban_duration_s = 5;
   // Why the IP is being banned (encodes lorica_api::ban::BanReason).
@@ -56,6 +57,8 @@ enum CommandType {
   CONFIG_RELOAD_PREPARE = 12;    // Supervisor -> worker prepare new generation
   CONFIG_RELOAD_COMMIT = 13;     // Supervisor -> worker commit prepared gen
   CONFIG_RELOAD_ABORT = 14;      // Supervisor -> worker drop prepared gen
+  UNBAN_IP = 15;                 // Supervisor -> worker drop one ban (ban_ip)
+  BLOCKLIST_REFRESH = 16;        // Supervisor -> worker fetch the IP blocklist now
 }
 
 // Responses matched to commands by `sequence`.

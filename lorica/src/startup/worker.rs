@@ -519,6 +519,32 @@ pub(crate) fn run_worker(
                             warn!(error = %e, "failed to send BanIp response");
                         }
                     }
+                    CommandType::UnbanIp => {
+                        if cmd_ban_list.remove(&cmd.ban_ip).is_some() {
+                            info!(worker_id = id, ip = %cmd.ban_ip, "lifted a ban on the supervisor's order");
+                        }
+                        let resp = Response::ok(cmd.sequence);
+                        if let Err(e) = channel.send(&resp).await {
+                            warn!(error = %e, "failed to send UnbanIp response");
+                        }
+                    }
+                    CommandType::BlocklistRefresh => {
+                        // The fetch takes seconds; the channel answers
+                        // now and the list is swapped in when it lands.
+                        if cmd_waf_engine.ip_blocklist().is_enabled() {
+                            let engine = Arc::clone(&cmd_waf_engine);
+                            tokio::spawn(async move {
+                                match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist()).await {
+                                    Ok(count) => info!(worker_id = id, count, "IP blocklist refetched on request"),
+                                    Err(e) => warn!(worker_id = id, error = %e, "IP blocklist refetch failed, keeping the previous list"),
+                                }
+                            });
+                        }
+                        let resp = Response::ok(cmd.sequence);
+                        if let Err(e) = channel.send(&resp).await {
+                            warn!(error = %e, "failed to send BlocklistRefresh response");
+                        }
+                    }
                     CommandType::Unspecified => {
                         warn!(worker_id = id, "received unspecified command");
                     }

@@ -5719,6 +5719,10 @@ async fn test_state_with_workers() -> (AppState, SessionStore, RateLimiter) {
             // exists only to satisfy the Supervisor variant, and its
             // receiver is dropped at once (nothing sends on it).
             upgrade_trigger: tokio::sync::mpsc::channel(1).0,
+            worker_directives: tokio::sync::broadcast::channel(
+                crate::workers::WORKER_DIRECTIVE_CAPACITY,
+            )
+            .0,
         },
         waf_event_buffer: None,
         waf_engine: None,
@@ -6624,6 +6628,72 @@ async fn list_bans_includes_reason() {
     assert_eq!(body["data"]["bans"][0]["reason"], "waf_flood");
 }
 
+/// Supervisor mode holds no ban map: the unban reaches every worker as a
+/// directive, and the listing drops the IP without waiting for the
+/// workers' next report. Before, it answered 404 "ban list not
+/// available" while the listing showed the ban.
+#[tokio::test]
+async fn test_unban_in_worker_mode_reaches_every_worker() {
+    let (state, session_store, rate_limiter) = test_state_with_workers().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let mut directives = state
+        .worker_directives()
+        .expect("supervisor mode")
+        .subscribe();
+    let agg = Arc::clone(state.aggregated_metrics().expect("supervisor mode"));
+    agg.update_worker(
+        1,
+        0,
+        0,
+        0,
+        vec![(
+            "192.0.2.10".to_string(),
+            300,
+            600,
+            crate::ban::BanReason::WafCriticalRule,
+        )],
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        crate::workers::CaptureGauges::default(),
+        0,
+    )
+    .await;
+
+    let router = app(state, session_store, rate_limiter);
+    let delete = |ip: &str| {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/bans/{ip}"))
+            .header("Cookie", &cookie)
+            .body(Body::empty())
+            .expect("test setup")
+    };
+    let response = router
+        .clone()
+        .oneshot(delete("192.0.2.10"))
+        .await
+        .expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        directives
+            .try_recv()
+            .expect("a directive went to the workers"),
+        crate::workers::WorkerDirective::Unban("192.0.2.10".to_string())
+    );
+    assert!(
+        agg.merged_ban_list().await.is_empty(),
+        "the listing forgets the ban at once"
+    );
+
+    let response = router
+        .oneshot(delete("192.0.2.10"))
+        .await
+        .expect("test setup");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 // ---- Hot binary upgrade (Story 8.4) ----
 
 /// Read the live value of `lorica_hot_upgrade_total{outcome=...}` from
@@ -7102,6 +7172,10 @@ async fn a_supervisor_previews_a_handoff_with_the_workers_counters_pulled_first(
         aggregated_metrics: Arc::new(crate::workers::AggregatedMetrics::new()),
         metrics_refresher: Some(refresher),
         upgrade_trigger,
+        worker_directives: tokio::sync::broadcast::channel(
+            crate::workers::WORKER_DIRECTIVE_CAPACITY,
+        )
+        .0,
     };
     let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
 
