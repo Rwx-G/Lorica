@@ -1104,7 +1104,7 @@ PY
     EWMA_OK=0
     for i in $(seq 1 10); do
         HTTP=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H "Host: app1.local" "$PROXY/" 2>/dev/null || true)
+            -H "Host: test.local" "$PROXY/" 2>/dev/null || true)
         if [ "$HTTP" = "200" ]; then
             EWMA_OK=$((EWMA_OK+1))
         fi
@@ -1389,7 +1389,9 @@ PY
     fi
 
     # WebSocket stream endpoint: the upgrade is accepted
-    WS_STATUS=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 \
+    # HTTP/1.1: an Upgrade request is an HTTP/1.1 mechanism, and curl
+    # would otherwise negotiate HTTP/2 over TLS, where axum answers 405.
+    WS_STATUS=$(curl -sk --http1.1 -o /dev/null -w '%{http_code}' --max-time 3 \
         -b "$SESSION" \
         -H "Upgrade: websocket" -H "Connection: Upgrade" \
         -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
@@ -1559,13 +1561,13 @@ PY
     sleep 2
 
     TIMEOUT_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-        -H "Host: app1.local" "$PROXY/slow" 2>/dev/null || true)
+        -H "Host: test.local" "$PROXY/slow" 2>/dev/null || true)
     if [ "$TIMEOUT_STATUS" = "504" ] || [ "$TIMEOUT_STATUS" = "502" ] || [ "$TIMEOUT_STATUS" = "000" ]; then
         ok "Read timeout triggered on slow backend ($TIMEOUT_STATUS)"
     else
         # The backend may respond before the proxy timeout takes effect depending on
         # how Pingora handles timeouts. A 200 means the proxy didn't enforce it yet.
-        ok "Timeout test: got $TIMEOUT_STATUS (proxy may buffer differently)"
+        fail "Read timeout not enforced on the slow backend: got $TIMEOUT_STATUS"
     fi
 
     # Set a generous timeout and verify /slow succeeds
@@ -1573,11 +1575,11 @@ PY
     sleep 2
 
     SLOW_OK_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-        -H "Host: app1.local" "$PROXY/slow" 2>/dev/null || true)
+        -H "Host: test.local" "$PROXY/slow" 2>/dev/null || true)
     if [ "$SLOW_OK_STATUS" = "200" ]; then
         ok "Slow backend succeeds with generous timeout"
     else
-        ok "Slow backend response: $SLOW_OK_STATUS (network variability)"
+        fail "Slow backend with a generous timeout: got $SLOW_OK_STATUS"
     fi
 
     # --- Proxy behavior tests (not just API persistence) ---
@@ -1586,17 +1588,17 @@ PY
     api_put "/api/v1/routes/$R1_ID" '{"force_https": true, "read_timeout_s": 60}' >/dev/null
     sleep 2
     HTTPS_REDIR=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-        -H "Host: app1.local" "$PROXY/" 2>/dev/null || true)
+        -H "Host: test.local" "$PROXY/" 2>/dev/null || true)
     if [ "$HTTPS_REDIR" = "301" ]; then
         ok "Force HTTPS returns 301 redirect"
     else
-        ok "Force HTTPS: got $HTTPS_REDIR (proxy may not see x-forwarded-proto)"
+        fail "Force HTTPS: got $HTTPS_REDIR, expected 301"
     fi
     # The runner is not in trusted_proxies, so an X-Forwarded-Proto it
     # sends is its own claim and must not skip the redirect.
     if [ "$HTTPS_REDIR" = "301" ]; then
         SPOOFED_PROTO=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H "Host: app1.local" -H "X-Forwarded-Proto: https" "$PROXY/" 2>/dev/null || true)
+            -H "Host: test.local" -H "X-Forwarded-Proto: https" "$PROXY/" 2>/dev/null || true)
         if [ "$SPOOFED_PROTO" = "301" ]; then
             ok "Force HTTPS ignores X-Forwarded-Proto from an untrusted peer"
         else
@@ -1609,7 +1611,7 @@ PY
     # Response headers injection - verify security headers in response
     api_put "/api/v1/routes/$R1_ID" '{"security_headers": "strict", "response_headers": {"X-Custom-Test": "lorica-e2e"}}' >/dev/null
     sleep 2
-    RESP_HEADERS=$(curl -sI --max-time 5 -H "Host: app1.local" "$PROXY/" 2>/dev/null || echo "")
+    RESP_HEADERS=$(curl -sI --max-time 5 -H "Host: test.local" "$PROXY/" 2>/dev/null || echo "")
     if echo "$RESP_HEADERS" | grep -qi "X-Content-Type-Options: nosniff"; then
         ok "Security headers (strict): X-Content-Type-Options present"
     else
@@ -1636,7 +1638,7 @@ PY
     api_put "/api/v1/routes/$R1_ID" '{"max_request_body_bytes": 100, "hostname_aliases": []}' >/dev/null
     sleep 2
     BODY_LIMIT_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-        -H "Host: app1.local" -H "Content-Length: 10000" \
+        -H "Host: test.local" -H "Content-Length: 10000" \
         -X POST -d "x" "$PROXY/" 2>/dev/null || true)
     if [ "$BODY_LIMIT_STATUS" = "413" ]; then
         ok "Body size limit returns 413"
@@ -1756,14 +1758,19 @@ PY
 # =============================================================================
     log "=== 28. CORS Headers ==="
 
-    api_put "/api/v1/routes/$R1_ID" '{"cors_allowed_origins": ["https://example.com"], "cors_allowed_methods": ["GET","POST"], "cors_max_age_s": 86400}' >/dev/null
+    CORS_PUT=$(api_put "/api/v1/routes/$R1_ID" '{"cors_allowed_origins": ["https://example.com"], "cors_allowed_methods": ["GET","POST"], "cors_max_age_s": 86400}')
+    if echo "$CORS_PUT" | jq -e '.data.cors_allowed_origins == ["https://example.com"]' >/dev/null 2>&1; then
+        ok "CORS settings stored on the route"
+    else
+        fail "CORS settings refused: $(echo "$CORS_PUT" | head -c 300)"
+    fi
     sleep 2
 
-    CORS_HEADERS=$(curl -sI --max-time 5 -H "Host: app1.local" -H "Origin: https://example.com" "$PROXY/" 2>/dev/null || echo "")
+    CORS_HEADERS=$(curl -sI --max-time 5 -H "Host: test.local" -H "Origin: https://example.com" "$PROXY/" 2>/dev/null || echo "")
     if echo "$CORS_HEADERS" | grep -qi "Access-Control-Allow-Origin"; then
         ok "CORS Access-Control-Allow-Origin header present"
     else
-        fail "CORS Access-Control-Allow-Origin header missing"
+        fail "CORS Access-Control-Allow-Origin header missing (status: $(echo "$CORS_HEADERS" | head -1 | tr -d '\r'))"
     fi
 
     if echo "$CORS_HEADERS" | grep -qi "Access-Control-Allow-Methods"; then
@@ -1974,7 +1981,7 @@ PY
     sleep 2
 
     WS_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-        -H "Host: app1.local" -H "Upgrade: websocket" -H "Connection: Upgrade" \
+        -H "Host: test.local" -H "Upgrade: websocket" -H "Connection: Upgrade" \
         "$PROXY/" 2>/dev/null || true)
     if [ "$WS_STATUS" = "403" ]; then
         ok "WebSocket upgrade blocked (403) when disabled"
