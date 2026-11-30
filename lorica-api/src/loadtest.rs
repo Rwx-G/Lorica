@@ -70,8 +70,32 @@ pub struct CreateLoadTestConfig {
     pub duration_s: Option<i32>,
     /// Auto-abort threshold on error rate (0.0..=100.0).
     pub error_threshold_pct: Option<f64>,
-    /// Cron expression for scheduled runs. `None` = manual only.
+    /// Cron expression for scheduled runs, in UTC (see
+    /// [`lorica_bench::scheduler::CronSchedule`]). Absent or empty =
+    /// manual only.
     pub schedule_cron: Option<String>,
+}
+
+/// `raw` as stored: trimmed, `None` when empty (manual runs only), and
+/// refused when it is no schedule the scheduler can fire.
+fn stored_cron(raw: &str) -> Result<Option<String>, ApiError> {
+    let cron = raw.trim();
+    if cron.is_empty() {
+        return Ok(None);
+    }
+    lorica_bench::scheduler::CronSchedule::parse(cron)
+        .map_err(|reason| ApiError::BadRequest(format!("schedule_cron: {reason}")))?;
+    Ok(Some(cron.to_string()))
+}
+
+/// `method` as stored: uppercase, so `get` reads as `GET`.
+fn stored_method(method: &str) -> String {
+    method.trim().to_ascii_uppercase()
+}
+
+/// Refuse a configuration [`LoadTestConfig::validate`] refuses.
+fn check_config(config: &LoadTestConfig) -> Result<(), ApiError> {
+    config.validate().map_err(ApiError::BadRequest)
 }
 
 /// Validate that the load test target URL points to a configured
@@ -170,6 +194,9 @@ fn validate_target_url(
 }
 
 /// POST /api/v1/loadtest/configs - create a new load test configuration. Target must match a configured route.
+///
+/// Refused with 400 when a field is out of the bounds of
+/// [`LoadTestConfig::validate`] or the schedule does not parse.
 pub async fn create_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -185,23 +212,31 @@ pub async fn create_config(
     })
     .await?;
 
+    let schedule_cron = match body.schedule_cron.as_deref() {
+        Some(raw) => stored_cron(raw)?,
+        None => None,
+    };
     let now = Utc::now();
     let config = LoadTestConfig {
         id: new_id(),
         name: body.name,
         target_url: body.target_url,
-        method: body.method.unwrap_or_else(|| "GET".to_string()),
+        method: body
+            .method
+            .as_deref()
+            .map_or_else(|| "GET".to_string(), stored_method),
         headers: body.headers.unwrap_or_default(),
         body: body.body,
         concurrency: body.concurrency.unwrap_or(10),
         requests_per_second: body.requests_per_second.unwrap_or(100),
         duration_s: body.duration_s.unwrap_or(30),
         error_threshold_pct: body.error_threshold_pct.unwrap_or(10.0),
-        schedule_cron: body.schedule_cron,
+        schedule_cron,
         enabled: true,
         created_at: now,
         updated_at: now,
     };
+    check_config(&config)?;
 
     let config = db_blocking(&state.store, move |store| {
         store
@@ -250,13 +285,16 @@ pub struct UpdateLoadTestConfig {
     pub duration_s: Option<i32>,
     /// New auto-abort error-rate threshold (%).
     pub error_threshold_pct: Option<f64>,
-    /// New cron schedule (`None` + missing = manual).
+    /// New cron schedule, in UTC; the empty string clears it (manual
+    /// runs only), absent leaves it as it is.
     pub schedule_cron: Option<String>,
     /// Enable / disable scheduled runs.
     pub enabled: Option<bool>,
 }
 
 /// PUT /api/v1/loadtest/configs/:id - patch fields on a saved load test configuration.
+///
+/// The patched configuration is held to the rules of [`create_config`].
 pub async fn update_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -284,7 +322,7 @@ pub async fn update_config(
             config.target_url = v;
         }
         if let Some(v) = body.method {
-            config.method = v;
+            config.method = stored_method(&v);
         }
         if let Some(v) = body.headers {
             config.headers = v;
@@ -305,16 +343,15 @@ pub async fn update_config(
             config.error_threshold_pct = v;
         }
         if let Some(v) = body.schedule_cron {
-            config.schedule_cron = Some(v);
+            config.schedule_cron = stored_cron(&v)?;
         }
         if let Some(v) = body.enabled {
             config.enabled = v;
         }
         config.updated_at = Utc::now();
+        check_config(&config)?;
 
-        store
-            .update_load_test_config(&config)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        store.update_load_test_config(&config)?;
 
         Ok::<_, ApiError>((before_config, config))
     })
@@ -344,21 +381,23 @@ pub async fn delete_config(
     Extension(session): Extension<Session>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let id = db_blocking(&state.store, move |store| {
-        store
-            .delete_load_test_config(&id)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        Ok::<_, ApiError>(id)
+    let (id, before_config) = db_blocking(&state.store, move |store| {
+        let before_config = store
+            .get_load_test_config(&id)?
+            .ok_or_else(|| ApiError::NotFound(format!("load test config {id}")))?;
+        store.delete_load_test_config(&id)?;
+        Ok::<_, ApiError>((id, before_config))
     })
     .await?;
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let before = serde_json::to_value(&before_config).ok();
     crate::audit::record(
         &state,
         &audit_ctx,
         "loadtest.config_delete",
         ("loadtest_config", &id),
-        None,
+        before.as_ref(),
         None,
     )
     .await;
@@ -405,14 +444,7 @@ pub async fn start_test(
         })));
     }
 
-    // Run the test in a background task, tracked so graceful
-    // shutdown waits for it to finish (bounded by the supervisor
-    // drain timeout) rather than leaving partial results.
-    let engine = Arc::clone(engine);
-    let store = Arc::clone(&state.store);
-    state.task_tracker.spawn(async move {
-        engine.run(&config, &store).await;
-    });
+    launch(&state, engine, config).await?;
 
     // Recorded only on the actual launch path, not on the
     // requires_confirmation early return above.
@@ -431,6 +463,31 @@ pub async fn start_test(
         "status": "started",
         "config_id": config_id
     })))
+}
+
+/// Hold `engine` for a run of `config` and run it in a background task,
+/// tracked so graceful shutdown waits for it to finish (bounded by the
+/// supervisor drain timeout) rather than leaving partial results.
+///
+/// # Errors
+///
+/// `Conflict` when a run holds the engine: the claim is the check, so
+/// two starts racing cannot both run.
+async fn launch(
+    state: &AppState,
+    engine: &Arc<lorica_bench::LoadTestEngine>,
+    config: LoadTestConfig,
+) -> Result<(), ApiError> {
+    let claim = engine
+        .try_claim(&config)
+        .await
+        .ok_or_else(|| ApiError::Conflict("a load test is already running".into()))?;
+    let engine = Arc::clone(engine);
+    let store = Arc::clone(&state.store);
+    state.task_tracker.spawn(async move {
+        engine.run(claim, &config, &store).await;
+    });
+    Ok(())
 }
 
 /// POST /api/v1/loadtest/start/:config_id/confirm - launch a load test that exceeds safe limits, after explicit user confirmation.
@@ -455,15 +512,7 @@ pub async fn start_test_confirmed(
         .as_ref()
         .ok_or_else(|| ApiError::Internal("load test engine not available".into()))?;
 
-    if engine.is_running().await {
-        return Err(ApiError::Conflict("a load test is already running".into()));
-    }
-
-    let engine = Arc::clone(engine);
-    let store = Arc::clone(&state.store);
-    state.task_tracker.spawn(async move {
-        engine.run(&config, &store).await;
-    });
+    launch(&state, engine, config).await?;
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
@@ -502,6 +551,11 @@ pub async fn get_status(
 }
 
 /// POST /api/v1/loadtest/abort - request that the running load test stop.
+///
+/// `409` when no test is running, and nothing is audited then. The
+/// aborted run keeps the engine until its in-flight requests end and its
+/// result is stored; `GET /loadtest/status` reports it `active` and
+/// `aborted` meanwhile.
 pub async fn abort_test(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -513,14 +567,17 @@ pub async fn abort_test(
         .as_ref()
         .ok_or_else(|| ApiError::Internal("load test engine not available".into()))?;
 
-    engine.abort().await;
+    let running = engine.progress().await.map(|progress| progress.config_id);
+    if !engine.abort().await {
+        return Err(ApiError::Conflict("no load test is running".into()));
+    }
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
         "loadtest.abort",
-        ("loadtest", ""),
+        ("loadtest_config", running.as_deref().unwrap_or_default()),
         None,
         None,
     )
@@ -529,17 +586,24 @@ pub async fn abort_test(
     Ok(json_data(serde_json::json!({"status": "abort_requested"})))
 }
 
+/// The results of `config_id`, newest first; `NotFound` for an unknown
+/// configuration.
+fn results_of(
+    store: &lorica_config::ConfigStore,
+    config_id: &str,
+) -> Result<Vec<lorica_config::models::LoadTestResult>, ApiError> {
+    store
+        .get_load_test_config(config_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("load test config {config_id}")))?;
+    Ok(store.list_load_test_results(config_id)?)
+}
+
 /// GET /api/v1/loadtest/results/:config_id - list every persisted result for a config (newest first).
 pub async fn get_results(
     Extension(state): Extension<AppState>,
     Path(config_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let results = db_blocking(&state.store, move |store| {
-        store
-            .list_load_test_results(&config_id)
-            .map_err(|e| ApiError::Internal(e.to_string()))
-    })
-    .await?;
+    let results = db_blocking(&state.store, move |store| results_of(store, &config_id)).await?;
     Ok(json_data(results))
 }
 
@@ -549,12 +613,7 @@ pub async fn compare_results(
     Path(config_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let lookup_id = config_id.clone();
-    let results = db_blocking(&state.store, move |store| {
-        store
-            .list_load_test_results(&lookup_id)
-            .map_err(|e| ApiError::Internal(e.to_string()))
-    })
-    .await?;
+    let results = db_blocking(&state.store, move |store| results_of(store, &lookup_id)).await?;
 
     if results.is_empty() {
         return Err(ApiError::NotFound(format!(
@@ -651,9 +710,7 @@ pub async fn clone_config(
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), ApiError> {
     let cloned = db_blocking(&state.store, move |store| {
         let new_name = body.name.unwrap_or_else(|| format!("Copy of {id}"));
-        store
-            .clone_load_test_config(&id, &new_name)
-            .map_err(|e| ApiError::Internal(e.to_string()))
+        Ok::<_, ApiError>(store.clone_load_test_config(&id, &new_name)?)
     })
     .await?;
 
@@ -864,3 +921,6 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod handler_tests;

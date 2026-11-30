@@ -29,8 +29,17 @@ use tokio::sync::Mutex as TokioMutex;
 use tracing::{info, warn};
 
 /// Real-time snapshot of a running load test.
+///
+/// `active` is true for as long as the run holds the engine, an aborted
+/// one included until its in-flight requests are done and its result is
+/// stored: a new run is refused until then, and `aborted` with
+/// `abort_reason` say why it stops.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadTestProgress {
+    /// `LoadTestConfig.id` of the run.
+    pub config_id: String,
+    /// `LoadTestConfig.name` of the run.
+    pub config_name: String,
     pub total_requests: i64,
     pub successful_requests: i64,
     pub failed_requests: i64,
@@ -45,6 +54,8 @@ pub struct LoadTestProgress {
 
 /// Shared state for a running load test.
 struct RunState {
+    config_id: String,
+    config_name: String,
     total: AtomicI64,
     success: AtomicI64,
     failed: AtomicI64,
@@ -58,8 +69,10 @@ struct RunState {
 }
 
 impl RunState {
-    fn new() -> Self {
+    fn new(config: &LoadTestConfig) -> Self {
         Self {
+            config_id: config.id.clone(),
+            config_name: config.name.clone(),
             total: AtomicI64::new(0),
             success: AtomicI64::new(0),
             failed: AtomicI64::new(0),
@@ -121,6 +134,8 @@ impl RunState {
         let latency_sum = self.latency_sum_ms.load(Ordering::Relaxed) as f64;
 
         LoadTestProgress {
+            config_id: self.config_id.clone(),
+            config_name: self.config_name.clone(),
             total_requests: total,
             successful_requests: success,
             failed_requests: failed,
@@ -140,7 +155,7 @@ impl RunState {
                 0.0
             },
             elapsed_s: elapsed,
-            active: !self.aborted.load(Ordering::Relaxed),
+            active: true,
             aborted: self.aborted.load(Ordering::Relaxed),
             abort_reason: self.abort_reason.lock().ok().and_then(|r| r.clone()),
         }
@@ -212,10 +227,34 @@ pub fn describe_exceeded_limits(config: &LoadTestConfig, limits: &SafeLimits) ->
     warnings
 }
 
+/// The engine's one run slot.
+type RunSlot = Arc<Mutex<Option<Arc<RunState>>>>;
+
+/// The engine held for one run: [`LoadTestEngine::try_claim`] hands it
+/// out to one caller at a time. [`LoadTestEngine::run`] releases it once
+/// the result is stored, and a claim dropped without a run releases it
+/// as it goes.
+pub struct RunClaim {
+    slot: RunSlot,
+    state: Arc<RunState>,
+}
+
+impl Drop for RunClaim {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, &self.state))
+        {
+            *slot = None;
+        }
+    }
+}
+
 /// Load test engine that generates HTTP traffic against a target.
 pub struct LoadTestEngine {
     http_client: reqwest::Client,
-    current_run: TokioMutex<Option<Arc<RunState>>>,
+    current_run: RunSlot,
 }
 
 impl LoadTestEngine {
@@ -229,42 +268,61 @@ impl LoadTestEngine {
 
         Self {
             http_client,
-            current_run: TokioMutex::new(None),
+            current_run: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Check if a load test is currently running.
     pub async fn is_running(&self) -> bool {
-        self.current_run.lock().await.is_some()
+        self.slot().is_some()
+    }
+
+    /// The run slot, locked. Never held across an await.
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<RunState>>> {
+        self.current_run.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Get current progress of the running test.
     pub async fn progress(&self) -> Option<LoadTestProgress> {
-        let guard = self.current_run.lock().await;
-        guard.as_ref().map(|state| state.progress())
+        self.slot().as_ref().map(|state| state.progress())
     }
 
-    /// Abort the currently running test.
-    pub async fn abort(&self) {
-        let guard = self.current_run.lock().await;
-        if let Some(ref state) = *guard {
-            state.abort("user requested abort");
+    /// Abort the currently running test. Returns whether one was running.
+    pub async fn abort(&self) -> bool {
+        match *self.slot() {
+            Some(ref state) => {
+                state.abort("user requested abort");
+                true
+            }
+            None => false,
         }
     }
 
-    /// Execute a load test and return the result.
+    /// Hold the engine for a run of `config`, or `None` when a run holds
+    /// it already. The check and the hold are one step under one lock,
+    /// so two starts racing cannot both run.
+    pub async fn try_claim(&self, config: &LoadTestConfig) -> Option<RunClaim> {
+        let mut slot = self.slot();
+        if slot.is_some() {
+            return None;
+        }
+        let state = Arc::new(RunState::new(config));
+        *slot = Some(Arc::clone(&state));
+        Some(RunClaim {
+            slot: Arc::clone(&self.current_run),
+            state,
+        })
+    }
+
+    /// Execute the load test `claim` holds the engine for, store its
+    /// result, release the engine and return the result.
     pub async fn run(
         &self,
+        claim: RunClaim,
         config: &LoadTestConfig,
         store: &Arc<TokioMutex<ConfigStore>>,
     ) -> LoadTestResult {
-        let state = Arc::new(RunState::new());
-
-        // Set as current run
-        {
-            let mut guard = self.current_run.lock().await;
-            *guard = Some(Arc::clone(&state));
-        }
+        let state = Arc::clone(&claim.state);
 
         let started_at = Utc::now();
         let duration = Duration::from_secs(config.duration_s.max(1) as u64);
@@ -469,11 +527,7 @@ impl LoadTestEngine {
             }
         }
 
-        // Clear current run
-        {
-            let mut guard = self.current_run.lock().await;
-            *guard = None;
-        }
+        drop(claim);
 
         result
     }
@@ -580,9 +634,68 @@ mod tests {
         assert!(warnings[1].contains("duration"));
     }
 
+    #[tokio::test]
+    async fn a_second_claim_is_refused_until_the_run_ends() {
+        let engine = LoadTestEngine::new();
+        let config = make_test_config();
+        let claim = engine.try_claim(&config).await.expect("the engine is free");
+        assert!(
+            engine.try_claim(&config).await.is_none(),
+            "one run at a time"
+        );
+        assert!(engine.is_running().await);
+        drop(claim);
+        assert!(
+            engine.try_claim(&config).await.is_some(),
+            "a claim dropped without a run releases the engine"
+        );
+    }
+
+    /// Two starts at once used to both pass the `is_running` check and
+    /// run side by side.
+    #[tokio::test]
+    async fn racing_claims_grant_exactly_one() {
+        let engine = Arc::new(LoadTestEngine::new());
+        let config = make_test_config();
+        let attempts: Vec<_> = (0..16)
+            .map(|_| {
+                let engine = Arc::clone(&engine);
+                let config = config.clone();
+                tokio::spawn(async move { engine.try_claim(&config).await })
+            })
+            .collect();
+        // Every claim granted is held until all attempts are in.
+        let mut granted = Vec::new();
+        for attempt in attempts {
+            if let Some(claim) = attempt.await.expect("the attempt ends") {
+                granted.push(claim);
+            }
+        }
+        assert_eq!(granted.len(), 1);
+    }
+
+    /// An aborted run stays `active` until it ends: the dashboard keeps
+    /// its panel and its Run buttons disabled meanwhile.
+    #[tokio::test]
+    async fn an_aborted_run_reports_active_until_it_ends() {
+        let engine = LoadTestEngine::new();
+        assert!(!engine.abort().await, "nothing to abort");
+        let config = make_test_config();
+        let _claim = engine.try_claim(&config).await.expect("the engine is free");
+        assert!(engine.abort().await);
+        let progress = engine.progress().await.expect("the run holds the engine");
+        assert!(progress.active);
+        assert!(progress.aborted);
+        assert_eq!(progress.config_id, "lt1");
+        assert_eq!(
+            progress.abort_reason.as_deref(),
+            Some("user requested abort")
+        );
+    }
+
     #[test]
     fn test_run_state_record() {
-        let state = RunState::new();
+        let state = RunState::new(&make_test_config());
         state.record(100, true);
         state.record(200, false);
         state.record(50, true);
@@ -596,7 +709,7 @@ mod tests {
 
     #[test]
     fn test_run_state_progress() {
-        let state = RunState::new();
+        let state = RunState::new(&make_test_config());
         state.record(100, true);
         state.record(200, false);
 
@@ -610,7 +723,7 @@ mod tests {
 
     #[test]
     fn test_run_state_abort() {
-        let state = RunState::new();
+        let state = RunState::new(&make_test_config());
         state.abort("test abort");
 
         assert!(state.aborted.load(Ordering::Relaxed));
@@ -821,7 +934,7 @@ mod tests {
 
     #[test]
     fn test_run_state_progress_zero_total() {
-        let state = RunState::new();
+        let state = RunState::new(&make_test_config());
         let progress = state.progress();
         assert_eq!(progress.total_requests, 0);
         assert_eq!(progress.successful_requests, 0);

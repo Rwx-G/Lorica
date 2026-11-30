@@ -84,8 +84,11 @@ pub use health_check::{
 };
 pub use hostname_pattern::{matches_any_depth, matches_one_label, specificity};
 pub use loadtest::{
-    LoadTestComparison, LoadTestConfig, LoadTestResult, SAFE_LIMIT_CONCURRENCY,
-    SAFE_LIMIT_DURATION_S, SAFE_LIMIT_RPS,
+    LoadTestComparison, LoadTestConfig, LoadTestResult, LOAD_TEST_CONCURRENCY_MAX,
+    LOAD_TEST_CONCURRENCY_MIN, LOAD_TEST_DURATION_S_MAX, LOAD_TEST_DURATION_S_MIN,
+    LOAD_TEST_ERROR_THRESHOLD_PCT_MAX, LOAD_TEST_ERROR_THRESHOLD_PCT_MIN, LOAD_TEST_METHODS,
+    LOAD_TEST_RPS_MAX, LOAD_TEST_RPS_MIN, SAFE_LIMIT_CONCURRENCY, SAFE_LIMIT_DURATION_S,
+    SAFE_LIMIT_RPS,
 };
 pub use notification::NotificationConfig;
 pub use oidc_issuer::{
