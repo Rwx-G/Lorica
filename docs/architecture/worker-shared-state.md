@@ -724,6 +724,28 @@ slow path involves a SQLite read and TLS material parsing. A worker
 that exceeds the budget is treated as failed; the reload is
 aborted rather than left in a half-committed state.
 
+The commit also re-applies the per-process state every reload path
+shares (`reload::apply_per_process_reload_state`), and since v1.11.0
+that includes the route SLA configs a worker judges requests
+against, beside the stream SLA targets: a target, latency bound or
+success range edited on the dashboard reaches every worker on the
+reload the edit signals.
+
+### Telemetry clear (v1.11.0)
+
+A worker holds telemetry the supervisor's store does not have yet: its
+access-log writer batches inserts, and its SLA collectors keep the
+open minute (and any finished one the 60 s flush tick has not taken)
+in memory. A Logs or SLA clear made on the supervisor alone was undone
+when those landed. The clear handlers now send `TelemetryClear` to
+every worker first, concurrently, with a 5-second budget per worker:
+`access_logs` drains the writer, `sla_route_id` / `sla_stream_id` drop
+that route's or stream's unflushed minutes. The supervisor deletes
+from the store once every worker replied or timed out. A worker that
+does not reply is logged and the clear goes on: a stuck worker must
+not leave the operator unable to clear, and the worst it does is bring
+back its own last rows.
+
 ## 7a. The stream plane (v1.11.0)
 
 Epic 12 added two cross-process mechanisms beside the three above, for

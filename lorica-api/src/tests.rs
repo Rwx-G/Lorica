@@ -5715,6 +5715,7 @@ async fn test_state_with_workers() -> (AppState, SessionStore, RateLimiter) {
             worker_metrics: Arc::new(WorkerMetrics::new()),
             aggregated_metrics: Arc::new(crate::workers::AggregatedMetrics::new()),
             metrics_refresher: None,
+            worker_telemetry_clearer: None,
             // No test drives an upgrade through this state; the trigger
             // exists only to satisfy the Supervisor variant, and its
             // receiver is dropped at once (nothing sends on it).
@@ -7101,6 +7102,7 @@ async fn a_supervisor_previews_a_handoff_with_the_workers_counters_pulled_first(
         worker_metrics: Arc::new(WorkerMetrics::new()),
         aggregated_metrics: Arc::new(crate::workers::AggregatedMetrics::new()),
         metrics_refresher: Some(refresher),
+        worker_telemetry_clearer: None,
         upgrade_trigger,
     };
     let admin = setup_admin_and_login(&state, &sessions, &limiter).await;

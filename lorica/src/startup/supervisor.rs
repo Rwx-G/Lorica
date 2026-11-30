@@ -853,6 +853,14 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 METRICS_PULL_DEDUP_TTL,
             ))
         });
+        let clearer_endpoints = Arc::clone(&worker_rpc_endpoints);
+        let api_worker_telemetry_clearer: lorica_api::workers::WorkerTelemetryClearer =
+            Arc::new(move |request| {
+                Box::pin(clear_worker_telemetry_via_rpc(
+                    Arc::clone(&clearer_endpoints),
+                    request,
+                ))
+            });
         let management_port = cli.management_port;
         let api_db_path = db_path.clone();
         // `task_tracker` is already defined above (before the WAF
@@ -1197,6 +1205,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                     worker_metrics: api_worker_metrics,
                     aggregated_metrics: api_aggregated_metrics,
                     metrics_refresher: Some(api_metrics_refresher),
+                    worker_telemetry_clearer: Some(api_worker_telemetry_clearer),
                     upgrade_trigger: upgrade_tx,
                 },
                 waf_event_buffer: Some(waf_event_buffer),
@@ -3131,6 +3140,52 @@ async fn coordinate_config_reload(
 // ---------------------------------------------------------------------------
 
 const METRICS_PULL_PER_WORKER_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long a worker has to flush its access-log writer and drop its SLA
+/// minutes before a clear goes on without it. A flush is one batched
+/// insert, so this is generous on purpose: a clear is rare and an
+/// operator waits on it.
+const TELEMETRY_CLEAR_PER_WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask every worker registered in `endpoints` to hand over or drop the
+/// telemetry `request` names, concurrently; resolves to the ids of the
+/// workers that did not confirm.
+async fn clear_worker_telemetry_via_rpc(
+    endpoints: Arc<dashmap::DashMap<u32, lorica_command::RpcEndpoint>>,
+    request: lorica_api::workers::WorkerTelemetryClear,
+) -> Vec<u32> {
+    let payload = lorica_command::TelemetryClear {
+        access_logs: request.access_logs,
+        sla_route_id: request.sla_route_id.unwrap_or_default(),
+        sla_stream_id: request.sla_stream_id.unwrap_or_default(),
+    };
+    let targets: Vec<(u32, lorica_command::RpcEndpoint)> = endpoints
+        .iter()
+        .map(|e| (*e.key(), e.value().clone()))
+        .collect();
+    let futures = targets.into_iter().map(|(wid, ep)| {
+        let payload = payload.clone();
+        async move {
+            let res = ep
+                .request_rpc(
+                    lorica_command::CommandType::TelemetryClear,
+                    lorica_command::command::Payload::TelemetryClear(payload),
+                    TELEMETRY_CLEAR_PER_WORKER_TIMEOUT,
+                )
+                .await;
+            let confirmed = matches!(
+                res,
+                Ok(ref resp) if resp.typed_status() == lorica_command::ResponseStatus::Ok
+            );
+            (wid, confirmed)
+        }
+    });
+    futures_util::future::join_all(futures)
+        .await
+        .into_iter()
+        .filter_map(|(wid, confirmed)| (!confirmed).then_some(wid))
+        .collect()
+}
 const METRICS_PULL_DEDUP_TTL: Duration = Duration::from_millis(250);
 
 async fn pull_all_metrics_via_rpc(

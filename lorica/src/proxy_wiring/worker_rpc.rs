@@ -10,7 +10,8 @@
 //!
 //! The pipelined RPC listener spawned on each worker and its
 //! handlers: two-phase config reload (Prepare / Commit / Abort,
-//! WPAR-8) and the metrics snapshot reply (WPAR-7).
+//! WPAR-8), the metrics snapshot reply (WPAR-7), and the telemetry
+//! clear a Logs or SLA clear sends first.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,7 +35,8 @@ pub struct PendingProxyConfig {
 impl LoricaProxy {
     /// Spawn the worker-side pipelined RPC listener that handles
     /// supervisor-initiated commands on the shared RPC channel
-    /// (`ConfigReloadPrepare`, `ConfigReloadCommit`, `MetricsRequest`).
+    /// (`ConfigReloadPrepare`, `ConfigReloadCommit`, `ConfigReloadAbort`,
+    /// `MetricsRequest`, `TelemetryClear`).
     ///
     /// Drops silently on supervisor EOF; dies with the runtime when
     /// the worker shuts down.
@@ -68,6 +70,8 @@ impl LoricaProxy {
     ) -> tokio::task::JoinHandle<()> {
         let proxy_config = Arc::clone(&self.config);
         let pending = Arc::clone(&self.pending_proxy_config);
+        let log_store = self.log_store.clone();
+        let sla_collector = Arc::clone(&self.sla_collector);
         let gate = Arc::new(lorica_command::GenerationGate::new());
         let metrics_ctx = WorkerMetricsCtx {
             ban_list: Arc::clone(&self.ban_list),
@@ -112,6 +116,9 @@ impl LoricaProxy {
                     }
                     lorica_command::CommandType::MetricsRequest => {
                         handle_metrics_request(inc, &metrics_ctx, worker_id).await;
+                    }
+                    lorica_command::CommandType::TelemetryClear => {
+                        handle_telemetry_clear(inc, &log_store, &sla_collector, worker_id).await;
                     }
                     other => {
                         tracing::debug!(
@@ -349,6 +356,43 @@ async fn handle_metrics_request(
             lorica_command::response::Payload::MetricsReport(report),
         ))
         .await;
+}
+
+/// Worker-side handler for `TelemetryClear`: drop the unflushed SLA
+/// minutes named, flush the access-log writer, then reply. The
+/// supervisor clears the store only after every worker replied, so
+/// nothing this worker held before the clear lands after it.
+pub(crate) async fn handle_telemetry_clear(
+    inc: lorica_command::IncomingCommand,
+    log_store: &lorica_api::server::LogStoreSlot,
+    sla_collector: &lorica_bench::SlaCollector,
+    worker_id: u32,
+) {
+    let clear = match inc.command().payload.clone() {
+        Some(lorica_command::command::Payload::TelemetryClear(c)) => c,
+        _ => {
+            let _ = inc.reply_error("malformed TelemetryClear payload").await;
+            return;
+        }
+    };
+    if !clear.sla_route_id.is_empty() {
+        sla_collector.clear_route(&clear.sla_route_id);
+    }
+    if !clear.sla_stream_id.is_empty() {
+        if let Some(collector) = crate::reload::registered_stream_sla_collector() {
+            collector.clear_stream(&clear.sla_stream_id);
+        }
+    }
+    if clear.access_logs {
+        if let Some(writer) = log_store.writer() {
+            if writer.flush().await.is_err() {
+                tracing::warn!(worker_id, "TelemetryClear: the access-log writer is gone");
+                let _ = inc.reply_error("the access-log writer is gone").await;
+                return;
+            }
+        }
+    }
+    let _ = inc.reply(lorica_command::Response::ok(0)).await;
 }
 
 /// Worker-side handler for `ConfigReloadPrepare`. Reads the DB and

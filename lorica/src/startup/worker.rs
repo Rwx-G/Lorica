@@ -537,7 +537,8 @@ pub(crate) fn run_worker(
                     | CommandType::BreakerReport
                     | CommandType::ConfigReloadPrepare
                     | CommandType::ConfigReloadCommit
-                    | CommandType::ConfigReloadAbort => {
+                    | CommandType::ConfigReloadAbort
+                    | CommandType::TelemetryClear => {
                         warn!(
                             worker_id = id,
                             command_type = ?cmd.typed_command(),

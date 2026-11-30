@@ -379,6 +379,57 @@ pub async fn get_workers(
     Ok(json_data(WorkersResponse { workers, total }))
 }
 
+/// What a clear asks every worker to hand over or drop before the
+/// supervisor clears the store.
+///
+/// Under `--workers` each worker batches its access-log rows and holds
+/// its open SLA minutes in memory. A clear made on the supervisor alone
+/// is undone a moment later when those land, so the clear handlers ask
+/// the workers first ([`clear_worker_telemetry`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerTelemetryClear {
+    /// Flush the access-log writer.
+    pub access_logs: bool,
+    /// Drop the unflushed SLA minutes of this route.
+    pub sla_route_id: Option<String>,
+    /// Drop the unflushed SLA minutes of this stream.
+    pub sla_stream_id: Option<String>,
+}
+
+/// Type-erased fan-out of a [`WorkerTelemetryClear`] to every worker,
+/// wired by the supervisor over the pipelined RPC (it lives in the
+/// `lorica` binary, which depends on `lorica-command`). Resolves to the
+/// ids of the workers that did not confirm in time.
+pub type WorkerTelemetryClearer = std::sync::Arc<
+    dyn Fn(WorkerTelemetryClear) -> futures_util::future::BoxFuture<'static, Vec<u32>>
+        + Send
+        + Sync,
+>;
+
+/// Ask every worker to hand over or drop `request`'s telemetry and wait
+/// for them; a no-op outside supervisor mode, where the API's own
+/// process holds everything there is.
+///
+/// A worker that does not confirm is logged and the clear goes on: a
+/// stuck worker must not leave the operator unable to clear at all,
+/// and the worst it does is bring back its own last rows.
+pub async fn clear_worker_telemetry(state: &AppState, request: WorkerTelemetryClear) {
+    let Some(clearer) = state.worker_telemetry_clearer() else {
+        return;
+    };
+    let unconfirmed = clearer(request.clone()).await;
+    if !unconfirmed.is_empty() {
+        tracing::warn!(
+            workers = ?unconfirmed,
+            request = ?request,
+            "workers did not confirm the telemetry clear; their last rows may come back"
+        );
+    }
+}
+
+#[cfg(test)]
+mod clear_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{AggregatedMetrics, CaptureGauges};

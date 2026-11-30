@@ -3257,4 +3257,7 @@ mod tests;
 mod cert_reload_commit_tests;
 
 #[cfg(test)]
+mod telemetry_clear_tests;
+
+#[cfg(test)]
 mod ai_bot_reload_tests;

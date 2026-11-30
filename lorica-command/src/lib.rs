@@ -38,7 +38,8 @@ pub use messages::{
     MetricsReport, RateLimitDelta, RateLimitDeltaResult, RateLimitEntry, RateLimitQuery,
     RateLimitResult, RateLimitSnapshot, RequestCountEntry, Response, ResponseStatus,
     StreamBackendCountersEntry, StreamCountersEntry, StreamCountersReport, StreamLinkCountersEntry,
-    StreamRuleCountersEntry, Verdict, VerdictLookup, VerdictPush, VerdictResult, WafCountEntry,
+    StreamRuleCountersEntry, TelemetryClear, Verdict, VerdictLookup, VerdictPush, VerdictResult,
+    WafCountEntry,
 };
 pub use rpc::{
     Frame, FrameKind, IncomingCommand, IncomingCommands, IncomingRequest, IncomingRequests,

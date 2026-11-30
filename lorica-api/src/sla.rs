@@ -824,11 +824,24 @@ pub async fn clear_route_sla(
     Path(route_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_route_id = route_id.clone();
-    let deleted = db_blocking(&state.store, move |store| {
+    db_blocking(&state.store, move |store| {
         store
             .get_route(&db_route_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("route {db_route_id}")))?;
-
+            .ok_or_else(|| ApiError::NotFound(format!("route {db_route_id}")))
+    })
+    .await?;
+    // The workers' unflushed minutes go before the stored ones, or the
+    // next flush would merge them back into the emptied table.
+    crate::workers::clear_worker_telemetry(
+        &state,
+        crate::workers::WorkerTelemetryClear {
+            sla_route_id: Some(route_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let db_route_id = route_id.clone();
+    let deleted = db_blocking(&state.store, move |store| {
         store
             .delete_sla_buckets_for_route(&db_route_id)
             .map_err(|e| ApiError::Internal(e.to_string()))
@@ -1361,8 +1374,22 @@ pub async fn clear_stream_sla(
     Path(stream_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_stream_id = stream_id.clone();
+    db_blocking(&state.store, move |store| {
+        ensure_stream_held(store, &db_stream_id)
+    })
+    .await?;
+    // The workers' unflushed minutes go before the stored ones, as for
+    // a route.
+    crate::workers::clear_worker_telemetry(
+        &state,
+        crate::workers::WorkerTelemetryClear {
+            sla_stream_id: Some(stream_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let db_stream_id = stream_id.clone();
     let deleted = db_blocking(&state.store, move |store| {
-        ensure_stream_held(store, &db_stream_id)?;
         store
             .delete_stream_sla_buckets(&db_stream_id)
             .map_err(|e| ApiError::Internal(e.to_string()))

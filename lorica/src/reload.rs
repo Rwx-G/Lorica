@@ -254,6 +254,13 @@ pub fn register_stream_sla_collector(collector: Arc<lorica_bench::StreamSlaColle
     let _ = STREAM_SLA_COLLECTOR.set(collector);
 }
 
+/// The stream SLA collector this process registered, if any: what a
+/// worker's `TelemetryClear` handler drops a stream's minutes from.
+pub(crate) fn registered_stream_sla_collector(
+) -> Option<&'static Arc<lorica_bench::StreamSlaCollector>> {
+    STREAM_SLA_COLLECTOR.get()
+}
+
 /// Reload the registered stream SLA collector's targets; a no-op in a
 /// process that registered none.
 async fn apply_stream_sla_configs_from_store(store: &Arc<Mutex<ConfigStore>>) {
