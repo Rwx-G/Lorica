@@ -49,16 +49,7 @@ impl WafEngine {
         pattern: &str,
         severity: u8,
     ) -> Result<(), String> {
-        if pattern.len() > Self::MAX_CUSTOM_PATTERN_LEN {
-            return Err(format!(
-                "pattern exceeds {} bytes",
-                Self::MAX_CUSTOM_PATTERN_LEN
-            ));
-        }
-        let regex = regex::RegexBuilder::new(pattern)
-            .size_limit(Self::MAX_CUSTOM_REGEX_SIZE)
-            .build()
-            .map_err(|e| format!("invalid regex: {e}"))?;
+        let regex = Self::compile_custom_pattern(pattern)?;
         let rule = CustomRule {
             id,
             description,
@@ -69,6 +60,46 @@ impl WafEngine {
         };
         self.custom_rules.write().push((rule, regex));
         Ok(())
+    }
+
+    /// Compile a custom rule's pattern under the caps above, so a
+    /// caller can refuse a pattern before persisting it.
+    ///
+    /// # Errors
+    ///
+    /// The reason, in the words [`Self::add_custom_rule`] gives.
+    pub fn compile_custom_pattern(pattern: &str) -> Result<regex::Regex, String> {
+        if pattern.len() > Self::MAX_CUSTOM_PATTERN_LEN {
+            return Err(format!(
+                "pattern exceeds {} bytes",
+                Self::MAX_CUSTOM_PATTERN_LEN
+            ));
+        }
+        regex::RegexBuilder::new(pattern)
+            .size_limit(Self::MAX_CUSTOM_REGEX_SIZE)
+            .build()
+            .map_err(|e| format!("invalid regex: {e}"))
+    }
+
+    /// Replace every custom rule at once with `rules`, as the store
+    /// holds them.
+    ///
+    /// Every pattern is compiled first and the set is swapped under one
+    /// write, so a request evaluated meanwhile sees the old set or the
+    /// new one, never an empty one between the two. A rule whose
+    /// pattern does not compile is left out and returned with the
+    /// reason.
+    pub fn replace_custom_rules(&self, rules: Vec<CustomRule>) -> Vec<(u32, String)> {
+        let mut compiled = Vec::with_capacity(rules.len());
+        let mut refused = Vec::new();
+        for rule in rules {
+            match Self::compile_custom_pattern(&rule.pattern) {
+                Ok(regex) => compiled.push((rule, regex)),
+                Err(reason) => refused.push((rule.id, reason)),
+            }
+        }
+        *self.custom_rules.write() = compiled;
+        refused
     }
 
     /// Remove a custom rule by ID. Returns `true` if a rule was removed.
@@ -152,5 +183,29 @@ mod tests {
 
         engine.clear_custom_rules();
         assert!(engine.list_custom_rules().is_empty());
+    }
+
+    #[test]
+    fn replace_swaps_the_whole_set_and_reports_what_does_not_compile() {
+        let engine = WafEngine::new();
+        engine
+            .add_custom_rule(1, "old".to_string(), RuleCategory::Xss, r"OLD", 3)
+            .expect("valid rule compiles");
+        let rule = |id: u32, pattern: &str| CustomRule {
+            id,
+            description: format!("r{id}"),
+            category: RuleCategory::SqlInjection,
+            pattern: pattern.to_string(),
+            severity: 4,
+            enabled: true,
+        };
+
+        let refused = engine.replace_custom_rules(vec![rule(2, "NEW"), rule(3, "(unclosed")]);
+
+        let ids: Vec<u32> = engine.list_custom_rules().iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![2]);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, 3);
+        assert!(refused[0].1.contains("invalid regex"));
     }
 }

@@ -5938,6 +5938,205 @@ async fn test_waf_rules_not_found() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+async fn json_call(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    cookie: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Cookie", cookie);
+    let body = match body {
+        Some(json) => {
+            req = req.header("Content-Type", "application/json");
+            Body::from(serde_json::to_string(&json).expect("test setup"))
+        }
+        None => Body::empty(),
+    };
+    let response = router
+        .oneshot(req.body(body).expect("test setup"))
+        .await
+        .expect("test setup");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("test setup");
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+/// A custom rule is stored under the canonical category name, a second
+/// rule under the same id is refused instead of shadowing the first in
+/// the engine, `ip_blocklist` is refused as a rule category, and the
+/// listing publishes the categories a rule can take (G6).
+#[tokio::test]
+async fn test_waf_custom_rules_are_validated_and_publish_their_categories() {
+    let (state, session_store, rate_limiter) = test_state_with_waf().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+    let rule = |id: u32, category: &str| {
+        serde_json::json!({
+            "id": id,
+            "description": "probe",
+            "category": category,
+            "pattern": "evil-probe",
+            "severity": 4,
+        })
+    };
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_001, "ssrf")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stored = state
+        .store
+        .lock()
+        .await
+        .load_waf_custom_rules()
+        .expect("load");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].2, "SSRF", "stored under the canonical name");
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_001, "xss")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let engine = state.waf_engine.as_ref().expect("engine");
+    assert_eq!(engine.list_custom_rules().len(), 1);
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_002, "ip_blocklist")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, listed) = json_call(
+        router.clone(),
+        "GET",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["data"]["rules"][0]["category"], "SSRF");
+    let categories: Vec<String> = listed["data"]["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .map(|c| c.as_str().expect("string").to_string())
+        .collect();
+    let expected: Vec<String> = lorica_waf::RuleCategory::ALL
+        .iter()
+        .filter(|c| **c != lorica_waf::RuleCategory::IpBlocklist)
+        .map(|c| c.as_str().to_string())
+        .collect();
+    assert_eq!(categories, expected);
+
+    let (status, _) = json_call(
+        router.clone(),
+        "DELETE",
+        "/api/v1/waf/rules/custom/90001",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state
+        .store
+        .lock()
+        .await
+        .load_waf_custom_rules()
+        .expect("load")
+        .is_empty());
+    let (status, _) = json_call(
+        router,
+        "DELETE",
+        "/api/v1/waf/rules/custom/90001",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The sync every reload runs: a WAF change another process wrote to
+/// the store (the API under `--workers`, replication on a follower)
+/// reaches this engine, and the blocklist turning on is reported once
+/// so the caller fetches the list (B5, B6).
+#[tokio::test]
+async fn test_apply_waf_state_follows_the_store() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+    let engine = lorica_waf::WafEngine::new();
+    store.save_waf_disabled_rules(&[942100]).expect("save");
+    store
+        .save_waf_custom_rule(7, "probe", "XXE", "evil-probe", 4, true)
+        .expect("save");
+    let mut settings = store.get_global_settings().expect("settings");
+    settings.ip_blocklist_enabled = true;
+    store.update_global_settings(&settings).expect("settings");
+
+    let applied = crate::waf::apply_waf_state(&store, &engine);
+    assert!(applied.blocklist_turned_on);
+    assert!(engine.ip_blocklist().is_enabled());
+    assert_eq!(engine.disabled_rule_ids(), vec![942100]);
+    let custom = engine.list_custom_rules();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0].category, lorica_waf::RuleCategory::XXE);
+
+    assert!(
+        !crate::waf::apply_waf_state(&store, &engine).blocklist_turned_on,
+        "already on: nothing to fetch"
+    );
+
+    store.save_waf_disabled_rules(&[]).expect("save");
+    store.delete_waf_custom_rule(7).expect("delete");
+    crate::waf::apply_waf_state(&store, &engine);
+    assert!(engine.disabled_rule_ids().is_empty());
+    assert!(engine.list_custom_rules().is_empty());
+}
+
+/// The Settings page classifies a User-Agent without naming a route; the
+/// endpoint required `route_id` and answered 400 to every test (B8).
+#[tokio::test]
+async fn test_ai_crawler_classification_needs_no_route() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state, session_store, rate_limiter);
+    let (status, body) = json_call(
+        router,
+        "GET",
+        "/api/v1/ai-crawlers/test?ua=Mozilla%2F5.0%20(compatible%3B%20GPTBot%2F1.0)",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["matched_crawler"], "GPTBot");
+    assert_eq!(body["data"]["would_apply_policy"], "off");
+    assert!(!body["data"]["note"]
+        .as_str()
+        .expect("note")
+        .contains("route policy"));
+}
+
 #[tokio::test]
 async fn test_waf_events_without_engine() {
     let (state, session_store, rate_limiter) = test_state().await;

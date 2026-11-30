@@ -102,6 +102,9 @@ pub(crate) const RL_BUCKET_ADCS_ISSUE: &str = "adcs_issue";
 /// cache purge, dns providers, notifications, preferences,
 /// probes, loadtest, sla, waf rule toggles).
 pub const RL_DESTRUCTIVE_CUD: u32 = 60;
+/// Manual IP blocklist refetches per window. Each one is an outbound
+/// download in this process and, under `--workers`, in every worker.
+pub const RL_BLOCKLIST_RELOAD: u32 = 6;
 /// Forensics-trail wipe (logs clear, WAF events clear). Tight cap
 /// so a stolen session cookie cannot flush the trail in one call.
 pub const RL_LOGS_CLEAR: u32 = 1;
@@ -1466,7 +1469,11 @@ pub fn build_router(
         )
         .route(
             "/api/v1/waf/blocklist/reload",
-            post(crate::waf::reload_blocklist),
+            post(crate::waf::reload_blocklist).layer(rl(
+                "waf_blocklist_reload",
+                RL_BLOCKLIST_RELOAD,
+                RL_WINDOW_S,
+            )),
         )
         .route(
             "/api/v1/acme/provision",
@@ -1511,7 +1518,9 @@ pub fn build_router(
         )
         .route(
             "/api/v1/waf/rules/custom",
-            post(crate::waf::create_custom_rule).layer(bl(BODY_CAP_WAF_RULE)),
+            post(crate::waf::create_custom_rule)
+                .layer(bl(BODY_CAP_WAF_RULE))
+                .layer(rl("destructive_cud", RL_DESTRUCTIVE_CUD, RL_WINDOW_S)),
         )
         .route(
             "/api/v1/waf/rules/custom/{id}",

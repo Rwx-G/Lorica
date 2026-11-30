@@ -1987,39 +1987,16 @@ async fn supervisor_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let s = store.lock().await;
-    if let Ok(settings) = s.get_global_settings() {
-        if settings.ip_blocklist_enabled {
-            waf_engine.ip_blocklist().set_enabled(true);
-            match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
-                Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
-                Err(e) => warn!(error = %e, "supervisor: IP blocklist initial load failed"),
-            }
+    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
+    if applied.blocklist_turned_on {
+        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
+            Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
+            Err(e) => warn!(error = %e, "supervisor: IP blocklist initial load failed"),
         }
     }
-    if let Ok(disabled_ids) = s.load_waf_disabled_rules() {
-        if !disabled_ids.is_empty() {
-            waf_engine.set_disabled_rules(&disabled_ids);
-            info!(
-                count = disabled_ids.len(),
-                "supervisor: WAF disabled rules restored"
-            );
-        }
-    }
-    if let Ok(custom_rules) = s.load_waf_custom_rules() {
-        for (id, desc, cat, pattern, severity, _enabled) in &custom_rules {
-            let category = cat
-                .parse()
-                .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-            let _ = waf_engine.add_custom_rule(*id, desc.clone(), category, pattern, *severity);
-        }
-        if !custom_rules.is_empty() {
-            info!(
-                count = custom_rules.len(),
-                "supervisor: WAF custom rules restored"
-            );
-        }
-    }
+    // From here every reload re-reads the WAF state, so the engine the
+    // WAF API answers from follows what replication writes.
+    lorica::reload::register_waf_engine(Arc::clone(waf_engine));
 }
 
 /// Drive one worker's command channel: BanIp fan-out, ConfigReload,
