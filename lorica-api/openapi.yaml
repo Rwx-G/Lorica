@@ -1333,15 +1333,32 @@ paths:
     delete:
       tags: [Backends]
       summary: Delete backend
+      description: >-
+        A backend in normal service is drained first: it is marked
+        `closing`, takes no new traffic, and is removed once its
+        connections end or the drain times out; the answer then carries
+        `lifecycle_state: closing`. A backend already closing or closed
+        is removed at once.
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: Backend deleted
+          description: Backend deleted, or draining
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+                        enum: [backend deleted, backend draining]
+                      lifecycle_state:
+                        type: string
+                        enum: [closing]
+                        description: Present when the backend drains first.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -3888,19 +3905,16 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: Probe list
+          description: Every probe, each with whether this node runs it
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   data:
-                    type: object
-                    properties:
-                      probes:
-                        type: array
-                        items:
-                          type: object
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ProbeConfig"
         "401":
           $ref: "#/components/responses/Unauthorized"
     post:
@@ -3913,7 +3927,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/ProbeRequest"
       responses:
         "201":
           description: Probe created
@@ -3923,11 +3937,13 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/ProbeConfig"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /api/v1/probes/route/{route_id}:
     parameters:
@@ -3952,14 +3968,13 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
-                    properties:
-                      probes:
-                        type: array
-                        items:
-                          type: object
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ProbeConfig"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /api/v1/probes/{id}:
     parameters:
@@ -3967,6 +3982,7 @@ paths:
     put:
       tags: [Probes]
       summary: Update a health probe
+      description: Only the fields sent change; the result is held to the rules of a create.
       security:
         - sessionCookie: []
       requestBody:
@@ -3974,7 +3990,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/ProbeRequest"
       responses:
         "200":
           description: Probe updated
@@ -3984,7 +4000,9 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/ProbeConfig"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4000,7 +4018,14 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      deleted:
+                        type: string
+                        description: The id of the probe deleted.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4024,12 +4049,9 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
-                    properties:
-                      configs:
-                        type: array
-                        items:
-                          type: object
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LoadTestConfig"
         "401":
           $ref: "#/components/responses/Unauthorized"
     post:
@@ -4042,7 +4064,9 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              allOf:
+                - $ref: "#/components/schemas/LoadTestConfigRequest"
+                - required: [name, target_url]
       responses:
         "201":
           description: Config created
@@ -4052,7 +4076,7 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/LoadTestConfig"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -4064,6 +4088,7 @@ paths:
     put:
       tags: [LoadTest]
       summary: Update a load test configuration
+      description: Only the fields sent change; the result is held to the rules of a create.
       security:
         - sessionCookie: []
       requestBody:
@@ -4071,7 +4096,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/LoadTestConfigRequest"
       responses:
         "200":
           description: Config updated
@@ -4081,7 +4106,9 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/LoadTestConfig"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4093,11 +4120,18 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: Config deleted
+          description: Config deleted, its results with it
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      deleted:
+                        type: string
+                        description: The id of the configuration deleted.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4109,8 +4143,18 @@ paths:
     post:
       tags: [LoadTest]
       summary: Clone a load test configuration
+      description: The clone has no schedule; `name` defaults to `Copy of <id>`.
       security:
         - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
       responses:
         "201":
           description: Config cloned
@@ -4120,7 +4164,7 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/LoadTestConfig"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4137,12 +4181,17 @@ paths:
           format: uuid
     post:
       tags: [LoadTest]
-      summary: Start a load test (dry-run check)
+      summary: Start a load test, or ask for confirmation beyond the safe limits
+      description: >-
+        Starts the test when it is within the safe limits of the global
+        settings. Beyond them nothing starts: the answer has `status:
+        requires_confirmation` and the limits exceeded, and the start goes
+        through `/confirm`.
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: Pre-flight check passed, confirmation required
+          description: Started, or confirmation required
           content:
             application/json:
               schema:
@@ -4150,10 +4199,28 @@ paths:
                 properties:
                   data:
                     type: object
+                    properties:
+                      status:
+                        type: string
+                        enum: [started, requires_confirmation]
+                      config_id:
+                        type: string
+                      warnings:
+                        type: array
+                        items:
+                          type: string
+                      message:
+                        type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: A load test is already running
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/loadtest/start/{config_id}/confirm:
     parameters:
@@ -4166,7 +4233,7 @@ paths:
           format: uuid
     post:
       tags: [LoadTest]
-      summary: Confirm and start the load test
+      summary: Start a load test beyond the safe limits
       security:
         - sessionCookie: []
       responses:
@@ -4175,13 +4242,24 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      status:
+                        type: string
+                        enum: [started]
+                      config_id:
+                        type: string
+                      safe_limits_bypassed:
+                        type: boolean
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Another test is already running
+          description: A load test is already running
           content:
             application/json:
               schema:
@@ -4195,14 +4273,22 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: Current test status
+          description: The run holding the engine, or `{"active": false}` when none does
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   data:
-                    type: object
+                    oneOf:
+                      - $ref: "#/components/schemas/LoadTestProgress"
+                      - type: object
+                        properties:
+                          active:
+                            type: boolean
+                            enum: [false]
+                          message:
+                            type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -4211,8 +4297,9 @@ paths:
       tags: [LoadTest]
       summary: Stream load test progress via WebSocket
       description: >
-        WebSocket endpoint that sends a JSON message every second with current
-        load test progress or {"active":false} when no test is running.
+        WebSocket endpoint that sends a JSON message every second: a
+        `LoadTestProgress` (not wrapped in `data`) while a run holds the
+        engine, {"active":false} when none does.
       security:
         - sessionCookie: []
       responses:
@@ -4225,17 +4312,34 @@ paths:
     post:
       tags: [LoadTest]
       summary: Abort a running load test
+      description: >-
+        Asks the running test to stop. It keeps the engine until its
+        in-flight requests end and its result, marked aborted, is stored;
+        the status reports it `active` and `aborted` meanwhile.
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: Test aborted
+          description: Abort requested
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      status:
+                        type: string
+                        enum: [abort_requested]
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: No load test is running
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/loadtest/results/{config_id}:
     parameters:
@@ -4253,14 +4357,16 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: Test results
+          description: Every stored run of the configuration, newest first
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   data:
-                    type: object
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LoadTestResult"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4277,7 +4383,7 @@ paths:
           format: uuid
     get:
       tags: [LoadTest]
-      summary: Compare load test results across runs
+      summary: Compare the latest run with the one before
       security:
         - sessionCookie: []
       responses:
@@ -4289,11 +4395,15 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/LoadTestComparison"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: Unknown configuration, or one with no run yet
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   # ---------------------------------------------------------------------------
   # Config import/export
@@ -5295,6 +5405,15 @@ paths:
     get:
       tags: [Probes]
       summary: Recent results for one probe (last N executions)
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Most rows returned, newest first.
+          schema:
+            type: integer
+            default: 100
+            maximum: 1000
       security:
         - sessionCookie: []
       responses:
@@ -5305,10 +5424,15 @@ paths:
               schema:
                 type: object
                 properties:
-                  results:
-                    type: array
-                    items:
-                      type: object
+                  data:
+                    type: object
+                    properties:
+                      results:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/ProbeResult"
+                      total:
+                        type: integer
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -9338,15 +9462,38 @@ components:
             streams only, which forward each listen port to the same
             backend port. A portless backend has its health check
             disabled: there is no port to probe.
+        name:
+          type: string
+          description: Human-readable label; empty when unset.
+        group_name:
+          type: string
+          description: Free-form classification label; empty when unset.
         weight:
           type: integer
+          minimum: 1
+          maximum: 1000
         health_status:
           type: string
-          enum: [healthy, degraded, down]
+          enum: [healthy, degraded, down, unknown]
+          description: >-
+            This node's own observation: every node runs its own health
+            checks, and the status does not replicate across a fleet.
+            `unknown` before the first probe, or with checks off.
+        lifecycle_state:
+          type: string
+          enum: [normal, closing, closed]
+          description: >-
+            `closing` while a deleted backend drains (no new traffic),
+            `closed` once out of rotation.
+        active_connections:
+          type: integer
+          description: Live count of connections to this backend on this node.
         health_check_enabled:
           type: boolean
         health_check_interval_s:
           type: integer
+          minimum: 1
+          maximum: 3600
         health_check:
           $ref: "#/components/schemas/HealthCheck"
         health_check_path:
@@ -9374,6 +9521,9 @@ components:
         h2_upstream:
           type: boolean
           description: Speak HTTP/2 to the upstream. HTTP routes only; streams ignore it.
+        ewma_score_us:
+          type: number
+          description: Live EWMA latency score for the Peak-EWMA policy (microseconds).
         managed_by:
           $ref: "#/components/schemas/ManagedBy"
         created_at:
@@ -9393,14 +9543,23 @@ components:
             `host:port`, or a host without a port for a backend of
             port-range streams only, created with
             `health_check_enabled: false` (see `Backend.address`).
+        name:
+          type: string
+        group_name:
+          type: string
+          description: Lowercase ASCII letters, digits, `-` and `_`, at most 64.
         weight:
           type: integer
           default: 100
+          minimum: 1
+          maximum: 1000
         health_check_enabled:
           type: boolean
           default: true
         health_check_interval_s:
           type: integer
+          minimum: 1
+          maximum: 3600
           description: >-
             Seconds between two probes. When absent, the stored
             `default_health_check_interval_s` at the time of the create.
@@ -9438,12 +9597,23 @@ components:
         address:
           type: string
           description: As on create.
+        name:
+          type: string
+          description: The empty string clears it.
+        group_name:
+          type: string
+          description: The empty string clears it.
         weight:
           type: integer
+          minimum: 1
+          maximum: 1000
         health_check_enabled:
           type: boolean
+          description: Turning checks off leaves `health_status` at `unknown`.
         health_check_interval_s:
           type: integer
+          minimum: 1
+          maximum: 3600
         health_check:
           $ref: "#/components/schemas/HealthCheck"
         health_check_path:
@@ -9469,6 +9639,288 @@ components:
         h2_upstream:
           type: boolean
           description: HTTP routes only; streams ignore it.
+
+    ProbeConfig:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        route_id:
+          type: string
+          format: uuid
+        method:
+          type: string
+          enum: [GET, HEAD, POST]
+        path:
+          type: string
+        expected_status:
+          type: integer
+        interval_s:
+          type: integer
+        timeout_ms:
+          type: integer
+        enabled:
+          type: boolean
+        running:
+          type: boolean
+          description: >-
+            Whether this node's probe scheduler runs it: enabled, and
+            within the `max_active_probes` setting (the first enabled
+            probes run, the rest wait for room).
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ProbeRequest:
+      type: object
+      description: >-
+        The fields of a probe. A create needs `route_id` and defaults the
+        rest; an update changes only what it sends, `route_id` aside,
+        and takes `enabled`. An HTTP method is stored uppercase. A field
+        out of bounds is a 400 naming it.
+      properties:
+        route_id:
+          type: string
+          format: uuid
+        method:
+          type: string
+          enum: [GET, HEAD, POST]
+          default: GET
+        path:
+          type: string
+          default: /
+          maxLength: 1024
+          description: Starts with `/`, holds no whitespace.
+        expected_status:
+          type: integer
+          default: 200
+          minimum: 100
+          maximum: 599
+        interval_s:
+          type: integer
+          default: 30
+          minimum: 5
+          maximum: 3600
+        timeout_ms:
+          type: integer
+          default: 5000
+          minimum: 1000
+          maximum: 60000
+        enabled:
+          type: boolean
+
+    ProbeResult:
+      type: object
+      properties:
+        id:
+          type: integer
+        probe_id:
+          type: string
+        route_id:
+          type: string
+        status_code:
+          type: integer
+          description: 0 when no answer came.
+        latency_ms:
+          type: integer
+        success:
+          type: boolean
+        error:
+          type: string
+          nullable: true
+        executed_at:
+          type: string
+          format: date-time
+
+    LoadTestConfig:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        target_url:
+          type: string
+        method:
+          type: string
+          enum: [GET, POST, PUT, DELETE, HEAD]
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        body:
+          type: string
+          nullable: true
+        concurrency:
+          type: integer
+        requests_per_second:
+          type: integer
+        duration_s:
+          type: integer
+        error_threshold_pct:
+          type: number
+        schedule_cron:
+          type: string
+          nullable: true
+          description: A 5-field cron evaluated in UTC; null for manual runs only.
+        enabled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    LoadTestConfigRequest:
+      type: object
+      description: >-
+        The fields of a load test configuration. A create needs `name`
+        and `target_url` and defaults the rest; an update changes only
+        what it sends. A field out of bounds is a 400 naming it. The
+        target must be a configured route hostname or loopback, on the
+        proxy's HTTP or HTTPS port, outside the management paths.
+      properties:
+        name:
+          type: string
+          minLength: 1
+        target_url:
+          type: string
+        method:
+          type: string
+          enum: [GET, POST, PUT, DELETE, HEAD]
+          default: GET
+          description: Stored uppercase.
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        body:
+          type: string
+        concurrency:
+          type: integer
+          default: 10
+          minimum: 1
+          maximum: 10000
+        requests_per_second:
+          type: integer
+          default: 100
+          minimum: 1
+          maximum: 100000
+        duration_s:
+          type: integer
+          default: 30
+          minimum: 1
+          maximum: 3600
+        error_threshold_pct:
+          type: number
+          default: 10
+          minimum: 0
+          maximum: 100
+        schedule_cron:
+          type: string
+          description: >-
+            Five fields, `min hour dom month dow`, evaluated in UTC; each
+            takes `*`, a number, a list, a range and a step (`*/5`,
+            `8-18/2`), and every field must match (the two day fields
+            are not ORed). The empty string means manual runs only and,
+            on an update, clears the schedule. A scheduled run beyond the
+            safe limits of the global settings is skipped.
+        enabled:
+          type: boolean
+          description: Update only. Whether the scheduler picks the configuration up.
+
+    LoadTestResult:
+      type: object
+      properties:
+        id:
+          type: string
+        config_id:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+        total_requests:
+          type: integer
+        successful_requests:
+          type: integer
+        failed_requests:
+          type: integer
+        avg_latency_ms:
+          type: number
+        p50_latency_ms:
+          type: integer
+        p95_latency_ms:
+          type: integer
+        p99_latency_ms:
+          type: integer
+        min_latency_ms:
+          type: integer
+        max_latency_ms:
+          type: integer
+        throughput_rps:
+          type: number
+        aborted:
+          type: boolean
+        abort_reason:
+          type: string
+          nullable: true
+
+    LoadTestProgress:
+      type: object
+      description: >-
+        The run holding the engine. `active` stays true until its result
+        is stored, an aborted run included.
+      properties:
+        config_id:
+          type: string
+        config_name:
+          type: string
+        total_requests:
+          type: integer
+        successful_requests:
+          type: integer
+        failed_requests:
+          type: integer
+        current_rps:
+          type: number
+        avg_latency_ms:
+          type: number
+        error_rate_pct:
+          type: number
+        elapsed_s:
+          type: number
+        active:
+          type: boolean
+        aborted:
+          type: boolean
+        abort_reason:
+          type: string
+          nullable: true
+
+    LoadTestComparison:
+      type: object
+      properties:
+        current:
+          $ref: "#/components/schemas/LoadTestResult"
+        previous:
+          allOf:
+            - $ref: "#/components/schemas/LoadTestResult"
+          nullable: true
+        latency_delta_pct:
+          type: number
+          nullable: true
+        throughput_delta_pct:
+          type: number
+          nullable: true
 
     StreamProtocol:
       type: string
