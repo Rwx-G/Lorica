@@ -416,6 +416,8 @@ export interface RouteResponse {
   /// Free-form classification label (prod / staging / homelab / ...).
   /// Empty string = ungrouped. Mirrors `Backend.group_name`.
   group_name?: string;
+  /// Cluster node names the route is pinned to. Empty = every node.
+  node_selector?: string[];
   /// Set when the automation API owns the row. The dashboard badges it
   /// and refuses in-place edits, so a manual fix is not silently
   /// overwritten by the next pipeline `PUT`.
@@ -497,12 +499,19 @@ export interface ForwardAuthConfigResponse {
   address: string;
   timeout_ms: number;
   response_headers: string[];
+  /** How long an `Allow` verdict is cached, in ms. 0 = not cached. */
+  verdict_cache_ttl_ms?: number;
 }
 
 export interface ForwardAuthConfigRequest {
   address: string;
   timeout_ms: number;
   response_headers: string[];
+  /**
+   * Sent on every save: the API reads an absent value as 0, so leaving
+   * it out would switch the cache off.
+   */
+  verdict_cache_ttl_ms: number;
 }
 
 export interface MirrorConfigResponse {
@@ -592,13 +601,15 @@ export interface CreateRouteRequest {
   ip_denylist?: string[];
   cors_allowed_origins?: string[];
   cors_allowed_methods?: string[];
-  cors_max_age_s?: number;
+  /** `null` or absent: the header is not sent. */
+  cors_max_age_s?: number | null;
   compression_enabled?: boolean;
   compression_encodings?: CompressionEncoding[];
   compression_gzip_level?: number;
   compression_brotli_level?: number;
   compression_zstd_level?: number;
-  retry_attempts?: number;
+  /** `null` or absent: the proxy default. */
+  retry_attempts?: number | null;
   cache_enabled?: boolean;
   cache_ttl_s?: number;
   cache_max_bytes?: number;
@@ -631,6 +642,7 @@ export interface CreateRouteRequest {
   serve_robots_txt?: boolean;
   case_insensitive_paths?: boolean;
   group_name?: string;
+  node_selector?: string[];
 }
 
 
@@ -670,13 +682,15 @@ export interface UpdateRouteRequest {
   ip_denylist?: string[];
   cors_allowed_origins?: string[];
   cors_allowed_methods?: string[];
-  cors_max_age_s?: number;
+  /** 0 is a value (preflight not cached); `null` clears it. */
+  cors_max_age_s?: number | null;
   compression_enabled?: boolean;
   compression_encodings?: CompressionEncoding[];
   compression_gzip_level?: number;
   compression_brotli_level?: number;
   compression_zstd_level?: number;
-  retry_attempts?: number;
+  /** 0 is "never retry"; `null` clears the setting. */
+  retry_attempts?: number | null;
   cache_enabled?: boolean;
   cache_ttl_s?: number;
   cache_max_bytes?: number;
@@ -711,6 +725,8 @@ export interface UpdateRouteRequest {
   bot_protection_disable?: boolean;
   ai_bot_policy?: AiBotPolicy;
   ai_bot_spoofed_fallback?: AiBotSpoofedFallback | null;
+  /** `true` drops a stored spoofed-bot override (inherit the global). */
+  ai_bot_spoofed_fallback_inherit?: boolean;
   serve_robots_txt?: boolean;
   case_insensitive_paths?: boolean;
   /// Free-form operator classification (prod / staging / homelab / ...).
@@ -718,6 +734,8 @@ export interface UpdateRouteRequest {
   /// unchanged (follows the same missing-= no-op rule as every other
   /// UpdateRouteRequest field).
   group_name?: string;
+  /** Replaced whole; empty widens the route back to every node. */
+  node_selector?: string[];
 }
 
 /// Bytes on the wire of a custom check, in exactly one spelling: the
@@ -1958,8 +1976,9 @@ export const api = {
   deleteRoute: (id: string) =>
     request<{ message: string }>('DELETE', `/routes/${id}`),
 
+  /** Empties the whole response cache (keys are not per route); 503 under `--workers`. */
   purgeRouteCache: (id: string) =>
-    request<{ message: string }>('DELETE', `/cache/routes/${id}`),
+    request<{ message: string; entries_cleared: number }>('DELETE', `/cache/routes/${id}`),
 
   listBackends: () =>
     request<{ backends: BackendResponse[] }>('GET', '/backends'),

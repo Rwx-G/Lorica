@@ -3,6 +3,7 @@
   import {
     ROUTE_DEFAULTS,
     moveCompressionEncoding,
+    numberInputText,
     toggleCompressionEncoding,
     validateCompressionSettings,
   } from '../../lib/route-form';
@@ -229,8 +230,9 @@
         <div class="form-group" class:modified={isModified('cors_max_age_s')}>
           <label for="cors-max-age">Max age (s)</label>
           {#if isImported('cors_max_age_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="cors-max-age" type="number" min="0" max="86400" bind:value={form.cors_max_age_s} placeholder="No limit" onblur={checkCorsMaxAge} oninput={checkCorsMaxAge} />
+          <input id="cors-max-age" type="number" min="0" max="86400" bind:value={() => form.cors_max_age_s, (v) => { form.cors_max_age_s = numberInputText(v); }} placeholder="Not sent" onblur={checkCorsMaxAge} oninput={checkCorsMaxAge} />
           {#if corsMaxAgeError}<span class="field-error" role="alert">{corsMaxAgeError}</span>{/if}
+          <span class="hint">0 = preflight not cached. Empty = header not sent.</span>
         </div>
       </div>
     </div>
@@ -307,7 +309,7 @@
   <section class="subsection">
     <SubsectionHeader
       title="Compression"
-      description="gzip / brotli encoding of responses that advertise a matching Accept-Encoding header."
+      description="Encode responses for clients whose Accept-Encoding names one of the route's encodings."
       accent="teal"
       onhelp={() => { activeHelp = 'section:compression'; }}
     />
@@ -491,7 +493,7 @@
       <li><strong>Pattern</strong> + <strong>Replacement</strong>.</li>
       <li><strong>is_regex</strong>: plain-text find/replace by default,
         or Rust regex when ticked.</li>
-      <li><strong>max_replacements</strong>: cap per response (0 =
+      <li><strong>max_replacements</strong>: cap per response (empty =
         unlimited). Protects against runaway matches on large pages.</li>
     </ul>
     <p>
@@ -503,8 +505,8 @@
     <p>
       <strong>Mutually exclusive with caching</strong>. If a rule exists
       AND the route has cache enabled, Lorica silently skips the rewrite
-      to avoid serving stale rewritten bytes after a rule edit. Tracked
-      in the backlog - will turn into an inline warn banner.
+      to avoid serving stale rewritten bytes after a rule edit. The Cache
+      tab warns when both are on.
     </p>
   </HelpModal>
 {:else if activeHelp === 'section:compression'}
@@ -529,6 +531,11 @@
       as it is written. On a route with a <code>Response body rewrite</code>,
       a response the rewrite edits is compressed after it. With the cache
       on, the compressed and plain variants of a URL are cached apart.
+    </p>
+    <p>
+      A route with both a response body rewrite and the cache on skips the
+      rewrite, and the responses the rewrite would have edited also go out
+      uncompressed.
     </p>
   </HelpModal>
 {:else if activeHelp === 'compression_enabled'}

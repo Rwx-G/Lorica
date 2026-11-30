@@ -10497,3 +10497,58 @@ async fn test_route_cache_purge_is_refused_where_there_is_no_cache_to_purge() {
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn test_route_spoofed_ai_fallback_round_trips_and_inherits_again() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "spoofed.example.com",
+    )
+    .await;
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ai_bot_policy": "deny", "ai_bot_spoofed_fallback": "log" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["ai_bot_spoofed_fallback"], "log");
+
+    // `null` alone leaves the override in place: the dashboard has to
+    // send the inherit flag, which is what it now does.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ai_bot_spoofed_fallback": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["ai_bot_spoofed_fallback"], "log");
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({
+            "ai_bot_spoofed_fallback": null,
+            "ai_bot_spoofed_fallback_inherit": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["ai_bot_spoofed_fallback"].is_null(), "{route}");
+}

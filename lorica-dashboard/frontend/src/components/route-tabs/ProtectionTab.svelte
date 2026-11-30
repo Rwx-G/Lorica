@@ -4,6 +4,7 @@
     ROUTE_DEFAULTS,
     WAF_BODY_SCAN_MAX_MB,
     WAF_BODY_SCAN_MIN_MB,
+    numberInputText,
     validateWafBodyScanMb,
   } from '../../lib/route-form';
   import { api, type AiCrawlerTestResponse, type AiCrawlerStatEntry, type AiCrawlerVerificationKind } from '../../lib/api';
@@ -125,21 +126,25 @@
     return importedFields?.has(field) ?? false;
   }
 
-  // Auto-ban only fires on WAF violations (lorica_waf::BanReason).
-  // When WAF is disabled, any auto_ban settings become silent no-ops.
-  // Surface this clearly rather than letting the operator configure
-  // protection that never triggers.
-  let autoBanDependsOnWaf = $derived(
-    !form.waf_enabled &&
-      (Number(form.auto_ban_threshold) > 0 || form.auto_ban_duration_s !== ROUTE_DEFAULTS.auto_ban_duration_s),
+  // The route's auto-ban counts the requests its rate limit refuses
+  // (`check_structured_rate_limit`); WAF findings feed the global
+  // WAF auto-ban in Settings instead. Without a rate limit the
+  // threshold never fires, so say so rather than let the operator
+  // configure protection that never triggers.
+  let autoBanNeedsRateLimit = $derived(
+    !(typeof form.rate_limit_capacity === 'number' && form.rate_limit_capacity > 0) &&
+      !form.path_rules.some((rule) => Number(rule.rate_limit_rps) > 0) &&
+      Number(form.auto_ban_threshold) > 0,
   );
 
   // Numeric-range blur validators. The API enforces the same bounds
   // via `validate_route_numeric_bounds`; these catch the mistake
   // before the operator hits Save.
-  function rangeErr(raw: string | number, min: number, max: number, label: string): string | null {
-    const str = String(raw).trim();
-    if (str === '') return null;
+  // `required` fields are number-typed: a cleared input binds `null`,
+  // which is no value. The optional ones are text, '' when unset.
+  function rangeErr(raw: string | number | null, min: number, max: number, label: string, required = false): string | null {
+    const str = numberInputText(raw).trim();
+    if (str === '') return required ? `${label} is required` : null;
     const n = Number(str);
     if (!Number.isInteger(n) || n < min || n > max) {
       return `${label} must be an integer in ${min}..${max}`;
@@ -157,9 +162,9 @@
   let autoBanDurationError = $state<string | null>(null);
   let botCookieTtlError = $state<string | null>(null);
   function checkMaxConn() { maxConnError = rangeErr(form.max_connections, 1, 1_000_000, 'value'); }
-  function checkSlowloris() { slowlorisError = rangeErr(form.slowloris_threshold_ms, 100, 600_000, 'value'); }
+  function checkSlowloris() { slowlorisError = rangeErr(form.slowloris_threshold_ms, 100, 600_000, 'value', true); }
   function checkMaxBody() {
-    const raw = String(form.max_body_mb).trim();
+    const raw = form.max_body_mb.trim();
     if (raw === '') { maxBodyError = null; return; }
     const n = Number(raw);
     if (!Number.isInteger(n) || n < 0 || n > 131_072) {
@@ -169,10 +174,10 @@
     }
   }
   let wafBodyScanError = $state<string | null>(null);
-  function checkWafBodyScan() { wafBodyScanError = validateWafBodyScanMb(String(form.waf_body_scan_max_mb)); }
+  function checkWafBodyScan() { wafBodyScanError = validateWafBodyScanMb(form.waf_body_scan_max_mb); }
   function checkAutoBanThreshold() { autoBanThresholdError = rangeErr(form.auto_ban_threshold, 1, 10_000, 'value'); }
-  function checkAutoBanDuration() { autoBanDurationError = rangeErr(form.auto_ban_duration_s, 1, 31_536_000, 'value'); }
-  function checkBotCookieTtl() { botCookieTtlError = rangeErr(form.bot_cookie_ttl_s, 1, 604_800, 'value'); }
+  function checkAutoBanDuration() { autoBanDurationError = rangeErr(form.auto_ban_duration_s, 1, 31_536_000, 'value', true); }
+  function checkBotCookieTtl() { botCookieTtlError = rangeErr(form.bot_cookie_ttl_s, 1, 604_800, 'value', true); }
 </script>
 
 <div class="tab-content">
@@ -189,14 +194,14 @@
         <div class="form-group" class:modified={isModified('rate_limit_capacity')}>
           <label for="rate-limit-capacity">Capacity (burst tokens)</label>
           {#if isImported('rate_limit_capacity')}<span class="imported-badge">imported</span>{/if}
-          <input id="rate-limit-capacity" type="number" min="0" max="1000000" bind:value={form.rate_limit_capacity} placeholder="Disabled" onblur={checkRateLimitCapacity} oninput={checkRateLimitCapacity} />
+          <input id="rate-limit-capacity" type="number" min="0" max="1000000" bind:value={() => form.rate_limit_capacity, (v) => { form.rate_limit_capacity = v ?? ''; }} placeholder="Disabled" onblur={checkRateLimitCapacity} oninput={checkRateLimitCapacity} />
           {#if rateLimitCapacityError}<span class="field-error" role="alert">{rateLimitCapacityError}</span>{/if}
           <span class="hint">Burst size. 0 disables the rate limit entirely.</span>
         </div>
         <div class="form-group" class:modified={isModified('rate_limit_refill_per_sec')}>
           <label for="rate-limit-refill">Refill (tokens/s)</label>
           {#if isImported('rate_limit_refill_per_sec')}<span class="imported-badge">imported</span>{/if}
-          <input id="rate-limit-refill" type="number" min="0" max="1000000" bind:value={form.rate_limit_refill_per_sec} placeholder="0 = one-shot" onblur={checkRateLimitRefill} oninput={checkRateLimitRefill} />
+          <input id="rate-limit-refill" type="number" min="0" max="1000000" bind:value={() => form.rate_limit_refill_per_sec, (v) => { form.rate_limit_refill_per_sec = v ?? ''; }} placeholder="0 = one-shot" onblur={checkRateLimitRefill} oninput={checkRateLimitRefill} />
           {#if rateLimitRefillError}<span class="field-error" role="alert">{rateLimitRefillError}</span>{/if}
           <span class="hint">Steady-state rate. 0 = bucket drains and does not refill.</span>
         </div>
@@ -226,7 +231,7 @@
         <div class="form-group" class:modified={isModified('max_connections')}>
           <label for="max-connections">Max connections</label>
           {#if isImported('max_connections')}<span class="imported-badge">imported</span>{/if}
-          <input id="max-connections" type="number" min="1" max="1000000" bind:value={form.max_connections} placeholder="No limit" onblur={checkMaxConn} oninput={checkMaxConn} />
+          <input id="max-connections" type="number" min="1" max="1000000" bind:value={() => form.max_connections, (v) => { form.max_connections = numberInputText(v); }} placeholder="No limit" onblur={checkMaxConn} oninput={checkMaxConn} />
           {#if maxConnError}<span class="field-error" role="alert">{maxConnError}</span>{/if}
           <span class="hint">Max concurrent connections for this route. Nginx: <code>limit_conn</code>.</span>
         </div>
@@ -253,7 +258,7 @@
       <div class="form-group" class:modified={isModified('max_body_mb')}>
         <label for="max-body">Max body (MB)</label>
         {#if isImported('max_body_mb')}<span class="imported-badge">imported</span>{/if}
-        <input id="max-body" type="number" min="0" max="131072" step="1" bind:value={form.max_body_mb} placeholder="No limit" onblur={checkMaxBody} oninput={checkMaxBody} />
+        <input id="max-body" type="number" min="0" max="131072" step="1" bind:value={() => form.max_body_mb, (v) => { form.max_body_mb = numberInputText(v); }} placeholder="No limit" onblur={checkMaxBody} oninput={checkMaxBody} />
         {#if maxBodyError}<span class="field-error" role="alert">{maxBodyError}</span>{/if}
         <span class="hint">0 or empty = no limit. Nginx equivalent: <code>client_max_body_size</code>.</span>
       </div>
@@ -264,27 +269,27 @@
   <section id="prot-auto-ban" class="subsection">
     <SubsectionHeader
       title="Auto-ban"
-      description="Temporarily ban a client IP after N WAF violations. Fail2ban-like, built into the proxy."
+      description="Temporarily ban a client IP that keeps hitting this route's rate limit. Fail2ban-like, built into the proxy."
       accent="red"
       onhelp={() => { activeHelp = 'section:auto_ban'; }}
     />
     <div class="subsection-body">
-      {#if autoBanDependsOnWaf}
+      {#if autoBanNeedsRateLimit}
         <div class="warn-banner" role="note">
-          <strong>Auto-ban fires on WAF violations only.</strong>
-          This route has auto-ban settings but WAF is disabled (see
-          Security tab). These values are currently no-ops. Enable WAF
-          to activate auto-ban, or clear these values to avoid
-          confusion.
+          <strong>Auto-ban counts rate-limit refusals.</strong>
+          This route has an auto-ban threshold but no rate limit (see
+          Rate limit above), so nothing is ever counted and no client is
+          banned. Set a rate limit to activate auto-ban, or clear the
+          threshold to avoid confusion.
         </div>
       {/if}
       <div class="form-row">
         <div class="form-group" class:modified={isModified('auto_ban_threshold')}>
-          <label for="auto-ban-threshold">Threshold (violations before ban)</label>
+          <label for="auto-ban-threshold">Threshold (refusals per second)</label>
           {#if isImported('auto_ban_threshold')}<span class="imported-badge">imported</span>{/if}
-          <input id="auto-ban-threshold" type="number" min="1" max="10000" bind:value={form.auto_ban_threshold} placeholder="Disabled" onblur={checkAutoBanThreshold} oninput={checkAutoBanThreshold} />
+          <input id="auto-ban-threshold" type="number" min="1" max="10000" bind:value={() => form.auto_ban_threshold, (v) => { form.auto_ban_threshold = numberInputText(v); }} placeholder="Disabled" onblur={checkAutoBanThreshold} oninput={checkAutoBanThreshold} />
           {#if autoBanThresholdError}<span class="field-error" role="alert">{autoBanThresholdError}</span>{/if}
-          <span class="hint">Empty or 0 = auto-ban disabled.</span>
+          <span class="hint">Bans a client refused by the rate limit faster than this, averaged over a minute. Empty or 0 = auto-ban disabled.</span>
         </div>
         <div class="form-group" class:modified={isModified('auto_ban_duration_s')}>
           <label for="auto-ban-duration">Duration (s)</label>
@@ -309,7 +314,7 @@
       <div class="form-group" class:modified={isModified('waf_body_scan_max_mb')}>
         <label for="waf-body-scan-max">Scan limit (MB)</label>
         {#if isImported('waf_body_scan_max_mb')}<span class="imported-badge">imported</span>{/if}
-        <input id="waf-body-scan-max" type="number" min={WAF_BODY_SCAN_MIN_MB} max={WAF_BODY_SCAN_MAX_MB} step="any" bind:value={form.waf_body_scan_max_mb} placeholder="1 (default)" onblur={checkWafBodyScan} oninput={checkWafBodyScan} />
+        <input id="waf-body-scan-max" type="number" min={WAF_BODY_SCAN_MIN_MB} max={WAF_BODY_SCAN_MAX_MB} step="any" bind:value={() => form.waf_body_scan_max_mb, (v) => { form.waf_body_scan_max_mb = numberInputText(v); }} placeholder="1 (default)" onblur={checkWafBodyScan} oninput={checkWafBodyScan} />
         {#if wafBodyScanError}<span class="field-error" role="alert">{wafBodyScanError}</span>{/if}
         <span class="hint">
           Empty = the 1 MB engine default. Accepted range 4 KiB to 64 MiB.
@@ -704,19 +709,24 @@
 {:else if activeHelp === 'section:auto_ban'}
   <HelpModal title="Auto-ban" onclose={() => { activeHelp = null; }}>
     <p>
-      Temporarily bans a client IP after it has triggered a configured
-      number of WAF violations. Acts like fail2ban but runs inside the
-      proxy, not as a separate daemon writing iptables rules.
+      Temporarily bans a client IP that keeps hitting this route's rate
+      limit. Acts like fail2ban but runs inside the proxy, not as a
+      separate daemon writing iptables rules.
     </p>
-    <p><strong>Important dependency</strong>: this feature relies on
-    WAF violations as its trigger signal. With WAF disabled (Security
-    tab), the WAF never flags anything, so <code>auto_ban_threshold</code>
-    is a silent no-op. A warning banner shows when this mis-configuration
-    is detected.</p>
     <p>
-      Bans are per-route, cached in memory, and cleared on a restart.
-      For durable bans across restarts, export / import via the
-      management API or rely on an external fail2ban setup.
+      <strong>Trigger</strong>: each request the route's rate limit
+      refuses (429) counts as one violation. When a client's violations
+      over the last minute average more than <code>Threshold</code> per
+      second, it is banned for <code>Duration</code>. Without a rate
+      limit nothing is counted, and a warning banner says so.
+    </p>
+    <p>
+      WAF findings do not count here: the WAF has its own auto-ban, with
+      a threshold and duration set globally in Settings.
+    </p>
+    <p>
+      A ban refuses the client on every route, not only this one. Bans
+      live in memory and are cleared on a restart.
     </p>
   </HelpModal>
 {:else if activeHelp === 'section:waf_body_scan'}
