@@ -52,7 +52,7 @@ fn fork_child<F: FnOnce(&'static SharedRegion)>(fd: RawFd, body: F) -> Pid {
     match unsafe { fork() }.expect("fork") {
         ForkResult::Parent { child } => child,
         ForkResult::Child => {
-            // nix 0.31 `dup` takes an `AsFd` and yields an `OwnedFd`;
+            // nix's `dup` takes an `AsFd` and yields an `OwnedFd`;
             // `open_worker` adopts a `RawFd`, so borrow the inherited raw
             // fd and release the dup's ownership with `into_raw_fd`.
             let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };

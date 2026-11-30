@@ -31,7 +31,7 @@ lorica-tls = { version = "0.1.0", path = "../lorica-tls" }
 lorica-shmem = { version = "1.11.0", path = "../lorica-shmem" }
 # `recvmsg` with `IP_PKTINFO` / `IPV6_PKTINFO` on wildcard UDP listen
 # addresses (Story 12.5 D-g): tokio's `UdpSocket` has no ancillary API.
-nix = { version = "0.31", features = ["socket", "net", "uio"] }
+nix = { version = "0.32", features = ["socket", "net", "uio"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 # Puts the stream control end in non-blocking mode for `AsyncFd`; TCP
