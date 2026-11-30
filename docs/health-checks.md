@@ -2,8 +2,11 @@
 
 Lorica probes each backend that has `health_check_enabled` on, from the
 supervisor (or the single process), and keeps one health state per
-backend: `healthy`, `degraded` or `down`. Routes and streams that share a
-backend share that state. This page says what a probe is, how often it
+backend: `healthy`, `degraded` or `down` (`unknown` before its first
+probe, or with checks off). Routes and streams that share a backend
+share that state. In a fleet every node probes on its own and keeps its
+own state: the health state does not replicate, since a backend down
+from one network may be up from another. This page says what a probe is, how often it
 runs, when a backend changes state, and how to read a failure.
 
 A backend attached to a UDP stream, or given without a port, keeps its
@@ -18,7 +21,7 @@ have.
 | `kind` | What one probe does | Healthy when |
 |---|---|---|
 | `tcp_connect` | Opens a TCP connection to the backend's address. The default. | The connection completes. |
-| `http` | Sends a GET of `path` to the backend (`https://` when `tls_upstream` is on). HTTP routes only. | The answer has a success status. |
+| `http` | Sends a GET of `path` to the backend the way the proxy reaches it: over TLS when `tls_upstream` is on, with `tls_sni` as the server name when set, and over HTTP/2 when `h2_upstream` is on (h2c in plaintext). HTTP routes only. | The answer has a success status. |
 | `tcp_template` | Connects, sends the bytes of a template the release ships, reads the answer. Plaintext TCP. | The answer matches one of the template's expected answers. |
 | `tcp_send_expect` | Connects, sends bytes the operator chose (or nothing), reads the answer. Plaintext TCP. | The answer matches one of the operator's expected answers. |
 
@@ -148,6 +151,17 @@ can produce, makes the probe a TCP connect rather than a failure, and a
 stored `timeout_ms` outside the bounds is held to them.
 
 ## TLS upstreams
+
+An `http` check connects with the proxy's own upstream connector, so it
+speaks to a backend as the proxy does: TLS when `tls_upstream` is on,
+certificates unverified (this is a liveness check, not a chain check),
+HTTP/2 when `h2_upstream` is on. The server name it sends is the
+backend's `tls_sni` when one is set; otherwise the host of the address
+when it is a name, and none for an IP address. A check belongs to the
+backend, not to a route, so the route hostname the proxy falls back on
+is not available to it: a backend that routes on the name it is asked
+for needs `tls_sni` set for its check to reach the right service. The
+`Host` header is `tls_sni` when set, the address otherwise.
 
 Both protocol kinds speak plaintext TCP. A backend's `tls_upstream` is
 an HTTP route setting, and a stream configures its upstream TLS on the
