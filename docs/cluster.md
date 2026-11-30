@@ -749,7 +749,8 @@ slow follower could hold up renewals for the entire fleet until
 certificates expired, which is the same veto problem the configuration
 path was designed to avoid, with a worse outcome.
 
-The control plane pushes a key when it issues or renews one. That is
+The control plane pushes a key when it issues or renews one, and when
+an operator replaces a certificate's PEM or key through Edit. That is
 the fast path and it is best effort: a node that is down, unreachable
 or not yet connected is simply not in that round, and nothing about the
 issuance fails because of it.
@@ -757,7 +758,13 @@ issuance fails because of it.
 The guarantee is the other direction. After a follower applies a
 configuration it knows exactly which certificates it holds no key for,
 because the apply just counted them, and it asks for those on the
-session it already has open. A node that was offline through an
+session it already has open. That includes a certificate whose key it
+still holds but the configuration announces as replaced: the apply
+leaves that row on its previous pair, which keeps serving, and the
+follower asks for the new key by its id. The installed row takes the
+validity, issuer and fingerprint of the new leaf at once. This list is
+held in memory, so a follower restarted between the apply and the pull
+asks again only when the next generation names the certificate. A node that was offline through an
 issuance therefore catches up at the first configuration it converges
 on, before it is asked to serve that hostname.
 
@@ -1115,6 +1122,13 @@ saw it, and nowhere else. Replicating it would turn one node's view of one clien
 fleet-wide outage for that client, so a false positive on the least
 trusted edge would become everyone's false positive. Fleet-wide
 banning is an operator decision, taken deliberately.
+
+**A ban is lifted on the node that holds it.** There is no fleet-wide
+unban. `DELETE /api/v1/bans/{ip}` is follower-local: a follower lifts
+its own bans from its dashboard without a break-glass window, because a
+ban is in-memory state and not replicated configuration. The dashboard
+offers the fleet-wide ban on the Security page, Bans tab, to a
+SuperAdmin on the control plane.
 
 **A fleet-wide ban is best effort and does not converge.** A node that
 was down when the ban was issued does not receive it when it comes

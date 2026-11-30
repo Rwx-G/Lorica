@@ -55,7 +55,7 @@ beforeEach(() => {
   vi.spyOn(api, 'listRoutes').mockResolvedValue({ data: { routes: [] } });
   vi.spyOn(api, 'listDnsProviders').mockResolvedValue({ data: { dns_providers: [] } });
   vi.spyOn(api, 'getSettings').mockResolvedValue({ error: { code: 'unknown', message: 'not under test' } });
-  vi.spyOn(api, 'listPreferences').mockResolvedValue({ error: { code: 'unknown', message: 'not under test' } });
+  vi.spyOn(api, 'listStreams').mockResolvedValue({ data: { streams: [] } });
   offered({ reason: null, candidates: [] });
 });
 
@@ -357,7 +357,7 @@ describe('Certificates download of an AD CS certificate (D16)', () => {
     served();
     await rendered();
     const menu = await openMenu();
-    expect(within(menu).getByRole('menuitem', { name: 'Bundle (cert + key)' })).toBeDisabled();
+    expect(within(menu).getByRole('menuitem', { name: 'Bundle (cert + key, sensitive)' })).toBeDisabled();
     expect(within(menu).getByRole('menuitem', { name: 'Private key (sensitive)' })).toBeDisabled();
     expect(within(menu).getByRole('menuitem', { name: 'Certificate only' })).toBeEnabled();
     expect(within(menu).getByRole('menuitem', { name: 'Certificate + chain' })).toBeEnabled();
@@ -425,3 +425,116 @@ describe('Certificates reloads after a renewal', () => {
     expect(candidates.mock.calls.length).toBe(before);
   });
 });
+
+describe('Certificates, what uses a certificate (L4)', () => {
+  it('counts a stream in the list and names it in the delete dialog', async () => {
+    served();
+    vi.mocked(api.listStreams).mockResolvedValue({
+      data: {
+        streams: [
+          {
+            id: 's1',
+            name: 'pg',
+            tls_terminate: { certificate_ids: [manualCert.id] },
+            upstream_tls: null,
+          } as never,
+        ],
+      },
+    });
+    await rendered([manualCert]);
+    await waitFor(() => expect(screen.getByTestId('cert-usage')).toHaveTextContent('1 stream'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('stream pg');
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('No route or stream');
+  });
+});
+
+describe('Certificates on a read-only follower (M3)', () => {
+  it('offers the download an Operator is served there, and no edit', async () => {
+    clusterStatus.set({ role: 'follower', break_glass_until: null } as ClusterStatus);
+    served(testAuthorityState({ follower: true }));
+    await rendered([manualCert]);
+    expect(screen.getByRole('button', { name: 'Download certificate' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+  });
+
+  it('offers no download to a Viewer, whom the server refuses', async () => {
+    as('viewer');
+    served();
+    await rendered([manualCert]);
+    expect(screen.queryByRole('button', { name: 'Download certificate' })).not.toBeInTheDocument();
+  });
+});
+
+describe('Certificates days left (M5)', () => {
+  it('colours the days left by the configured thresholds', async () => {
+    served();
+    vi.mocked(api.getSettings).mockResolvedValue({
+      data: { cert_warning_days: 60, cert_critical_days: 14 },
+    } as never);
+    const soon = new Date(Date.now() + 10.5 * 86_400_000).toISOString();
+    await rendered([testCertificate('soon.example.com', [], { not_after: soon })]);
+    // 10 days left is past the 14-day critical threshold: red, where the
+    // fixed 7 days showed orange.
+    await waitFor(() =>
+      expect(screen.getByTestId('days-left').getAttribute('style')).toContain('var(--color-red)'),
+    );
+  });
+});
+
+describe('Certificates ACME renewal badge and manual DNS-01 renewal (M2, L5)', () => {
+  it('shows no auto-renew mark on a DNS-01 certificate without a DNS provider', async () => {
+    served();
+    await rendered([
+      testCertificate('inline.example.com', [], {
+        source: 'acme',
+        is_acme: true,
+        acme_auto_renew: true,
+        acme_method: 'dns01-cloudflare',
+      }),
+      testCertificate('stored.example.com', [], {
+        id: 'cert-stored',
+        source: 'acme',
+        is_acme: true,
+        acme_auto_renew: true,
+        acme_method: 'dns01-cloudflare',
+        acme_dns_provider_id: 'p1',
+      }),
+    ]);
+    expect(screen.getAllByTitle('Renewed automatically')).toHaveLength(1);
+  });
+
+  it('renews a manual DNS-01 certificate through the manual flow, in place', async () => {
+    served();
+    const renew = vi.spyOn(api, 'renewCertificate');
+    const start = vi.spyOn(api, 'provisionAcmeDnsManual').mockResolvedValue({
+      error: { code: 'acme_failed', message: 'stop here' },
+    });
+    const manual = testCertificate('manual.example.com', ['www.manual.example.com'], {
+      source: 'acme',
+      is_acme: true,
+      acme_method: 'dns01-manual',
+    });
+    await rendered([manual]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Renew certificate via manual DNS-01' }));
+    expect(renew).not.toHaveBeenCalled();
+    expect(screen.getByText('Renew manual.example.com (manual DNS-01)')).toBeInTheDocument();
+    expect(screen.getByLabelText(/Domain\(s\)/)).toHaveValue('manual.example.com, www.manual.example.com');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Get TXT Record' }));
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ certificate_id: manual.id }));
+  });
+});
+
+describe('Certificates self-signed preference (L7)', () => {
+  afterEach(() => localStorage.removeItem('lorica_self_signed_pref'));
+
+  it('asks again after "never" rather than doing nothing', async () => {
+    localStorage.setItem('lorica_self_signed_pref', 'never');
+    served();
+    await rendered([manualCert]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Self-signed' }));
+    expect(screen.getByRole('button', { name: 'Never generate' })).toBeInTheDocument();
+  });
+});
+

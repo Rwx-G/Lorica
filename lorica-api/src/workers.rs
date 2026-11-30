@@ -136,6 +136,24 @@ pub struct CaptureGauges {
     pub inflight_bytes: u64,
 }
 
+/// A one-off instruction the management API hands every worker, through
+/// the supervisor's per-worker command tasks.
+///
+/// Supervisor mode only: there the ban map and the IP blocklist the
+/// data plane consults live in each worker, so an operator action on
+/// them has to reach every worker rather than this process's copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerDirective {
+    /// Drop this client IP from the worker's ban map.
+    Unban(String),
+    /// Fetch the IP blocklist again now, if the worker has it enabled.
+    RefreshBlocklist,
+}
+
+/// How many directives may wait for a slow worker before it starts
+/// missing them. An operator issues them one click at a time.
+pub const WORKER_DIRECTIVE_CAPACITY: usize = 64;
+
 #[derive(Debug, Clone)]
 struct WorkerSnapshot {
     cache_hits: u64,
@@ -310,6 +328,21 @@ impl AggregatedMetrics {
             .into_iter()
             .map(|(ip, (remaining, duration, reason))| (ip, remaining, duration, reason))
             .collect()
+    }
+
+    /// Drop `ip` from every worker's last reported ban list, so the
+    /// listing stops showing a ban the operator just lifted before the
+    /// workers' next report says so. Returns whether any worker had
+    /// reported it.
+    pub async fn forget_ban(&self, ip: &str) -> bool {
+        let mut map = self.inner.write().await;
+        let mut found = false;
+        for w in map.values_mut() {
+            let before = w.ban_entries.len();
+            w.ban_entries.retain(|(banned, ..)| banned != ip);
+            found |= w.ban_entries.len() < before;
+        }
+        found
     }
 
     /// Sum of active connections per backend across all workers.

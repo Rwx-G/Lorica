@@ -7,6 +7,7 @@
     type DnsProviderResponse,
   } from '../../lib/api';
   import { adcsManagedCertificateNotice } from '../../lib/adcs-issuance';
+  import { validCertificateDomain } from '../../lib/cert-usage';
   import { modalFocus } from '../../lib/modal-focus';
 
   let {
@@ -20,8 +21,6 @@
     onClose: () => void;
     onReload: () => Promise<void>;
   } = $props();
-
-  const DOMAIN_PATTERN = /^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
   // Edit form state - initialized from props once at mount; bind:value mutates locally.
   // untrack() silences the "locally captured" warning since reading editingCert here is intentional.
@@ -44,7 +43,8 @@
   }
 
   function validateEditForm(): string {
-    if (editDomain.trim() && !DOMAIN_PATTERN.test(editDomain.trim())) return 'Invalid domain pattern';
+    if (!editDomain.trim()) return 'Domain is required';
+    if (!validCertificateDomain(editDomain)) return 'Invalid domain pattern';
     if (editCertPem.trim() && !editCertPem.trim().startsWith('-----BEGIN CERTIFICATE-----')) {
       return 'Certificate PEM must start with -----BEGIN CERTIFICATE-----';
     }
@@ -65,7 +65,7 @@
 
     const body: UpdateCertificateRequest = {};
     if (!managedNotice) {
-      if (editDomain !== editingCert.domain) body.domain = editDomain;
+      if (editDomain.trim() !== editingCert.domain) body.domain = editDomain.trim();
       if (editCertPem.trim()) body.cert_pem = editCertPem;
       if (editKeyPem.trim()) body.key_pem = editKeyPem;
     }

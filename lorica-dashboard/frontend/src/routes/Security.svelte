@@ -4,7 +4,7 @@
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import NodeFilter from '../components/NodeFilter.svelte';
   import { showToast } from '../lib/toast';
-  import { canReadFleet, canWrite, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
+  import { canReadFleet, canWrite, canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import { ALL_AUDIT_CHAINS, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
 
   /**
@@ -49,6 +49,10 @@
   let blocklist: BlocklistStatus = $state({ enabled: false, ip_count: 0, source: '' });
   let blocklistLoading = $state(false);
   let customRules: CustomWafRule[] = $state([]);
+  /** Every category an event can carry, as `GET /waf/rules` publishes it. */
+  let eventCategories: string[] = $state([]);
+  /** The categories a custom rule can take, as the custom-rule listing publishes it. */
+  let customCategories: string[] = $state([]);
   let loading = $state(true);
   let error = $state('');
   let filterCategory = $state('');
@@ -90,7 +94,16 @@
    */
   let fleetBans: FleetBanRow[] = $state([]);
   let bansLoading = $state(false);
+  /** Why the last bans read failed; an empty table is never shown for it. */
+  let bansError = $state('');
   let unbanningIp: string | null = $state(null);
+
+  // Fleet-wide ban (Story 9.6 AC #10): SuperAdmin on the control plane.
+  const canBanFleet = $derived($isSuperAdmin && $canReadFleet);
+  let fleetBanIp = $state('');
+  let fleetBanMinutes = $state(60);
+  let fleetBanConfirm = $state(false);
+  let fleetBanning = $state(false);
   let bansRefreshTimer: ReturnType<typeof setInterval> | null = $state(null);
 
   // Audit log (Story 8.9)
@@ -109,6 +122,13 @@
   let auditNodeIds = $state<string[]>([]);
   let auditNodeNames = $state<Record<string, string>>({});
   let auditVerifying = $state(false);
+  /**
+   * The audit trail is Operator and above, and the fleet's trail
+   * (every node, or another node's chain) is SuperAdmin: an Operator on
+   * a control plane reads this node's own chain only, so the tab starts
+   * there and offers nothing else.
+   */
+  const auditFleetWide = $derived($canReadFleet && $isSuperAdminRole);
 
   // Custom rule form
   let showCustomForm = $state(false);
@@ -165,6 +185,19 @@
       }
     }
 
+    // A read that failed is said so, never shown as an empty table or a
+    // zero counter.
+    const reads: [string, { message: string } | undefined][] = [
+      ['counters', statsRes.error],
+      ['rules', rulesRes.error],
+      ['blocklist', blRes.error],
+      ['custom rules', crRes.error],
+    ];
+    const failedReads = reads.flatMap(([what, e]) => (e ? [`${what}: ${e.message}`] : []));
+    if (failedReads.length > 0) {
+      error = [error, `Could not read the WAF ${failedReads.join('; ')}`].filter(Boolean).join(' - ');
+    }
+
     if (statsRes.data) {
       stats = statsRes.data;
     }
@@ -172,6 +205,7 @@
     if (rulesRes.data) {
       rules = rulesRes.data.rules;
       rulesEnabled = rulesRes.data.enabled;
+      eventCategories = rulesRes.data.categories;
     }
 
     if (blRes.data) {
@@ -180,6 +214,7 @@
 
     if (crRes.data) {
       customRules = crRes.data.rules;
+      customCategories = crRes.data.categories;
     }
 
     loading = false;
@@ -195,6 +230,7 @@
   onMount(() => {
     loadData();
     loadBans();
+    void loadNodeNames();
     statsRefreshTimer = setInterval(loadStats, STATS_REFRESH_MS);
     return () => {
       if (bansRefreshTimer) clearInterval(bansRefreshTimer);
@@ -209,12 +245,14 @@
     if (requested.store === 'fan-in') {
       const res = await api.getFleetBans(requested.node);
       if (load !== latestBansLoad) return;
+      bansError = res.error ? res.error.message : '';
       if (res.data) {
         fleetBans = res.data;
       }
     } else {
       const res = await api.listBans();
       if (load !== latestBansLoad) return;
+      bansError = res.error ? res.error.message : '';
       if (res.data) {
         bans = res.data.bans;
       }
@@ -263,13 +301,45 @@
     unbanningIp = null;
   }
 
-  function banReasonLabel(reason: BanEntry['reason']): string {
+  /**
+   * A ban reason as an operator reads it. A fleet row's reason comes
+   * from another node, possibly another build, so an unknown one is
+   * shown as sent rather than dropped.
+   */
+  function banReasonLabel(reason: BanEntry['reason'] | string): string {
     switch (reason) {
       case 'rate_limit': return 'Rate Limit';
       case 'waf_flood': return 'WAF Flood';
       case 'waf_critical_rule': return 'WAF Critical Rule';
       case 'manual': return 'Manual';
+      default: return reason;
     }
+  }
+
+  async function handleFleetBan() {
+    fleetBanConfirm = false;
+    fleetBanning = true;
+    const ip = fleetBanIp.trim();
+    const res = await api.banAcrossFleet({ client_ip: ip, duration_s: Math.round(fleetBanMinutes * 60) });
+    fleetBanning = false;
+    if (res.error) {
+      showToast(`Fleet ban refused: ${res.error.message}`, 'error');
+      return;
+    }
+    if (res.data) {
+      const { applied, unreachable } = res.data;
+      if (unreachable.length > 0) {
+        showToast(
+          `${ip} banned on ${applied.length} node(s); not reached, and not banned later: ${unreachable.map(fleetNodeName).join(', ')}`,
+          'warning',
+          8000,
+        );
+      } else {
+        showToast(`${ip} banned on ${applied.length} node(s)`, 'success');
+      }
+    }
+    fleetBanIp = '';
+    await loadBans();
   }
 
   function formatDuration(seconds: number): string {
@@ -282,7 +352,13 @@
   }
 
   async function handleClear() {
-    await api.clearWafEvents();
+    const res = await api.clearWafEvents();
+    if (res.error) {
+      // A 429 included: the wipe is capped at one a minute.
+      showToast(`Events not cleared: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast('WAF events cleared', 'success');
     await loadData();
   }
 
@@ -290,8 +366,14 @@
     loadData();
   }
 
-  async function toggleRule(ruleId: number, enabled: boolean) {
-    await api.toggleWafRule(ruleId, enabled);
+  async function toggleRule(ruleId: number, enabled: boolean, input: HTMLInputElement) {
+    const res = await api.toggleWafRule(ruleId, enabled);
+    if (res.error) {
+      // The checkbox flipped on click; put it back on what the server holds.
+      input.checked = !enabled;
+      showToast(`Rule ${ruleId} not changed: ${res.error.message}`, 'error');
+      return;
+    }
     const rule = rules.find(r => r.id === ruleId);
     if (rule) {
       rule.enabled = enabled;
@@ -299,15 +381,24 @@
     }
   }
 
-  async function toggleBlocklist() {
+  async function toggleBlocklist(input: HTMLInputElement) {
     const newState = !blocklist.enabled;
+    blocklistLoading = true;
     const res = await api.toggleBlocklist(newState);
+    blocklistLoading = false;
+    if (res.error) {
+      input.checked = blocklist.enabled;
+      showToast(`Blocklist not changed: ${res.error.message}`, 'error');
+      return;
+    }
     if (res.data) {
       blocklist = { ...blocklist, enabled: res.data.enabled, ip_count: res.data.ip_count };
-      showToast(`Blocklist ${newState ? 'enabled' : 'disabled'}`, 'success');
-      // Auto-refresh on enable to load the IP list immediately
-      if (newState) {
-        await reloadBlocklist();
+      // Turning it on fetches the list on the server; a fetch that
+      // failed leaves it on and empty, which the operator must know.
+      if (res.data.load_error) {
+        showToast(`Blocklist enabled, but the list could not be loaded: ${res.data.load_error}`, 'warning', 8000);
+      } else {
+        showToast(`Blocklist ${newState ? 'enabled' : 'disabled'}`, 'success');
       }
     }
   }
@@ -315,7 +406,7 @@
   function openCustomForm() {
     crId = 10000 + customRules.length;
     crDescription = '';
-    crCategory = 'sql_injection';
+    crCategory = customCategories[0] ?? '';
     crPattern = '';
     crSeverity = 3;
     crError = '';
@@ -348,8 +439,12 @@
 
   async function handleDeleteCustomRule() {
     if (!deletingCustomRule) return;
-    await api.deleteCustomRule(deletingCustomRule.id);
-    showToast('Custom rule deleted', 'success');
+    const res = await api.deleteCustomRule(deletingCustomRule.id);
+    if (res.error) {
+      showToast(`Rule not deleted: ${res.error.message}`, 'error');
+    } else {
+      showToast('Custom rule deleted', 'success');
+    }
     deletingCustomRule = null;
     await loadData();
   }
@@ -362,7 +457,7 @@
       blocklist = { ...blocklist, ip_count: res.data.ip_count };
       showToast('Blocklist reloaded', 'success');
     } else if (res.error) {
-      error = res.error.message;
+      showToast(`Blocklist not reloaded: ${res.error.message}`, 'error');
     }
   }
 
@@ -455,7 +550,8 @@
     return nodeId === '';
   }
 
-  async function loadAuditNodes() {
+  /** The roster's names, for the Node columns of every fan-in table. */
+  async function loadNodeNames() {
     if (!$canReadFleet) return;
     const res = await api.listClusterNodes();
     if (!res.data) return;
@@ -463,6 +559,15 @@
       res.data.map((n) => [n.node_id, n.name]),
     );
     auditNodeIds = ['', ...res.data.map((n) => n.node_id)];
+  }
+
+  function openAuditTab() {
+    stopBansRefresh();
+    activeTab = 'audit';
+    // An Operator on a control plane reads this node's chain only.
+    if ($canReadFleet && !auditFleetWide) auditNode = '';
+    void loadAudit();
+    void loadNodeNames();
   }
 
   async function verifyAuditChain() {
@@ -543,11 +648,14 @@
     </button>
     <button class="tab" class:active={activeTab === 'bans'} onclick={() => { activeTab = 'bans'; startBansRefresh(); }}>
       Bans
-      {#if bans.length > 0}
-        <span class="tab-badge-on">{bans.length}</span>
+      {#if (bansSource === 'fan-in' ? fleetBans.length : bans.length) > 0}
+        <span class="tab-badge-on" data-testid="bans-badge">{bansSource === 'fan-in' ? fleetBans.length : bans.length}</span>
       {/if}
     </button>
-    <button class="tab" class:active={activeTab === 'audit'} onclick={() => { stopBansRefresh(); activeTab = 'audit'; loadAudit(); void loadAuditNodes(); }}>Audit log</button>
+    <!-- The audit trail is Operator and above (`authorize.rs`); a Viewer was shown a tab answering 403. -->
+    {#if $canWriteRole}
+      <button class="tab" class:active={activeTab === 'audit'} onclick={openAuditTab}>Audit log</button>
+    {/if}
   </div>
 
   {#if activeTab === 'events'}
@@ -557,17 +665,9 @@
       <label for="cat-filter">Filter by category:</label>
       <select id="cat-filter" bind:value={filterCategory} onchange={handleFilterChange}>
         <option value="">All categories</option>
-        <option value="sql_injection">SQL Injection</option>
-        <option value="xss">XSS</option>
-        <option value="path_traversal">Path Traversal</option>
-        <option value="command_injection">Command Injection</option>
-        <option value="protocol_violation">Protocol Violation</option>
-        <option value="SSRF">SSRF</option>
-        <option value="log_injection">Log4Shell/JNDI</option>
-        <option value="XXE">XXE</option>
-        <option value="ip_blocklist">IP Blocklist</option>
-        <option value="SSTI">SSTI</option>
-        <option value="prototype_pollution">Prototype Pollution</option>
+        {#each eventCategories as cat (cat)}
+          <option value={cat}>{categoryLabel(cat)}</option>
+        {/each}
       </select>
     </div>
 
@@ -609,7 +709,7 @@
             {#each events as event, i (event.id ?? i)}
               <tr>
                 {#if eventsSource === 'fan-in'}
-                  <td class="mono">{event.node_id ?? '-'}</td>
+                  <td class="mono" title={event.node_id}>{event.node_id ? fleetNodeName(event.node_id) : '-'}</td>
                 {/if}
                 <td class="mono">{formatTime(event.timestamp)}</td>
                 <td class="mono">{event.client_ip || '-'}</td>
@@ -652,7 +752,7 @@
                 <td>{rule.description}</td>
                 <td>
                   <label class="toggle">
-                    <input type="checkbox" checked={rule.enabled} disabled={!$canWrite} onchange={() => toggleRule(rule.id, !rule.enabled)} />
+                    <input type="checkbox" checked={rule.enabled} disabled={!$canWrite} aria-label="Rule {rule.id} enabled" onchange={(e) => toggleRule(rule.id, !rule.enabled, e.currentTarget)} />
                     <span class="toggle-slider"></span>
                   </label>
                 </td>
@@ -745,11 +845,9 @@
           <div class="form-group">
             <label for="custom-rule-category">Category</label>
             <select id="custom-rule-category" bind:value={crCategory}>
-              <option value="sql_injection">SQL Injection</option>
-              <option value="xss">XSS</option>
-              <option value="path_traversal">Path Traversal</option>
-              <option value="command_injection">Command Injection</option>
-              <option value="protocol_violation">Protocol Violation</option>
+              {#each customCategories as cat (cat)}
+                <option value={cat}>{categoryLabel(cat)}</option>
+              {/each}
             </select>
           </div>
 
@@ -783,7 +881,7 @@
             <p class="text-muted">Blocks known malicious IP addresses from accessing the proxy. Sourced from Data-Shield and refreshed every 6 hours.</p>
           </div>
           <label class="toggle">
-            <input type="checkbox" checked={blocklist.enabled} disabled={!$canWrite} onchange={toggleBlocklist} />
+            <input type="checkbox" checked={blocklist.enabled} disabled={!$canWrite || blocklistLoading} aria-label="IP blocklist enabled" onchange={(e) => toggleBlocklist(e.currentTarget)} />
             <span class="toggle-slider"></span>
           </label>
         </div>
@@ -816,24 +914,42 @@
   {:else if activeTab === 'bans'}
     <div class="bans-section">
       <p class="text-muted">
-        IPs automatically banned for repeated rate limit violations. Bans expire after 1 hour.
-        Auto-refreshes every 10 seconds.
+        IPs banned on this node: by a route's rate-limit auto-ban, by the WAF auto-ban
+        (repeated blocked requests or a request flood), or manually across the fleet.
+        Each ban lasts the duration its source sets. Auto-refreshes every 10 seconds.
       </p>
       {#if bansSource === 'fan-in'}
         <p class="text-muted">
           Each node reports the bans it currently holds. Bans live in memory,
-          so a node that restarted reports none until it bans again, and
-          lifting one is done on the node that applied it.
+          so a node that restarted reports none until it bans again. A ban is
+          lifted from the dashboard of the node that holds it, a follower's
+          included.
         </p>
       {/if}
       <div class="filter-bar">
         <NodeFilter value={filterNode} offerAllFollowers onchange={selectNode} />
       </div>
 
+      {#if canBanFleet}
+        <form class="fleet-ban-form" onsubmit={(e) => { e.preventDefault(); fleetBanConfirm = true; }}>
+          <label for="fleet-ban-ip">Ban across the fleet</label>
+          <input id="fleet-ban-ip" type="text" placeholder="192.0.2.10" bind:value={fleetBanIp} />
+          <label for="fleet-ban-minutes">for (minutes)</label>
+          <input id="fleet-ban-minutes" type="number" min="1" bind:value={fleetBanMinutes} />
+          <button class="btn btn-danger btn-sm" type="submit" disabled={fleetBanning || !fleetBanIp.trim() || fleetBanMinutes < 1}>
+            {fleetBanning ? 'Banning...' : 'Ban on every node'}
+          </button>
+        </form>
+      {/if}
+
+      {#if bansError}
+        <div class="error-banner" role="alert">Could not read the bans: {bansError}</div>
+      {/if}
+
       {#if bansSource === 'fan-in'}
         {#if bansLoading && fleetBans.length === 0}
           <p class="loading">Loading...</p>
-        {:else if fleetBans.length === 0}
+        {:else if fleetBans.length === 0 && !bansError}
           <div class="empty-state">
             <p>No node reports a banned IP.</p>
           </div>
@@ -852,9 +968,9 @@
               <tbody>
                 {#each fleetBans as ban (ban.node_id + ban.client_ip)}
                   <tr>
-                    <td class="mono">{ban.node_id}</td>
+                    <td class="mono" title={ban.node_id}>{fleetNodeName(ban.node_id)}</td>
                     <td class="mono">{ban.client_ip}</td>
-                    <td><span class="ban-reason-badge">{ban.reason}</span></td>
+                    <td><span class="ban-reason-badge">{banReasonLabel(ban.reason)}</span></td>
                     <td>{formatDuration(ban.remaining_s)}</td>
                     <td class="mono">{formatTime(ban.observed_at)}</td>
                   </tr>
@@ -865,10 +981,9 @@
         {/if}
       {:else if bansLoading && bans.length === 0}
         <p class="loading">Loading...</p>
-      {:else if bans.length === 0}
+      {:else if bans.length === 0 && !bansError}
         <div class="empty-state">
           <p>No IPs currently banned.</p>
-          <p class="text-muted">IPs are auto-banned when they exceed rate limits repeatedly.</p>
         </div>
       {:else}
         <div class="table-wrapper">
@@ -898,7 +1013,8 @@
                   <td>{formatDuration(ban.banned_seconds_ago)} ago</td>
                   <td>{formatDuration(ban.remaining_seconds)}</td>
                   <td>
-                    {#if $canWrite}
+                    <!-- Follower-local on the server (`follower_local_request`): a ban is this node's in-memory state. -->
+                    {#if $canWriteRole}
                       <button
                         class="btn btn-danger btn-sm"
                         onclick={() => (unbanningIp = ban.ip)}
@@ -912,6 +1028,16 @@
         </div>
       {/if}
     </div>
+
+    {#if fleetBanConfirm}
+      <ConfirmDialog
+        title="Ban across the fleet"
+        message="Ban {fleetBanIp.trim()} on every active node for {fleetBanMinutes} minute(s)? A node that does not answer now does not receive the ban later, and each node lifts it on its own."
+        confirmLabel="Ban"
+        onconfirm={handleFleetBan}
+        oncancel={() => (fleetBanConfirm = false)}
+      />
+    {/if}
 
     {#if unbanningIp}
       <ConfirmDialog
@@ -966,7 +1092,7 @@
           <option value={500}>500</option>
           <option value={1000}>1000</option>
         </select>
-        {#if $canReadFleet}
+        {#if auditFleetWide}
           <select
             class="audit-select"
             aria-label="Filter audit by node"
@@ -986,6 +1112,8 @@
               <option value={id}>{fleetNodeName(id)}</option>
             {/each}
           </select>
+        {:else if $canReadFleet}
+          <span class="text-muted" data-testid="audit-local-only">This node (the fleet's trail is SuperAdmin)</span>
         {/if}
         <button class="btn btn-secondary" onclick={loadAudit}>Apply</button>
         <!--
@@ -1132,6 +1260,18 @@
   .header-actions {
     display: flex;
     gap: var(--space-2);
+  }
+
+  .fleet-ban-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin-bottom: var(--space-4);
+  }
+
+  .fleet-ban-form input[type='number'] {
+    width: 6rem;
   }
 
   .stats-grid {

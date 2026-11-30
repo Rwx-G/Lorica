@@ -141,7 +141,13 @@ pub async fn list_bans(
 
 /// DELETE /api/v1/bans/:ip
 ///
-/// Remove a specific IP from the ban list.
+/// Remove a specific IP from this node's ban list.
+///
+/// Single-process mode removes it from the map the proxy consults.
+/// Supervisor mode has no map of its own: each worker holds one, so the
+/// unban goes to every worker as a [`crate::workers::WorkerDirective`],
+/// and the aggregated listing drops it at once rather than at the
+/// workers' next report. 404 when no map on this node holds the IP.
 pub async fn delete_ban(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -149,21 +155,27 @@ pub async fn delete_ban(
     Extension(session): Extension<Session>,
     Path(ip): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    match state.ban_list() {
-        Some(bl) => {
-            if bl.remove(&ip).is_some() {
-                let audit_ctx =
-                    crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
-                crate::audit::record(&state, &audit_ctx, "ban.delete", ("ban", &ip), None, None)
-                    .await;
-                Ok(json_data(serde_json::json!({
-                    "unbanned": true,
-                    "ip": ip,
-                })))
-            } else {
-                Err(ApiError::NotFound(format!("IP {ip} not in ban list")))
-            }
-        }
-        None => Err(ApiError::NotFound("ban list not available".to_string())),
+    let removed = if let Some(bl) = state.ban_list() {
+        bl.remove(&ip).is_some()
+    } else if let (Some(agg), Some(directives)) =
+        (state.aggregated_metrics(), state.worker_directives())
+    {
+        let reported = agg.forget_ban(&ip).await;
+        // Sent whether or not a report carried it, so a ban a worker
+        // set after its last report is lifted too. A send error means
+        // no worker is running, and then no worker holds a ban.
+        let _ = directives.send(crate::workers::WorkerDirective::Unban(ip.clone()));
+        reported
+    } else {
+        return Err(ApiError::NotFound("ban list not available".to_string()));
+    };
+    if !removed {
+        return Err(ApiError::NotFound(format!("IP {ip} not in ban list")));
     }
+    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    crate::audit::record(&state, &audit_ctx, "ban.delete", ("ban", &ip), None, None).await;
+    Ok(json_data(serde_json::json!({
+        "unbanned": true,
+        "ip": ip,
+    })))
 }

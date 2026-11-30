@@ -254,7 +254,8 @@ pub async fn authorize(req: Request, next: Next) -> Result<Response, ApiError> {
 /// and account management, the audit log, the cluster commands the
 /// follower itself owns (leave, break-glass, status), validation and
 /// test endpoints that mutate nothing, config export and import
-/// preview, and load-test start / abort (a probe, not configuration).
+/// preview, load-test start / abort (a probe, not configuration) and
+/// lifting one of the node's own bans.
 /// Everything else that is not GET / HEAD is a configuration mutation
 /// owned by the control plane.
 pub fn follower_local_request(method: &http::Method, path: &str) -> bool {
@@ -274,12 +275,18 @@ pub fn follower_local_request(method: &http::Method, path: &str) -> bool {
     // only thing standing between a follower and a 409; the doc
     // comment above described a list of three while the code
     // admitted the prefix (Epic 9 close, security audit).
+    // `/api/v1/bans/` is the unban of one address (`DELETE
+    // /api/v1/bans/{ip}`), the only route under it. A ban is this
+    // node's in-memory state, never replicated configuration: the
+    // follower's own dashboard is the only place one it holds can be
+    // lifted.
     const PREFIXES: &[&str] = &[
         "/api/v1/auth/",
         "/api/v1/users/",
         "/api/v1/audit/",
         "/api/v1/validate/",
         "/api/v1/loadtest/start/",
+        "/api/v1/bans/",
     ];
     const EXACT: &[&str] = &[
         "/api/v1/users",
@@ -356,6 +363,7 @@ mod tests {
             (Method::POST, "/api/v1/loadtest/abort"),
             (Method::POST, "/api/v1/notifications/n1/test"),
             (Method::POST, "/api/v1/dns-providers/d1/test"),
+            (Method::DELETE, "/api/v1/bans/192.0.2.10"),
         ] {
             assert!(follower_local_request(&method, path), "{method} {path}");
         }

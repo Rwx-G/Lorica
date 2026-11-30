@@ -328,12 +328,17 @@ impl WafEngine {
     ///
     /// Replaces the entire disabled set with `rule_ids`. IDs that do
     /// not match any loaded rule are silently ignored so stale config
-    /// from disk does not poison the runtime state.
+    /// from disk does not poison the runtime state. A header-scoped
+    /// rule is a loaded rule like any other: [`Self::disable_rule`]
+    /// accepts it, so this keeps it, or every reload would re-enable
+    /// it.
     pub fn set_disabled_rules(&self, rule_ids: &[u32]) {
         let mut disabled = self.disabled_rules.write();
         disabled.clear();
         for &id in rule_ids {
-            if self.ruleset.rules().iter().any(|r| r.id == id) {
+            if self.ruleset.rules().iter().any(|r| r.id == id)
+                || self.ruleset.header_scoped().iter().any(|r| r.id == id)
+            {
                 disabled.insert(id);
             }
         }

@@ -13,11 +13,18 @@
 // limitations under the License.
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Attack category aligned with OWASP CRS rule groups.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// One name per category on every surface: [`RuleCategory::as_str`] is
+/// what the event store, the metrics labels, the fleet telemetry and the
+/// JSON of the API and the log sinks all carry. The serde impls below
+/// are written by hand to that end; the derived `snake_case` renaming
+/// they replace turned `SSRF` into `s_s_r_f` in JSON alone, which is
+/// still read back (see [`std::str::FromStr`]) from events and peers
+/// that predate the fix.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RuleCategory {
     SqlInjection,
     Xss,
@@ -33,6 +40,22 @@ pub enum RuleCategory {
 }
 
 impl RuleCategory {
+    /// Every category, in declaration order: what a form offering a
+    /// choice of category lists.
+    pub const ALL: [RuleCategory; 11] = [
+        Self::SqlInjection,
+        Self::Xss,
+        Self::PathTraversal,
+        Self::CommandInjection,
+        Self::ProtocolViolation,
+        Self::SSRF,
+        Self::LogInjection,
+        Self::XXE,
+        Self::IpBlocklist,
+        Self::SSTI,
+        Self::PrototypePollution,
+    ];
+
     /// Stable string identifier for the category, suitable for logs,
     /// API payloads, and config files. Round-trips with the
     /// [`std::str::FromStr`] impl.
@@ -62,14 +85,30 @@ impl std::str::FromStr for RuleCategory {
             "path_traversal" => Ok(Self::PathTraversal),
             "command_injection" => Ok(Self::CommandInjection),
             "protocol_violation" => Ok(Self::ProtocolViolation),
-            "SSRF" | "ssrf" => Ok(Self::SSRF),
+            // `s_s_r_f`, `x_x_e` and `s_s_t_i` are what the derived
+            // serde renaming wrote before 1.11.0, in the API, the log
+            // sinks and the worker forwarding.
+            "SSRF" | "ssrf" | "s_s_r_f" => Ok(Self::SSRF),
             "log_injection" => Ok(Self::LogInjection),
-            "XXE" | "xxe" => Ok(Self::XXE),
+            "XXE" | "xxe" | "x_x_e" => Ok(Self::XXE),
             "ip_blocklist" => Ok(Self::IpBlocklist),
-            "SSTI" | "ssti" => Ok(Self::SSTI),
+            "SSTI" | "ssti" | "s_s_t_i" => Ok(Self::SSTI),
             "prototype_pollution" => Ok(Self::PrototypePollution),
             other => Err(format!("unknown rule category: {other}")),
         }
+    }
+}
+
+impl Serialize for RuleCategory {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RuleCategory {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        name.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -696,6 +735,54 @@ impl RuleSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A position per variant, by an exhaustive match: a new variant
+    /// does not compile until it gets one, and then
+    /// [`every_category_is_in_all`] fails until `ALL` lists it.
+    fn position(category: &RuleCategory) -> usize {
+        match category {
+            RuleCategory::SqlInjection => 0,
+            RuleCategory::Xss => 1,
+            RuleCategory::PathTraversal => 2,
+            RuleCategory::CommandInjection => 3,
+            RuleCategory::ProtocolViolation => 4,
+            RuleCategory::SSRF => 5,
+            RuleCategory::LogInjection => 6,
+            RuleCategory::XXE => 7,
+            RuleCategory::IpBlocklist => 8,
+            RuleCategory::SSTI => 9,
+            RuleCategory::PrototypePollution => 10,
+        }
+    }
+
+    #[test]
+    fn every_category_is_in_all() {
+        for (index, category) in RuleCategory::ALL.iter().enumerate() {
+            assert_eq!(position(category), index, "{category:?}");
+        }
+    }
+
+    /// The JSON name is the one the store and the metrics use, and a
+    /// name an older node or row carries still decodes.
+    #[test]
+    fn the_wire_name_is_as_str_and_the_legacy_names_still_decode() {
+        for category in RuleCategory::ALL {
+            let json = serde_json::to_string(&category).expect("serialize");
+            assert_eq!(json, format!("\"{}\"", category.as_str()));
+            let back: RuleCategory = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, category);
+        }
+        for (legacy, category) in [
+            ("s_s_r_f", RuleCategory::SSRF),
+            ("x_x_e", RuleCategory::XXE),
+            ("s_s_t_i", RuleCategory::SSTI),
+        ] {
+            let back: RuleCategory =
+                serde_json::from_str(&format!("\"{legacy}\"")).expect("legacy name");
+            assert_eq!(back, category);
+        }
+        assert!(serde_json::from_str::<RuleCategory>("\"nope\"").is_err());
+    }
 
     #[test]
     fn test_default_crs_loads() {

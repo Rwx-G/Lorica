@@ -205,8 +205,8 @@ pub(super) fn should_auto_renew_adcs(
 /// unbound ACME cert renewed in place would never be served and, in
 /// the old insert-then-reassign design, spawned an unbound duplicate
 /// on every cycle (the 2026-06-16 `mail.kaliaops.com` incident). The
-/// `bound_ids` set is built from `routes.certificate_id` exactly like
-/// the resolver's active-cert derivation in `reload_cert_resolver`.
+/// `bound_ids` set is `ConfigStore::certificate_ids_in_use`: every
+/// route's certificate and every certificate a stream names.
 pub(super) fn is_bound(cert_id: &str, bound_ids: &HashSet<String>) -> bool {
     bound_ids.contains(cert_id)
 }
@@ -340,7 +340,7 @@ pub fn spawn_renewal_task(
 /// One pass of the renewal loop, dispatched by derived source (Epic 13
 /// D14).
 ///
-/// Both sources renew the certificates bound to at least one route
+/// Both sources renew the certificates a route or a stream uses
 /// (unbound certs are never auto-renewed, see [`is_bound`]), opted in
 /// with `acme_auto_renew`, with at most `renewal_threshold_days` left.
 ///
@@ -365,17 +365,13 @@ pub(crate) async fn renewal_tick(
         }
     };
 
-    // Build the set of cert ids referenced by at least one
-    // route, using the same derivation as the resolver
-    // reload, so we never auto-renew an unbound cert.
+    // The certificates a route or a stream uses, so an unbound cert is
+    // never auto-renewed and a stream's is.
     let bound_ids: HashSet<String> =
-        match db_blocking(&state.store, |store| store.list_routes()).await {
-            Ok(routes) => routes
-                .iter()
-                .filter_map(|r| r.certificate_id.clone())
-                .collect(),
+        match db_blocking(&state.store, |store| store.certificate_ids_in_use()).await {
+            Ok(ids) => ids,
             Err(e) => {
-                warn!(error = %e, "certificate renewal: failed to list routes");
+                warn!(error = %e, "certificate renewal: failed to list the certificates in use");
                 return;
             }
         };
@@ -708,7 +704,7 @@ pub(crate) async fn renew_certificate_as(
         if let Some(until) = cooldown_from_error(&e.to_string(), Utc::now()) {
             state.renewals.record_cooldown(&cert.id, until);
         }
-        return Err(ApiError::Internal(format!("ACME renewal failed: {e}")));
+        return Err(e);
     }
     state.renewals.clear_cooldown(&cert.id);
 
@@ -822,7 +818,7 @@ fn renewal_domains(cert: &lorica_config::models::Certificate) -> Vec<String> {
 /// order, and a `dns01-manual` certificate previewed as "would renew"
 /// and then failed on apply.
 #[derive(Debug)]
-enum RenewalPlan {
+pub(super) enum RenewalPlan {
     /// HTTP-01, the method a row without `acme_method` gets.
     Http01,
     /// DNS-01 through a global DNS provider whose configuration parsed
@@ -847,7 +843,7 @@ enum RenewalPlan {
 ///
 /// The reason the certificate cannot be renewed this way, in the words
 /// the operator reads.
-fn plan_renewal(
+pub(super) fn plan_renewal(
     cert: &lorica_config::models::Certificate,
     provider: Option<&lorica_config::models::DnsProvider>,
 ) -> Result<RenewalPlan, String> {
@@ -905,7 +901,7 @@ async fn execute_renewal(
     domains: &[String],
     plan: RenewalPlan,
     existing_cert_id: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<String, ApiError> {
     match plan {
         RenewalPlan::Http01 => provision_with_acme(state, config, domains, existing_cert_id).await,
         RenewalPlan::Dns01 {
@@ -913,9 +909,9 @@ async fn execute_renewal(
             provider_id,
             config: dns_config,
         } => {
-            let challenger = build_dns_challenger(&dns_config)
-                .await
-                .map_err(|e| format!("failed to build DNS challenger for renewal: {e}"))?;
+            let challenger = build_dns_challenger(&dns_config).await.map_err(|e| {
+                ApiError::BadRequest(format!("failed to build DNS challenger for renewal: {e}"))
+            })?;
 
             provision_with_acme_dns(
                 state,
@@ -923,7 +919,7 @@ async fn execute_renewal(
                 domains,
                 challenger.as_ref(),
                 &method,
-                provider_id,
+                provider_id.map(super::dns01::RenewalProvider::Existing),
                 existing_cert_id,
             )
             .await
@@ -942,7 +938,7 @@ async fn renew_with_method(
     config: &AcmeConfig,
     domains: &[String],
     existing_cert_id: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<String, ApiError> {
     let provider = match cert.acme_dns_provider_id.clone() {
         Some(pid) => {
             db_blocking(&state.store, move |store| {
@@ -954,6 +950,6 @@ async fn renew_with_method(
         }
         None => None,
     };
-    let plan = plan_renewal(cert, provider.as_ref())?;
+    let plan = plan_renewal(cert, provider.as_ref()).map_err(ApiError::BadRequest)?;
     execute_renewal(state, config, domains, plan, existing_cert_id).await
 }

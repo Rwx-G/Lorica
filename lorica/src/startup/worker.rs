@@ -372,37 +372,9 @@ pub(crate) fn run_worker(
                 match cmd.typed_command() {
                     CommandType::ConfigReload => {
                         info!(worker_id = id, seq = cmd.sequence, "applying config reload");
-                        // Sync WAF state from persisted settings/DB
-                        {
-                            let s = cmd_store.lock().await;
-                            if let Ok(settings) = s.get_global_settings() {
-                                cmd_waf_engine
-                                    .ip_blocklist()
-                                    .set_enabled(settings.ip_blocklist_enabled);
-                            }
-                            // Reload disabled rules
-                            if let Ok(disabled_ids) = s.load_waf_disabled_rules() {
-                                cmd_waf_engine.set_disabled_rules(&disabled_ids);
-                            }
-                            // Reload custom rules
-                            cmd_waf_engine.clear_custom_rules();
-                            if let Ok(custom_rules) = s.load_waf_custom_rules() {
-                                for (rule_id, desc, cat, pattern, severity, _enabled) in
-                                    &custom_rules
-                                {
-                                    let category = cat
-                                        .parse()
-                                        .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-                                    let _ = cmd_waf_engine.add_custom_rule(
-                                        *rule_id,
-                                        desc.clone(),
-                                        category,
-                                        pattern,
-                                        *severity,
-                                    );
-                                }
-                            }
-                        }
+                        // The WAF state is re-read by
+                        // `apply_per_process_reload_state` below, the
+                        // same bundle the two-phase commit runs.
                         match reload_proxy_config(
                             &cmd_store,
                             &cmd_config,
@@ -517,6 +489,32 @@ pub(crate) fn run_worker(
                         let resp = Response::ok(cmd.sequence);
                         if let Err(e) = channel.send(&resp).await {
                             warn!(error = %e, "failed to send BanIp response");
+                        }
+                    }
+                    CommandType::UnbanIp => {
+                        if cmd_ban_list.remove(&cmd.ban_ip).is_some() {
+                            info!(worker_id = id, ip = %cmd.ban_ip, "lifted a ban on the supervisor's order");
+                        }
+                        let resp = Response::ok(cmd.sequence);
+                        if let Err(e) = channel.send(&resp).await {
+                            warn!(error = %e, "failed to send UnbanIp response");
+                        }
+                    }
+                    CommandType::BlocklistRefresh => {
+                        // The fetch takes seconds; the channel answers
+                        // now and the list is swapped in when it lands.
+                        if cmd_waf_engine.ip_blocklist().is_enabled() {
+                            let engine = Arc::clone(&cmd_waf_engine);
+                            tokio::spawn(async move {
+                                match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist()).await {
+                                    Ok(count) => info!(worker_id = id, count, "IP blocklist refetched on request"),
+                                    Err(e) => warn!(worker_id = id, error = %e, "IP blocklist refetch failed, keeping the previous list"),
+                                }
+                            });
+                        }
+                        let resp = Response::ok(cmd.sequence);
+                        if let Err(e) = channel.send(&resp).await {
+                            warn!(error = %e, "failed to send BlocklistRefresh response");
                         }
                     }
                     CommandType::Unspecified => {
@@ -1200,34 +1198,11 @@ fn worker_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let s = store.blocking_lock();
-    if let Ok(settings) = s.get_global_settings() {
-        if settings.ip_blocklist_enabled {
-            waf_engine.ip_blocklist().set_enabled(true);
-            info!("worker: IP blocklist restored as enabled");
-        }
-    }
-    if let Ok(disabled_ids) = s.load_waf_disabled_rules() {
-        if !disabled_ids.is_empty() {
-            waf_engine.set_disabled_rules(&disabled_ids);
-            info!(
-                count = disabled_ids.len(),
-                "worker: WAF disabled rules restored"
-            );
-        }
-    }
-    if let Ok(custom_rules) = s.load_waf_custom_rules() {
-        for (id, desc, cat, pattern, severity, _enabled) in &custom_rules {
-            let category = cat
-                .parse()
-                .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-            let _ = waf_engine.add_custom_rule(*id, desc.clone(), category, pattern, *severity);
-        }
-        if !custom_rules.is_empty() {
-            info!(
-                count = custom_rules.len(),
-                "worker: WAF custom rules restored"
-            );
-        }
-    }
+    // The blocklist itself is fetched by the background thread once the
+    // runtime runs, when the flag restored here says so.
+    lorica_api::waf::apply_waf_state(&store.blocking_lock(), waf_engine);
+    // From here both reload paths (two-phase commit and the legacy
+    // ConfigReload) re-read the WAF state through the per-process
+    // bundle; the two-phase path used to skip it entirely.
+    lorica::reload::register_waf_engine(Arc::clone(waf_engine));
 }

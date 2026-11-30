@@ -70,7 +70,12 @@ pub async fn provision_certificate_dns(
     }
     let primary_domain = domains[0].clone();
 
-    // Resolve DNS config: either from a global provider or inline credentials
+    // Resolve DNS config: either from a global provider or inline
+    // credentials. Inline credentials are saved as a provider of their
+    // own once the certificate is issued: renewal reads a provider, and
+    // a certificate whose credentials were kept nowhere could never
+    // renew, while its badge said it would.
+    let mut inline_provider: Option<lorica_config::models::DnsProvider> = None;
     let (dns_config, dns_provider_id) = if let Some(ref provider_id) = body.dns_provider_id {
         // New approach: look up global DNS provider
         let pid = provider_id.clone();
@@ -85,8 +90,10 @@ pub async fn provision_certificate_dns(
             .map_err(|e| ApiError::Internal(format!("invalid DNS provider config: {e}")))?;
         (config, Some(provider_id.clone()))
     } else if let Some(ref dns) = body.dns {
-        // Legacy approach: inline credentials
-        (dns.clone(), None)
+        let provider = inline_dns_provider(dns, &primary_domain)?;
+        let id = provider.id.clone();
+        inline_provider = Some(provider);
+        (dns.clone(), Some(id))
     } else {
         return Err(ApiError::BadRequest(
             "either dns_provider_id or dns config is required".into(),
@@ -117,13 +124,18 @@ pub async fn provision_certificate_dns(
         "starting ACME DNS-01 certificate provisioning"
     );
 
+    let saved_provider_id = inline_provider.as_ref().map(|p| p.id.clone());
+    let provider = match (inline_provider, dns_provider_id) {
+        (Some(new), _) => Some(RenewalProvider::New(new)),
+        (None, id) => id.map(RenewalProvider::Existing),
+    };
     let result = provision_with_acme_dns(
         &state,
         &config,
         &domains,
         challenger.as_ref(),
         &acme_method,
-        dns_provider_id,
+        provider,
         None,
     )
     .await;
@@ -145,6 +157,18 @@ pub async fn provision_certificate_dns(
             // request body may carry inline DNS credentials.
             let audit_ctx =
                 crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+            if let Some(provider_id) = &saved_provider_id {
+                // The credentials themselves: not even a hash.
+                crate::audit::record(
+                    &state,
+                    &audit_ctx,
+                    "dns_provider.create",
+                    ("dns_provider", provider_id),
+                    None,
+                    None,
+                )
+                .await;
+            }
             let after = serde_json::to_value(&response).ok();
             crate::audit::record(
                 &state,
@@ -160,19 +184,48 @@ pub async fn provision_certificate_dns(
         }
         Err(e) => {
             warn!(domains = ?domains, error = %e, "ACME DNS-01 provisioning failed");
-            Err(ApiError::Internal(format!(
-                "ACME DNS-01 provisioning failed: {e}"
-            )))
+            Err(e)
         }
     }
+}
+
+/// The DNS provider a DNS-01 certificate names for its renewals.
+pub(super) enum RenewalProvider {
+    /// A provider row that already exists.
+    Existing(String),
+    /// A row to store with the certificate, built from inline
+    /// credentials by [`inline_dns_provider`].
+    New(lorica_config::models::DnsProvider),
+}
+
+/// The DNS provider row inline credentials are saved as, named after
+/// the provider type and the primary domain, with a fragment of its id
+/// so a second issuance for the same domain does not collide on the
+/// unique name.
+pub(super) fn inline_dns_provider(
+    dns: &DnsChallengeConfig,
+    primary_domain: &str,
+) -> Result<lorica_config::models::DnsProvider, ApiError> {
+    let id = lorica_config::store::new_id();
+    let short: String = id.chars().take(8).collect();
+    Ok(lorica_config::models::DnsProvider {
+        name: format!("{} {primary_domain} ({short})", dns.provider),
+        provider_type: dns.provider.clone(),
+        config: serde_json::to_string(dns)
+            .map_err(|e| ApiError::Internal(format!("DNS config encoding failed: {e}")))?,
+        created_at: chrono::Utc::now(),
+        id,
+    })
 }
 
 /// Internal ACME provisioning logic using DNS-01 challenge.
 /// Supports multi-domain and wildcard certificates.
 ///
 /// `acme_method` is stored on the certificate (e.g. "dns01-cloudflare").
-/// `encrypted_dns_config` is the encrypted JSON of the DNS credentials (legacy).
-/// `dns_provider_id` references a global DNS provider (new approach).
+/// `provider` is the global DNS provider renewal reads: an existing
+/// row, or one built from inline credentials, which is stored with the
+/// certificate, in the same write, so a failed order leaves no provider
+/// behind.
 ///
 /// When `existing_cert_id` is `Some`, the freshly issued leaf is
 /// persisted in place on that row via `update_certificate` (same id,
@@ -184,56 +237,39 @@ pub(super) async fn provision_with_acme_dns(
     domains: &[String],
     challenger: &dyn DnsChallenger,
     acme_method: &str,
-    dns_provider_id: Option<String>,
+    provider: Option<RenewalProvider>,
     existing_cert_id: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let primary_domain = &domains[0];
-
+) -> Result<String, ApiError> {
+    let (dns_provider_id, new_provider) = match provider {
+        Some(RenewalProvider::Existing(id)) => (Some(id), None),
+        Some(RenewalProvider::New(row)) => (Some(row.id.clone()), Some(row)),
+        None => (None, None),
+    };
     // Drive the pure ACME protocol via `lorica-acme`; the challenger creates
     // the `_acme-challenge.<host>` TXT records, waits for propagation, and
     // deletes them once the order resolves.
     let issued = lorica_acme::issue_dns01(config, domains, challenger).await?;
-    let cert_pem = issued.cert_pem;
-    let key_pem = issued.key_pem;
 
     // Store certificate in database. On renewal (`existing_cert_id`
     // is `Some`) update the row in place so the id and every route
     // binding survive ; on first issuance insert a fresh row.
-    let now = chrono::Utc::now();
     let is_renewal = existing_cert_id.is_some();
     let cert_id =
         existing_cert_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToString::to_string);
-    let fingerprint = format!("acme-dns:{}", domains.join(","));
-
-    let cert = lorica_config::models::Certificate {
-        id: cert_id.clone(),
-        domain: primary_domain.clone(),
-        san_domains: domains.to_vec(),
-        fingerprint,
-        cert_pem,
-        key_pem,
-        issuer: if config.staging {
-            "(STAGING) Let's Encrypt".to_string()
-        } else {
-            "Let's Encrypt".to_string()
-        },
-        not_before: now,
-        not_after: now + chrono::Duration::days(90),
-        is_acme: true,
-        acme_auto_renew: true,
-        // `update_certificate` does not touch `created_at`, so the
-        // original insert timestamp is preserved on a renewal.
-        created_at: now,
-        acme_method: Some(acme_method.to_string()),
-
-        acme_dns_provider_id: dns_provider_id,
-        adcs_authority_id: None,
-        adcs_template: None,
-        adcs_template_oid: None,
-        adcs_request_id: None,
-    };
+    let cert = super::issued_certificate(
+        cert_id.clone(),
+        domains,
+        issued.cert_pem,
+        issued.key_pem,
+        acme_method,
+        dns_provider_id,
+        true,
+    );
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
+        if let Some(provider) = &new_provider {
+            store.create_dns_provider(provider)?;
+        }
         if is_renewal {
             store.update_certificate(&cert)?;
         } else {

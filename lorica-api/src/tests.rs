@@ -1811,6 +1811,153 @@ async fn test_certificates_crud() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// `PUT /certificates/{id}` refuses what renewal could not use (G4): an
+/// empty domain, ACME settings on a non-ACME certificate, an unknown
+/// method, a DNS-01 method without a provider of its type. And an
+/// auto-renew toggle leaves the bot cookie secret alone: only a new
+/// pair rotates it.
+#[tokio::test]
+async fn test_certificate_update_validates_and_rotates_only_on_a_new_pair() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+
+    let (status, created) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/certificates",
+        &cookie,
+        Some(serde_json::json!({
+            "domain": "  example.com  ",
+            "cert_pem": TEST_CERT_RSA_PEM,
+            "key_pem": TEST_KEY_RSA_PEM,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created["data"]["domain"], "example.com",
+        "the domain is trimmed"
+    );
+    let manual_id = created["data"]["id"].as_str().expect("id").to_string();
+
+    let put = |id: &str, body: serde_json::Value| {
+        let uri = format!("/api/v1/certificates/{id}");
+        let router = router.clone();
+        let cookie = cookie.clone();
+        async move { json_call(router, "PUT", &uri, &cookie, Some(body)).await }
+    };
+    let (status, _) = put(&manual_id, serde_json::json!({"domain": "   "})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = put(&manual_id, serde_json::json!({"acme_method": "http01"})).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "ACME settings on a manual cert"
+    );
+
+    let acme_id = {
+        let store = state.store.lock().await;
+        let mut acme = store
+            .get_certificate(&manual_id)
+            .expect("read")
+            .expect("row");
+        acme.id = "acme-cert".into();
+        acme.is_acme = true;
+        acme.acme_method = Some("http01".into());
+        store
+            .create_certificate(&acme)
+            .expect("test setup: ACME row");
+        store
+            .create_dns_provider(&lorica_config::models::DnsProvider {
+                id: "dns-ovh".into(),
+                name: "ovh".into(),
+                provider_type: "ovh".into(),
+                config: "{}".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .expect("test setup: provider");
+        acme.id
+    };
+    for refused in [
+        serde_json::json!({"acme_method": "carrier-pigeon"}),
+        serde_json::json!({"acme_method": "dns01-cloudflare"}),
+        serde_json::json!({"acme_method": "dns01-cloudflare", "acme_dns_provider_id": "dns-ovh"}),
+        serde_json::json!({"acme_method": "dns01-ovh", "acme_dns_provider_id": "missing"}),
+    ] {
+        let (status, _) = put(&acme_id, refused.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    let (status, _) = put(
+        &acme_id,
+        serde_json::json!({"acme_method": "dns01-ovh", "acme_dns_provider_id": "dns-ovh"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let secret = |state: &AppState| {
+        let store = Arc::clone(&state.store);
+        async move {
+            store
+                .lock()
+                .await
+                .get_global_settings()
+                .expect("settings")
+                .bot_hmac_secret_hex
+        }
+    };
+    let before = secret(&state).await;
+    let (status, _) = put(&acme_id, serde_json::json!({"acme_auto_renew": false})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        secret(&state).await,
+        before,
+        "a toggle keeps every bot cookie valid"
+    );
+}
+
+/// The manual DNS-01 flow renews a manual DNS-01 certificate in place
+/// when given its id, and refuses any other certificate before an order
+/// is placed (L5).
+#[tokio::test]
+async fn test_manual_dns01_renewal_names_a_manual_certificate() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+    let (status, created) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/certificates",
+        &cookie,
+        Some(serde_json::json!({
+            "domain": "example.com",
+            "cert_pem": TEST_CERT_RSA_PEM,
+            "key_pem": TEST_KEY_RSA_PEM,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let manual_id = created["data"]["id"].as_str().expect("id").to_string();
+
+    for (certificate_id, expected) in [
+        (manual_id.as_str(), StatusCode::BAD_REQUEST),
+        ("no-such-certificate", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = json_call(
+            router.clone(),
+            "POST",
+            "/api/v1/acme/provision-dns-manual",
+            &cookie,
+            Some(serde_json::json!({
+                "domain": "example.com",
+                "certificate_id": certificate_id,
+            })),
+        )
+        .await;
+        assert_eq!(status, expected, "{certificate_id}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn test_certificate_delete_blocked_by_route() {
     let (state, session_store, rate_limiter) = test_state().await;
@@ -5719,6 +5866,10 @@ async fn test_state_with_workers() -> (AppState, SessionStore, RateLimiter) {
             // exists only to satisfy the Supervisor variant, and its
             // receiver is dropped at once (nothing sends on it).
             upgrade_trigger: tokio::sync::mpsc::channel(1).0,
+            worker_directives: tokio::sync::broadcast::channel(
+                crate::workers::WORKER_DIRECTIVE_CAPACITY,
+            )
+            .0,
         },
         waf_event_buffer: None,
         waf_engine: None,
@@ -5932,6 +6083,205 @@ async fn test_waf_rules_not_found() {
 
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+async fn json_call(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    cookie: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Cookie", cookie);
+    let body = match body {
+        Some(json) => {
+            req = req.header("Content-Type", "application/json");
+            Body::from(serde_json::to_string(&json).expect("test setup"))
+        }
+        None => Body::empty(),
+    };
+    let response = router
+        .oneshot(req.body(body).expect("test setup"))
+        .await
+        .expect("test setup");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("test setup");
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+/// A custom rule is stored under the canonical category name, a second
+/// rule under the same id is refused instead of shadowing the first in
+/// the engine, `ip_blocklist` is refused as a rule category, and the
+/// listing publishes the categories a rule can take (G6).
+#[tokio::test]
+async fn test_waf_custom_rules_are_validated_and_publish_their_categories() {
+    let (state, session_store, rate_limiter) = test_state_with_waf().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+    let rule = |id: u32, category: &str| {
+        serde_json::json!({
+            "id": id,
+            "description": "probe",
+            "category": category,
+            "pattern": "evil-probe",
+            "severity": 4,
+        })
+    };
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_001, "ssrf")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stored = state
+        .store
+        .lock()
+        .await
+        .load_waf_custom_rules()
+        .expect("load");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].2, "SSRF", "stored under the canonical name");
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_001, "xss")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let engine = state.waf_engine.as_ref().expect("engine");
+    assert_eq!(engine.list_custom_rules().len(), 1);
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_002, "ip_blocklist")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, listed) = json_call(
+        router.clone(),
+        "GET",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["data"]["rules"][0]["category"], "SSRF");
+    let categories: Vec<String> = listed["data"]["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .map(|c| c.as_str().expect("string").to_string())
+        .collect();
+    let expected: Vec<String> = lorica_waf::RuleCategory::ALL
+        .iter()
+        .filter(|c| **c != lorica_waf::RuleCategory::IpBlocklist)
+        .map(|c| c.as_str().to_string())
+        .collect();
+    assert_eq!(categories, expected);
+
+    let (status, _) = json_call(
+        router.clone(),
+        "DELETE",
+        "/api/v1/waf/rules/custom/90001",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state
+        .store
+        .lock()
+        .await
+        .load_waf_custom_rules()
+        .expect("load")
+        .is_empty());
+    let (status, _) = json_call(
+        router,
+        "DELETE",
+        "/api/v1/waf/rules/custom/90001",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The sync every reload runs: a WAF change another process wrote to
+/// the store (the API under `--workers`, replication on a follower)
+/// reaches this engine, and the blocklist turning on is reported once
+/// so the caller fetches the list (B5, B6).
+#[tokio::test]
+async fn test_apply_waf_state_follows_the_store() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+    let engine = lorica_waf::WafEngine::new();
+    store.save_waf_disabled_rules(&[942100]).expect("save");
+    store
+        .save_waf_custom_rule(7, "probe", "XXE", "evil-probe", 4, true)
+        .expect("save");
+    let mut settings = store.get_global_settings().expect("settings");
+    settings.ip_blocklist_enabled = true;
+    store.update_global_settings(&settings).expect("settings");
+
+    let applied = crate::waf::apply_waf_state(&store, &engine);
+    assert!(applied.blocklist_turned_on);
+    assert!(engine.ip_blocklist().is_enabled());
+    assert_eq!(engine.disabled_rule_ids(), vec![942100]);
+    let custom = engine.list_custom_rules();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0].category, lorica_waf::RuleCategory::XXE);
+
+    assert!(
+        !crate::waf::apply_waf_state(&store, &engine).blocklist_turned_on,
+        "already on: nothing to fetch"
+    );
+
+    store.save_waf_disabled_rules(&[]).expect("save");
+    store.delete_waf_custom_rule(7).expect("delete");
+    crate::waf::apply_waf_state(&store, &engine);
+    assert!(engine.disabled_rule_ids().is_empty());
+    assert!(engine.list_custom_rules().is_empty());
+}
+
+/// The Settings page classifies a User-Agent without naming a route; the
+/// endpoint required `route_id` and answered 400 to every test (B8).
+#[tokio::test]
+async fn test_ai_crawler_classification_needs_no_route() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state, session_store, rate_limiter);
+    let (status, body) = json_call(
+        router,
+        "GET",
+        "/api/v1/ai-crawlers/test?ua=Mozilla%2F5.0%20(compatible%3B%20GPTBot%2F1.0)",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["matched_crawler"], "GPTBot");
+    assert_eq!(body["data"]["would_apply_policy"], "off");
+    assert!(!body["data"]["note"]
+        .as_str()
+        .expect("note")
+        .contains("route policy"));
 }
 
 #[tokio::test]
@@ -6624,6 +6974,72 @@ async fn list_bans_includes_reason() {
     assert_eq!(body["data"]["bans"][0]["reason"], "waf_flood");
 }
 
+/// Supervisor mode holds no ban map: the unban reaches every worker as a
+/// directive, and the listing drops the IP without waiting for the
+/// workers' next report. Before, it answered 404 "ban list not
+/// available" while the listing showed the ban.
+#[tokio::test]
+async fn test_unban_in_worker_mode_reaches_every_worker() {
+    let (state, session_store, rate_limiter) = test_state_with_workers().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let mut directives = state
+        .worker_directives()
+        .expect("supervisor mode")
+        .subscribe();
+    let agg = Arc::clone(state.aggregated_metrics().expect("supervisor mode"));
+    agg.update_worker(
+        1,
+        0,
+        0,
+        0,
+        vec![(
+            "192.0.2.10".to_string(),
+            300,
+            600,
+            crate::ban::BanReason::WafCriticalRule,
+        )],
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        crate::workers::CaptureGauges::default(),
+        0,
+    )
+    .await;
+
+    let router = app(state, session_store, rate_limiter);
+    let delete = |ip: &str| {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/bans/{ip}"))
+            .header("Cookie", &cookie)
+            .body(Body::empty())
+            .expect("test setup")
+    };
+    let response = router
+        .clone()
+        .oneshot(delete("192.0.2.10"))
+        .await
+        .expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        directives
+            .try_recv()
+            .expect("a directive went to the workers"),
+        crate::workers::WorkerDirective::Unban("192.0.2.10".to_string())
+    );
+    assert!(
+        agg.merged_ban_list().await.is_empty(),
+        "the listing forgets the ban at once"
+    );
+
+    let response = router
+        .oneshot(delete("192.0.2.10"))
+        .await
+        .expect("test setup");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 // ---- Hot binary upgrade (Story 8.4) ----
 
 /// Read the live value of `lorica_hot_upgrade_total{outcome=...}` from
@@ -7102,6 +7518,10 @@ async fn a_supervisor_previews_a_handoff_with_the_workers_counters_pulled_first(
         aggregated_metrics: Arc::new(crate::workers::AggregatedMetrics::new()),
         metrics_refresher: Some(refresher),
         upgrade_trigger,
+        worker_directives: tokio::sync::broadcast::channel(
+            crate::workers::WORKER_DIRECTIVE_CAPACITY,
+        )
+        .0,
     };
     let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
 

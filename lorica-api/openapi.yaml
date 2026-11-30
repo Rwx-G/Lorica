@@ -1721,6 +1721,14 @@ paths:
         authority issues and renews it, and adoption only takes over a
         certificate its issuing CA signed. Revert it to manual first; its
         `acme_auto_renew` stays editable.
+
+        The domain is trimmed and must not be empty. `acme_method` and
+        `acme_dns_provider_id` apply to ACME certificates only; the method
+        is `http01`, `dns01-manual` or `dns01-<provider>`, and the last
+        needs a DNS provider of that type. A new `cert_pem` or `key_pem`
+        is exported to the certificate export zone, rotates the bot
+        cookie secret and is pushed to the followers holding the key; an
+        auto-renew toggle does none of that.
       security:
         - sessionCookie: []
       requestBody:
@@ -1752,6 +1760,14 @@ paths:
                 properties:
                   data:
                     $ref: "#/components/schemas/Certificate"
+        "400":
+          description: >-
+            An empty domain, a bundle whose certificate and key do not
+            match, or ACME settings renewal could not use
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -1821,7 +1837,8 @@ paths:
             enum: [cert, key, chain, bundle]
             default: bundle
           description: |
-            Which material to return. `cert` = leaf only,
+            Which material to return. `cert` = the leaf only, the first
+            PEM block of the stored chain,
             `chain` = leaf + intermediates,
             `key` = private key only,
             `bundle` (default) = leaf + chain + key in a single PEM.
@@ -2153,6 +2170,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/AcmeFailed"
 
   /api/v1/acme/provision-dns:
     post:
@@ -2160,7 +2179,11 @@ paths:
       summary: Provision certificate via ACME DNS-01 challenge (automatic)
       description: >
         Supports multi-domain and wildcard certificates via comma-separated
-        domains (e.g. "example.com, *.example.com").
+        domains (e.g. "example.com, *.example.com"). The credentials come
+        from `dns_provider_id`, or inline in `dns`; inline credentials are
+        saved as a DNS provider of their own once the certificate is
+        issued (audited as `dns_provider.create`), so the certificate can
+        renew.
       security:
         - sessionCookie: []
       requestBody:
@@ -2187,6 +2210,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/AcmeFailed"
 
   /api/v1/acme/provision-dns-manual:
     post:
@@ -2216,6 +2241,14 @@ paths:
                   default: true
                 contact_email:
                   type: string
+                certificate_id:
+                  type: string
+                  description: >
+                    A manual DNS-01 certificate to renew in place: the
+                    confirm step writes the new leaf onto that row, keeping
+                    its id and every route and stream naming it. Absent, a
+                    new certificate is issued. Any other certificate is
+                    refused with 400.
       responses:
         "200":
           description: DNS TXT record details to create
@@ -2256,6 +2289,10 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/AcmeFailed"
 
   /api/v1/acme/provision-dns-manual/confirm:
     post:
@@ -2279,7 +2316,9 @@ paths:
                   description: Primary domain (same as returned in step 1).
       responses:
         "200":
-          description: Certificate provisioned after DNS verification
+          description: >-
+            Certificate provisioned after DNS verification, or renewed in
+            place when step 1 named a `certificate_id`
           content:
             application/json:
               schema:
@@ -2288,6 +2327,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/AcmeFailed"
 
   # ---------------------------------------------------------------------------
   # Cache
@@ -2389,6 +2430,12 @@ paths:
     delete:
       tags: [Bans]
       summary: Remove an IP ban
+      description: >
+        Lifts a ban this node holds. Under `--workers` each worker holds its
+        own ban map: the unban reaches every worker, and the listing drops
+        the address at once. Follower-local: a follower lifts its own bans
+        without a break-glass window, since a ban is in-memory state, not
+        replicated configuration. Operator and above.
       security:
         - sessionCookie: []
       responses:
@@ -2397,7 +2444,16 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [unbanned, ip]
+                    properties:
+                      unbanned:
+                        type: boolean
+                      ip:
+                        type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -2939,6 +2995,17 @@ paths:
                         type: array
                         items:
                           type: object
+                      total:
+                        type: integer
+                      enabled:
+                        type: integer
+                      categories:
+                        type: array
+                        description: >-
+                          Every category a WAF event can carry, by the name
+                          the events, the store and the metrics use.
+                        items:
+                          type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -2948,6 +3015,10 @@ paths:
     put:
       tags: [WAF]
       summary: Toggle a WAF rule on/off
+      description: >
+        Written to the store first; a store failure answers 500 and leaves
+        the rule as it was. Every process (workers, a follower) applies it
+        at its next configuration reload.
       security:
         - sessionCookie: []
       requestBody:
@@ -2992,11 +3063,25 @@ paths:
                         type: array
                         items:
                           type: object
+                      total:
+                        type: integer
+                      categories:
+                        type: array
+                        description: >-
+                          The categories a custom rule can take: every
+                          event category but `ip_blocklist`.
+                        items:
+                          type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
     post:
       tags: [WAF]
       summary: Create a custom WAF rule
+      description: >
+        Rate limited with the other small mutations. The category is one of
+        `categories` from the listing (the legacy spellings `ssrf`, `xxe`,
+        `ssti` and `s_s_r_f`, `x_x_e`, `s_s_t_i` are accepted and stored
+        canonical); the pattern is a Rust regex within the size caps.
       security:
         - sessionCookie: []
       requestBody:
@@ -3005,6 +3090,21 @@ paths:
           application/json:
             schema:
               type: object
+              required: [id, description, category, pattern]
+              properties:
+                id:
+                  type: integer
+                description:
+                  type: string
+                category:
+                  type: string
+                pattern:
+                  type: string
+                severity:
+                  type: integer
+                  minimum: 1
+                  maximum: 5
+                  default: 3
       responses:
         "201":
           description: Custom rule created
@@ -3019,6 +3119,14 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A custom rule with this id already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
 
   /api/v1/waf/rules/custom/{id}:
     parameters:
@@ -3064,6 +3172,11 @@ paths:
     put:
       tags: [WAF]
       summary: Toggle blocklist on/off
+      description: >
+        Turning it on fetches the list into this process before answering,
+        so `ip_count` is what is enforced; a failed fetch leaves it on and
+        empty and says why in `load_error`. Every worker and a follower
+        fetch their own copy when the configuration reload reaches them.
       security:
         - sessionCookie: []
       requestBody:
@@ -3081,7 +3194,19 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [enabled, ip_count]
+                    properties:
+                      enabled:
+                        type: boolean
+                      ip_count:
+                        type: integer
+                      load_error:
+                        type: string
+                        description: Why the list could not be fetched, when it was turned on.
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -3089,6 +3214,9 @@ paths:
     post:
       tags: [WAF]
       summary: Reload blocklist from source
+      description: >
+        Fetches the list into this process and, under `--workers`, has every
+        worker fetch its own copy. Rate limited (6 per minute).
       security:
         - sessionCookie: []
       responses:
@@ -3097,9 +3225,29 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      reloaded:
+                        type: boolean
+                      ip_count:
+                        type: integer
+                      source:
+                        type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          description: Rate limit exceeded
+        "502":
+          description: >-
+            The source could not be fetched (`blocklist_fetch_failed`); the
+            message gives its answer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   # ---------------------------------------------------------------------------
   # SLA
@@ -3690,8 +3838,8 @@ paths:
         registry (16 built-ins overlaid with enabled custom rows,
         custom wins on name conflict; first match returned). Does
         NOT consult rDNS or vendor IP ranges. would_apply_policy
-        reflects the route's ai_bot_policy (off when the route is
-        not found or has no policy).
+        reflects the route's ai_bot_policy (off when no route_id is
+        given, the route is not found or it has no policy).
       security:
         - sessionCookie: []
       parameters:
@@ -3703,7 +3851,7 @@ paths:
             type: string
         - name: route_id
           in: query
-          required: true
+          required: false
           description: Route whose ai_bot_policy decides would_apply_policy
           schema:
             type: string
@@ -3792,9 +3940,10 @@ paths:
         Top 5 crawlers by hit count for a route within an
         in-process 5-minute sliding window, with per-action
         breakdown. WORKERS-MODE LIMITATION: the buffer is
-        per-process; in multi-worker mode the authoritative
-        cross-process source is the Prometheus lorica_ai_bot_total
-        counter via /metrics. Only window=5m is accepted.
+        per-process; in multi-worker mode this endpoint answers 503
+        and the cross-process source is the Prometheus
+        lorica_ai_bot_total counter via /metrics. Only window=5m is
+        accepted.
       security:
         - sessionCookie: []
       parameters:
@@ -3860,6 +4009,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/probes:
     get:
@@ -5545,13 +5696,17 @@ paths:
           $ref: "#/components/responses/RateLimited"
         "500":
           description: >-
-            ACME renewal failed (ACME server error, DNS, etc.); the stored
-            certificate is untouched. AD CS: the generated krb5.conf could
-            not be written, or the process runs with elevated privileges
-            (`AT_SECURE`) so MIT Kerberos would ignore it
-            (`adcs_krb5_conf`).
+            ACME: a failure of this process (building the CSR, the account
+            credentials); the stored certificate is untouched. AD CS: the
+            generated krb5.conf could not be written, or the process runs
+            with elevated privileges (`AT_SECURE`) so MIT Kerberos would
+            ignore it (`adcs_krb5_conf`).
         "502":
           description: >-
+            ACME: the order failed at the CA, the DNS provider or the
+            challenge solver (`acme_failed`, the CA's problem detail in the
+            message and the failing step in `error.step`); the stored
+            certificate is untouched.
             AD CS: the authority answered with a fault, a client step
             failed, or the issued certificate is not what was requested
             (`adcs_error`, with `error.step` and, when the authority issued
@@ -9922,8 +10077,14 @@ components:
           type: boolean
         acme_method:
           type: string
-          description: "ACME provisioning method: http01, dns01-cloudflare, dns01-route53, dns01-ovh, dns01-manual"
+          description: "ACME provisioning method: http01, dns01-<provider>, dns01-manual"
           nullable: true
+        acme_dns_provider_id:
+          type: string
+          description: >-
+            The DNS provider a DNS-01 renewal reads; absent when none is
+            stored, and an automated DNS-01 certificate without one cannot
+            renew.
         created_at:
           type: string
           format: date-time
@@ -11230,6 +11391,17 @@ components:
       description: >-
         The resource exists in the product but not in this process; the
         message names where to read it instead.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    AcmeFailed:
+      description: >-
+        The ACME order failed at the CA, the DNS provider or the challenge
+        solver (`acme_failed`). The message carries the failure as the far
+        side stated it, the CA's problem detail included, and `error.step`
+        names where in the order it failed: `account`, `order`,
+        `challenge`, `dns`, `validation`, `certificate` or `solver`.
       content:
         application/json:
           schema:

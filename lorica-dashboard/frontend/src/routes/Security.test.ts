@@ -1,7 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { get } from 'svelte/store';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../lib/auth';
+import { toasts } from '../lib/toast';
 import { api, type NodeVerifyResult, type WafEvent } from '../lib/api';
 import {
   ALL_FOLLOWERS,
@@ -105,11 +107,15 @@ beforeEach(() => {
       stored_in: 'none',
     },
   });
-  vi.spyOn(api, 'getWafRules').mockResolvedValue({ data: { rules: [], total: 0, enabled: 0 } });
+  vi.spyOn(api, 'getWafRules').mockResolvedValue({
+    data: { rules: [], total: 0, enabled: 0, categories: ['sql_injection', 'SSRF', 'ip_blocklist'] },
+  });
   vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({
     data: { enabled: false, ip_count: 0, source: '' },
   });
-  vi.spyOn(api, 'listCustomRules').mockResolvedValue({ data: { rules: [], total: 0 } });
+  vi.spyOn(api, 'listCustomRules').mockResolvedValue({
+    data: { rules: [], total: 0, categories: ['sql_injection', 'SSRF', 'XXE'] },
+  });
   vi.spyOn(api, 'getWafEvents').mockResolvedValue({ data: { events: [], total: 0, rule_count: 0 } });
   vi.spyOn(api, 'listBans').mockResolvedValue({ data: { bans: [], total: 0 } } as never);
   vi.spyOn(api, 'getFleetWafEvents').mockResolvedValue({ data: { rows: [], next_cursor: null } });
@@ -334,3 +340,232 @@ describe('Security page, fan-in backup verdict', () => {
     expect(screen.queryByText(/fan-in backup/)).toBeNull();
   });
 });
+
+function follower(): ClusterStatus {
+  return { ...controlPlane(), role: 'follower', control_plane: 'cp.example.com:9444' };
+}
+
+function lastToast(): { message: string; type: string } | undefined {
+  const all = get(toasts);
+  return all[all.length - 1];
+}
+
+const aRule = { id: 942100, description: 'SQLi', category: 'sql_injection', severity: 5, enabled: true };
+
+describe('Security page, failures are said, never shown as success (G1)', () => {
+  it('puts a rule toggle back and says why when the server refuses it', async () => {
+    vi.mocked(api.getWafRules).mockResolvedValue({
+      data: { rules: [aRule], total: 1, enabled: 1, categories: [] },
+    });
+    vi.spyOn(api, 'toggleWafRule').mockResolvedValue({
+      error: { code: 'internal_error', message: 'internal error' },
+    });
+    render(Security);
+    (screen.getByText('Rules') as HTMLElement).click();
+    const box = (await screen.findByLabelText('Rule 942100 enabled')) as HTMLInputElement;
+
+    await fireEvent.click(box);
+    await waitFor(() => expect(lastToast()?.type).toBe('error'));
+    expect(box.checked).toBe(true);
+    expect(screen.getByText('1/0')).toBeInTheDocument();
+  });
+
+  it('reports a refused clear, the 429 of its one-a-minute cap included', async () => {
+    vi.mocked(api.getWafEvents).mockResolvedValue({
+      data: { events: [wafEvent('/own')], total: 1, rule_count: 0 },
+    });
+    vi.spyOn(api, 'clearWafEvents').mockResolvedValue({
+      error: { code: 'rate_limited', message: 'rate limited (retry after 42s)' },
+    });
+    render(Security);
+    await fireEvent.click(await screen.findByText('Clear Events'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+
+    await waitFor(() => expect(lastToast()?.message).toContain('retry after 42s'));
+    expect(lastToast()?.type).toBe('error');
+  });
+
+  it('does not announce a custom rule deletion the server refused', async () => {
+    vi.mocked(api.listCustomRules).mockResolvedValue({
+      data: {
+        rules: [{ id: 10001, description: 'probe', category: 'SSRF', severity: 3, pattern: 'x' }],
+        total: 1,
+        categories: [],
+      },
+    });
+    vi.spyOn(api, 'deleteCustomRule').mockResolvedValue({
+      error: { code: 'not_found', message: 'not found: custom rule 10001' },
+    });
+    render(Security);
+    (screen.getByText('Custom Rules') as HTMLElement).click();
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(lastToast()?.type).toBe('error'));
+    expect(lastToast()?.message).toContain('Rule not deleted');
+  });
+
+  it('says the bans could not be read instead of showing none', async () => {
+    vi.mocked(api.listBans).mockResolvedValue({
+      error: { code: 'service_unavailable', message: 'bans unreadable' },
+    } as never);
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+
+    await waitFor(() => expect(screen.getByText(/Could not read the bans: bans unreadable/)).toBeInTheDocument());
+    expect(screen.queryByText('No IPs currently banned.')).toBeNull();
+  });
+
+  it('says a WAF read failed instead of showing empty rules', async () => {
+    vi.mocked(api.getWafRules).mockResolvedValue({
+      error: { code: 'internal_error', message: 'internal error' },
+    });
+    render(Security);
+    await waitFor(() => expect(screen.getByText(/Could not read the WAF rules: internal error/)).toBeInTheDocument());
+  });
+
+  it('warns when the blocklist turned on but its list could not be fetched', async () => {
+    vi.spyOn(api, 'toggleBlocklist').mockResolvedValue({
+      data: { enabled: true, ip_count: 0, load_error: 'failed to fetch blocklist' },
+    });
+    const reload = vi.spyOn(api, 'reloadBlocklist');
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+    await fireEvent.click(await screen.findByLabelText('IP blocklist enabled'));
+
+    await waitFor(() => expect(lastToast()?.type).toBe('warning'));
+    expect(lastToast()?.message).toContain('failed to fetch blocklist');
+    // The server fetched on enable; the page no longer fires a second one.
+    expect(reload).not.toHaveBeenCalled();
+  });
+});
+
+describe('Security page, categories come from the server (G6)', () => {
+  it('offers every category the server publishes, in the filter and in the custom rule form', async () => {
+    render(Security);
+    const filter = (await screen.findByLabelText('Filter by category:')) as HTMLSelectElement;
+    await waitFor(() =>
+      expect(Array.from(filter.options).map((o) => o.value)).toEqual(['', 'sql_injection', 'SSRF', 'ip_blocklist']),
+    );
+
+    (screen.getByText('Custom Rules') as HTMLElement).click();
+    await fireEvent.click(await screen.findByRole('button', { name: '+ Add Rule' }));
+    const category = screen.getByLabelText('Category') as HTMLSelectElement;
+    expect(Array.from(category.options).map((o) => o.value)).toEqual(['sql_injection', 'SSRF', 'XXE']);
+    expect(Array.from(category.options).map((o) => o.textContent)).toContain('XXE');
+  });
+});
+
+describe('Security page, audit tab floors (M4)', () => {
+  it('hides the tab from a Viewer, whom the server answers 403', async () => {
+    auth.set({ status: 'authenticated', username: 'v', role: 'viewer' });
+    render(Security);
+    await waitFor(() => expect(api.getWafEvents).toHaveBeenCalled());
+    expect(screen.queryByText('Audit log')).toBeNull();
+  });
+
+  it("reads an Operator's own chain on a control plane and offers nothing else", async () => {
+    auth.set({ status: 'authenticated', username: 'op', role: 'operator' });
+    render(Security);
+    (screen.getByText('Audit log') as HTMLElement).click();
+
+    await waitFor(() => expect(api.listAudit).toHaveBeenCalled());
+    expect(vi.mocked(api.listAudit).mock.calls[0][0]).toMatchObject({ node: '' });
+    expect(screen.queryByLabelText('Filter audit by node')).toBeNull();
+    expect(screen.getByTestId('audit-local-only')).toBeInTheDocument();
+  });
+
+  it('offers a SuperAdmin every chain', async () => {
+    render(Security);
+    (screen.getByText('Audit log') as HTMLElement).click();
+    const select = (await screen.findByLabelText('Filter audit by node')) as HTMLSelectElement;
+    expect(select.options.length).toBeGreaterThan(1);
+  });
+});
+
+describe('Security page, bans (L3, G5 and the fleet view)', () => {
+  const localBan = {
+    ip: '192.0.2.10',
+    banned_seconds_ago: 5,
+    remaining_seconds: 300,
+    reason: 'waf_critical_rule' as const,
+  };
+
+  it('describes every source of a ban, not rate limits for an hour', async () => {
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+    await waitFor(() => expect(screen.getByText(/WAF auto-ban/)).toBeInTheDocument());
+    expect(screen.queryByText(/expire after 1 hour/)).toBeNull();
+  });
+
+  it('offers Unban on a follower, where the server serves it', async () => {
+    auth.set({ status: 'authenticated', username: 'op', role: 'operator' });
+    clusterStatus.set(follower());
+    vi.mocked(api.listBans).mockResolvedValue({ data: { bans: [localBan], total: 1 } } as never);
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+    expect(await screen.findByRole('button', { name: 'Unban' })).toBeInTheDocument();
+  });
+
+  it('unbans after a confirmation and reads the bans again', async () => {
+    vi.mocked(api.listBans).mockResolvedValue({ data: { bans: [localBan], total: 1 } } as never);
+    const unban = vi.spyOn(api, 'deleteBan').mockResolvedValue({ data: { unbanned: true, ip: localBan.ip } });
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+    await fireEvent.click(await screen.findByRole('button', { name: 'Unban' }));
+    const reads = vi.mocked(api.listBans).mock.calls.length;
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Unban' }));
+
+    expect(unban).toHaveBeenCalledWith(localBan.ip);
+    await waitFor(() => expect(vi.mocked(api.listBans).mock.calls.length).toBeGreaterThan(reads));
+    expect(lastToast()?.message).toContain('unbanned');
+  });
+
+  it('bans across the fleet after a confirmation and says which nodes it missed', async () => {
+    const ban = vi.spyOn(api, 'banAcrossFleet').mockResolvedValue({
+      data: { applied: ['cp'], unreachable: ['id-a'] },
+    });
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+    await fireEvent.input(await screen.findByLabelText('Ban across the fleet'), {
+      target: { value: '192.0.2.99' },
+    });
+    await fireEvent.input(screen.getByLabelText('for (minutes)'), { target: { value: '30' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Ban on every node' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Ban' }));
+
+    await waitFor(() => expect(ban).toHaveBeenCalledWith({ client_ip: '192.0.2.99', duration_s: 1800 }));
+    await waitFor(() => expect(lastToast()?.type).toBe('warning'));
+    expect(lastToast()?.message).toContain('edge-a');
+  });
+
+  it('offers no fleet ban to an Operator, nor on a follower', async () => {
+    auth.set({ status: 'authenticated', username: 'op', role: 'operator' });
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+    await waitFor(() => expect(screen.getByText(/WAF auto-ban/)).toBeInTheDocument());
+    expect(screen.queryByLabelText('Ban across the fleet')).toBeNull();
+  });
+
+  it('names the nodes of fanned-in bans, labels their reasons, and counts them on the tab', async () => {
+    vi.mocked(api.getFleetBans).mockResolvedValue({
+      data: [
+        { node_id: 'id-a', client_ip: '192.0.2.20', remaining_s: 60, reason: 'manual', observed_at: '2026-11-20T10:00:00Z' },
+      ],
+    });
+    vi.mocked(api.listBans).mockResolvedValue({ data: { bans: [localBan, { ...localBan, ip: '192.0.2.11' }], total: 2 } } as never);
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+    // The Bans tab mounts its own filter: wait for the tab before taking it.
+    await screen.findByText(localBan.ip);
+    const nodeFilter = screen.getByLabelText('Filter by node') as HTMLSelectElement;
+    await waitFor(() => expect(nodeFilter.querySelector('option[value="id-a"]')).not.toBeNull());
+    await fireEvent.change(nodeFilter, { target: { value: 'id-a' } });
+
+    const row = (await screen.findByText('192.0.2.20')).closest('tr') as HTMLElement;
+    expect(within(row).getByText('edge-a')).toBeInTheDocument();
+    expect(within(row).getByText('Manual')).toBeInTheDocument();
+    expect(screen.getByTestId('bans-badge')).toHaveTextContent('1');
+  });
+});
+

@@ -150,15 +150,42 @@ impl From<lorica_config::ConfigError> for ApiError {
     }
 }
 
-/// ACME protocol failures are internal server errors: they surface a
-/// generic "internal error" to the client (audit M-12) while the full
-/// `AcmeError` detail is logged. Input validation for ACME requests
+/// The code of an ACME order that failed at the CA, the DNS provider or
+/// the challenge solver (502). The message carries the failure as the
+/// far side stated it, the CA's problem detail included, and `step`
+/// names where in the order it failed.
+pub const ACME_FAILED: &str = "acme_failed";
+
+/// An ACME failure the operator can act on is a 502 `acme_failed`
+/// carrying the CA's problem detail: a refused authorization, a DNS
+/// provider error, a rate limit with its retry-after. They used to be
+/// masked as "internal error" (audit M-12 covers internal bytes, and
+/// these are the CA's words, not ours). The two failures that are this
+/// process's own, building the CSR and (de)serializing the account
+/// credentials, stay `Internal`. Input validation for ACME requests
 /// (`DnsChallengeConfig::validate`, `build_dns_challenger`) stays a
-/// `BadRequest` at the individual call sites; only the driver's protocol
-/// errors flow through here.
+/// `BadRequest` at the individual call sites.
 impl From<lorica_acme::AcmeError> for ApiError {
     fn from(err: lorica_acme::AcmeError) -> Self {
-        ApiError::Internal(err.to_string())
+        use lorica_acme::AcmeError;
+        let step = match &err {
+            AcmeError::Account(_) => "account",
+            AcmeError::Order(_) => "order",
+            AcmeError::NoChallenge(_) => "challenge",
+            AcmeError::DnsChallenge(_) => "dns",
+            AcmeError::NotReady(_) => "validation",
+            AcmeError::CertificatePoll(_) => "certificate",
+            AcmeError::Solver(_) => "solver",
+            AcmeError::Csr(_) | AcmeError::Credentials(_) => {
+                return ApiError::Internal(err.to_string());
+            }
+        };
+        ApiError::Coded {
+            status: StatusCode::BAD_GATEWAY,
+            code: ACME_FAILED,
+            message: err.to_string(),
+            step: Some(step.to_string()),
+        }
     }
 }
 

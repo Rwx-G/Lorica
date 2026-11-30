@@ -316,28 +316,13 @@ async fn purge_superseded_acme_orphans(store: &Arc<Mutex<ConfigStore>>) {
             return;
         }
     };
-    let mut bound_ids: std::collections::HashSet<String> = match s.list_routes() {
-        Ok(routes) => routes
-            .iter()
-            .filter_map(|r| r.certificate_id.clone())
-            .collect(),
+    let bound_ids = match s.certificate_ids_in_use() {
+        Ok(ids) => ids,
         Err(e) => {
-            warn!(error = %e, "startup orphan purge: failed to list routes");
+            warn!(error = %e, "startup orphan purge: failed to list the certificates in use");
             return;
         }
     };
-    match s.list_streams() {
-        Ok(streams) => bound_ids.extend(
-            streams
-                .iter()
-                .flat_map(|stream| stream.certificate_references())
-                .map(str::to_string),
-        ),
-        Err(e) => {
-            warn!(error = %e, "startup orphan purge: failed to list streams");
-            return;
-        }
-    }
 
     let orphan_ids = lorica_api::acme::superseded_orphans(&certs, &bound_ids);
     if orphan_ids.is_empty() {

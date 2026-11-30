@@ -74,6 +74,7 @@ fn test_pending_dns_challenges_store_and_retrieve() {
             staging: true,
             contact_email: Some("test@example.com".into()),
             created_at: Instant::now(),
+            certificate_id: None,
         },
     );
 
@@ -117,6 +118,7 @@ fn test_pending_dns_challenges_multi_domain() {
             staging: false,
             contact_email: None,
             created_at: Instant::now(),
+            certificate_id: None,
         },
     );
 
@@ -141,6 +143,7 @@ fn test_pending_dns_challenge_expiry_check() {
         staging: false,
         contact_email: None,
         created_at: Instant::now() - std::time::Duration::from_secs(700),
+        certificate_id: None,
     };
     assert!(pending.created_at.elapsed() > PENDING_DNS_MAX_AGE);
 }
@@ -156,6 +159,7 @@ fn test_pending_dns_challenge_not_expired() {
         staging: false,
         contact_email: None,
         created_at: Instant::now(),
+        certificate_id: None,
     };
     assert!(pending.created_at.elapsed() < PENDING_DNS_MAX_AGE);
 }
@@ -852,4 +856,96 @@ fn the_dns01_path_never_reaches_the_cluster() {
             }
         }
     }
+}
+
+// --- Issued certificate rows (L2) and inline DNS credentials (M2) ---
+
+/// An issued row states what the leaf states. The validity used to be
+/// invented as now + 90 days, and the expiry alerts and the renewal
+/// window ran on it.
+#[test]
+fn an_issued_row_carries_the_leaf_metadata() {
+    let mut params = rcgen::CertificateParams::new(vec!["shop.example.com".to_string()])
+        .expect("test setup: params");
+    params.not_after = rcgen::date_time_ymd(2031, 1, 2);
+    let key = rcgen::KeyPair::generate().expect("test setup: key");
+    let pem = params.self_signed(&key).expect("test setup: cert").pem();
+
+    let row = super::issued_certificate(
+        "c1".into(),
+        &["shop.example.com".to_string()],
+        pem,
+        key.serialize_pem(),
+        "http01",
+        None,
+        true,
+    );
+    assert_eq!(row.not_after.format("%Y-%m-%d").to_string(), "2031-01-02");
+    assert!(!row.fingerprint.starts_with("acme:"), "{}", row.fingerprint);
+    assert_ne!(row.issuer, "Let's Encrypt");
+    assert_eq!(row.san_domains, vec!["shop.example.com".to_string()]);
+    assert!(row.is_acme && row.acme_auto_renew);
+}
+
+/// Inline DNS-01 credentials become a provider renewal can use: the
+/// certificate that names it plans a DNS-01 renewal instead of failing
+/// for want of a provider while its badge said it would renew.
+#[test]
+fn inline_credentials_are_saved_as_a_provider_renewal_can_use() {
+    let dns = lorica_acme::DnsChallengeConfig {
+        provider: "cloudflare".into(),
+        zone_id: "zone".into(),
+        api_token: "token".into(),
+        api_secret: None,
+        ovh_endpoint: None,
+        ovh_consumer_key: None,
+    };
+    let provider =
+        super::dns01::inline_dns_provider(&dns, "shop.example.com").expect("provider row");
+    assert_eq!(provider.provider_type, "cloudflare");
+    assert!(provider.name.contains("shop.example.com"));
+
+    let mut cert = super::issued_certificate(
+        "c1".into(),
+        &["shop.example.com".to_string()],
+        String::new(),
+        String::new(),
+        "dns01-cloudflare",
+        Some(provider.id.clone()),
+        true,
+    );
+    cert.acme_dns_provider_id = Some(provider.id.clone());
+    let plan = super::renewal::plan_renewal(&cert, Some(&provider)).expect("renewable");
+    assert!(matches!(plan, super::renewal::RenewalPlan::Dns01 { .. }));
+}
+
+/// An ACME failure is a 502 `acme_failed` that carries the CA's words
+/// and the failing step, not a masked "internal error" (B7). The two
+/// failures that are this process's own stay internal.
+#[test]
+fn acme_failures_reach_the_operator_with_the_ca_detail() {
+    use axum::response::IntoResponse;
+    let refused: crate::error::ApiError = lorica_acme::AcmeError::Order(
+        "urn:ietf:params:acme:error:rateLimited: too many certificates".into(),
+    )
+    .into();
+    let crate::error::ApiError::Coded {
+        status,
+        code,
+        message,
+        step,
+    } = &refused
+    else {
+        panic!("expected a coded error, got {refused:?}");
+    };
+    assert_eq!(*status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(*code, crate::error::ACME_FAILED);
+    assert!(message.contains("rateLimited"));
+    assert_eq!(step.as_deref(), Some("order"));
+
+    let own: crate::error::ApiError = lorica_acme::AcmeError::Csr("bad key".into()).into();
+    assert_eq!(
+        own.into_response().status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
 }

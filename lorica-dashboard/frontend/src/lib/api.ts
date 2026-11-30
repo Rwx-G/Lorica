@@ -1922,6 +1922,14 @@ export const api = {
   leaveCluster: () =>
     request<LeaveFleetResult>('POST', '/cluster/leave'),
 
+  /**
+   * Ban a client on every active node (SuperAdmin, control plane,
+   * Story 9.6 AC #10). Best effort: `unreachable` names the nodes that
+   * did not take it, and they do not receive it later.
+   */
+  banAcrossFleet: (body: FleetBanRequest) =>
+    request<FleetBanResult>('POST', '/cluster/bans', body),
+
   /** Every node's live bans, as last reported (Story 9.6 AC #10). */
   getFleetBans: (node?: string) =>
     request<FleetBanRow[]>(
@@ -2370,14 +2378,14 @@ export const api = {
     request<BlocklistStatus>('GET', '/waf/blocklist'),
 
   toggleBlocklist: (enabled: boolean) =>
-    request<{ enabled: boolean; ip_count: number }>('PUT', '/waf/blocklist', { enabled }),
+    request<BlocklistToggleResult>('PUT', '/waf/blocklist', { enabled }),
 
   reloadBlocklist: () =>
     request<{ reloaded: boolean; ip_count: number; source: string }>('POST', '/waf/blocklist/reload'),
 
   // WAF Custom Rules
   listCustomRules: () =>
-    request<{ rules: CustomWafRule[]; total: number }>('GET', '/waf/rules/custom'),
+    request<CustomWafRulesResponse>('GET', '/waf/rules/custom'),
 
   createCustomRule: (body: CreateCustomRuleRequest) =>
     request<{ id: number; description: string; created: boolean }>('POST', '/waf/rules/custom', body),
@@ -2845,6 +2853,34 @@ export interface WafRulesResponse {
   rules: WafRuleSummary[];
   total: number;
   enabled: number;
+  /** Every category a WAF event can carry, by its wire name. */
+  categories: string[];
+}
+
+export interface CustomWafRulesResponse {
+  rules: CustomWafRule[];
+  total: number;
+  /** The categories a custom rule can take. */
+  categories: string[];
+}
+
+export interface BlocklistToggleResult {
+  enabled: boolean;
+  ip_count: number;
+  /** Why the list could not be fetched when it was turned on. */
+  load_error?: string;
+}
+
+/** Body of `POST /api/v1/cluster/bans`. */
+export interface FleetBanRequest {
+  client_ip: string;
+  duration_s: number;
+}
+
+/** Which nodes took a fleet-wide ban. */
+export interface FleetBanResult {
+  applied: string[];
+  unreachable: string[];
 }
 
 export interface CustomWafRule {
@@ -2895,6 +2931,8 @@ export interface AcmeDnsManualRequest {
   domain: string;
   staging?: boolean;
   contact_email?: string;
+  /** A manual DNS-01 certificate to renew in place. */
+  certificate_id?: string;
 }
 
 export interface AcmeDnsManualConfirmRequest {

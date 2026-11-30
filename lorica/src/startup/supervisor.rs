@@ -554,6 +554,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // an auto-ban would make the two indistinguishable in
         // `GET /api/v1/bans` and in the fleet view.
         let (ban_bc_tx, _) = broadcast::channel::<(String, u64, i32)>(1024);
+        // Operator actions on state each worker holds (an unban, a
+        // blocklist refetch), fanned out the same way as the bans.
+        let (directive_bc_tx, _) = broadcast::channel::<lorica_api::workers::WorkerDirective>(
+            lorica_api::workers::WORKER_DIRECTIVE_CAPACITY,
+        );
         let (config_reload_tx, mut config_reload_rx) = tokio::sync::watch::channel(0u64);
 
         // Register the watch sender with the reload module so the
@@ -665,6 +670,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
             };
             let reload_rx = reload_bc_tx.subscribe();
             let ban_rx = ban_bc_tx.subscribe();
+            let directive_rx = directive_bc_tx.subscribe();
             let hb_seq = Arc::clone(&sequence);
             let hb_metrics = Arc::clone(&worker_metrics);
             let agg_metrics = Arc::clone(&aggregated_metrics);
@@ -693,6 +699,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 worker_pid,
                 channel,
                 ban_rx,
+                directive_rx,
                 reload_rx,
                 hb_seq,
                 hb_shutting_down,
@@ -832,6 +839,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         let api_log_store = log_store.store();
         let api_worker_metrics = Arc::clone(&worker_metrics);
         let api_aggregated_metrics = Arc::clone(&aggregated_metrics);
+        let api_worker_directives = directive_bc_tx.clone();
         // Pipelined metrics refresher (WPAR-7 pull-on-scrape). Captures
         // the per-worker RPC endpoint map, the AggregatedMetrics
         // handle, and a dedup lock so concurrent /metrics scrapes
@@ -1198,6 +1206,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                     aggregated_metrics: api_aggregated_metrics,
                     metrics_refresher: Some(api_metrics_refresher),
                     upgrade_trigger: upgrade_tx,
+                    worker_directives: api_worker_directives,
                 },
                 waf_event_buffer: Some(waf_event_buffer),
                 waf_engine: Some(waf_engine),
@@ -1277,6 +1286,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         let monitor_mgr = Arc::clone(&manager);
         let monitor_reload_tx = reload_bc_tx.clone();
         let monitor_ban_tx = ban_bc_tx.clone();
+        let monitor_directive_tx = directive_bc_tx.clone();
         let monitor_seq = Arc::clone(&sequence);
         let monitor_hb_metrics = Arc::clone(&worker_metrics);
         let monitor_agg_metrics = Arc::clone(&aggregated_metrics);
@@ -1473,6 +1483,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                 Ok(channel) => {
                                     let rx = monitor_reload_tx.subscribe();
                                     let ban_rx = monitor_ban_tx.subscribe();
+                                    let directive_rx = monitor_directive_tx.subscribe();
                                     let seq = Arc::clone(&monitor_seq);
                                     let hb_metrics = Arc::clone(&monitor_hb_metrics);
                                     let agg_metrics = Arc::clone(&monitor_agg_metrics);
@@ -1481,6 +1492,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                         new_pid,
                                         channel,
                                         ban_rx,
+                                        directive_rx,
                                         rx,
                                         seq,
                                         Arc::clone(&monitor_shutting_down),
@@ -1975,39 +1987,16 @@ async fn supervisor_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let s = store.lock().await;
-    if let Ok(settings) = s.get_global_settings() {
-        if settings.ip_blocklist_enabled {
-            waf_engine.ip_blocklist().set_enabled(true);
-            match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
-                Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
-                Err(e) => warn!(error = %e, "supervisor: IP blocklist initial load failed"),
-            }
+    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
+    if applied.blocklist_turned_on {
+        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
+            Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
+            Err(e) => warn!(error = %e, "supervisor: IP blocklist initial load failed"),
         }
     }
-    if let Ok(disabled_ids) = s.load_waf_disabled_rules() {
-        if !disabled_ids.is_empty() {
-            waf_engine.set_disabled_rules(&disabled_ids);
-            info!(
-                count = disabled_ids.len(),
-                "supervisor: WAF disabled rules restored"
-            );
-        }
-    }
-    if let Ok(custom_rules) = s.load_waf_custom_rules() {
-        for (id, desc, cat, pattern, severity, _enabled) in &custom_rules {
-            let category = cat
-                .parse()
-                .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-            let _ = waf_engine.add_custom_rule(*id, desc.clone(), category, pattern, *severity);
-        }
-        if !custom_rules.is_empty() {
-            info!(
-                count = custom_rules.len(),
-                "supervisor: WAF custom rules restored"
-            );
-        }
-    }
+    // From here every reload re-reads the WAF state, so the engine the
+    // WAF API answers from follows what replication writes.
+    lorica::reload::register_waf_engine(Arc::clone(waf_engine));
 }
 
 /// Drive one worker's command channel: BanIp fan-out, ConfigReload,
@@ -2021,6 +2010,7 @@ fn spawn_worker_channel_task(
     worker_pid: i32,
     mut channel: lorica_command::CommandChannel,
     mut ban_rx: tokio::sync::broadcast::Receiver<(String, u64, i32)>,
+    mut directive_rx: tokio::sync::broadcast::Receiver<lorica_api::workers::WorkerDirective>,
     mut reload_rx: tokio::sync::broadcast::Receiver<u64>,
     hb_seq: Arc<std::sync::atomic::AtomicU64>,
     hb_shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -2078,6 +2068,37 @@ fn spawn_worker_channel_task(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             break;
                         }
+                    }
+                }
+                // An operator action on state this worker holds.
+                directive = directive_rx.recv() => {
+                    let directive = match directive {
+                        Ok(d) => d,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            warn!(worker_id, dropped = n, "worker directive broadcast lagged");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let seq = hb_seq.fetch_add(1, Ordering::Relaxed);
+                    let cmd = match &directive {
+                        lorica_api::workers::WorkerDirective::Unban(ip) => {
+                            Command::unban_ip(seq, ip.as_str())
+                        }
+                        lorica_api::workers::WorkerDirective::RefreshBlocklist => {
+                            Command::new(CommandType::BlocklistRefresh, seq)
+                        }
+                    };
+                    if let Err(e) = channel.send(&cmd).await {
+                        warn!(worker_id, ?directive, error = %e, "worker directive send failed");
+                        continue;
+                    }
+                    match channel.recv::<Response>().await {
+                        Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
+                            error!(worker_id, ?directive, message = %resp.message, "worker refused a directive");
+                        }
+                        Ok(_) => info!(worker_id, ?directive, "worker applied a directive"),
+                        Err(e) => warn!(worker_id, ?directive, error = %e, "worker directive response failed"),
                     }
                 }
                 // Config reload triggered by API.

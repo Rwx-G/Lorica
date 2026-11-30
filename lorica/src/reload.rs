@@ -215,6 +215,43 @@ pub async fn apply_per_process_reload_state(store: &Arc<Mutex<ConfigStore>>) {
     apply_log_sinks_from_store(store).await;
     apply_automation_allowlist_from_store(store).await;
     apply_stream_sla_configs_from_store(store).await;
+    apply_waf_state_from_store(store).await;
+}
+
+/// The WAF engine of this process, registered by its startup
+/// ([`register_waf_engine`]).
+static WAF_ENGINE: std::sync::OnceLock<Arc<lorica_waf::WafEngine>> = std::sync::OnceLock::new();
+
+/// Register the process's WAF engine, whose rule toggles, custom rules
+/// and blocklist flag every reload re-reads from the store. A second
+/// call keeps the first.
+///
+/// Every process that holds one registers it: a worker evaluates with
+/// its own, single-process mode evaluates with the API's, and the
+/// supervisor's answers the WAF API. Before, each read the store once
+/// at start, so a change written by another process (the API under
+/// `--workers`, replication on a follower) never reached it.
+pub fn register_waf_engine(engine: Arc<lorica_waf::WafEngine>) {
+    let _ = WAF_ENGINE.set(engine);
+}
+
+/// Bring the registered WAF engine in line with the store, and fetch
+/// the IP blocklist when the store just turned it on (the list itself
+/// is not in the store). A no-op in a process that registered none.
+async fn apply_waf_state_from_store(store: &Arc<Mutex<ConfigStore>>) {
+    let Some(engine) = WAF_ENGINE.get() else {
+        return;
+    };
+    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, engine);
+    if applied.blocklist_turned_on {
+        let engine = Arc::clone(engine);
+        tokio::spawn(async move {
+            match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist()).await {
+                Ok(count) => info!(count, "IP blocklist turned on; list loaded"),
+                Err(e) => warn!(error = %e, "IP blocklist turned on; initial load failed"),
+            }
+        });
+    }
 }
 
 /// The stream SLA collector of this process, registered by its startup

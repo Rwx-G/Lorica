@@ -724,6 +724,28 @@ slow path involves a SQLite read and TLS material parsing. A worker
 that exceeds the budget is treated as failed; the reload is
 aborted rather than left in a half-committed state.
 
+After the commit, the worker runs the per-process reload bundle
+(`reload::apply_per_process_reload_state`), the same one the legacy
+`ConfigReload` fallback and the supervisor's own reload run. It
+includes the WAF engine's state: the disabled built-in rules, the
+custom rules and the IP blocklist's enable flag, re-read from the
+store, with a fetch of the list itself when the flag has just turned
+on. Before v1.11.0 only the legacy fallback re-read the WAF state, so a
+reload the workers committed left their engines as they were at start.
+
+### Operator directives
+
+Two operator actions act on state each worker holds, not on the
+configuration: lifting a ban (`DELETE /api/v1/bans/{ip}`) and fetching
+the IP blocklist again (`POST /api/v1/waf/blocklist/reload`). The API
+hands them to the supervisor as `lorica_api::workers::WorkerDirective`s
+on a broadcast every per-worker command task subscribes to, which sends
+`UnbanIp` or `BlocklistRefresh` on the worker's legacy command channel,
+beside `BanIp`. The worker answers at once; the blocklist fetch runs in
+the background and swaps the list in when it lands. The unban also
+drops the address from the aggregated ban listing, so the dashboard
+does not show it until the workers' next metrics report.
+
 ## 7a. The stream plane (v1.11.0)
 
 Epic 12 added two cross-process mechanisms beside the three above, for

@@ -126,6 +126,12 @@ pub struct ReplicaOutcome {
     /// resolver skips those with a WARN until Story 9.5 delivers the
     /// key.
     pub certificates_without_key: usize,
+    /// Certificates whose blob announces a key other than the one this
+    /// node holds. Their rows are left untouched, so the previous pair
+    /// keeps serving, and the follower asks the control plane for the
+    /// new key by these ids: an emptied key is not the only sign of a
+    /// key this node lacks.
+    pub certificates_awaiting_key: Vec<String>,
     /// Operator WAF custom rules written.
     pub waf_custom_rules: usize,
     /// Disabled built-in WAF rule ids written.
@@ -307,7 +313,9 @@ impl ConfigStore {
         // 2. Certificates before routes: `routes.certificate_id` has a
         //    foreign key onto them.
         outcome.certificates = config.certificates.len();
-        outcome.certificates_without_key = self.apply_replica_certificates(config)?;
+        let (without_key, awaiting_key) = self.apply_replica_certificates(config)?;
+        outcome.certificates_without_key = without_key;
+        outcome.certificates_awaiting_key = awaiting_key;
 
         // 3. Backends before the links that reference them.
         self.apply_replica_backends(config)?;
@@ -414,8 +422,10 @@ impl ConfigStore {
         Ok(outcome)
     }
 
-    /// Certificates (D3). Returns how many rows landed without a key.
-    fn apply_replica_certificates(&self, config: &CanonicalConfig) -> Result<usize> {
+    /// Certificates (D3). Returns how many rows landed without a key,
+    /// and the ids of the rows left on their previous pair because the
+    /// blob announces another key.
+    fn apply_replica_certificates(&self, config: &CanonicalConfig) -> Result<(usize, Vec<String>)> {
         let local: HashMap<String, Certificate> = self
             .list_certificates()?
             .into_iter()
@@ -424,6 +434,7 @@ impl ConfigStore {
         let blob_ids: HashSet<&str> = config.certificates.iter().map(|c| c.id.as_str()).collect();
 
         let mut without_key = 0usize;
+        let mut awaiting_key = Vec::new();
         for cert in &config.certificates {
             let mut row = cert.clone();
             let existing = local.get(&cert.id);
@@ -459,6 +470,7 @@ impl ConfigStore {
                 // into a no-op that resolves itself.
                 Some(held) if !held.key_pem.is_empty() => {
                     without_key += 1;
+                    awaiting_key.push(cert.id.clone());
                     continue;
                 }
                 // No local row, or a local row that never had a key:
@@ -480,7 +492,7 @@ impl ConfigStore {
                 self.delete_certificate(id)?;
             }
         }
-        Ok(without_key)
+        Ok((without_key, awaiting_key))
     }
 
     /// Backends: upsert by id, then delete the ones the blob dropped.
@@ -1295,6 +1307,35 @@ mod tests {
             "Story 9.5 delivers the key on its own path; 9.4 must not invent one"
         );
         assert_eq!(cert.fingerprint, "sha256:replica", "metadata still applies");
+    }
+
+    /// A key replaced on the control plane: the node keeps serving its
+    /// previous pair and names the row, so it can ask for the new key
+    /// (B3). Before, nothing asked: the key pull only fetched empty keys.
+    #[test]
+    fn a_certificate_whose_key_changed_keeps_its_pair_and_is_named() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        let old_key = "-----BEGIN PRIVATE KEY-----\nprevious-key\n-----END PRIVATE KEY-----";
+        target
+            .create_certificate(&make_certificate("cert-1", old_key))
+            .expect("test setup: the follower holds the previous pair");
+
+        let config = prepared(&source).expect("prepare");
+        let outcome = target
+            .apply_replica(&config, "edge-1", 1, "h1")
+            .expect("apply");
+
+        assert_eq!(
+            outcome.certificates_awaiting_key,
+            vec!["cert-1".to_string()]
+        );
+        let held = target
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        assert_eq!(held.key_pem, old_key, "the previous pair keeps serving");
     }
 
     #[test]
