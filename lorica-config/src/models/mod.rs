@@ -55,7 +55,11 @@ pub use automation_token::{
     AUTOMATION_TOKEN_MAX_TTL_SECONDS_CAP, AUTOMATION_TOKEN_PUBLIC_ID_LEN,
     AUTOMATION_TOKEN_SECRET_LEN, AUTOMATION_TOKEN_SUBJECT,
 };
-pub use backend::{backend_address_host, backend_address_port, Backend, RouteBackend};
+pub use backend::{
+    backend_address_host, backend_address_port, Backend, RouteBackend,
+    BACKEND_HEALTH_CHECK_INTERVAL_S_MAX, BACKEND_HEALTH_CHECK_INTERVAL_S_MIN, BACKEND_WEIGHT_MAX,
+    BACKEND_WEIGHT_MIN,
+};
 pub use capture::{
     CaptureEmit, CaptureLimits, CaptureMatch, CaptureOutput, CaptureRedaction, CaptureRule,
     CaptureScope, HeaderMatch, StatusMatch, CAPTURE_BODY_MAX_BYTES_CAP,

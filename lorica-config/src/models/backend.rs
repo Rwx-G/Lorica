@@ -84,6 +84,20 @@ pub struct Backend {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Lowest load-balancing weight the management API accepts for a backend.
+pub const BACKEND_WEIGHT_MIN: i32 = 1;
+/// Highest load-balancing weight the management API accepts for a
+/// backend: a thousand to one is more spread than a pool needs, and it
+/// keeps every weight sum inside an `i32`.
+pub const BACKEND_WEIGHT_MAX: i32 = 1_000;
+/// Shortest `health_check_interval_s` the management API accepts. The
+/// health loop still probes a backend no more often than its own floor.
+pub const BACKEND_HEALTH_CHECK_INTERVAL_S_MIN: i32 = 1;
+/// Longest `health_check_interval_s` the management API accepts: above
+/// it a stored value slept the backend's checks, and with them its
+/// failover, for as long as it said.
+pub const BACKEND_HEALTH_CHECK_INTERVAL_S_MAX: i32 = 3_600;
+
 /// Many-to-many association row between a [`Route`] and a [`Backend`].
 /// Surfaced primarily by the export/import path; runtime code uses
 /// `ConfigStore::list_backends_for_route` instead.
