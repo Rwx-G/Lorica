@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { FORWARD_AUTH_VERDICT_CACHE_MAX_MS, ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { FORWARD_AUTH_TIMEOUT_MAX_MS, FORWARD_AUTH_VERDICT_CACHE_MAX_MS, ROUTE_DEFAULTS } from '../../lib/route-form';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import ChipListInput from '../ChipListInput.svelte';
   import {
@@ -108,8 +108,8 @@
   }
   function checkForwardAuthTimeout() {
     const n = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(n) || n < 1 || n > 60000) {
-      forwardAuthTimeoutError = 'must be an integer in 1..60000 (ms)';
+    if (!Number.isInteger(n) || n < 1 || n > FORWARD_AUTH_TIMEOUT_MAX_MS) {
+      forwardAuthTimeoutError = `must be an integer in 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} (ms)`;
     } else {
       forwardAuthTimeoutError = null;
     }
@@ -350,14 +350,14 @@
         id="fa-timeout"
         type="number"
         min="1"
-        max="60000"
+        max={FORWARD_AUTH_TIMEOUT_MAX_MS}
         bind:value={form.forward_auth_timeout_ms}
         disabled={!form.forward_auth_address}
         title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
         onblur={checkForwardAuthTimeout} oninput={checkForwardAuthTimeout}
       />
       {#if forwardAuthTimeoutError}<span class="field-error" role="alert">{forwardAuthTimeoutError}</span>{/if}
-      <span class="hint">Per-request total timeout. 1..60000 ms. Default 5000.</span>
+      <span class="hint">Per-request total timeout. 1..{FORWARD_AUTH_TIMEOUT_MAX_MS} ms. Default 5000.</span>
     </div>
     <div class="form-group" class:modified={form.forward_auth_response_headers !== ''}>
       <label for="fa-response-headers">Response headers to inject</label>

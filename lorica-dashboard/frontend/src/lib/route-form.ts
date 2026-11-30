@@ -1219,10 +1219,18 @@ const HOSTNAME_PATTERN = /^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
 /**
  * Upper bound of the forward-auth verdict cache. The API refuses more
- * (`VERDICT_CACHE_TTL_CEILING_MS` in `lorica-api`'s forward-auth
- * validator); this copy only spares the round trip.
+ * (`FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS` in
+ * `lorica-api/src/routes/forward_auth.rs`); this value only spares the
+ * round trip, and `forward-auth-bounds.test.ts` reads that file to hold the two
+ * equal.
  */
 export const FORWARD_AUTH_VERDICT_CACHE_MAX_MS = 60_000;
+
+/**
+ * Upper bound of the forward-auth timeout, held equal to
+ * `FORWARD_AUTH_TIMEOUT_CEILING_MS` the same way.
+ */
+export const FORWARD_AUTH_TIMEOUT_MAX_MS = 60_000;
 
 /**
  * Whether a number-typed form field is out of `min..=max` or not an
@@ -1439,8 +1447,8 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
       return r('Forward auth URL must start with http:// or https:// and include a host', 'security');
     }
     const t = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(t) || t < 1 || t > 60000) {
-      return r('Forward auth timeout must be 1..60000 ms', 'security');
+    if (!Number.isInteger(t) || t < 1 || t > FORWARD_AUTH_TIMEOUT_MAX_MS) {
+      return r(`Forward auth timeout must be 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} ms`, 'security');
     }
     if (intOutside(form.forward_auth_verdict_cache_ttl_ms, 0, FORWARD_AUTH_VERDICT_CACHE_MAX_MS)) {
       return r(`Forward auth verdict cache must be 0..${FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms`, 'security');
