@@ -30,7 +30,7 @@ function answerPageLoad(settings: GlobalSettingsResponse = settingsDocument()): 
   vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: {} });
   vi.spyOn(api, 'listNotifications').mockResolvedValue({ data: { notifications: [] } });
   vi.spyOn(api, 'listPreferences').mockResolvedValue({ data: { preferences: [] } });
-  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [] } });
+  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0 } });
   vi.spyOn(api, 'listDnsProviders').mockResolvedValue({ data: { dns_providers: [] } });
 }
 
