@@ -63,24 +63,29 @@ pub struct DiskUsage {
     pub usage_percent: f64,
 }
 
-/// Lorica process resource usage.
+/// Lorica's own resource usage, summed over every process of this node:
+/// the process serving this API and, under `--workers`, each worker the
+/// supervisor reports. A supervisor alone does none of the proxying, so
+/// its own figures would read as an idle Lorica under any load.
 #[derive(Serialize)]
 pub struct ProcessMetrics {
-    /// Lorica process memory usage in bytes (RSS).
+    /// Resident memory in bytes (RSS), summed over the processes.
     pub memory_bytes: u64,
-    /// Lorica process CPU usage percentage.
+    /// CPU usage summed over the processes and over cores: 100 is one
+    /// core fully busy, so a busy node reads above 100.
     pub cpu_usage_percent: f32,
+    /// How many processes the figures cover, the one serving this API
+    /// included; a worker whose process could not be read is left out.
+    pub process_count: usize,
 }
 
 /// Proxy version, uptime, listen ports, and live connection count.
 #[derive(Serialize)]
 pub struct ProxyInfo {
-    /// Lorica version string, masked to `MAJOR.MINOR` (e.g.
-    /// `"1.5"`). The patch version is intentionally hidden to
-    /// reduce reconnaissance value on a compromised session ;
-    /// operators who genuinely need the exact version can read
-    /// the package metadata (`dpkg -s lorica`, `rpm -qi lorica`)
-    /// or the journal startup line.
+    /// Lorica's full build version, the one `GET /api/v1/cluster/status`
+    /// reports as `build_version` at the same Viewer floor. It used to be
+    /// masked to `MAJOR.MINOR` here while that read gave it whole, which
+    /// hid nothing and left the two pages disagreeing.
     pub version: String,
     /// Uptime in seconds since the process started.
     pub uptime_seconds: u64,
@@ -141,12 +146,38 @@ impl SystemCache {
 
     /// Refresh only the metrics we need (CPU, memory, process).
     pub fn refresh(&mut self) {
+        self.refresh_with_processes(&[]);
+    }
+
+    /// [`Self::refresh`], plus the processes `extra` names beside this
+    /// one (a supervisor's workers).
+    fn refresh_with_processes(&mut self, extra: &[Pid]) {
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
-        self.sys.refresh_processes(
-            sysinfo::ProcessesToUpdate::Some(&[Pid::from_u32(std::process::id())]),
-            true,
-        );
+        let mut pids = vec![Pid::from_u32(std::process::id())];
+        pids.extend_from_slice(extra);
+        self.sys
+            .refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
+    }
+
+    /// Memory, CPU and count summed over this process and `extra`, the
+    /// ones [`Self::refresh_with_processes`] last read. A pid that names
+    /// no process (a worker that just died) is left out.
+    fn process_totals(&self, extra: &[Pid]) -> ProcessMetrics {
+        let mut totals = ProcessMetrics {
+            memory_bytes: 0,
+            cpu_usage_percent: 0.0,
+            process_count: 0,
+        };
+        let own = Pid::from_u32(std::process::id());
+        for pid in std::iter::once(&own).chain(extra) {
+            if let Some(process) = self.sys.process(*pid) {
+                totals.memory_bytes += process.memory();
+                totals.cpu_usage_percent += process.cpu_usage();
+                totals.process_count += 1;
+            }
+        }
+        totals
     }
 }
 
@@ -154,8 +185,18 @@ impl SystemCache {
 pub async fn get_system(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let worker_pids: Vec<Pid> = match state.worker_metrics() {
+        Some(metrics) => metrics
+            .snapshot()
+            .await
+            .iter()
+            .filter_map(|w| u32::try_from(w.pid).ok().map(Pid::from_u32))
+            .collect(),
+        None => Vec::new(),
+    };
     let mut sys_cache = state.system_cache.lock().await;
-    sys_cache.refresh();
+    sys_cache.refresh_with_processes(&worker_pids);
+    let process = sys_cache.process_totals(&worker_pids);
     let sys = &sys_cache.sys;
 
     // Host CPU
@@ -183,13 +224,6 @@ pub async fn get_system(
     let disk_root = disk_usage_statvfs(std::path::Path::new("/"), "root");
     let disk_data = disk_usage_statvfs(&state.data_dir, "data");
 
-    // Process metrics
-    let pid = Pid::from_u32(std::process::id());
-    let (proc_mem, proc_cpu) = sys
-        .process(pid)
-        .map(|p| (p.memory(), p.cpu_usage()))
-        .unwrap_or((0, 0.0));
-
     // Proxy info
     let uptime = state.started_at.elapsed().as_secs();
     let mut active_connections = state
@@ -212,12 +246,9 @@ pub async fn get_system(
             disk_root,
             disk_data,
         },
-        process: ProcessMetrics {
-            memory_bytes: proc_mem,
-            cpu_usage_percent: proc_cpu,
-        },
+        process,
         proxy: ProxyInfo {
-            version: public_version(env!("CARGO_PKG_VERSION")),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_seconds: uptime,
             active_connections,
             http_port: state.http_port,
@@ -227,28 +258,6 @@ pub async fn get_system(
     };
 
     Ok(json_data(response))
-}
-
-/// Mask the full `CARGO_PKG_VERSION` to `MAJOR.MINOR` for the
-/// `/api/v1/system` response (v1.5.0 audit LOW-14). Returns the
-/// input unchanged when the version string does not match the
-/// expected `X.Y[.Z...]` shape so a dev build like
-/// `"1.5.0-dev"` still surfaces something meaningful.
-fn public_version(full: &str) -> String {
-    let mut parts = full.splitn(3, '.');
-    match (parts.next(), parts.next()) {
-        (Some(major), Some(minor))
-            if !major.is_empty()
-                && !minor.is_empty()
-                && major.chars().all(|c| c.is_ascii_digit())
-                && minor
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '-' || c.is_ascii_alphabetic()) =>
-        {
-            format!("{major}.{minor}")
-        }
-        _ => full.to_string(),
-    }
 }
 
 /// Run `statvfs(path)` and translate the result into a `DiskUsage`
@@ -306,33 +315,89 @@ pub fn disk_usage_statvfs(path: &std::path::Path, label: &str) -> Option<DiskUsa
 
 #[cfg(test)]
 mod tests {
-    use super::public_version;
+    use std::sync::Arc;
 
-    #[test]
-    fn public_version_masks_patch() {
-        assert_eq!(public_version("1.5.0"), "1.5");
-        assert_eq!(public_version("2.0.13"), "2.0");
-        assert_eq!(public_version("0.1.42"), "0.1");
+    use axum::http::StatusCode;
+    use sysinfo::Pid;
+
+    use crate::server::Mode;
+    use crate::tests::{body_json, send, setup_admin_and_login, test_state};
+    use crate::workers::{AggregatedMetrics, WorkerMetrics};
+
+    #[tokio::test]
+    async fn the_system_read_reports_the_version_cluster_status_reports() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let system = body_json(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/system",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+        let cluster = body_json(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/cluster/status",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            system["data"]["proxy"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            system["data"]["proxy"]["version"],
+            cluster["data"]["build_version"]
+        );
     }
 
-    #[test]
-    fn public_version_preserves_major_minor_only() {
-        assert_eq!(public_version("1.5"), "1.5");
-    }
+    #[tokio::test]
+    async fn the_process_figures_cover_the_workers_the_supervisor_reports() {
+        let (mut state, sessions, limiter) = test_state().await;
+        let workers = Arc::new(WorkerMetrics::new());
+        // This test process stands in for a worker: a pid that names a
+        // live process, so the figures must count it a second time.
+        workers
+            .record_heartbeat(0, std::process::id() as i32, 1)
+            .await;
+        state.mode = Mode::Supervisor {
+            worker_metrics: workers,
+            aggregated_metrics: Arc::new(AggregatedMetrics::new()),
+            metrics_refresher: None,
+            worker_telemetry_clearer: None,
+            upgrade_trigger: tokio::sync::mpsc::channel(1).0,
+        };
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "GET",
+            "/api/v1/system",
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        assert_eq!(json["data"]["process"]["process_count"], 2);
 
-    #[test]
-    fn public_version_preserves_prerelease_suffix() {
-        // Dev / rc tags may put non-numeric bits in the minor
-        // slot. Rather than strip them (which would drop useful
-        // "this is an rc" signal), keep the second segment
-        // verbatim when it's alphanumeric.
-        assert_eq!(public_version("1.5.0-rc.1"), "1.5");
-    }
-
-    #[test]
-    fn public_version_falls_back_on_malformed_input() {
-        assert_eq!(public_version(""), "");
-        assert_eq!(public_version("not-a-version"), "not-a-version");
-        assert_eq!(public_version("single"), "single");
+        let cache = state.system_cache.lock().await;
+        let own = cache.process_totals(&[]);
+        let summed = cache.process_totals(&[Pid::from_u32(std::process::id())]);
+        assert_eq!(summed.memory_bytes, own.memory_bytes * 2);
     }
 }
