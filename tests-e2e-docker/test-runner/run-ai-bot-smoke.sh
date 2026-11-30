@@ -34,8 +34,9 @@ BACKEND1="${BACKEND1_ADDR}"
 
 # Set to 1 by the workers-mode runner: the in-process 5-minute stats
 # buffer and the Prometheus ai_bot counter live in the worker processes
-# while /metrics + /stats run in the supervisor, so cross-process counter
-# aggregation is not guaranteed. The data-plane 403/200/header behavior is
+# while /metrics + /stats run in the supervisor. /stats then answers 503
+# naming /metrics, which is asserted instead of the window, and the
+# counter check is skipped. The data-plane 403/200/header behavior is
 # identical in both modes and is asserted unconditionally.
 SKIP_METRICS="${AI_BOT_SMOKE_SKIP_METRICS:-0}"
 
@@ -283,13 +284,28 @@ assert_json "$TEST_GPT" '.data.matched_crawler' "GPTBot" "test: GPTBot/1.0 -> ma
 TEST_MY=$(api_get "/api/v1/ai-crawlers/test?ua=MyTestBot/9&route_id=${ROUTE_ID}")
 assert_json "$TEST_MY" '.data.matched_crawler' "MyTestBot" "test: custom MyTestBot merged into classifier"
 
-STATS_OK=$(curl -s -o /dev/null -w '%{http_code}' -b "$SESSION" \
-    "$API/api/v1/ai-crawlers/stats?route_id=${ROUTE_ID}&window=5m")
-[ "$STATS_OK" = "200" ] && ok "stats: window=5m -> 200" || fail "stats 5m expected 200, got $STATS_OK"
+if [ "$SKIP_METRICS" = "1" ]; then
+    # The supervisor holds no 5-minute window under --workers: it says
+    # so and names /metrics, rather than answer an empty top-5 the route
+    # form read as "no AI crawler seen".
+    STATS_SUP=$(curl -s -w '\n%{http_code}' -b "$SESSION" \
+        "$API/api/v1/ai-crawlers/stats?route_id=${ROUTE_ID}&window=5m")
+    STATS_SUP_CODE=$(printf '%s\n' "$STATS_SUP" | tail -n 1)
+    STATS_SUP_MSG=$(printf '%s\n' "$STATS_SUP" | sed '$d' | jq -r '.error.message // empty' 2>/dev/null || true)
+    if [ "$STATS_SUP_CODE" = "503" ] && printf '%s' "$STATS_SUP_MSG" | grep -q 'lorica_ai_bot_total from /metrics'; then
+        ok "stats: workers mode -> 503 naming /metrics"
+    else
+        fail "stats in workers mode expected 503 naming /metrics, got $STATS_SUP_CODE: $STATS_SUP_MSG"
+    fi
+else
+    STATS_OK=$(curl -s -o /dev/null -w '%{http_code}' -b "$SESSION" \
+        "$API/api/v1/ai-crawlers/stats?route_id=${ROUTE_ID}&window=5m")
+    [ "$STATS_OK" = "200" ] && ok "stats: window=5m -> 200" || fail "stats 5m expected 200, got $STATS_OK"
 
-STATS_BAD=$(curl -s -o /dev/null -w '%{http_code}' -b "$SESSION" \
-    "$API/api/v1/ai-crawlers/stats?route_id=${ROUTE_ID}&window=24h")
-[ "$STATS_BAD" = "400" ] && ok "stats: window=24h -> 400" || fail "stats 24h expected 400, got $STATS_BAD"
+    STATS_BAD=$(curl -s -o /dev/null -w '%{http_code}' -b "$SESSION" \
+        "$API/api/v1/ai-crawlers/stats?route_id=${ROUTE_ID}&window=24h")
+    [ "$STATS_BAD" = "400" ] && ok "stats: window=24h -> 400" || fail "stats 24h expected 400, got $STATS_BAD"
+fi
 
 ROBOTS_PREVIEW=$(api_get "/api/v1/ai-crawlers/robots-preview?route_id=${ROBOTS_ID}")
 assert_json_exists "$ROBOTS_PREVIEW" '.data.body' "robots-preview: body present"
