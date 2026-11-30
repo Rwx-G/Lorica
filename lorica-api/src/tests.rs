@@ -10238,3 +10238,82 @@ async fn test_update_route_zero_retries_and_max_age_are_values_and_null_clears()
     assert!(route["retry_attempts"].is_null(), "{route}");
     assert!(route["cors_max_age_s"].is_null(), "{route}");
 }
+
+#[tokio::test]
+async fn test_route_basic_auth_username_needs_a_password() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    // Create: a username alone would be stored and never enforced.
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &cookie,
+        Some(serde_json::json!({
+            "hostname": "basic-alone.example.com",
+            "basic_auth_username": "alice",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "basic-pair.example.com",
+    )
+    .await;
+    // Update: the same, and an empty password does not count.
+    for body in [
+        serde_json::json!({ "basic_auth_username": "alice" }),
+        serde_json::json!({ "basic_auth_username": "alice", "basic_auth_password": "" }),
+    ] {
+        let (status, route) =
+            put_route_and_read(&state, &session_store, &rate_limiter, &cookie, &id, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(route["basic_auth_username"].is_null(), "{route}");
+    }
+
+    // With a password it is stored, and a later username change keeps
+    // the stored password.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "alice", "basic_auth_password": "s3cret-pass" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["basic_auth_username"], "alice");
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "bob" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["basic_auth_username"], "bob");
+
+    // Clearing the username and the password turns it off.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "", "basic_auth_password": "" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["basic_auth_username"].is_null(), "{route}");
+}

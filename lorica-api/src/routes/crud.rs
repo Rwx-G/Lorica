@@ -3318,6 +3318,19 @@ pub struct CreateRouteRequest {
     pub managed_by: Option<serde_json::Value>,
 }
 
+/// Refuse a route whose Basic auth names a user but holds no password
+/// hash. The proxy enforces Basic auth only with both, so such a row
+/// would show as protected while it lets every request through.
+fn validate_basic_auth_pair(route: &lorica_config::models::Route) -> Result<(), ApiError> {
+    if route.basic_auth_username.is_some() && route.basic_auth_password_hash.is_none() {
+        return Err(ApiError::BadRequest(
+            "basic_auth_password is required when basic_auth_username is set; clear the username to turn Basic auth off"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Read a route patch field that tells an absent key from a JSON
 /// `null`: with `#[serde(default)]` an absent key stays `None`, and
 /// this makes a present key `Some`, `null` included (`Some(None)`).
@@ -3996,8 +4009,10 @@ pub(crate) async fn create_route_as(
     // On the blocking pool: an Argon2id hash on this worker would stall
     // every task scheduled on it for as long as the hash takes.
     let basic_auth_password_hash = match body.basic_auth_password.clone() {
-        Some(password) => Some(crate::auth::hash_password_off_worker(password).await?),
-        None => None,
+        Some(password) if !password.is_empty() => {
+            Some(crate::auth::hash_password_off_worker(password).await?)
+        }
+        _ => None,
     };
 
     let now = Utc::now();
@@ -4084,7 +4099,10 @@ pub(crate) async fn create_route_as(
         path_rules,
         return_status: body.return_status.filter(|&v| v != 0),
         sticky_session: body.sticky_session.unwrap_or(false),
-        basic_auth_username: body.basic_auth_username.clone(),
+        basic_auth_username: body
+            .basic_auth_username
+            .clone()
+            .filter(|username| !username.is_empty()),
         basic_auth_password_hash,
         stale_while_revalidate_s: body.stale_while_revalidate_s.unwrap_or(10),
         stale_if_error_s: body.stale_if_error_s.unwrap_or(60),
@@ -4180,6 +4198,7 @@ pub(crate) async fn create_route_as(
     route
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;
+    validate_basic_auth_pair(&route)?;
     route.canonicalise_names();
     guard.restore_withheld(None, &mut route)?;
     let backend_ids = body.backend_ids.unwrap_or_default();
@@ -4795,8 +4814,15 @@ fn apply_route_patch(
             Some(username.clone())
         };
     }
+    let basic_auth_patched =
+        body.basic_auth_username.is_some() || basic_auth_password_hash.is_some();
     if let Some(hash) = basic_auth_password_hash {
         route.basic_auth_password_hash = hash;
+    }
+    // Checked only when the patch touches Basic auth, so a row stored
+    // before the check existed can still take an unrelated edit.
+    if basic_auth_patched {
+        validate_basic_auth_pair(&route)?;
     }
     if let Some(swr) = body.stale_while_revalidate_s {
         route.stale_while_revalidate_s = swr;
