@@ -2409,9 +2409,45 @@ paths:
   /api/v1/logs:
     get:
       tags: [Logs]
-      summary: Get recent log entries
+      summary: Get this node's access log entries
+      description: >-
+        The newest `limit` entries matching the filters, oldest first,
+        with `total`, the number of entries the filters match. Read from
+        the persistent store, or from the in-memory ring when no store is
+        open.
       security:
         - sessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/LogRoute"
+        - name: status
+          in: query
+          schema:
+            type: integer
+          description: Exact response status.
+        - $ref: "#/components/parameters/LogStatusMin"
+        - $ref: "#/components/parameters/LogStatusMax"
+        - $ref: "#/components/parameters/LogTimeFrom"
+        - $ref: "#/components/parameters/LogTimeTo"
+        - $ref: "#/components/parameters/LogClientIp"
+        - $ref: "#/components/parameters/LogSearch"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 200
+          description: >-
+            How many entries to return, the newest matching ones. Capped
+            server side (`LOGS_QUERY_MAX_ROWS`).
+        - name: after_id
+          in: query
+          schema:
+            type: integer
+          description: Only entries with a larger id.
+        - name: before_id
+          in: query
+          schema:
+            type: integer
+          description: Only entries with a smaller id, the keyset cursor for walking back.
       responses:
         "200":
           description: Log entries
@@ -2422,16 +2458,30 @@ paths:
                 properties:
                   data:
                     type: object
+                    required: [entries, total]
                     properties:
-                      logs:
+                      entries:
                         type: array
                         items:
-                          type: object
+                          $ref: "#/components/schemas/LogEntry"
+                      total:
+                        type: integer
+                        description: How many entries the filters match, not only those returned.
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
     delete:
       tags: [Logs]
-      summary: Clear log buffer
+      summary: Clear this node's access log
+      description: >-
+        Empties the in-memory ring and deletes every row of the
+        persistent store. The access-log writers are drained first, so
+        rows queued before the clear do not land after it; under
+        `--workers` the supervisor asks every worker to drain its own
+        over the command channel and waits for them (a worker that does
+        not answer within a few seconds is logged and the clear goes
+        on). Audited as `logs.clear`. Operator or above.
       security:
         - sessionCookie: []
       responses:
@@ -2443,6 +2493,18 @@ paths:
                 $ref: "#/components/schemas/MessageResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: >-
+            A read naming a follower (`?node=`) that holds no session or
+            refused the pull, or a write on a follower in read-only mode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 
   /api/v1/logs/ws:
     get:
@@ -2683,6 +2745,10 @@ paths:
     get:
       tags: [System]
       summary: System information (CPU, memory, uptime)
+      description: >-
+        This node's host, Lorica's own processes, and the proxy. The
+        process figures are summed over the process serving the API
+        and, under `--workers`, every worker the supervisor reports.
       security:
         - sessionCookie: []
       responses:
@@ -2694,7 +2760,7 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/SystemResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -2706,7 +2772,7 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: Worker status list
+          description: Worker status list, empty in single-process mode
           content:
             application/json:
               schema:
@@ -2714,11 +2780,14 @@ paths:
                 properties:
                   data:
                     type: object
+                    required: [workers, total]
                     properties:
                       workers:
                         type: array
                         items:
-                          type: object
+                          $ref: "#/components/schemas/WorkerStatus"
+                      total:
+                        type: integer
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -3141,16 +3210,30 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: SLA overview data
+          description: >-
+            The 1h and 24h passive summaries of every route, two rows per
+            route.
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   data:
-                    type: object
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SlaSummary"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: >-
+            A read naming a follower (`?node=`) that holds no session or
+            refused the pull, or a write on a follower in read-only mode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/sla/routes/{id}:
     parameters:
@@ -3158,6 +3241,9 @@ paths:
     get:
       tags: [SLA]
       summary: Get SLA metrics for a specific route
+      description: >-
+        The route's passive summaries over the 1h, 24h, 7d and 30d
+        windows, always four rows, a window with no request reading 0.
       parameters:
         - $ref: "#/components/parameters/SlaNode"
       security:
@@ -3171,36 +3257,74 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SlaSummary"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: >-
+            A read naming a follower (`?node=`) that holds no session or
+            refused the pull, or a write on a follower in read-only mode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/sla/routes/{id}/buckets:
     parameters:
       - $ref: "#/components/parameters/ResourceId"
     get:
       tags: [SLA]
-      summary: Get SLA histogram buckets for a route
+      summary: Get SLA minute buckets for a route
       parameters:
         - $ref: "#/components/parameters/SlaNode"
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: Start of the window (RFC 3339). Default the last 24 hours.
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: End of the window (RFC 3339). Default now.
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [passive, active]
+            default: passive
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: SLA bucket data
+          description: SLA bucket data, oldest first
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   data:
-                    type: object
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SlaBucket"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: >-
+            A read naming a follower (`?node=`) that holds no session or
+            refused the pull, or a write on a follower in read-only mode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/sla/routes/{id}/config:
     parameters:
@@ -3208,6 +3332,7 @@ paths:
     get:
       tags: [SLA]
       summary: Get SLA configuration for a route
+      description: The stored configuration, or the shipped default when none was written.
       security:
         - sessionCookie: []
       responses:
@@ -3219,7 +3344,7 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/SlaConfig"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -3227,6 +3352,11 @@ paths:
     put:
       tags: [SLA]
       summary: Update SLA configuration for a route
+      description: >-
+        Only the fields sent change. The change applies at once in this
+        process and reaches the workers and the followers on the
+        configuration reload it signals. Audited as `sla.config_update`.
+        Operator or above.
       security:
         - sessionCookie: []
       requestBody:
@@ -3235,15 +3365,45 @@ paths:
           application/json:
             schema:
               type: object
+              properties:
+                target_pct:
+                  type: number
+                  minimum: 0
+                  maximum: 100
+                max_latency_ms:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                  description: A response slower than this is a failure.
+                success_status_min:
+                  type: integer
+                  minimum: 100
+                  maximum: 599
+                success_status_max:
+                  type: integer
+                  minimum: 100
+                  maximum: 599
+                  description: >-
+                    With `success_status_min`, the statuses that count as a
+                    success. Both bounds are HTTP statuses, and the minimum
+                    may not exceed the maximum once the edit is applied
+                    (400 otherwise).
       responses:
         "200":
           description: SLA config updated
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/SlaConfig"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -3253,6 +3413,26 @@ paths:
     get:
       tags: [SLA]
       summary: Export SLA data for a route
+      description: This node's passive minute buckets over the window, with the SLA config in the JSON export.
+      parameters:
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: Start of the window (RFC 3339). Default the last 30 days.
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: End of the window (RFC 3339). Default now.
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
       security:
         - sessionCookie: []
       responses:
@@ -3265,6 +3445,24 @@ paths:
                 properties:
                   data:
                     type: object
+                    properties:
+                      route_id:
+                        type: string
+                      from:
+                        type: string
+                        format: date-time
+                      to:
+                        type: string
+                        format: date-time
+                      config:
+                        $ref: "#/components/schemas/SlaConfig"
+                      buckets:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/SlaBucket"
+            text/csv:
+              schema:
+                type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -3282,14 +3480,16 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: Active SLA data from probes
+          description: Active SLA data from probes, one row per window
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   data:
-                    type: object
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SlaSummary"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -3427,8 +3627,10 @@ paths:
       summary: Update the SLA target of a stream
       description: >-
         Only the fields sent change; a field the route target has and a
-        stream's does not is refused (422). Audited as
-        `sla.config_update`. Operator or above.
+        stream's does not is refused (422). The change applies at once in
+        this process and reaches the workers and the followers on the
+        configuration reload it signals. Audited as `sla.config_update`.
+        Operator or above.
       security:
         - sessionCookie: []
       requestBody:
@@ -3504,8 +3706,10 @@ paths:
       tags: [SLA]
       summary: Delete the SLA history of a stream
       description: >-
-        Deletes every stored bucket of the stream and the minutes this
-        process has not flushed yet. Audited as `sla.data_clear`.
+        Deletes every stored bucket of the stream and the minutes not
+        flushed yet, this process's and, under `--workers`, each
+        worker's, which the supervisor drops over the command channel
+        before it deletes the stored ones. Audited as `sla.data_clear`.
         Operator or above.
       security:
         - sessionCookie: []
@@ -5252,16 +5456,31 @@ paths:
       summary: Clear all SLA bucket data for one route
       description: |
         Wipes the persisted passive + active SLA buckets for the
-        target route. Useful when an operator wants to reset the
-        rolling window after a tuning change or a known-bad
-        outage period that should not skew historical SLA. The
-        SLA config (target_pct, max_latency_ms, etc.) stays
-        intact.
+        target route, and the minutes not flushed yet: this process's
+        and, under `--workers`, each worker's, which the supervisor
+        drops over the command channel before it deletes the stored
+        ones. Useful when an operator wants to reset the rolling window
+        after a tuning change or a known-bad outage period that should
+        not skew historical SLA. The SLA config (target_pct,
+        max_latency_ms, etc.) stays intact. Audited as
+        `sla.data_clear`. Operator or above.
       security:
         - sessionCookie: []
       responses:
         "200":
           description: SLA data cleared
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      route_id:
+                        type: string
+                      deleted_buckets:
+                        type: integer
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -5372,11 +5591,13 @@ paths:
   /api/v1/logs/export:
     get:
       tags: [Logs]
-      summary: Export the persistent access log buffer (CSV / JSONL)
+      summary: Export this node's access log (CSV / JSON)
       description: |
-        Streams the current access-log persistent ring buffer in
-        the requested format. Honours the same `route` / `status`
-        / `since` / `until` filters as `GET /api/v1/logs`.
+        Downloads the matching access-log entries as an attachment,
+        built in memory before it is sent: at most `EXPORT_MAX_ENTRIES`
+        rows. Takes the filters of `GET /api/v1/logs` except the page
+        controls (`limit`, `after_id`, `before_id`). A CSV cell that a
+        spreadsheet would read as a formula is prefixed with `'`.
       security:
         - sessionCookie: []
       parameters:
@@ -5384,20 +5605,38 @@ paths:
           in: query
           schema:
             type: string
-            enum: [csv, jsonl]
-            default: jsonl
+            enum: [csv, json]
+            default: csv
+        - $ref: "#/components/parameters/LogRoute"
+        - name: status
+          in: query
+          schema:
+            type: integer
+          description: Exact response status.
+        - $ref: "#/components/parameters/LogStatusMin"
+        - $ref: "#/components/parameters/LogStatusMax"
+        - $ref: "#/components/parameters/LogTimeFrom"
+        - $ref: "#/components/parameters/LogTimeTo"
+        - $ref: "#/components/parameters/LogClientIp"
+        - $ref: "#/components/parameters/LogSearch"
       responses:
         "200":
           description: Log payload as a downloadable file
           content:
             application/json:
               schema:
-                type: string
+                type: array
+                items:
+                  $ref: "#/components/schemas/LogEntry"
             text/csv:
               schema:
                 type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 
   # ---------------------------------------------------------------------------
   # ACME DNS-01 manual : pre-confirm DNS propagation check
@@ -6338,6 +6577,50 @@ components:
       name: lorica_session
 
   parameters:
+    LogRoute:
+      name: route
+      in: query
+      schema:
+        type: string
+      description: Host the entry was for (substring match).
+    LogStatusMin:
+      name: status_min
+      in: query
+      schema:
+        type: integer
+      description: Lowest response status, inclusive.
+    LogStatusMax:
+      name: status_max
+      in: query
+      schema:
+        type: integer
+      description: Highest response status, inclusive.
+    LogTimeFrom:
+      name: time_from
+      in: query
+      schema:
+        type: string
+        format: date-time
+      description: Earliest entry time (RFC 3339).
+    LogTimeTo:
+      name: time_to
+      in: query
+      schema:
+        type: string
+        format: date-time
+      description: Latest entry time (RFC 3339).
+    LogClientIp:
+      name: client_ip
+      in: query
+      schema:
+        type: string
+      description: Client IP prefix.
+    LogSearch:
+      name: search
+      in: query
+      schema:
+        type: string
+      description: Text searched in the method, path, host, backend and error, case-insensitive.
     SlaNode:
       name: node
       in: query
@@ -6356,6 +6639,224 @@ components:
         format: uuid
 
   schemas:
+    LogEntry:
+      type: object
+      description: One access-log entry of this node.
+      properties:
+        id:
+          type: integer
+          description: >-
+            The entry's id in the store it was read from. The live tail
+            numbers entries in the in-memory ring and the store in the
+            database, so the same id can name two requests across them:
+            `request_id` is what names one request in both.
+        timestamp:
+          type: string
+          format: date-time
+        method:
+          type: string
+        path:
+          type: string
+        host:
+          type: string
+        status:
+          type: integer
+        latency_ms:
+          type: integer
+        backend:
+          type: string
+        error:
+          type: string
+          nullable: true
+        client_ip:
+          type: string
+        is_xff:
+          type: boolean
+        xff_proxy_ip:
+          type: string
+        source:
+          type: string
+        request_id:
+          type: string
+    SlaSummary:
+      type: object
+      description: >-
+        One route's passive or active SLA over one window. The passive
+        SLA counts every request a route answered, a backend that refused
+        the connection, timed out or broke off counting as a failure;
+        requests the proxy refused itself (WAF, ban, rate limit, a
+        configured status), 101 upgrades and client aborts are left out.
+        The percentiles are the highest of the window's minute buckets'
+        own, an upper bound rather than a percentile of the window's
+        requests.
+      properties:
+        route_id:
+          type: string
+        window:
+          type: string
+          description: The window's label, `1h`, `24h`, `7d` or `30d`.
+        total_requests:
+          type: integer
+        successful_requests:
+          type: integer
+        sla_pct:
+          type: number
+        avg_latency_ms:
+          type: number
+        p50_latency_ms:
+          type: integer
+        p95_latency_ms:
+          type: integer
+        p99_latency_ms:
+          type: integer
+        target_pct:
+          type: number
+        meets_target:
+          type: boolean
+    SlaBucket:
+      type: object
+      description: >-
+        One minute of one route's SLA. Under `--workers` the workers'
+        minutes are merged: the counts add up and each percentile is the
+        highest of the workers' own.
+      properties:
+        id:
+          type: integer
+          nullable: true
+        route_id:
+          type: string
+        bucket_start:
+          type: string
+          format: date-time
+        request_count:
+          type: integer
+        success_count:
+          type: integer
+        error_count:
+          type: integer
+        latency_sum_ms:
+          type: integer
+        latency_min_ms:
+          type: integer
+        latency_max_ms:
+          type: integer
+        latency_p50_ms:
+          type: integer
+        latency_p95_ms:
+          type: integer
+        latency_p99_ms:
+          type: integer
+        source:
+          type: string
+          enum: [passive, active]
+        cfg_max_latency_ms:
+          type: integer
+        cfg_status_min:
+          type: integer
+        cfg_status_max:
+          type: integer
+        cfg_target_pct:
+          type: number
+    SlaConfig:
+      type: object
+      properties:
+        route_id:
+          type: string
+        target_pct:
+          type: number
+        max_latency_ms:
+          type: integer
+        success_status_min:
+          type: integer
+        success_status_max:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    WorkerStatus:
+      type: object
+      properties:
+        worker_id:
+          type: integer
+        pid:
+          type: integer
+        last_heartbeat_ms:
+          type: integer
+        last_heartbeat_ago_s:
+          type: integer
+        healthy:
+          type: boolean
+    DiskUsage:
+      type: object
+      nullable: true
+      properties:
+        mount_label:
+          type: string
+          description: The mount's role, `root` or `data`, never its path.
+        total_bytes:
+          type: integer
+        used_bytes:
+          type: integer
+        usage_percent:
+          type: number
+    SystemResponse:
+      type: object
+      properties:
+        host:
+          type: object
+          properties:
+            cpu_usage_percent:
+              type: number
+            cpu_count:
+              type: integer
+            memory_total_bytes:
+              type: integer
+            memory_used_bytes:
+              type: integer
+            memory_usage_percent:
+              type: number
+            disk_root:
+              $ref: "#/components/schemas/DiskUsage"
+            disk_data:
+              $ref: "#/components/schemas/DiskUsage"
+        process:
+          type: object
+          description: >-
+            Lorica's own usage, summed over the process serving the API
+            and, under `--workers`, every worker the supervisor reports.
+          properties:
+            memory_bytes:
+              type: integer
+              description: Resident memory (RSS), summed.
+            cpu_usage_percent:
+              type: number
+              description: >-
+                Summed over the processes and over cores: 100 is one core
+                fully busy, so a busy node reads above 100.
+            process_count:
+              type: integer
+              description: How many processes the figures cover.
+        proxy:
+          type: object
+          properties:
+            version:
+              type: string
+              description: >-
+                The full build version, as `GET /api/v1/cluster/status`
+                reports it in `build_version`.
+            uptime_seconds:
+              type: integer
+            active_connections:
+              type: integer
+            http_port:
+              type: integer
+            https_port:
+              type: integer
+            pid:
+              type: integer
     ClusterNode:
       type: object
       description: One enrolled node (Story 9.3 AC #9) plus its live session facts. Fingerprints and serials are public values.
