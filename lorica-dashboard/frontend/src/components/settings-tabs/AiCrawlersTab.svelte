@@ -429,7 +429,8 @@
               Policy depends on the route; test from a route's Protection tab to see the applied policy.
             </span>
           {:else}
-            <span class="settings-hint test-result">No AI bot match{testResult.note ? ` - ${testResult.note}` : ''}</span>
+            <!-- The server's note for no match says the same words; it is added only when it says more. -->
+            <span class="settings-hint test-result">No AI bot match{testResult.note && testResult.note !== 'No AI bot match' ? ` - ${testResult.note}` : ''}</span>
           {/if}
         {/if}
       </div>

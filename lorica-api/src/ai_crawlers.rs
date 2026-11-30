@@ -354,20 +354,27 @@ pub struct TestQuery {
     /// URL-decoded User-Agent string to classify.
     pub ua: String,
     /// Route whose `ai_bot_policy` decides `would_apply_policy`.
-    pub route_id: String,
+    /// Optional: without one the classification alone is answered and
+    /// `would_apply_policy` is `off`, as for a route with no policy.
+    #[serde(default)]
+    pub route_id: Option<String>,
 }
 
-/// `GET /api/v1/ai-crawlers/test?ua=<urlencoded>&route_id=<id>` -
+/// `GET /api/v1/ai-crawlers/test?ua=<urlencoded>[&route_id=<id>]` -
 /// classify a User-Agent against the merged registry (built-in
 /// overlaid with enabled custom rows). Read-only ; does NOT consult
-/// rDNS or vendor IP ranges.
+/// rDNS or vendor IP ranges. The Settings page asks without a route;
+/// it used to be refused with 400 for the missing parameter.
 pub async fn test_crawler(
     Extension(state): Extension<AppState>,
     Query(q): Query<TestQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store = state.store.lock().await;
     let customs = store.list_custom_crawlers()?;
-    let route = store.get_route(&q.route_id)?;
+    let route = match q.route_id.as_deref() {
+        Some(route_id) => store.get_route(route_id)?,
+        None => None,
+    };
     drop(store);
 
     let policy = route.as_ref().and_then(|r| r.ai_bot_policy);
@@ -375,7 +382,7 @@ pub async fn test_crawler(
     let matched = classify_ua(&merged, &q.ua);
 
     let (name, kind, note) = match matched {
-        Some(m) => (
+        Some(m) if q.route_id.is_some() => (
             Some(m.name.clone()),
             Some(m.kind.clone()),
             format!(
@@ -384,6 +391,11 @@ pub async fn test_crawler(
                 m.kind,
                 policy_display(policy)
             ),
+        ),
+        Some(m) => (
+            Some(m.name.clone()),
+            Some(m.kind.clone()),
+            format!("Matched {} via {}", m.name, m.kind),
         ),
         None => (None, None, "No AI bot match".to_string()),
     };
@@ -529,10 +541,19 @@ pub struct StatsQuery {
 /// supervisor's registry (see `metrics::PER_WORKER_COUNTERS`), so
 /// `/metrics` is a true cross-process aggregate. The 5-minute buffer
 /// here is only an in-process convenience for the top-5 list, not a
-/// cross-process aggregate.
+/// cross-process aggregate. In supervisor mode it therefore answers
+/// 503 naming that source, rather than an empty list the dashboard
+/// read as "no AI crawler seen" while the workers were counting them.
 pub async fn ai_crawler_stats(
+    Extension(state): Extension<AppState>,
     Query(q): Query<StatsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if matches!(state.mode, crate::server::Mode::Supervisor { .. }) {
+        return Err(ApiError::ServiceUnavailable(
+            "with --workers the 5-minute window is held by each worker, not by this process;              read lorica_ai_bot_total from /metrics instead"
+                .into(),
+        ));
+    }
     let window = q.window.as_deref().unwrap_or("5m");
     if window != "5m" {
         return Err(ApiError::BadRequest(
@@ -1037,7 +1058,10 @@ mod tests {
             route_id: "r1".to_string(),
             window: Some("1h".to_string()),
         };
-        let err = ai_crawler_stats(Query(q)).await.unwrap_err();
+        let (state, _sessions, _limiter) = crate::tests::test_state().await;
+        let err = ai_crawler_stats(Extension(state), Query(q))
+            .await
+            .unwrap_err();
         match err {
             ApiError::BadRequest(msg) => assert!(msg.contains("window must be '5m'")),
             other => panic!("expected BadRequest, got {other:?}"),
@@ -1050,9 +1074,38 @@ mod tests {
             route_id: "no-such-route".to_string(),
             window: Some("5m".to_string()),
         };
-        let resp = ai_crawler_stats(Query(q)).await.expect("ok");
+        let (state, _sessions, _limiter) = crate::tests::test_state().await;
+        let resp = ai_crawler_stats(Extension(state), Query(q))
+            .await
+            .expect("ok");
         let json = resp.0;
         assert_eq!(json["data"]["window"], "5m");
         assert!(json["data"]["top_5"].as_array().expect("array").is_empty());
+    }
+
+    /// Under `--workers` the window lives in the workers: the
+    /// supervisor answers 503 naming where to read, not an empty list
+    /// the dashboard showed as "no AI crawlers detected" (L6).
+    #[tokio::test]
+    async fn stats_in_supervisor_mode_says_where_the_window_is() {
+        let (mut state, _sessions, _limiter) = crate::tests::test_state().await;
+        state.mode = crate::server::Mode::Supervisor {
+            worker_metrics: std::sync::Arc::new(crate::workers::WorkerMetrics::new()),
+            aggregated_metrics: std::sync::Arc::new(crate::workers::AggregatedMetrics::new()),
+            metrics_refresher: None,
+            upgrade_trigger: tokio::sync::mpsc::channel(1).0,
+            worker_directives: tokio::sync::broadcast::channel(1).0,
+        };
+        let q = StatsQuery {
+            route_id: "r1".to_string(),
+            window: None,
+        };
+        let err = ai_crawler_stats(Extension(state), Query(q))
+            .await
+            .unwrap_err();
+        match err {
+            ApiError::ServiceUnavailable(msg) => assert!(msg.contains("lorica_ai_bot_total")),
+            other => panic!("expected ServiceUnavailable, got {other:?}"),
+        }
     }
 }
