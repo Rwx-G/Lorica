@@ -17,6 +17,9 @@ use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
+use lorica_config::models::{
+    default_compression_encodings, CompressionEncoding, DEFAULT_COMPRESSION_LEVEL,
+};
 use lorica_config::route_selection::{
     canonical_hostname, same_name, validate_hostname_syntax, HostnameShape, ROUTE_ALIAS_SHAPE,
     ROUTE_HOSTNAME_SHAPE, ROUTE_REDIRECT_HOSTNAME_SHAPE,
@@ -2995,6 +2998,14 @@ pub struct RouteResponse {
     pub cors_max_age_s: Option<i32>,
     /// Mirror of `Route.compression_enabled`.
     pub compression_enabled: bool,
+    /// Mirror of `Route.compression_encodings`, most preferred first.
+    pub compression_encodings: Vec<CompressionEncoding>,
+    /// Mirror of `Route.compression_gzip_level`.
+    pub compression_gzip_level: u32,
+    /// Mirror of `Route.compression_brotli_level`.
+    pub compression_brotli_level: u32,
+    /// Mirror of `Route.compression_zstd_level`.
+    pub compression_zstd_level: u32,
     /// Mirror of `Route.retry_attempts`.
     pub retry_attempts: Option<u32>,
     /// Mirror of `Route.cache_enabled`.
@@ -3210,8 +3221,18 @@ pub struct CreateRouteRequest {
     pub cors_allowed_methods: Option<Vec<String>>,
     /// CORS `Access-Control-Max-Age` (s).
     pub cors_max_age_s: Option<i32>,
-    /// Enable gzip / deflate response compression.
+    /// Compress eligible responses (`Route.compression_enabled`).
+    /// Default `false`.
     pub compression_enabled: Option<bool>,
+    /// The codings compression may use, most preferred first
+    /// (`Route.compression_encodings`). Default every coding, gzip first.
+    pub compression_encodings: Option<Vec<CompressionEncoding>>,
+    /// `Route.compression_gzip_level`. Default 6.
+    pub compression_gzip_level: Option<u32>,
+    /// `Route.compression_brotli_level`. Default 6.
+    pub compression_brotli_level: Option<u32>,
+    /// `Route.compression_zstd_level`. Default 6.
+    pub compression_zstd_level: Option<u32>,
     /// Idempotent-method retry count.
     pub retry_attempts: Option<u32>,
     /// Enable in-proxy response cache.
@@ -3381,8 +3402,18 @@ pub struct UpdateRouteRequest {
     pub cors_allowed_methods: Option<Vec<String>>,
     /// CORS `Access-Control-Max-Age` (s).
     pub cors_max_age_s: Option<i32>,
-    /// Enable gzip / deflate response compression.
+    /// Compress eligible responses (`Route.compression_enabled`).
+    /// `None` leaves alone.
     pub compression_enabled: Option<bool>,
+    /// `Route.compression_encodings`, replaced whole. `None` leaves
+    /// alone.
+    pub compression_encodings: Option<Vec<CompressionEncoding>>,
+    /// `Route.compression_gzip_level`. `None` leaves alone.
+    pub compression_gzip_level: Option<u32>,
+    /// `Route.compression_brotli_level`. `None` leaves alone.
+    pub compression_brotli_level: Option<u32>,
+    /// `Route.compression_zstd_level`. `None` leaves alone.
+    pub compression_zstd_level: Option<u32>,
     /// Idempotent-method retry count.
     pub retry_attempts: Option<u32>,
     /// Enable in-proxy response cache.
@@ -3540,6 +3571,10 @@ pub(crate) fn route_to_response(
         cors_allowed_methods: route.cors_allowed_methods.clone(),
         cors_max_age_s: route.cors_max_age_s,
         compression_enabled: route.compression_enabled,
+        compression_encodings: route.compression_encodings.clone(),
+        compression_gzip_level: route.compression_gzip_level,
+        compression_brotli_level: route.compression_brotli_level,
+        compression_zstd_level: route.compression_zstd_level,
         retry_attempts: route.retry_attempts,
         cache_enabled: route.cache_enabled,
         cache_ttl_s: route.cache_ttl_s,
@@ -4009,6 +4044,18 @@ pub(crate) async fn create_route_as(
         cors_allowed_methods: body.cors_allowed_methods.unwrap_or_default(),
         cors_max_age_s: body.cors_max_age_s,
         compression_enabled: body.compression_enabled.unwrap_or(false),
+        compression_encodings: body
+            .compression_encodings
+            .unwrap_or_else(default_compression_encodings),
+        compression_gzip_level: body
+            .compression_gzip_level
+            .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
+        compression_brotli_level: body
+            .compression_brotli_level
+            .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
+        compression_zstd_level: body
+            .compression_zstd_level
+            .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
         retry_attempts: body.retry_attempts,
         cache_enabled: body.cache_enabled.unwrap_or(false),
         cache_ttl_s: body.cache_ttl_s.unwrap_or(300),
@@ -4113,6 +4160,9 @@ pub(crate) async fn create_route_as(
         updated_at: now,
     };
 
+    route
+        .validate_compression()
+        .map_err(ApiError::Unprocessable)?;
     route.canonicalise_names();
     guard.restore_withheld(None, &mut route)?;
     let backend_ids = body.backend_ids.unwrap_or_default();
@@ -4668,6 +4718,18 @@ fn apply_route_patch(
     if let Some(compression_enabled) = body.compression_enabled {
         route.compression_enabled = compression_enabled;
     }
+    if let Some(encodings) = body.compression_encodings {
+        route.compression_encodings = encodings;
+    }
+    if let Some(level) = body.compression_gzip_level {
+        route.compression_gzip_level = level;
+    }
+    if let Some(level) = body.compression_brotli_level {
+        route.compression_brotli_level = level;
+    }
+    if let Some(level) = body.compression_zstd_level {
+        route.compression_zstd_level = level;
+    }
     if let Some(retry_attempts) = body.retry_attempts {
         route.retry_attempts = if retry_attempts == 0 {
             None
@@ -4873,6 +4935,9 @@ fn apply_route_patch(
     if let Some(b) = body.case_insensitive_paths {
         route.case_insensitive_paths = b;
     }
+    route
+        .validate_compression()
+        .map_err(ApiError::Unprocessable)?;
     // Names the patch left as stored stay as stored, so the twin of a
     // name another route holds can still be switched off and edited
     // (`ConfigStore::update_route`); names it changed are canonical.

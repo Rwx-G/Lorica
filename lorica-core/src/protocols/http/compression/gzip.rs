@@ -75,6 +75,8 @@ impl Encode for Decompressor {
 pub struct Compressor {
     // TODO: enum for other compression algorithms
     compress: GzEncoder<Vec<u8>>,
+    // Lorica: see `flushing`.
+    flush_each_write: bool,
     total_in: usize,
     total_out: usize,
     duration: Duration,
@@ -84,9 +86,21 @@ impl Compressor {
     pub fn new(level: u32) -> Compressor {
         Compressor {
             compress: GzEncoder::new(vec![], flate2::Compression::new(level)),
+            flush_each_write: false,
             total_in: 0,
             total_out: 0,
             duration: Duration::new(0, 0),
+        }
+    }
+
+    /// Lorica: a compressor that sync-flushes after every non-empty
+    /// input, so each call returns everything written so far in a form a
+    /// decoder can already read. The default holds data until deflate
+    /// fills a block or the input ends, which stalls a stream.
+    pub fn flushing(level: u32) -> Compressor {
+        Compressor {
+            flush_each_write: true,
+            ..Compressor::new(level)
         }
     }
 }
@@ -104,6 +118,10 @@ impl Encode for Compressor {
         self.write_all(input).unwrap(); // write to vec, should never fail
         if end {
             self.try_finish().unwrap(); // write to vec, should never fail
+        } else if self.flush_each_write && !input.is_empty() {
+            self.compress
+                .flush()
+                .or_err(COMPRESSION_ERROR, "while flushing gzip")?;
         }
         self.total_out += self.compress.get_ref().len();
         self.duration += start.elapsed();
@@ -180,5 +198,37 @@ mod tests_stream {
         assert_eq!(decompressor.total_out, decompressed.len());
 
         assert!(decompressor.get_ref().is_empty());
+    }
+}
+
+/// Lorica: a flushing compressor hands over every chunk as it comes.
+#[cfg(test)]
+mod tests_flushing {
+    use super::*;
+
+    #[test]
+    fn each_chunk_is_readable_before_the_body_ends() {
+        let mut compressor = Compressor::flushing(6);
+        let mut decompressor = Decompressor::new();
+        let first = compressor.encode(b"first event\n", false).unwrap();
+        assert!(!first.is_empty(), "the chunk is not held");
+        assert_eq!(
+            &decompressor.encode(&first, false).unwrap()[..],
+            b"first event\n"
+        );
+        let second = compressor.encode(b"second event\n", false).unwrap();
+        assert_eq!(
+            &decompressor.encode(&second, false).unwrap()[..],
+            b"second event\n"
+        );
+        let last = compressor.encode(b"", true).unwrap();
+        assert!(decompressor.encode(&last, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_empty_chunk_adds_nothing() {
+        let mut compressor = Compressor::flushing(6);
+        compressor.encode(b"data", false).unwrap();
+        assert!(compressor.encode(b"", false).unwrap().is_empty());
     }
 }

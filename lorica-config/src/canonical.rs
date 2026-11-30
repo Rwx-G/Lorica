@@ -1160,6 +1160,10 @@ mod tests {
             cors_allowed_methods: Vec::new(),
             cors_max_age_s: None,
             compression_enabled: false,
+            compression_encodings: crate::models::default_compression_encodings(),
+            compression_gzip_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_brotli_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_zstd_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
             retry_attempts: None,
             cache_enabled: false,
             cache_ttl_s: 300,
@@ -1737,6 +1741,57 @@ mod tests {
     }
 
     #[test]
+    fn route_compression_settings_ride_the_blob_and_decode_to_their_defaults_when_absent() {
+        use crate::models::{
+            default_compression_encodings, CompressionEncoding, DEFAULT_COMPRESSION_LEVEL,
+        };
+        const COMPRESSION_SETTINGS: [&str; 4] = [
+            "compression_encodings",
+            "compression_gzip_level",
+            "compression_brotli_level",
+            "compression_zstd_level",
+        ];
+        let mut cfg = fleet_config();
+        for route in &mut cfg.routes {
+            route.compression_encodings = vec![CompressionEncoding::Zstd];
+            route.compression_gzip_level = 9;
+            route.compression_brotli_level = 4;
+            route.compression_zstd_level = 3;
+        }
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let decoded = decode_canonical(&bytes).expect("the blob decodes");
+        for route in &decoded.routes {
+            assert_eq!(route.compression_encodings, vec![CompressionEncoding::Zstd]);
+            assert_eq!(route.compression_gzip_level, 9);
+            assert_eq!(route.compression_brotli_level, 4);
+            assert_eq!(route.compression_zstd_level, 3);
+        }
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        for route in root["routes"]
+            .as_array_mut()
+            .expect("test setup: routes is an array")
+        {
+            let route = route
+                .as_object_mut()
+                .expect("test setup: a route is an object");
+            for field in COMPRESSION_SETTINGS {
+                assert!(route.remove(field).is_some(), "{field} is on the wire");
+            }
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a blob without them still decodes");
+        assert!(!decoded.routes.is_empty());
+        for route in &decoded.routes {
+            assert_eq!(route.compression_encodings, default_compression_encodings());
+            for encoding in CompressionEncoding::ALL {
+                assert_eq!(route.compression_level(encoding), DEFAULT_COMPRESSION_LEVEL);
+            }
+        }
+    }
+
+    #[test]
     fn a_blob_without_the_stream_plane_settings_decodes_to_their_defaults() {
         const STREAM_PLANE_SETTINGS: [&str; 2] =
             ["worker_drain_timeout_s", "stream_listen_socket_cap"];
@@ -2167,6 +2222,18 @@ mod tests {
     /// (`enum_field_lines`), which replaced the hand-listed `GeoIpMode`
     /// and `StreamTlsMode` lines. No version step: the blob decodes as
     /// before on every peer.
+    ///
+    /// Backlog #98 (1.11.0) moved it again inside the same cycle: `Route`
+    /// gained `compression_encodings`, a list of `CompressionEncoding`
+    /// whose variants the guard now reads, and a level per encoding,
+    /// each with a serde default equal to what the proxy did before
+    /// (every encoding, gzip first, level 6). No version step, for Story
+    /// 12.3's reasons: no released blob is stamped 3, a 1.10.x peer is
+    /// refused by version and by schema before it meets the fields, and
+    /// a 1.11.0 build from before them is refused by schema (migration
+    /// 81) at the handshake. A blob without them decodes to routes
+    /// compressing as before. Pinned by
+    /// `route_compression_settings_ride_the_blob_and_decode_to_their_defaults_when_absent`.
     const CANONICAL_SHAPE_DIGEST: &str =
         "0018b0caa2ccd5567c85cfaa1c672d31e625b8c384c2ae9666c6efe13dfb210c";
 

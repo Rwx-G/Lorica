@@ -101,6 +101,10 @@
 >   again, now that the canonical form writes a bracketed IPv6 literal
 >   in its RFC 5952 spelling, with 68's policy for two routes holding
 >   spellings of one address.
+> - v1.11.0 (migration 81): `routes.compression_encodings` (a JSON
+>   list, default every coding, gzip first) and
+>   `routes.compression_gzip_level`, `compression_brotli_level` and
+>   `compression_zstd_level` (default 6), replicated with the route.
 >
 > The `Route` table grew from 9 columns to 30+ (basic-auth,
 > stale-while-revalidate, rate-limit struct, geoip, mTLS, forward-auth,

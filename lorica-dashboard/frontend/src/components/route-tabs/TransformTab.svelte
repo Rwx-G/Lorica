@@ -1,6 +1,12 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { ROUTE_DEFAULTS } from '../../lib/route-form';
+  import {
+    ROUTE_DEFAULTS,
+    moveCompressionEncoding,
+    toggleCompressionEncoding,
+    validateCompressionSettings,
+  } from '../../lib/route-form';
+  import { COMPRESSION_ENCODINGS, type CompressionEncodingSpec } from '../../lib/compression.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -38,6 +44,7 @@
     | 'section:body_rewrite'
     | 'section:compression'
     | 'compression_enabled'
+    | 'compression_encodings'
     | 'path_rewrite_regex'
   >(null);
 
@@ -53,6 +60,21 @@
   function isImported(field: string): boolean {
     return importedFields?.has(field) ?? false;
   }
+
+  /** The names an operator reads for each encoding token. */
+  const ENCODING_LABELS: Record<string, string> = { gzip: 'gzip', br: 'Brotli', zstd: 'Zstandard' };
+
+  // The route's encodings in its order of preference, then the ones it
+  // leaves out, so a coding switched back on keeps its row.
+  let compressionRows = $derived.by((): CompressionEncodingSpec[] => {
+    const listed = form.compression_encodings
+      .map((token) => COMPRESSION_ENCODINGS.find((spec) => spec.token === token))
+      .filter((spec): spec is CompressionEncodingSpec => spec !== undefined);
+    const rest = COMPRESSION_ENCODINGS.filter((spec) => !form.compression_encodings.includes(spec.token));
+    return [...listed, ...rest];
+  });
+
+  let compressionError = $derived(validateCompressionSettings(form));
 
   // Setting Access-Control-* in the free-form Response headers block
   // clashes with the dedicated CORS subsection, which already emits
@@ -298,6 +320,74 @@
         </label>
         {#if isImported('compression_enabled')}<span class="imported-badge">imported</span>{/if}
       </div>
+      {#if form.compression_enabled}
+        <div
+          class="form-group"
+          class:modified={isModified('compression_encodings') || isModified('compression_gzip_level') || isModified('compression_brotli_level') || isModified('compression_zstd_level')}
+        >
+          <span class="field-label">
+            Encodings, most preferred first
+            <FieldHelpButton fieldLabel="Encodings" onhelp={() => { activeHelp = 'compression_encodings'; }} />
+          </span>
+          {#if isImported('compression_encodings') || isImported('compression_gzip_level')}<span class="imported-badge">imported</span>{/if}
+          <ol class="compression-encodings" data-testid="compression-encodings">
+            {#each compressionRows as spec (spec.token)}
+              {@const position = form.compression_encodings.indexOf(spec.token)}
+              {@const listed = position >= 0}
+              <li class="compression-encoding" data-token={spec.token}>
+                <label class="checkbox-item">
+                  <input
+                    type="checkbox"
+                    checked={listed}
+                    aria-label={`Use ${ENCODING_LABELS[spec.token] ?? spec.token}`}
+                    onchange={(e) => {
+                      form.compression_encodings = toggleCompressionEncoding(
+                        form.compression_encodings,
+                        spec.token,
+                        e.currentTarget.checked,
+                      );
+                    }}
+                  />
+                  <span>{ENCODING_LABELS[spec.token] ?? spec.token} (<code>{spec.token}</code>)</span>
+                </label>
+                <label class="compression-level">
+                  <span>Level</span>
+                  <input
+                    type="number"
+                    min={spec.minLevel}
+                    max={spec.maxLevel}
+                    step="1"
+                    aria-label={`${ENCODING_LABELS[spec.token] ?? spec.token} level`}
+                    bind:value={form[spec.levelField]}
+                  />
+                  <span class="hint">{spec.minLevel} to {spec.maxLevel}</span>
+                </label>
+                <button
+                  type="button"
+                  class="btn btn-move"
+                  aria-label={`Prefer ${ENCODING_LABELS[spec.token] ?? spec.token} more`}
+                  disabled={!listed || position === 0}
+                  onclick={() => { form.compression_encodings = moveCompressionEncoding(form.compression_encodings, spec.token, -1); }}
+                >&uarr;</button>
+                <button
+                  type="button"
+                  class="btn btn-move"
+                  aria-label={`Prefer ${ENCODING_LABELS[spec.token] ?? spec.token} less`}
+                  disabled={!listed || position === form.compression_encodings.length - 1}
+                  onclick={() => { form.compression_encodings = moveCompressionEncoding(form.compression_encodings, spec.token, 1); }}
+                >&darr;</button>
+              </li>
+            {/each}
+          </ol>
+          {#if compressionError}
+            <span class="field-error" role="alert">{compressionError}</span>
+          {/if}
+          <span class="hint">
+            A response is encoded with the first of these the client accepts, whatever order the
+            client lists them in. Higher levels give smaller responses for more CPU.
+          </span>
+        </div>
+      {/if}
     </div>
   </section>
 </div>
@@ -416,12 +506,12 @@
 {:else if activeHelp === 'section:compression'}
   <HelpModal title="Compression" onclose={() => { activeHelp = null; }}>
     <p>
-      Lorica compresses at a fixed level with the first of gzip, Brotli
-      or zstd that the client lists in its <code>Accept-Encoding</code>
-      header, and adds <code>Vary: Accept-Encoding</code>. Applies to
-      <code>200</code>, <code>403</code> and <code>404</code> responses
-      of a textual type: <code>text/*</code>, JSON, JavaScript, XML, SVG
-      and other <code>+json</code> / <code>+xml</code> types,
+      Lorica compresses with the first of the route's encodings that the
+      client accepts in its <code>Accept-Encoding</code> header, at that
+      encoding's level, and adds <code>Vary: Accept-Encoding</code>.
+      Applies to <code>200</code>, <code>403</code> and <code>404</code>
+      responses of a textual type: <code>text/*</code>, JSON, JavaScript,
+      XML, SVG and other <code>+json</code> / <code>+xml</code> types,
       WebAssembly and uncompressed fonts.
     </p>
     <p>
@@ -430,12 +520,11 @@
       streams and gRPC, and any body the backend already encoded.
     </p>
     <p>
-      Only a body of declared length is compressed: a response streamed
-      without <code>Content-Length</code> goes out as sent, so a long poll
-      or a log tail is never held in the encoder. A route with a
-      <code>Response body rewrite</code> is not compressed, so the rewrite
-      always sees plain bytes. With the cache on, the compressed and plain
-      variants of a URL are cached apart.
+      A response streamed without <code>Content-Length</code> is compressed
+      one chunk at a time, so a long poll or a log tail reaches the client
+      as it is written. On a route with a <code>Response body rewrite</code>,
+      a response the rewrite edits is compressed after it. With the cache
+      on, the compressed and plain variants of a URL are cached apart.
     </p>
   </HelpModal>
 {:else if activeHelp === 'compression_enabled'}
@@ -449,6 +538,23 @@
       compression (double-compressing is a waste of CPU and can trip up
       strict clients). On is the ergonomic choice for plain HTTP
       backends that serve large text responses.
+    </p>
+  </HelpModal>
+{:else if activeHelp === 'compression_encodings'}
+  <HelpModal title="Encodings and levels" onclose={() => { activeHelp = null; }}>
+    <p>
+      The route answers with the first encoding of the list that the
+      client accepts with a quality above zero. A browser sending
+      <code>gzip, deflate, br, zstd</code> accepts all three, so the
+      order here decides; a client sending <code>gzip;q=0</code> never
+      gets gzip. A client that accepts none of them gets the response
+      uncompressed.
+    </p>
+    <p>
+      Each encoding has its own scale: gzip and zstd levels and Brotli
+      quality do not cost the same at the same number. Higher means
+      smaller responses for more CPU per response. The default is 6 for
+      all three, what Lorica used before levels were a setting.
     </p>
   </HelpModal>
 {:else if activeHelp === 'path_rewrite_regex'}
@@ -592,4 +698,51 @@
     margin-left: 0.375rem;
     vertical-align: middle;
   }
+  .field-label {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: var(--color-text-muted);
+    margin-bottom: 0.375rem;
+  }
+
+  .compression-encodings {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+  }
+
+  .compression-encoding {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+  }
+
+  .compression-encoding .checkbox-item { min-width: 11rem; margin-bottom: 0; }
+
+  .form-group .compression-level {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    margin-bottom: 0;
+  }
+
+  .form-group .compression-level input[type="number"] { width: 4.5rem; }
+
+  .compression-level .hint { margin-top: 0; }
+
+  .btn-move {
+    padding: 0.125rem 0.5rem;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg-input);
+    color: var(--color-text);
+  }
+
+  .btn-move:disabled { opacity: 0.4; cursor: default; }
 </style>

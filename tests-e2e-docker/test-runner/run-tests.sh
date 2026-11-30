@@ -1851,6 +1851,74 @@ PY
         fail "Compression: client without Accept-Encoding got Content-Encoding='$(cmp_header Content-Encoding)'"
     fi
 
+    # The defaults answer a browser with gzip, the first of gzip, br
+    # and zstd, whatever order the browser lists them in.
+    assert_json "$CMP_ROUTE" ".data.compression_encodings | join(\",\")" "gzip,br,zstd" "Compression: default encodings, gzip first"
+    assert_json "$CMP_ROUTE" ".data.compression_gzip_level" "6" "Compression: default gzip level"
+    cmp_get "v=10" "zstd, br, gzip"
+    if [ "$(cmp_header Content-Encoding)" = "gzip" ]; then
+        ok "Compression: the route's order wins over the client's (zstd, br, gzip -> gzip)"
+    else
+        fail "Compression: 'zstd, br, gzip' answered Content-Encoding='$(cmp_header Content-Encoding)', expected gzip"
+    fi
+
+    # A zero quality refuses a coding; the next one the route prefers is used.
+    cmp_get "v=11" "gzip;q=0, br"
+    if [ "$(cmp_header Content-Encoding)" = "br" ]; then
+        ok "Compression: gzip;q=0 is refused, br is used"
+    else
+        fail "Compression: 'gzip;q=0, br' answered Content-Encoding='$(cmp_header Content-Encoding)', expected br"
+    fi
+    cmp_get "v=12" "gzip;q=0"
+    if [ -z "$(cmp_header Content-Encoding)" ] && jq -e '.backend' /tmp/cmp-body >/dev/null 2>&1 \
+        && cmp_header Vary | grep -qi "accept-encoding"; then
+        ok "Compression: a client refusing every coding gets the plain body, still with Vary"
+    else
+        fail "Compression: 'gzip;q=0' answered Content-Encoding='$(cmp_header Content-Encoding)' Vary='$(cmp_header Vary)'"
+    fi
+
+    # zstd preferred by the route, at level 19: a browser now gets zstd
+    # (its frame magic 28 b5 2f fd).
+    api_put "/api/v1/routes/$CMP_ROUTE_ID" \
+        '{"compression_encodings": ["zstd", "br", "gzip"], "compression_zstd_level": 19}' >/dev/null
+    sleep 2
+    cmp_get "v=13" "gzip, deflate, br, zstd"
+    if [ "$(cmp_header Content-Encoding)" = "zstd" ] \
+        && [ "$(od -An -tx1 -N4 /tmp/cmp-body | tr -d ' \n')" = "28b52ffd" ]; then
+        ok "Compression: route preferring zstd answers a browser with a zstd frame"
+    else
+        fail "Compression: expected zstd, got Content-Encoding='$(cmp_header Content-Encoding)'"
+    fi
+
+    # The gzip level reaches the encoder: the gzip header's XFL byte is 4
+    # at level 1 (fastest) and 2 at level 9 (smallest).
+    for CMP_LEVEL_XFL in "1:04" "9:02"; do
+        CMP_LEVEL="${CMP_LEVEL_XFL%%:*}"
+        api_put "/api/v1/routes/$CMP_ROUTE_ID" \
+            "{\"compression_encodings\": [\"gzip\"], \"compression_gzip_level\": $CMP_LEVEL}" >/dev/null
+        sleep 2
+        cmp_get "v=level$CMP_LEVEL" "gzip"
+        CMP_XFL=$(od -An -tx1 -j8 -N1 /tmp/cmp-body | tr -d ' \n')
+        if [ "$(cmp_header Content-Encoding)" = "gzip" ] && [ "$CMP_XFL" = "${CMP_LEVEL_XFL##*:}" ] \
+            && gzip -dc /tmp/cmp-body 2>/dev/null | jq -e '.backend' >/dev/null; then
+            ok "Compression: gzip level $CMP_LEVEL reaches the encoder (XFL $CMP_XFL)"
+        else
+            fail "Compression: gzip level $CMP_LEVEL, Content-Encoding='$(cmp_header Content-Encoding)' XFL='$CMP_XFL'"
+        fi
+    done
+
+    # A level outside its coding's range, an empty list and a coding
+    # listed twice are refused, and the stored settings stay.
+    for CMP_BAD in '{"compression_gzip_level": 10}' '{"compression_brotli_level": 0}' \
+        '{"compression_zstd_level": 20}' '{"compression_encodings": []}' \
+        '{"compression_encodings": ["br", "br"]}'; do
+        assert_status PUT "$API/api/v1/routes/$CMP_ROUTE_ID" 422 "Compression: refused $CMP_BAD" \
+            -H "Content-Type: application/json" -d "$CMP_BAD"
+    done
+    CMP_GET=$(api_get "/api/v1/routes/$CMP_ROUTE_ID")
+    assert_json "$CMP_GET" ".data.compression_gzip_level" "9" "Compression: a refused level leaves the stored one"
+    assert_json "$CMP_GET" ".data.compression_zstd_level" "19" "Compression: zstd level persisted"
+
     api_put "/api/v1/routes/$CMP_ROUTE_ID" '{"compression_enabled": false}' >/dev/null
     sleep 2
     cmp_get "v=2" "gzip"
@@ -2694,13 +2762,44 @@ PY
         -H "Host: compress.test" -H "Accept-Encoding: gzip" \
         "$PROXY/echo?compress=1" 2>/dev/null || echo "")
     CMP_HEADERS=$(echo "$CMP_RESP" | sed '/^\r*$/q')
-
-    # Check if Content-Encoding: gzip is present
-    # Note: small responses may not be compressed, so we accept either outcome
     if echo "$CMP_HEADERS" | grep -qi "Content-Encoding:.*gzip"; then
         ok "Compression active: Content-Encoding: gzip present"
     else
-        ok "Compression config set (small response may skip compression)"
+        fail "Compression: /echo answered without Content-Encoding: gzip"
+    fi
+
+    # A body without Content-Length (a long poll, a log tail) is compressed
+    # one chunk at a time: the backend writes its first line, waits a
+    # second, writes the second; the first must decode at the client well
+    # before the second is written.
+    CMP_PROXY_HOST=$(echo "$PROXY" | sed -E 's#^https?://##; s#/.*##; s#:.*##')
+    CMP_PROXY_PORT=$(echo "$PROXY" | sed -E 's#^https?://##; s#/.*##' | awk -F: '{print ($2 == "") ? "80" : $2}')
+    CMP_STREAM=$(python3 - "$CMP_PROXY_HOST" "$CMP_PROXY_PORT" <<'PY'
+import http.client, sys, time, zlib
+conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=10)
+start = time.monotonic()
+conn.request("GET", "/stream-lines", headers={"Host": "compress.test", "Accept-Encoding": "gzip"})
+resp = conn.getresponse()
+decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+text = b""
+first = -1.0
+while True:
+    chunk = resp.read1(65536)
+    if not chunk:
+        break
+    text += decoder.decompress(chunk)
+    if first < 0 and b"\n" in text:
+        first = time.monotonic() - start
+text += decoder.flush()
+print(resp.getheader("Content-Encoding", "none"), "%.3f" % first, text.count(b"\n"))
+PY
+)
+    read -r CMP_STREAM_CE CMP_STREAM_FIRST CMP_STREAM_LINES <<< "$CMP_STREAM"
+    if [ "$CMP_STREAM_CE" = "gzip" ] && [ "$CMP_STREAM_LINES" = "2" ] \
+        && awk -v t="$CMP_STREAM_FIRST" 'BEGIN { exit !(t >= 0 && t < 0.7) }'; then
+        ok "Compression: a body without Content-Length is compressed and its first line arrives at ${CMP_STREAM_FIRST}s"
+    else
+        fail "Compression: streamed body answered '$CMP_STREAM' (expected gzip, first line under 0.7s, 2 lines)"
     fi
 
     # Verify config persistence: GET route and check compression_enabled
@@ -4345,18 +4444,28 @@ JSON
         ok "Response rewrite: original string removed"
     fi
 
-    # With compression also on, a client accepting gzip still gets the
-    # rewritten body: the rewrite refuses an encoded body, so a route
-    # with a rewrite is never compressed (#59).
+    # With compression also on, the rewrite runs first and the rewritten
+    # body is compressed after it: a client accepting gzip gets a gzip
+    # body that decodes to the rewritten text, and one that accepts no
+    # coding gets the rewritten text as it is.
     api_put "/api/v1/routes/$RW_ROUTE_ID" '{"compression_enabled": true}' >/dev/null
     sleep 2
     RW_GZ_HEADERS=$(curl -s --max-time 5 -o /tmp/rw-gz-body -D - -H "Accept-Encoding: gzip" \
         -H "Host: rewrite.test" "$PROXY/hello" 2>/dev/null | tr -d '\r' || echo "")
-    if ! echo "$RW_GZ_HEADERS" | grep -qi "^Content-Encoding:" \
-        && grep -q "Bonjour depuis backend1" /tmp/rw-gz-body; then
-        ok "Response rewrite with compression on: rewritten and left uncompressed"
+    if echo "$RW_GZ_HEADERS" | grep -qi "^Content-Encoding: gzip" \
+        && gzip -dc /tmp/rw-gz-body 2>/dev/null | grep -q "Bonjour depuis backend1" \
+        && ! gzip -dc /tmp/rw-gz-body 2>/dev/null | grep -q "Hello from backend1"; then
+        ok "Response rewrite with compression on: rewritten, then compressed"
     else
-        fail "Response rewrite with compression on: $(echo "$RW_GZ_HEADERS" | grep -i '^Content-Encoding:' || echo 'body not rewritten')"
+        fail "Response rewrite with compression on: $(echo "$RW_GZ_HEADERS" | grep -i '^Content-Encoding:' || echo 'no Content-Encoding')"
+    fi
+    RW_PLAIN_HEADERS=$(curl -s --max-time 5 -o /tmp/rw-plain-body -D - \
+        -H "Host: rewrite.test" "$PROXY/hello" 2>/dev/null | tr -d '\r' || echo "")
+    if ! echo "$RW_PLAIN_HEADERS" | grep -qi "^Content-Encoding:" \
+        && grep -q "Bonjour depuis backend1" /tmp/rw-plain-body; then
+        ok "Response rewrite with compression on: plain rewritten body without Accept-Encoding"
+    else
+        fail "Response rewrite with compression on, no Accept-Encoding: $(echo "$RW_PLAIN_HEADERS" | grep -i '^Content-Encoding:' || echo 'body not rewritten')"
     fi
 
     api_del "/api/v1/routes/$RW_ROUTE_ID" >/dev/null 2>&1

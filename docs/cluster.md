@@ -1416,10 +1416,11 @@ see this: the sessions stay up, and only the rounds fail.
 
 ### From 1.10.x to 1.11.0
 
-1.11.0 carries schema migrations 71 to 80 (streams and their backend
+1.11.0 carries schema migrations 71 to 81 (streams and their backend
 links and settings, the typed health check, the reserved ports on
-`cluster_nodes`, the stream SLA tables, and the subscription of
-explicitly-listed notification channels to the new stream alert types)
+`cluster_nodes`, the stream SLA tables, the subscription of
+explicitly-listed notification channels to the new stream alert types,
+and the route compression encodings and levels)
 and moves the canonical format from version 2 to 3, once for the whole
 release: the blob gains `streams`, `stream_backends` and
 `stream_sla_configs`, and every backend gains `health_check`, all of

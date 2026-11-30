@@ -89,6 +89,19 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/slow":
             time.sleep(3)
             self._json_response(200, {"backend": BACKEND_ID, "slow": True})
+        elif self.path == "/stream-lines":
+            # A body of undeclared length, written in two parts a second
+            # apart, like a long poll or a log tail: the compression e2e
+            # checks that the first part reaches the client before the
+            # second is written. HTTP/1.0, so the body ends at close.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"line":1,"text":"the first line of the tail"}\n')
+            self.wfile.flush()
+            time.sleep(1)
+            self.wfile.write(b'{"line":2,"text":"the second line of the tail"}\n')
+            self.wfile.flush()
         elif self.path.startswith("/echo"):
             self._echo_response()
         elif self.path == "/error":

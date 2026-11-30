@@ -339,6 +339,20 @@ pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
         // read as `false`, it would narrow what the route's prefix and
         // rules hold without a word.
         case_insensitive_paths: row.get::<_, i32>(72)? != 0,
+        // Columns 73 to 76 (migration V81, NOT NULL with defaults:
+        // every encoding in the order the proxy picked them before,
+        // and level 6, what it compressed at). A read error is a hard
+        // error, so a corrupt list never silently changes the codings
+        // a route answers with.
+        compression_encodings: {
+            let json: String = row.get(73)?;
+            serde_json::from_str(&json).map_err(|e| {
+                ConfigError::Corrupt(format!("invalid compression_encodings JSON: {e}"))
+            })?
+        },
+        compression_gzip_level: row.get(74)?,
+        compression_brotli_level: row.get(75)?,
+        compression_zstd_level: row.get(76)?,
         created_at: parse_datetime(&row.get::<_, String>(43)?)?,
         updated_at: parse_datetime(&row.get::<_, String>(44)?)?,
     })

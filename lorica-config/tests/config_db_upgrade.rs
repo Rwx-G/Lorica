@@ -11,8 +11,9 @@ use std::path::Path;
 
 use chrono::{TimeZone, Utc};
 use lorica_config::models::{
-    Expectation, HealthCheck, HealthStatus, MatchAnchor, Payload, Role, RouteProtectionRecord,
-    TcpCheckTemplateName,
+    default_compression_encodings, CompressionEncoding, Expectation, HealthCheck, HealthStatus,
+    MatchAnchor, Payload, Role, RouteProtectionRecord, TcpCheckTemplateName,
+    DEFAULT_COMPRESSION_LEVEL,
 };
 use lorica_config::ConfigStore;
 use rusqlite::Connection;
@@ -562,6 +563,59 @@ fn an_upgrade_from_version_68_adds_case_insensitive_paths_switched_off() {
             .expect("route kept")
             .case_insensitive_paths
     );
+}
+
+/// Migration 81 on a node that ran an earlier 1.11.0 build: the file is
+/// rewound to version 80, without the compression columns. Its route
+/// comes through with the settings a route created today starts with,
+/// which are what the proxy did before they existed, and keeps a
+/// setting written once the columns are there.
+#[test]
+fn an_upgrade_from_version_80_gives_routes_the_default_compression_settings() {
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    write_released_file(&path, LORICA_DB_V1_5_13);
+    drop(ConfigStore::open(&path, None).expect("test setup: upgraded to the head"));
+    Connection::open(&path)
+        .expect("test setup: raw open")
+        .execute_batch(
+            "ALTER TABLE routes DROP COLUMN compression_encodings;
+             ALTER TABLE routes DROP COLUMN compression_gzip_level;
+             ALTER TABLE routes DROP COLUMN compression_brotli_level;
+             ALTER TABLE routes DROP COLUMN compression_zstd_level;
+             DELETE FROM schema_migrations WHERE version >= 81;",
+        )
+        .expect("test setup: a file at version 80");
+
+    let store = ConfigStore::open(&path, None).expect("a version 80 lorica.db must open");
+    let mut route = store
+        .get_route("route-1")
+        .expect("route reads")
+        .expect("route kept");
+    assert_eq!(route.compression_encodings, default_compression_encodings());
+    for encoding in CompressionEncoding::ALL {
+        assert_eq!(route.compression_level(encoding), DEFAULT_COMPRESSION_LEVEL);
+    }
+    route
+        .validate_compression()
+        .expect("the migrated settings pass the write rule");
+
+    route.compression_encodings = vec![CompressionEncoding::Zstd, CompressionEncoding::Gzip];
+    route.compression_zstd_level = 19;
+    store
+        .update_route(&route)
+        .expect("the settings are written");
+    drop(store);
+    let reread = ConfigStore::open(&path, None)
+        .expect("reopens")
+        .get_route("route-1")
+        .expect("route reads")
+        .expect("route kept");
+    assert_eq!(
+        reread.compression_encodings,
+        vec![CompressionEncoding::Zstd, CompressionEncoding::Gzip]
+    );
+    assert_eq!(reread.compression_zstd_level, 19);
 }
 
 /// Names as a node before 1.10.2 could store them: each spelled as the

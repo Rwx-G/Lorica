@@ -913,6 +913,110 @@ async fn a_token_switches_case_insensitive_paths_on_and_never_off_over_rest_or_m
     );
 }
 
+#[tokio::test]
+async fn route_compression_settings_are_answered_back_and_held_to_their_ranges_on_both_planes() {
+    let f = a_node_with_something_to_write().await;
+    let created = automation_call(
+        &f.state,
+        "POST",
+        "/automation/v1/routes",
+        &f.bearer,
+        Some(serde_json::json!({
+            "hostname": "zip.write.example.com",
+            "compression_enabled": true,
+            "compression_encodings": ["zstd", "gzip"],
+            "compression_zstd_level": 19,
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = parse_data(created).await;
+    assert_eq!(
+        created["compression_encodings"],
+        serde_json::json!(["zstd", "gzip"])
+    );
+    assert_eq!(created["compression_zstd_level"], serde_json::json!(19));
+    assert_eq!(created["compression_gzip_level"], serde_json::json!(6));
+    assert_eq!(created["compression_brotli_level"], serde_json::json!(6));
+    let route_id = created["id"].as_str().expect("route id").to_string();
+
+    let before = canonical_now(&f.state).await;
+    let before_bytes = lorica_config::canonical::encode_canonical(&before).expect("encodes");
+    for refused in [
+        serde_json::json!({ "compression_gzip_level": 10 }),
+        serde_json::json!({ "compression_brotli_level": 0 }),
+        serde_json::json!({ "compression_zstd_level": 20 }),
+        serde_json::json!({ "compression_encodings": [] }),
+        serde_json::json!({ "compression_encodings": ["br", "br"] }),
+    ] {
+        let response = automation_call(
+            &f.state,
+            "PUT",
+            &format!("/automation/v1/routes/{route_id}"),
+            &f.bearer,
+            Some(refused.clone()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "automation: {refused}"
+        );
+        let response = send(
+            &f.state,
+            &f.session_store,
+            &f.rate_limiter,
+            "PUT",
+            &format!("/api/v1/routes/{route_id}"),
+            &f.admin,
+            Some(refused.clone()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "management: {refused}"
+        );
+    }
+    let unknown = send(
+        &f.state,
+        &f.session_store,
+        &f.rate_limiter,
+        "PUT",
+        &format!("/api/v1/routes/{route_id}"),
+        &f.admin,
+        Some(serde_json::json!({ "compression_encodings": ["deflate"] })),
+    )
+    .await;
+    assert!(unknown.status().is_client_error(), "{}", unknown.status());
+    let after = canonical_now(&f.state).await;
+    assert_eq!(
+        before_bytes,
+        lorica_config::canonical::encode_canonical(&after).expect("encodes"),
+        "a refused setting changed the store"
+    );
+
+    let response = send(
+        &f.state,
+        &f.session_store,
+        &f.rate_limiter,
+        "PUT",
+        &format!("/api/v1/routes/{route_id}"),
+        &f.admin,
+        Some(serde_json::json!({ "compression_gzip_level": 1, "compression_encodings": ["br"] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = parse_data(response).await;
+    assert_eq!(updated["compression_gzip_level"], serde_json::json!(1));
+    assert_eq!(updated["compression_encodings"], serde_json::json!(["br"]));
+    assert_eq!(
+        updated["compression_zstd_level"],
+        serde_json::json!(19),
+        "a patch leaves the fields it does not name"
+    );
+}
+
 /// An operator route on `hostname` through the management API, with
 /// `protections` merged into its body; its id.
 async fn an_operator_route(

@@ -11,6 +11,7 @@ mod capture;
 mod cert_export_acl;
 mod certificate;
 mod cluster;
+mod compression;
 mod enums;
 mod health_check;
 mod hostname_pattern;
@@ -68,6 +69,10 @@ pub use certificate::{
     CertificateSource, DnsProvider,
 };
 pub use cluster::{ClusterIdentity, ClusterNode, JoinToken, NodeStatus, RevokedSerial, TokenState};
+pub use compression::{
+    default_compression_encodings, default_compression_level, validate_compression_settings,
+    CompressionEncoding, DEFAULT_COMPRESSION_LEVEL,
+};
 pub use enums::{
     HeaderMatchType, HealthStatus, LifecycleState, LoadBalancing, NotificationChannel,
     PathMatchType, PreferenceValue, ProxyProtocolMode, Role, WafMode,

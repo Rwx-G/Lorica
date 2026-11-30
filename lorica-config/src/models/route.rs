@@ -4,6 +4,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::automation_environment::ManagedBy;
+use super::compression::{
+    default_compression_encodings, default_compression_level, validate_compression_settings,
+    CompressionEncoding,
+};
 use super::enums::{HeaderMatchType, LoadBalancing, PathMatchType, WafMode};
 
 /// Per-path override that layers on top of a [`Route`]. A matching rule
@@ -747,9 +751,26 @@ pub struct Route {
     /// CORS preflight `Access-Control-Max-Age` in seconds.
     #[serde(default)]
     pub cors_max_age_s: Option<i32>,
-    /// Enables gzip / deflate response compression.
+    /// Compresses eligible responses with one of
+    /// `compression_encodings`, at that encoding's level.
     #[serde(default = "default_compression_enabled")]
     pub compression_enabled: bool,
+    /// The content codings compression may use, most preferred first.
+    /// A response is encoded with the first of them the client accepts
+    /// (a quality above zero in its `Accept-Encoding`), whatever order
+    /// the client lists them in. Never empty, never a coding twice
+    /// ([`validate_compression_settings`]).
+    #[serde(default = "default_compression_encodings")]
+    pub compression_encodings: Vec<CompressionEncoding>,
+    /// The gzip level, within [`CompressionEncoding::levels`].
+    #[serde(default = "default_compression_level")]
+    pub compression_gzip_level: u32,
+    /// The Brotli quality, within [`CompressionEncoding::levels`].
+    #[serde(default = "default_compression_level")]
+    pub compression_brotli_level: u32,
+    /// The zstd level, within [`CompressionEncoding::levels`].
+    #[serde(default = "default_compression_level")]
+    pub compression_zstd_level: u32,
     /// Number of upstream retry attempts on idempotent methods.
     #[serde(default)]
     pub retry_attempts: Option<u32>,
@@ -1280,6 +1301,36 @@ pub fn validate_node_selector_names(names: &[String]) -> Result<(), String> {
 }
 
 impl Route {
+    /// The level `encoding` is compressed at on this route, brought into
+    /// [`CompressionEncoding::levels`]. Every writer validates the
+    /// stored value; the clamp is for a row that reached the database
+    /// some other way, so it reaches no encoder out of range.
+    pub fn compression_level(&self, encoding: CompressionEncoding) -> u32 {
+        let levels = encoding.levels();
+        self.stored_compression_level(encoding)
+            .clamp(*levels.start(), *levels.end())
+    }
+
+    /// Applies [`validate_compression_settings`] to this route's
+    /// compression fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule's message for the first field that breaks it.
+    pub fn validate_compression(&self) -> Result<(), String> {
+        validate_compression_settings(&self.compression_encodings, |encoding| {
+            self.stored_compression_level(encoding)
+        })
+    }
+
+    fn stored_compression_level(&self, encoding: CompressionEncoding) -> u32 {
+        match encoding {
+            CompressionEncoding::Gzip => self.compression_gzip_level,
+            CompressionEncoding::Brotli => self.compression_brotli_level,
+            CompressionEncoding::Zstd => self.compression_zstd_level,
+        }
+    }
+
     /// The route as an operator names it: its hostname, followed by its
     /// path prefix unless the route answers on the whole host:
     /// `app.example.com`, `app.example.com/api`.

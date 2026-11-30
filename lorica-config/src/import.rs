@@ -143,6 +143,7 @@ fn validate_structure(data: &ImportData) -> Result<()> {
         if let Some(target) = &route.redirect_hostname {
             validate_hostname_syntax(target, ROUTE_REDIRECT_HOSTNAME_SHAPE).map_err(refused)?;
         }
+        route.validate_compression().map_err(refused)?;
     }
 
     validate_backend_health_checks(data)?;

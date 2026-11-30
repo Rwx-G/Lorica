@@ -101,7 +101,9 @@ Each worker runs an independent proxy engine. SO_REUSEPORT is enabled automatica
 | `slowloris_threshold_ms` | 5000 | A request whose header took longer than this, from its first byte, is answered 408 and never reaches the backend. Judged once the header is complete (the route is only known then); a header that never completes is cut by the global `header_timeout_s`. HTTP/1.1 only. 0 = off. Before 1.9.0 it was measured after the header had been read and refused nothing. |
 | `cache_enabled` | false | Enables in-memory response cache. Reduces backend load for cacheable content. |
 | `cache_ttl_s` | 300 | Cache lifetime in seconds. |
-| `compression_enabled` | false | Response compression at level 6, in the first of gzip, Brotli or zstd the client lists in `Accept-Encoding`. Applies to `200`, `403` and `404` responses with a `Content-Length` and a textual type (`text/*`, JSON, JavaScript, XML, SVG and other `+json` / `+xml` types, WebAssembly, uncompressed fonts) that the backend did not encode itself; never to a body sent without `Content-Length` (a stream would stall in the encoder), an event stream or gRPC, and never on a route with a body rewrite. Saves bandwidth at CPU cost. Before 1.10.8 it compressed nothing. |
+| `compression_enabled` | false | Response compression with the first of `compression_encodings` the client accepts, at that encoding's level (see [Response Compression](#response-compression)). Applies to `200`, `403` and `404` responses of a textual type (`text/*`, JSON, JavaScript, XML, SVG and other `+json` / `+xml` types, WebAssembly, uncompressed fonts) that the backend did not encode itself; never to an event stream or gRPC. Saves bandwidth at CPU cost. Before 1.10.8 it compressed nothing. |
+| `compression_encodings` | gzip, br, zstd | The codings compression may use, most preferred first. |
+| `compression_gzip_level`, `compression_brotli_level`, `compression_zstd_level` | 6 | The level of each coding, each within its own range. |
 | `connect_timeout_s` | 5 | Backend connection timeout. Lower values fail-fast on dead backends. |
 | `read_timeout_s` | 60 | Backend response timeout. Also the total time a request body held for Blocking-mode WAF inspection may take to arrive (408 past it): the same time a streamed body has, since the backend answers only once the body is complete. Once a backend accepts an upgrade (`101`, a WebSocket), it bounds both sides of the tunnel: the connection is closed when nothing has crossed it in either direction for this long. Raise it for WebSocket applications that send no heartbeat of their own. |
 | `send_timeout_s` | 60 | How long one write to the backend may block; bounds uploads and other long request bodies. On an upgraded (`101`) connection it also bounds each write back to the client, so a client that stops reading is disconnected after this long. |
@@ -126,6 +128,63 @@ The in-memory cache uses TinyUFO eviction (better than LRU for mixed workloads) 
 - **Not for:** authenticated responses (bypassed automatically when Cookie/Authorization headers present)
 - Cache status is visible via `X-Cache-Status` header (HIT/MISS/BYPASS)
 - Purge per-route via `DELETE /api/v1/cache/routes/:id`
+
+## Response Compression
+
+A route with `compression_enabled` answers with the first of its
+`compression_encodings` that the client accepts, at that encoding's
+level, and marks the response `Vary: Accept-Encoding`.
+
+- **The route's order decides.** A client accepts a coding by giving it
+  a quality above zero in `Accept-Encoding`, by name or through `*`;
+  among the codings it accepts, the route picks, whatever order the
+  client lists them in. A browser sending `gzip, deflate, br, zstd`
+  accepts all three, so with the default list it gets gzip, and with
+  `["zstd", "br", "gzip"]` it gets zstd. `gzip;q=0` refuses gzip.
+  `x-gzip` is gzip. A client that accepts none of the route's codings,
+  or sends no `Accept-Encoding`, gets the body as the backend sent it.
+  Before 1.11.0 the first coding the client listed won and quality
+  values were ignored, so `gzip;q=0` got gzip.
+- **One level per coding**, as nginx (`gzip_comp_level`,
+  `brotli_comp_level`) and Caddy expose them: the scales differ, and
+  Brotli quality 6 is not the cost of gzip level 6. Higher means smaller
+  responses for more CPU per response. zstd stops at 19: past it the encoder's window exceeds the 8 MiB an
+  HTTP client must accept (RFC 9659), and browsers refuse the body.
+- **A body without `Content-Length`** (a long poll, a log tail, a page
+  rendered as it is written) is compressed one chunk at a time: each
+  chunk the backend sends is flushed through the encoder, so it reaches
+  the client as it comes, at some cost in ratio. A body of declared
+  length is compressed whole, as before. Before 1.11.0 a body without
+  `Content-Length` was not compressed.
+- **On a route with a response-body rewrite**, a response the rewrite
+  may rewrite is compressed after it, on the rewritten body; any other
+  response of the route is compressed as on any route. A response held
+  back for the rewrite that the rewrite then passes over (the route's
+  cache took it, or the route's header overrides moved it out of the
+  rewrite's types) goes out uncompressed. A rewritten, compressed
+  response is compressed again for every request and never cached
+  compressed, since the rewrite and the cache never both apply to one
+  response. Before 1.11.0 a route with a rewrite compressed nothing.
+- **With the cache on**, the compressed and plain variants of a URL are
+  cached apart, per `Accept-Encoding`.
+- **The nginx import** maps `gzip on` and `brotli on` onto
+  `compression_enabled` and the encodings (Brotli first when both are
+  on, as nginx's filters run), and `gzip_comp_level` and
+  `brotli_comp_level` onto the levels, read from `http {}`, the server
+  and its `location /`. A module turned on without a level takes
+  nginx's default, gzip 1 and Brotli 6, and a level outside Lorica's
+  range is moved to the nearest bound with a warning.
+
+The encodings a route may use and the level each one takes:
+
+<!-- BEGIN compression-encodings: rendered by lorica-api/tests/compression_fixture.rs, never edit by hand -->
+| Encoding | Token | Level field | Levels | Default |
+|---|---|---|---|---|
+| gzip | `gzip` | `compression_gzip_level` | 1 to 9 | 6 |
+| Brotli | `br` | `compression_brotli_level` | 1 to 11 | 6 |
+| Zstandard | `zstd` | `compression_zstd_level` | 1 to 19 | 6 |
+
+<!-- END compression-encodings -->
 
 ## Monitoring Under Load
 

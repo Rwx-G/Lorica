@@ -14,6 +14,11 @@ import {
   validateErrorPageHtml,
   validateGroupName,
 } from './validators';
+import {
+  COMPRESSION_ENCODINGS,
+  DEFAULT_COMPRESSION_LEVEL,
+  type CompressionEncoding,
+} from './compression.generated';
 
 /**
  * Byte range the API accepts for the per-route WAF body-scan cap
@@ -62,6 +67,61 @@ export function validateWafBodyScanMb(mb: string): string | null {
     return `WAF body scan limit must be between ${WAF_BODY_SCAN_MIN_MB} MB (4 KiB) and ${WAF_BODY_SCAN_MAX_MB} MB (64 MiB)`;
   }
   return null;
+}
+
+/**
+ * `null` when the compression settings hold what the API accepts,
+ * otherwise the message to show: at least one encoding, none twice, and
+ * each level within its encoding's range (`COMPRESSION_ENCODINGS`,
+ * rendered from the Rust model). Every level is checked, an encoding
+ * left out included, as the API checks it. Shared by the two form
+ * validators.
+ */
+export function validateCompressionSettings(form: RouteFormState): string | null {
+  if (form.compression_encodings.length === 0) {
+    return 'Compression needs at least one encoding; switch compression off to compress nothing';
+  }
+  if (new Set(form.compression_encodings).size !== form.compression_encodings.length) {
+    return 'Each compression encoding may be listed once';
+  }
+  for (const spec of COMPRESSION_ENCODINGS) {
+    const level = form[spec.levelField];
+    if (!Number.isInteger(level) || level < spec.minLevel || level > spec.maxLevel) {
+      return `The ${spec.token} compression level must be an integer between ${spec.minLevel} and ${spec.maxLevel}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * `encodings` with `token` added at the end (least preferred) or
+ * removed. A new list, so a bound form sees the change.
+ */
+export function toggleCompressionEncoding(
+  encodings: readonly CompressionEncoding[],
+  token: CompressionEncoding,
+  included: boolean,
+): CompressionEncoding[] {
+  const without = encodings.filter((e) => e !== token);
+  return included ? [...without, token] : without;
+}
+
+/**
+ * `encodings` with `token` moved `delta` places towards the front
+ * (negative) or the back (positive), clamped to the list. A token not in
+ * the list leaves it as it is.
+ */
+export function moveCompressionEncoding(
+  encodings: readonly CompressionEncoding[],
+  token: CompressionEncoding,
+  delta: number,
+): CompressionEncoding[] {
+  const from = encodings.indexOf(token);
+  if (from < 0) return [...encodings];
+  const to = Math.max(0, Math.min(encodings.length - 1, from + delta));
+  const moved = encodings.filter((e) => e !== token);
+  moved.splice(to, 0, token);
+  return moved;
 }
 
 export interface PathRuleFormState {
@@ -119,6 +179,12 @@ export interface RouteFormState {
   websocket_enabled: boolean;
   access_log_enabled: boolean;
   compression_enabled: boolean;
+  // The codings compression may use, most preferred first, and the
+  // level each one takes.
+  compression_encodings: CompressionEncoding[];
+  compression_gzip_level: number;
+  compression_brotli_level: number;
+  compression_zstd_level: number;
   connect_timeout_s: number;
   read_timeout_s: number;
   send_timeout_s: number;
@@ -234,6 +300,10 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   websocket_enabled: true,
   access_log_enabled: true,
   compression_enabled: false,
+  compression_encodings: COMPRESSION_ENCODINGS.map((e) => e.token),
+  compression_gzip_level: DEFAULT_COMPRESSION_LEVEL,
+  compression_brotli_level: DEFAULT_COMPRESSION_LEVEL,
+  compression_zstd_level: DEFAULT_COMPRESSION_LEVEL,
   connect_timeout_s: 5,
   read_timeout_s: 60,
   send_timeout_s: 60,
@@ -343,7 +413,8 @@ export const TAB_FIELDS: Record<string, (keyof RouteFormState)[]> = {
     // Response body rewrite (absorbed from former Rewrite tab)
     'response_rewrite_rules', 'response_rewrite_max_body_bytes', 'response_rewrite_content_type_prefixes',
     // Compression
-    'compression_enabled',
+    'compression_enabled', 'compression_encodings',
+    'compression_gzip_level', 'compression_brotli_level', 'compression_zstd_level',
   ],
   upstream: [
     // Renamed from the former Timeouts tab. Path rewrite fields moved to Transform.
@@ -517,6 +588,10 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     websocket_enabled: route.websocket_enabled,
     access_log_enabled: route.access_log_enabled,
     compression_enabled: route.compression_enabled,
+    compression_encodings: [...(route.compression_encodings ?? ROUTE_DEFAULTS.compression_encodings)],
+    compression_gzip_level: route.compression_gzip_level ?? DEFAULT_COMPRESSION_LEVEL,
+    compression_brotli_level: route.compression_brotli_level ?? DEFAULT_COMPRESSION_LEVEL,
+    compression_zstd_level: route.compression_zstd_level ?? DEFAULT_COMPRESSION_LEVEL,
     connect_timeout_s: route.connect_timeout_s,
     read_timeout_s: route.read_timeout_s,
     send_timeout_s: route.send_timeout_s,
@@ -784,6 +859,10 @@ function buildAdvancedFields(form: RouteFormState, isUpdate = false) {
     cors_allowed_methods: csvToArray(form.cors_allowed_methods).length > 0 ? csvToArray(form.cors_allowed_methods) : empty([]),
     cors_max_age_s: form.cors_max_age_s ? Number(form.cors_max_age_s) : empty(0),
     compression_enabled: form.compression_enabled,
+    compression_encodings: [...form.compression_encodings],
+    compression_gzip_level: form.compression_gzip_level,
+    compression_brotli_level: form.compression_brotli_level,
+    compression_zstd_level: form.compression_zstd_level,
     retry_attempts: form.retry_attempts ? Number(form.retry_attempts) : empty(0),
     cache_enabled: form.cache_enabled,
     cache_ttl_s: form.cache_ttl_s,
@@ -1179,6 +1258,8 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (form.max_body_mb && Number(form.max_body_mb) <= 0) return r('Max body size must be greater than 0', 'protection');
   const wafBodyScanErr = validateWafBodyScanMb(form.waf_body_scan_max_mb);
   if (wafBodyScanErr) return r(wafBodyScanErr, 'protection');
+  const compressionErr = validateCompressionSettings(form);
+  if (compressionErr) return r(compressionErr, 'transform');
   // Cache TTL / max size : 0 is a valid sentinel (always-
   // revalidate for TTL, no size cap for max_size). See the
   // matching backend comment in `validate_route_numeric_bounds`.
@@ -1374,6 +1455,8 @@ export function validateRouteForm(form: RouteFormState): string {
   if (form.max_body_mb && Number(form.max_body_mb) <= 0) return 'Max body size must be greater than 0';
   const wafBodyScanErr = validateWafBodyScanMb(form.waf_body_scan_max_mb);
   if (wafBodyScanErr) return wafBodyScanErr;
+  const compressionErr = validateCompressionSettings(form);
+  if (compressionErr) return compressionErr;
   if (form.cache_ttl_s < 0 || form.cache_ttl_s > 31_536_000) return 'Cache TTL must be between 0 and 31536000 (1 year)';
   if (form.cache_max_mb < 0 || form.cache_max_mb > 131_072) return 'Cache max size must be between 0 and 131072 MiB (128 GiB)';
   if (form.stale_while_revalidate_s < 0 || form.stale_while_revalidate_s > 86_400) return 'Stale-while-revalidate must be between 0 and 86400 (1 day)';

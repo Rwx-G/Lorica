@@ -279,7 +279,7 @@ pub(crate) use forward_auth::{
 pub(crate) use forward_auth::{run_forward_auth_keyed, ForwardAuthOutcome};
 
 mod compression;
-use compression::{compresses_response, RESPONSE_COMPRESSION_LEVEL};
+use compression::{compresses_response, rewrite_may_apply, route_response_compression};
 
 pub mod mirror_rewrite;
 #[cfg(test)]
@@ -837,8 +837,8 @@ impl ProxyHttp for LoricaProxy {
     type CTX = RequestCtx;
 
     fn init_downstream_modules(&self, modules: &mut lorica_core::modules::http::HttpModules) {
-        // Default compression module (disabled; per-route level set in
-        // response_compression_level)
+        // Default compression module (disabled; per-route compression is
+        // set in response_compression)
         modules.add_module(
             lorica_core::modules::http::compression::ResponseCompressionBuilder::enable(0),
         );
@@ -911,6 +911,8 @@ impl ProxyHttp for LoricaProxy {
             breaker_probe_backend: None,
             response_rewrite_state: None,
             response_rewrite_rules: None,
+            deferred_compression: None,
+            rewrite_compression: None,
             outgoing_traceparent: None,
             incoming_traceparent: None,
             traceparent_from_client: false,
@@ -2669,6 +2671,23 @@ impl ProxyHttp for LoricaProxy {
             }
         }
 
+        // Route compression the hook held back for the rewrite runs on
+        // the body the rewrite emits. A response the rewrite then passes
+        // over (the cache took it, or the route's header overrides moved
+        // it out of the rewrite's types) goes out unencoded, as every
+        // response of a route with a rewrite did before 1.11.0.
+        if let Some(compression) = ctx.deferred_compression.take() {
+            if ctx.response_rewrite_state.is_some() {
+                let mut after_rewrite =
+                    lorica_core::protocols::http::compression::ResponseCompressionCtx::new(
+                        0, false, false,
+                    );
+                compression.configure(&mut after_rewrite);
+                after_rewrite.response_header_filter(upstream_response, false);
+                ctx.rewrite_compression = Some(after_rewrite);
+            }
+        }
+
         Ok(())
     }
 
@@ -2688,120 +2707,65 @@ impl ProxyHttp for LoricaProxy {
         // upstream sent, before any rewrite rule edits them. Route
         // compression has already run by this point, so on a route with
         // `compression_enabled` the recorded body is the encoded one the
-        // client receives. The chunk is read, never replaced.
+        // client receives, except where the route's rewrite rewrites the
+        // response: compression then runs after the rewrite, below, and
+        // the recorded body is the upstream's, unencoded. The chunk is
+        // read, never replaced.
         if let Some(ref mut capture) = ctx.capture {
             if let Some(ref chunk) = *body {
                 capture.push_response(chunk);
             }
         }
 
-        // Fast path: feature off for this response.
-        if ctx.response_rewrite_state.is_none() {
-            return Ok(None);
-        }
-
-        // Resolve the configured cap and compiled rules. Config absent
-        // would be an engine bug (we only set state when config exists)
-        // but guard anyway so we fail open (stream unchanged).
-        let (max_body_bytes, compiled) = {
-            let route = match ctx.route_snapshot.as_ref() {
-                Some(r) => r,
-                None => {
-                    ctx.response_rewrite_state = None;
-                    return Ok(None);
+        rewrite_response_chunk(body, end_of_stream, ctx);
+        if let Some(compression) = ctx.rewrite_compression.as_mut() {
+            if body.is_some() || end_of_stream {
+                if let Some(encoded) =
+                    compression.response_body_filter(body.as_ref(), end_of_stream)
+                {
+                    *body = Some(encoded);
                 }
-            };
-            let cfg = match route.response_rewrite.as_ref() {
-                Some(c) => c,
-                None => {
-                    ctx.response_rewrite_state = None;
-                    return Ok(None);
-                }
-            };
-            (cfg.max_body_bytes as usize, route.clone())
-        };
-        // Compiled rules were resolved once in response_filter and
-        // stored in ctx - a pointer clone here, no per-chunk scan.
-        let rules = ctx
-            .response_rewrite_rules
-            .clone()
-            .unwrap_or_else(|| Arc::new(Vec::new()));
-        let route_id = compiled.id.as_str();
-
-        // Accumulate or overflow.
-        let state = ctx.response_rewrite_state.take();
-        let (mut buffer, was_overflowed) = match state {
-            Some(ResponseRewriteState::Active(buf)) => (buf, false),
-            Some(ResponseRewriteState::Overflowed) => (Vec::new(), true),
-            None => return Ok(None),
-        };
-
-        if was_overflowed {
-            // Already overflowed: stream chunks verbatim, state stays
-            // Overflowed until end_of_stream when we clear it.
+            }
             if end_of_stream {
-                // no-op; drop state
-            } else {
-                ctx.response_rewrite_state = Some(ResponseRewriteState::Overflowed);
+                ctx.rewrite_compression = None;
             }
-            return Ok(None);
         }
-
-        if let Some(chunk) = body.take() {
-            if buffer.len().saturating_add(chunk.len()) > max_body_bytes {
-                tracing::debug!(
-                    route_id = %route_id,
-                    max = max_body_bytes,
-                    "response_rewrite: body exceeded max_body_bytes, streaming verbatim"
-                );
-                // Flush what we buffered so far plus the current chunk.
-                // The downstream already received no bytes for this
-                // response (we've suppressed previous chunks), so the
-                // entire response body must be emitted now.
-                let mut flush = std::mem::take(&mut buffer);
-                flush.extend_from_slice(&chunk);
-                *body = Some(bytes::Bytes::from(flush));
-                ctx.response_rewrite_state = Some(ResponseRewriteState::Overflowed);
-                return Ok(None);
-            }
-            buffer.extend_from_slice(&chunk);
-            // Suppress the chunk: we'll emit the rewritten body at
-            // end_of_stream in one go.
-            *body = None;
-        }
-
-        if end_of_stream {
-            let rewritten = apply_response_rewrites(&buffer, rules.as_slice());
-            *body = Some(bytes::Bytes::from(rewritten));
-            // Drop state; no more chunks expected.
-        } else {
-            ctx.response_rewrite_state = Some(ResponseRewriteState::Active(buffer));
-        }
-
         Ok(None)
     }
 
-    /// A route with a body rewrite is never compressed. Compression runs
-    /// before `response_filter`, and the rewrite refuses an encoded body;
-    /// whether it fires is only settled there, after the cache has judged
-    /// the response and the route's header overrides have applied, so the
-    /// only answer this hook can give without racing it is "not here".
-    fn response_compression_level(
+    /// Compression decided on the final upstream header. A route with a
+    /// body rewrite holds it back for a response the rewrite may rewrite
+    /// ([`rewrite_may_apply`]) and runs it after the rewrite: run first,
+    /// it would hand the rewrite an encoded body, which the rewrite
+    /// refuses. Whether the rewrite fires is only settled in
+    /// `response_filter`, after the cache has judged the response and the
+    /// route's header overrides have applied, so the hold is decided on
+    /// what may happen there.
+    fn response_compression(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &ResponseHeader,
         ctx: &mut Self::CTX,
-    ) -> u32 {
-        match ctx.route_snapshot.as_deref() {
-            Some(route)
-                if route.compression_enabled
-                    && route.response_rewrite.is_none()
-                    && compresses_response(upstream_response) =>
-            {
-                RESPONSE_COMPRESSION_LEVEL
-            }
-            _ => 0,
+    ) -> Option<lorica_proxy::ResponseCompression> {
+        let route = ctx.route_snapshot.as_deref()?;
+        if !route.compression_enabled || !compresses_response(upstream_response) {
+            return None;
         }
+        let compression =
+            route_response_compression(route, session.req_header(), upstream_response);
+        if route.response_rewrite.is_some() {
+            let config = self.config.load();
+            let preset = config
+                .security_presets
+                .iter()
+                .find(|p| p.name == route.security_headers)
+                .map(|p| &p.headers);
+            if rewrite_may_apply(route, preset, session.req_header(), upstream_response) {
+                ctx.deferred_compression = Some(compression);
+                return None;
+            }
+        }
+        Some(compression)
     }
 
     fn max_request_retries(&self, session: &Session, ctx: &Self::CTX) -> Option<usize> {
@@ -3184,6 +3148,99 @@ impl ProxyHttp for LoricaProxy {
         Self::CTX: Send + Sync,
     {
         Ok(())
+    }
+}
+
+/// The response-body rewrite's share of `response_body_filter`: buffers
+/// `body` while the rewrite is active and emits the rewritten body at
+/// `end_of_stream`, or streams the rest verbatim once it overflowed.
+/// Leaves `body` alone when no rewrite runs on this response.
+fn rewrite_response_chunk(
+    body: &mut Option<bytes::Bytes>,
+    end_of_stream: bool,
+    ctx: &mut RequestCtx,
+) {
+    // Fast path: feature off for this response.
+    if ctx.response_rewrite_state.is_none() {
+        return;
+    }
+
+    // Resolve the configured cap and compiled rules. Config absent
+    // would be an engine bug (we only set state when config exists)
+    // but guard anyway so we fail open (stream unchanged).
+    let (max_body_bytes, compiled) = {
+        let route = match ctx.route_snapshot.as_ref() {
+            Some(r) => r,
+            None => {
+                ctx.response_rewrite_state = None;
+                return;
+            }
+        };
+        let cfg = match route.response_rewrite.as_ref() {
+            Some(c) => c,
+            None => {
+                ctx.response_rewrite_state = None;
+                return;
+            }
+        };
+        (cfg.max_body_bytes as usize, route.clone())
+    };
+    // Compiled rules were resolved once in response_filter and
+    // stored in ctx - a pointer clone here, no per-chunk scan.
+    let rules = ctx
+        .response_rewrite_rules
+        .clone()
+        .unwrap_or_else(|| Arc::new(Vec::new()));
+    let route_id = compiled.id.as_str();
+
+    // Accumulate or overflow.
+    let state = ctx.response_rewrite_state.take();
+    let (mut buffer, was_overflowed) = match state {
+        Some(ResponseRewriteState::Active(buf)) => (buf, false),
+        Some(ResponseRewriteState::Overflowed) => (Vec::new(), true),
+        None => return,
+    };
+
+    if was_overflowed {
+        // Already overflowed: stream chunks verbatim, state stays
+        // Overflowed until end_of_stream when we clear it.
+        if end_of_stream {
+            // no-op; drop state
+        } else {
+            ctx.response_rewrite_state = Some(ResponseRewriteState::Overflowed);
+        }
+        return;
+    }
+
+    if let Some(chunk) = body.take() {
+        if buffer.len().saturating_add(chunk.len()) > max_body_bytes {
+            tracing::debug!(
+                route_id = %route_id,
+                max = max_body_bytes,
+                "response_rewrite: body exceeded max_body_bytes, streaming verbatim"
+            );
+            // Flush what we buffered so far plus the current chunk.
+            // The downstream already received no bytes for this
+            // response (we've suppressed previous chunks), so the
+            // entire response body must be emitted now.
+            let mut flush = std::mem::take(&mut buffer);
+            flush.extend_from_slice(&chunk);
+            *body = Some(bytes::Bytes::from(flush));
+            ctx.response_rewrite_state = Some(ResponseRewriteState::Overflowed);
+            return;
+        }
+        buffer.extend_from_slice(&chunk);
+        // Suppress the chunk: we'll emit the rewritten body at
+        // end_of_stream in one go.
+        *body = None;
+    }
+
+    if end_of_stream {
+        let rewritten = apply_response_rewrites(&buffer, rules.as_slice());
+        *body = Some(bytes::Bytes::from(rewritten));
+        // Drop state; no more chunks expected.
+    } else {
+        ctx.response_rewrite_state = Some(ResponseRewriteState::Active(buffer));
     }
 }
 

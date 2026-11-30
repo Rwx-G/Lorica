@@ -6,6 +6,8 @@ import {
   type LoricaRouteImport,
   type PathRuleImport,
 } from './nginx-parser';
+import { buildCreateRequest } from '../components/nginx-wizard/import-pipeline';
+import { COMPRESSION_ENCODINGS } from './compression.generated';
 
 /** Helper: create a minimal route for merge testing. */
 function makeRoute(overrides: Partial<LoricaRouteImport> = {}): LoricaRouteImport {
@@ -35,6 +37,10 @@ function makeRoute(overrides: Partial<LoricaRouteImport> = {}): LoricaRouteImpor
     rate_limit_burst: null,
     cache_enabled: false,
     cache_ttl_s: 0,
+    compression_enabled: false,
+    compression_encodings: ['gzip', 'br', 'zstd'],
+    compression_gzip_level: 6,
+    compression_brotli_level: 6,
     path_rules: [],
     return_status: null,
     importedFields: new Set<string>(),
@@ -584,5 +590,125 @@ mail {
     expect(parsed.streamServers).toHaveLength(2);
     expect(parsed.diagnostics.filter(d => d.level === 'warning' && d.message.includes('not imported'))).toHaveLength(3);
     expect(parsed.diagnostics.filter(d => d.level === 'error')).toHaveLength(0);
+  });
+});
+
+describe('compression directives', () => {
+  function routeOf(config: string) {
+    const parsed = parseNginxConfig(config);
+    const routes = convertToLoricaRoutes(parsed);
+    expect(routes).toHaveLength(1);
+    return { route: routes[0], diagnostics: parsed.diagnostics };
+  }
+
+  const server = (body: string) => `
+server {
+    listen 443 ssl;
+    server_name app.example.com;
+${body}
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+    }
+}
+`;
+
+  it('leaves compression off and unimported when no switch is set', () => {
+    const { route } = routeOf(server('    gzip_comp_level 9;'));
+    expect(route.compression_enabled).toBe(false);
+    expect(route.importedFields.has('compression_enabled')).toBe(false);
+    expect(route.compression_encodings).toEqual(COMPRESSION_ENCODINGS.map((e) => e.token));
+  });
+
+  it('maps gzip on with its level, and nginx default level 1 without one', () => {
+    let { route } = routeOf(server('    gzip on;\n    gzip_comp_level 5;'));
+    expect(route.compression_enabled).toBe(true);
+    expect(route.compression_encodings).toEqual(['gzip']);
+    expect(route.compression_gzip_level).toBe(5);
+    expect(route.importedFields.has('compression_gzip_level')).toBe(true);
+
+    ({ route } = routeOf(server('    gzip on;')));
+    expect(route.compression_gzip_level).toBe(1);
+  });
+
+  it('reads the level whichever side of the switch it is on', () => {
+    const { route } = routeOf(server('    gzip_comp_level 7;\n    gzip on;'));
+    expect(route.compression_gzip_level).toBe(7);
+  });
+
+  it('prefers Brotli when both modules are on, as nginx does', () => {
+    const { route } = routeOf(
+      server('    gzip on;\n    gzip_comp_level 4;\n    brotli on;\n    brotli_comp_level 11;'),
+    );
+    expect(route.compression_encodings).toEqual(['br', 'gzip']);
+    expect(route.compression_gzip_level).toBe(4);
+    expect(route.compression_brotli_level).toBe(11);
+  });
+
+  it('gives Brotli on without a level the module default 6', () => {
+    const { route } = routeOf(server('    brotli on;'));
+    expect(route.compression_encodings).toEqual(['br']);
+    expect(route.compression_brotli_level).toBe(6);
+  });
+
+  it('moves a level Lorica does not accept to the nearest one, with a warning', () => {
+    const { route, diagnostics } = routeOf(server('    brotli on;\n    brotli_comp_level 0;'));
+    expect(route.compression_brotli_level).toBe(1);
+    expect(
+      diagnostics.some((d) => d.level === 'warning' && d.directive === 'brotli_comp_level'),
+    ).toBe(true);
+  });
+
+  it('keeps nginx default for a level that is not a number, with a warning', () => {
+    const { route, diagnostics } = routeOf(server('    gzip on;\n    gzip_comp_level fast;'));
+    expect(route.compression_gzip_level).toBe(1);
+    expect(diagnostics.some((d) => d.directive === 'gzip_comp_level')).toBe(true);
+  });
+
+  it('inherits gzip from http {} and lets a server switch it off', () => {
+    const http = (inner: string) => `
+http {
+    gzip on;
+    gzip_comp_level 3;
+    ${inner}
+}
+`;
+    let { route } = routeOf(http(server('')));
+    expect(route.compression_enabled).toBe(true);
+    expect(route.compression_gzip_level).toBe(3);
+
+    ({ route } = routeOf(http(server('    gzip off;'))));
+    expect(route.compression_enabled).toBe(false);
+    expect(route.importedFields.has('compression_enabled')).toBe(true);
+  });
+
+  it('reads gzip set in location /, and says a sub-location one is not imported', () => {
+    const config = `
+server {
+    listen 443 ssl;
+    server_name app.example.com;
+    location / {
+        gzip on;
+        proxy_pass http://127.0.0.1:3000;
+    }
+    location /api {
+        brotli on;
+        proxy_pass http://127.0.0.1:4000;
+    }
+}
+`;
+    const { route, diagnostics } = routeOf(config);
+    expect(route.compression_encodings).toEqual(['gzip']);
+    expect(
+      diagnostics.some((d) => d.level === 'info' && d.message.includes('location /api')),
+    ).toBe(true);
+  });
+
+  it('sends the imported settings with the route it creates', () => {
+    const { route } = routeOf(server('    gzip on;\n    gzip_comp_level 8;\n    brotli on;'));
+    const request = buildCreateRequest(route, new Map());
+    expect(request.compression_enabled).toBe(true);
+    expect(request.compression_encodings).toEqual(['br', 'gzip']);
+    expect(request.compression_gzip_level).toBe(8);
+    expect(request.compression_brotli_level).toBe(6);
   });
 });

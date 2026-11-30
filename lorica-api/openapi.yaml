@@ -7188,6 +7188,39 @@ components:
             a body the WAF stops reading at this value still reaches the
             upstream whole.
           example: 8388608
+        compression_enabled:
+          type: boolean
+          description: >-
+            Compress eligible responses with one of `compression_encodings`, at
+            that encoding's level (`docs/tuning.md`).
+        compression_encodings:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/CompressionEncoding'
+          description: >-
+            The codings compression may use, most preferred first. A response is
+            encoded with the first of them the client accepts with a quality
+            above zero, whatever order the client lists them in.
+        compression_gzip_level:
+          type: integer
+          minimum: 1
+          maximum: 9
+          description: >-
+            The gzip level, from fastest to smallest output.
+        compression_brotli_level:
+          type: integer
+          minimum: 1
+          maximum: 11
+          description: >-
+            The Brotli quality level, from fastest to smallest output.
+        compression_zstd_level:
+          type: integer
+          minimum: 1
+          maximum: 19
+          description: >-
+            The zstd level, from fastest to smallest output.
         enabled:
           type: boolean
         redirect_to:
@@ -7211,6 +7244,13 @@ components:
         updated_at:
           type: string
           format: date-time
+
+    CompressionEncoding:
+      type: string
+      enum: [gzip, br, zstd]
+      description: >-
+        A content coding, as its `Content-Encoding` token: gzip, Brotli (`br`)
+        or Zstandard (`zstd`).
 
     ManagedBy:
       type: object
@@ -7281,6 +7321,45 @@ components:
             (Story 10.6). Omit or send `0` for the built-in 1 MiB window. Any
             other value outside 4096..=67108864 is refused with 422.
           example: 8388608
+        compression_enabled:
+          type: boolean
+          default: false
+          description: >-
+            Compress eligible responses with one of `compression_encodings`, at
+            that encoding's level (`docs/tuning.md`).
+        compression_encodings:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/CompressionEncoding'
+          default: [gzip, br, zstd]
+          description: >-
+            The codings compression may use, most preferred first. A response is
+            encoded with the first of them the client accepts with a quality
+            above zero, whatever order the client lists them in.
+            An empty list, or a coding listed twice, is refused with 422.
+        compression_gzip_level:
+          type: integer
+          minimum: 1
+          maximum: 9
+          default: 6
+          description: >-
+            The gzip level, from fastest to smallest output. Any other value is refused with 422.
+        compression_brotli_level:
+          type: integer
+          minimum: 1
+          maximum: 11
+          default: 6
+          description: >-
+            The Brotli quality level, from fastest to smallest output. Any other value is refused with 422.
+        compression_zstd_level:
+          type: integer
+          minimum: 1
+          maximum: 19
+          default: 6
+          description: >-
+            The zstd level, from fastest to smallest output. Any other value is refused with 422.
         path_rules:
           type: array
           items:
@@ -7337,6 +7416,40 @@ components:
             (Story 10.6). `0` clears the override back to the built-in 1 MiB
             window; any other value outside 4096..=67108864 is refused with 422.
           example: 8388608
+        compression_enabled:
+          type: boolean
+          description: >-
+            Compress eligible responses with one of `compression_encodings`, at
+            that encoding's level. Absent leaves it as stored.
+        compression_encodings:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/CompressionEncoding'
+          description: >-
+            The codings compression may use, most preferred first. A response is
+            encoded with the first of them the client accepts with a quality
+            above zero, whatever order the client lists them in. Replaced whole; absent leaves it as stored.
+            An empty list, or a coding listed twice, is refused with 422.
+        compression_gzip_level:
+          type: integer
+          minimum: 1
+          maximum: 9
+          description: >-
+            The gzip level, from fastest to smallest output. Absent leaves it as stored. Any other value is refused with 422.
+        compression_brotli_level:
+          type: integer
+          minimum: 1
+          maximum: 11
+          description: >-
+            The Brotli quality level, from fastest to smallest output. Absent leaves it as stored. Any other value is refused with 422.
+        compression_zstd_level:
+          type: integer
+          minimum: 1
+          maximum: 19
+          description: >-
+            The zstd level, from fastest to smallest output. Absent leaves it as stored. Any other value is refused with 422.
         path_rules:
           type: array
           items:

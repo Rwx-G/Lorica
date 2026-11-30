@@ -208,6 +208,7 @@ const MIGRATIONS: &[Migration] = &[
     (78, migrate_stream_protection),
     (79, migrate_stream_sla),
     (80, migrate_subscribe_stream_observability_alerts),
+    (81, migrate_route_compression_settings),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -1930,6 +1931,32 @@ const STREAM_OBSERVABILITY_ALERT_TYPES: [&str; 2] =
 /// answering would page nobody.
 fn migrate_subscribe_stream_observability_alerts(conn: &Connection) -> rusqlite::Result<()> {
     subscribe_explicit_channels(conn, &STREAM_OBSERVABILITY_ALERT_TYPES)
+}
+
+/// The route compression settings (backlog #98): the encodings a route
+/// may answer with, most preferred first, and a level per encoding.
+/// Every existing row takes what the proxy did before they were
+/// settings: gzip, then Brotli, then zstd, each at level 6. The values
+/// are written out rather than read from the model's defaults, so the
+/// migration stays what it was if a default moves; a test holds the two
+/// equal until then. Appended at the end of the table, as
+/// `migrate_route_waf_body_scan_cap` explains, because `row_to_route`
+/// reads the columns positionally.
+fn migrate_route_compression_settings(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(
+        conn,
+        "routes",
+        "compression_encodings",
+        r#"TEXT NOT NULL DEFAULT '["gzip","br","zstd"]'"#,
+    )?;
+    for column in [
+        "compression_gzip_level",
+        "compression_brotli_level",
+        "compression_zstd_level",
+    ] {
+        add_column_if_absent(conn, "routes", column, "INTEGER NOT NULL DEFAULT 6")?;
+    }
+    Ok(())
 }
 
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
