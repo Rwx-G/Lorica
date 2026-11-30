@@ -79,7 +79,8 @@ impl ConfigDiff {
 }
 
 impl EntityDiff {
-    fn is_empty(&self) -> bool {
+    /// Returns true if nothing of this entity type is added, modified or removed.
+    pub(crate) fn is_empty(&self) -> bool {
         self.added.is_empty() && self.modified.is_empty() && self.removed.is_empty()
     }
 }
