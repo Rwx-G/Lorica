@@ -1,7 +1,16 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { ROUTE_DEFAULTS, validateHostname, validateRedirectHostname } from '../../lib/route-form';
+  import {
+    ROUTE_DEFAULTS,
+    numberInputText,
+    validateHostname,
+    validateNodeSelectorText,
+    validateRedirectHostname,
+  } from '../../lib/route-form';
   import { validateUrl, validateRoutePath, validateHostnameAliasList, validateErrorPageHtml, validateGroupName } from '../../lib/validators';
+  import { api } from '../../lib/api';
+  import { canReadFleet } from '../../lib/auth';
+  import { clusterStatus, isClustered } from '../../lib/cluster';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -22,7 +31,45 @@
   let groupNameError = $state<string | null>(null);
   let returnStatusError = $state<string | null>(null);
   let errorPageHtmlError = $state<string | null>(null);
-  let activeHelp = $state<null | 'section:identity' | 'section:response_override' | 'hostname' | 'path_prefix' | 'hostname_aliases' | 'enabled' | 'websocket_enabled' | 'access_log_enabled' | 'redirect_to' | 'redirect_hostname' | 'return_status' | 'error_page_html'>(null);
+  let nodeSelectorError = $state<string | null>(null);
+  let activeHelp = $state<null | 'section:identity' | 'section:response_override' | 'hostname' | 'path_prefix' | 'hostname_aliases' | 'enabled' | 'websocket_enabled' | 'access_log_enabled' | 'redirect_to' | 'redirect_hostname' | 'return_status' | 'error_page_html' | 'node_selector'>(null);
+
+  // The node selector only means something in a fleet. It stays visible
+  // on a route that carries one, so a selector is never held unseen.
+  let showNodeSelector = $derived(isClustered($clusterStatus) || form.node_selector.trim() !== '');
+
+  // The enrolled nodes, offered as one-click entries where this session
+  // can read the roster (a control plane, Operator or above).
+  let enrolledNodes = $state<string[]>([]);
+  let nodesLoaded = false;
+  $effect(() => {
+    if (nodesLoaded || !$canReadFleet) return;
+    nodesLoaded = true;
+    void (async () => {
+      const res = await api.listClusterNodes();
+      if (!res.data) {
+        nodesLoaded = false;
+        return;
+      }
+      enrolledNodes = res.data.filter((n) => n.status !== 'revoked').map((n) => n.name);
+    })();
+  });
+
+  function selectedNodes(): string[] {
+    return form.node_selector.split(/[,\n]/).map((n) => n.trim()).filter((n) => n !== '');
+  }
+
+  function toggleNode(name: string) {
+    const current = selectedNodes();
+    form.node_selector = (current.includes(name)
+      ? current.filter((n) => n !== name)
+      : [...current, name]).join(', ');
+    handleNodeSelectorBlur();
+  }
+
+  function handleNodeSelectorBlur() {
+    nodeSelectorError = validateNodeSelectorText(form.node_selector);
+  }
 
   function handleHostnameBlur() {
     hostnameError = validateHostname(form.hostname);
@@ -49,7 +96,7 @@
   }
 
   function handleReturnStatusBlur() {
-    const raw = form.return_status.trim();
+    const raw = numberInputText(form.return_status).trim();
     if (raw === '') { returnStatusError = null; return; }
     const n = Number(raw);
     if (!Number.isInteger(n) || n < 100 || n > 599) {
@@ -134,6 +181,34 @@
         </span>
       </div>
 
+      {#if showNodeSelector}
+        <div class="form-group" class:modified={isModified('node_selector')}>
+          <label for="route-node-selector">
+            Nodes
+            <FieldHelpButton fieldLabel="Nodes" onhelp={() => { activeHelp = 'node_selector'; }} />
+          </label>
+          <input id="route-node-selector" type="text" bind:value={form.node_selector} placeholder="Every node" onblur={handleNodeSelectorBlur} oninput={handleNodeSelectorBlur} />
+          {#if nodeSelectorError}<span class="field-error" role="alert">{nodeSelectorError}</span>{/if}
+          {#if enrolledNodes.length > 0}
+            <div class="node-choices" role="group" aria-label="Enrolled nodes">
+              {#each enrolledNodes as name (name)}
+                <button
+                  type="button"
+                  class="node-choice"
+                  class:selected={selectedNodes().includes(name)}
+                  aria-pressed={selectedNodes().includes(name)}
+                  onclick={() => toggleNode(name)}
+                >{name}</button>
+              {/each}
+            </div>
+          {/if}
+          <span class="hint">
+            Cluster node names, comma-separated. The route is sent only to
+            the nodes named here; empty = every node of the fleet.
+          </span>
+        </div>
+      {/if}
+
       {#if editing}
         <div class="form-group" class:modified={isModified('enabled')}>
           <label class="checkbox-item">
@@ -141,7 +216,7 @@
             <span>Route enabled</span>
             <FieldHelpButton fieldLabel="Route enabled" onhelp={() => { activeHelp = 'enabled'; }} />
           </label>
-          <span class="hint">Unticking takes the route out of service without deleting it.</span>
+          <span class="hint">Unticking takes the route out of service without deleting it; another route matching the request serves it instead.</span>
         </div>
       {/if}
 
@@ -152,7 +227,7 @@
           <FieldHelpButton fieldLabel="WebSocket support" onhelp={() => { activeHelp = 'websocket_enabled'; }} />
         </label>
         {#if isImported('websocket_enabled')}<span class="imported-badge">imported</span>{/if}
-        <span class="hint">Forwards the Upgrade handshake transparently.</span>
+        <span class="hint">Forwards the Upgrade handshake transparently. Off: an upgrade request is refused with 403.</span>
       </div>
 
       <div class="form-group" class:modified={isModified('access_log_enabled')}>
@@ -218,7 +293,7 @@
           <FieldHelpButton fieldLabel="Return status" onhelp={() => { activeHelp = 'return_status'; }} />
         </label>
         {#if isImported('return_status')}<span class="imported-badge">imported</span>{/if}
-        <input id="return-status" type="number" min="100" max="599" bind:value={form.return_status} placeholder="e.g. 403, 404, 410" onblur={handleReturnStatusBlur} oninput={handleReturnStatusBlur} />
+        <input id="return-status" type="number" min="100" max="599" bind:value={() => form.return_status, (v) => { form.return_status = numberInputText(v); }} placeholder="e.g. 403, 404, 410" onblur={handleReturnStatusBlur} oninput={handleReturnStatusBlur} />
         {#if returnStatusError}<span class="field-error" role="alert">{returnStatusError}</span>{/if}
         <span class="hint">Respond with this status instead of proxying.</span>
       </div>
@@ -263,13 +338,19 @@
       to any backend</strong>. Useful for redirects, deprecation notices,
       403 blocks, or maintenance pages.
     </p>
-    <p>Evaluation order (first match wins):</p>
+    <p>Evaluation order (the first stage that answers wins):</p>
     <ol>
-      <li>Maintenance mode (toggled from the Routes list) - 503 always.</li>
-      <li><code>Return status</code> - responds with that HTTP code.</li>
-      <li><code>Redirect to</code> - 301 with a full URL.</li>
+      <li>A WebSocket upgrade on a route with WebSocket support off - 403.</li>
+      <li><code>Force HTTPS</code> (Routing tab) - 301 to the HTTPS URL.</li>
       <li><code>Redirect to another host</code> - 301 with only the host changed.</li>
-      <li>Otherwise proxy to the configured backends.</li>
+      <li>The rate limit, mTLS and forward auth gates - 429, 495 / 496, or the auth service's answer.</li>
+      <li>Maintenance mode (toggled from the Routes list) - 503.</li>
+      <li>Basic auth - 401 without valid credentials.</li>
+      <li><code>Return status</code> - responds with that HTTP code (with
+        <code>Redirect to</code> set, a redirect with that code).</li>
+      <li><code>Redirect to</code> - 301 with a full URL.</li>
+      <li>Otherwise the remaining protections (IP lists, AI crawlers,
+        GeoIP, bot protection, WAF) run and the request is proxied.</li>
     </ol>
     <p>
       When any response-override path is taken, <code>Custom error page HTML</code>
@@ -302,7 +383,8 @@
     </p>
     <p>
       Fine-grained per-path overrides (backend, cache, redirect, return
-      status per path) are configured under <strong>Path Rules</strong>.
+      status per path) are configured under <strong>Routing &gt; Path
+      rules</strong>.
     </p>
   </HelpModal>
 {:else if activeHelp === 'hostname_aliases'}
@@ -324,7 +406,9 @@
   <HelpModal title="Route enabled" onclose={() => { activeHelp = null; }}>
     <p>
       Master switch. Unticking immediately stops routing to this configuration
-      without deleting it; requests to the hostname return 404.
+      without deleting it: requests are matched as if the route did not
+      exist, so another route matching the hostname and path serves them,
+      and a request no other route matches gets 404.
     </p>
     <p>
       Use this for planned decommissioning, cutovers, or pausing a route under
@@ -341,8 +425,8 @@
       connections with the backend.
     </p>
     <p>
-      When disabled, <code>Upgrade</code> headers are stripped and the
-      request is proxied as plain HTTP.
+      When disabled, a WebSocket upgrade request is refused with 403 and
+      never reaches the backend. Plain HTTP requests are unaffected.
     </p>
     <p>
       Required for Socket.IO, SignalR, GraphQL subscriptions over WS, bare
@@ -360,7 +444,12 @@
       Format and destination are set globally in
       <strong>Settings &gt; Global Config</strong>
       (<code>--log-format</code> and <code>--log-file</code> on the CLI). This
-      toggle only controls whether this <em>route</em> contributes to the log.
+      toggle controls whether this <em>route</em> contributes to that log
+      and to the dashboard's access log.
+    </p>
+    <p>
+      It does not stop the external log sinks: requests on this route
+      are still sent to a configured syslog or other sink.
     </p>
     <p>
       Disable on very high-QPS routes where log volume would dominate disk
@@ -461,6 +550,18 @@
       template if set, or Lorica's built-in branded error page otherwise.
     </p>
   </HelpModal>
+{:else if activeHelp === 'node_selector'}
+  <HelpModal title="Nodes" onclose={() => { activeHelp = null; }}>
+    <p>
+      In a fleet, the control plane replicates each route to the nodes it
+      names. Empty sends the route to every node; a list sends it, and the
+      certificate it serves, only to the nodes named.
+    </p>
+    <p>
+      Names are the node names given when each node enrolled. The control
+      plane refuses a name that matches no enrolled node, or more than one.
+    </p>
+  </HelpModal>
 {:else if activeHelp === 'error_page_html'}
   <HelpModal title="Custom error page HTML" onclose={() => { activeHelp = null; }}>
     <p>
@@ -553,6 +654,22 @@
   .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
 
   .hint { font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; }
+
+  .node-choices { display: flex; flex-wrap: wrap; gap: 0.375rem; margin: 0.375rem 0; }
+  .node-choice {
+    padding: 0.125rem 0.625rem;
+    border: 1px solid var(--color-border);
+    border-radius: 9999px;
+    background: var(--color-bg);
+    color: var(--color-text-muted);
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+  .node-choice.selected {
+    border-color: var(--color-primary);
+    background: var(--color-primary-subtle);
+    color: var(--color-primary);
+  }
 
   .imported-badge {
     display: inline-block;

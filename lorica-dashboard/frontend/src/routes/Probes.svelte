@@ -8,6 +8,16 @@
     type CreateProbeRequest,
     type UpdateProbeRequest,
   } from '../lib/api';
+  import {
+    PROBE_EXPECTED_STATUS_MAX,
+    PROBE_EXPECTED_STATUS_MIN,
+    PROBE_INTERVAL_S_MAX,
+    PROBE_INTERVAL_S_MIN,
+    PROBE_METHODS,
+    PROBE_PATH_MAX_BYTES,
+    PROBE_REQUEST_TIMEOUT_MS_MAX,
+    PROBE_REQUEST_TIMEOUT_MS_MIN,
+  } from '../lib/bench-limits.generated';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
@@ -34,8 +44,7 @@
   let historyProbe: ProbeConfigResponse | null = $state(null);
   let historyResults: ProbeResultResponse[] = $state([]);
   let historyLoading = $state(false);
-
-  const methods = ['GET', 'HEAD', 'POST'];
+  let historyError = $state('');
 
   async function loadData() {
     loading = true;
@@ -83,11 +92,20 @@
     showForm = true;
   }
 
+  /// The client-side mirror of `ProbeConfig::validate`; the server stays
+  /// the authority and its refusal is shown as it comes.
   function validate(): string {
-    if (!formPath.startsWith('/')) return 'Path must start with /';
-    if (formInterval < 5 || formInterval > 3600) return 'Interval must be between 5 and 3600 seconds';
-    if (formTimeout < 1000 || formTimeout > 60000) return 'Timeout must be between 1000 and 60000 ms';
-    if (formExpectedStatus < 100 || formExpectedStatus > 599) return 'Expected status must be between 100 and 599';
+    if (!formPath.startsWith('/') || /\s/.test(formPath)) return 'Path must start with / and hold no whitespace';
+    if (new TextEncoder().encode(formPath).length > PROBE_PATH_MAX_BYTES) return `Path must be at most ${PROBE_PATH_MAX_BYTES} bytes`;
+    if (formInterval < PROBE_INTERVAL_S_MIN || formInterval > PROBE_INTERVAL_S_MAX) {
+      return `Interval must be between ${PROBE_INTERVAL_S_MIN} and ${PROBE_INTERVAL_S_MAX} seconds`;
+    }
+    if (formTimeout < PROBE_REQUEST_TIMEOUT_MS_MIN || formTimeout > PROBE_REQUEST_TIMEOUT_MS_MAX) {
+      return `Timeout must be between ${PROBE_REQUEST_TIMEOUT_MS_MIN} and ${PROBE_REQUEST_TIMEOUT_MS_MAX} ms`;
+    }
+    if (formExpectedStatus < PROBE_EXPECTED_STATUS_MIN || formExpectedStatus > PROBE_EXPECTED_STATUS_MAX) {
+      return `Expected status must be between ${PROBE_EXPECTED_STATUS_MIN} and ${PROBE_EXPECTED_STATUS_MAX}`;
+    }
     return '';
   }
 
@@ -133,15 +151,20 @@
 
   async function handleDelete() {
     if (!deletingProbe) return;
-    await api.deleteProbe(deletingProbe.id);
-    showToast('Probe deleted', 'success');
+    const res = await api.deleteProbe(deletingProbe.id);
     deletingProbe = null;
+    if (res.error) {
+      showToast(`Probe not deleted: ${res.error.message}`, 'error');
+    } else {
+      showToast('Probe deleted', 'success');
+    }
     await loadData();
   }
 
   async function showHistory(probe: ProbeConfigResponse) {
     historyProbe = probe;
     historyLoading = true;
+    historyError = '';
     // v1.5.1 audit M-11 : capture the requested probe id before
     // the fetch dispatches so a follow-up click on another
     // probe (race) does not let the stale history response
@@ -151,6 +174,7 @@
     const res = await api.probeHistory(probe.id, 50);
     if (historyProbe?.id !== captured) return;
     historyResults = res.data?.results ?? [];
+    historyError = res.error?.message ?? '';
     historyLoading = false;
   }
 </script>
@@ -204,10 +228,12 @@
               <td>{p.interval_s}s</td>
               <td>{p.timeout_ms}ms</td>
               <td>
-                {#if p.enabled}
+                {#if !p.enabled}
+                  <span class="status-off">Disabled</span>
+                {:else if p.running}
                   <span class="status-on">Active</span>
                 {:else}
-                  <span class="status-off">Disabled</span>
+                  <span class="status-over-cap" title="Enabled, but beyond the maximum number of active probes (Settings): this node does not run it">Not running</span>
                 {/if}
               </td>
               <td class="actions">
@@ -267,14 +293,14 @@
           <div class="form-group">
             <label for="probe-method">Method</label>
             <select id="probe-method" bind:value={formMethod}>
-              {#each methods as m (m)}
+              {#each PROBE_METHODS as m (m)}
                 <option value={m}>{m}</option>
               {/each}
             </select>
           </div>
           <div class="form-group">
             <label for="probe-expected-status">Expected Status</label>
-            <input id="probe-expected-status" type="number" bind:value={formExpectedStatus} min="100" max="599" />
+            <input id="probe-expected-status" type="number" bind:value={formExpectedStatus} min={PROBE_EXPECTED_STATUS_MIN} max={PROBE_EXPECTED_STATUS_MAX} />
           </div>
         </div>
 
@@ -286,11 +312,11 @@
         <div class="form-row">
           <div class="form-group">
             <label for="probe-interval">Interval (s)</label>
-            <input id="probe-interval" type="number" bind:value={formInterval} min="5" max="3600" />
+            <input id="probe-interval" type="number" bind:value={formInterval} min={PROBE_INTERVAL_S_MIN} max={PROBE_INTERVAL_S_MAX} />
           </div>
           <div class="form-group">
             <label for="probe-timeout">Timeout (ms)</label>
-            <input id="probe-timeout" type="number" bind:value={formTimeout} min="1000" max="60000" />
+            <input id="probe-timeout" type="number" bind:value={formTimeout} min={PROBE_REQUEST_TIMEOUT_MS_MIN} max={PROBE_REQUEST_TIMEOUT_MS_MAX} />
           </div>
         </div>
 
@@ -319,6 +345,8 @@
         <h3>Probe History - {historyProbe.method} {historyProbe.path}</h3>
         {#if historyLoading}
           <p class="loading">Loading...</p>
+        {:else if historyError}
+          <div class="error-banner">History not loaded: {historyError}</div>
         {:else if historyResults.length === 0}
           <p class="empty-text">No execution history yet.</p>
         {:else}
@@ -371,6 +399,7 @@
   .method-badge { display: inline-block; padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 600; background: var(--color-primary-subtle); color: var(--color-primary-text); font-family: var(--mono); }
   .status-on { color: var(--color-green); font-weight: 500; }
   .status-off { color: var(--color-text-muted); }
+  .status-over-cap { color: var(--color-orange-text); font-weight: 500; cursor: help; }
   .modal-wide { max-width: 700px; }
   .badge-green { background: rgba(34, 197, 94, 0.1); color: var(--color-green-text); padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 500; }
   .badge-red { background: rgba(239, 68, 68, 0.1); color: var(--color-red-text); padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 500; }

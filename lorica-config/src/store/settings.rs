@@ -132,6 +132,34 @@ impl ConfigStore {
                         ))
                     })?;
                 }
+                "max_active_probes" => {
+                    settings.max_active_probes = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored max_active_probes {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
+                "loadtest_max_concurrency" => {
+                    settings.loadtest_max_concurrency = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored loadtest_max_concurrency {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
+                "loadtest_max_duration_s" => {
+                    settings.loadtest_max_duration_s = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored loadtest_max_duration_s {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
+                "loadtest_max_rps" => {
+                    settings.loadtest_max_rps = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored loadtest_max_rps {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
                 "waf_ban_threshold" => {
                     settings.waf_ban_threshold = value.parse().map_err(|e| {
                         ConfigError::Corrupt(format!(
@@ -514,6 +542,20 @@ impl ConfigStore {
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('stream_listen_socket_cap', ?1)",
             params![settings.stream_listen_socket_cap.to_string()],
         )?;
+        for (key, value) in [
+            ("max_active_probes", settings.max_active_probes),
+            (
+                "loadtest_max_concurrency",
+                settings.loadtest_max_concurrency,
+            ),
+            ("loadtest_max_duration_s", settings.loadtest_max_duration_s),
+            ("loadtest_max_rps", settings.loadtest_max_rps),
+        ] {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO global_settings (key, value) VALUES (?1, ?2)",
+                params![key, value.to_string()],
+            )?;
+        }
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('waf_ban_threshold', ?1)",
             params![settings.waf_ban_threshold.to_string()],
@@ -938,6 +980,48 @@ mod read_only_tests {
         let link = dir.path().join("link.db");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         ConfigStore::read_global_settings_read_only(&link).expect_err("a link is refused");
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    /// The probe cap and the load-test safe limits were accepted by the
+    /// settings API, answered back, and never stored: every read gave
+    /// the defaults again.
+    #[test]
+    fn the_probe_cap_and_the_load_test_limits_round_trip() {
+        let store = ConfigStore::open_in_memory().expect("in-memory store");
+        let mut settings = store.get_global_settings().expect("settings");
+        settings.max_active_probes = 7;
+        settings.loadtest_max_concurrency = 11;
+        settings.loadtest_max_duration_s = 13;
+        settings.loadtest_max_rps = 17;
+        store.update_global_settings(&settings).expect("write");
+        let fetched = store.get_global_settings().expect("settings");
+        assert_eq!(fetched.max_active_probes, 7);
+        assert_eq!(fetched.loadtest_max_concurrency, 11);
+        assert_eq!(fetched.loadtest_max_duration_s, 13);
+        assert_eq!(fetched.loadtest_max_rps, 17);
+    }
+
+    /// Every field `GlobalSettings` serialises is named by this store,
+    /// so a field added without a column reads red here rather than
+    /// reverting to its default on every read.
+    #[test]
+    fn every_global_setting_is_named_by_the_store() {
+        let source = include_str!("settings.rs");
+        let fields = serde_json::to_value(GlobalSettings::default()).expect("serialises");
+        let unnamed: Vec<&String> = fields
+            .as_object()
+            .expect("an object")
+            .keys()
+            .filter(|field| {
+                !source.contains(&format!("\"{field}\"")) && !source.contains(&format!("'{field}'"))
+            })
+            .collect();
+        assert!(unnamed.is_empty(), "never stored: {unnamed:?}");
     }
 }
 

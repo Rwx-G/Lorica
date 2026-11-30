@@ -13,6 +13,12 @@
     type UpdateBackendRequest,
   } from '../lib/api';
   import { validateBackendAddress } from '../lib/backend-address';
+  import {
+    BACKEND_HEALTH_CHECK_INTERVAL_S_MAX,
+    BACKEND_HEALTH_CHECK_INTERVAL_S_MIN,
+    BACKEND_WEIGHT_MAX,
+    BACKEND_WEIGHT_MIN,
+  } from '../lib/bench-limits.generated';
   import { backendUsage, udpStreamsOf, type BackendUsage } from '../lib/backend-usage';
   import {
     EXPECT_MAX_ALTERNATIVES,
@@ -37,6 +43,10 @@
   let routes: RouteResponse[] = $state([]);
   let streams: StreamResponse[] = $state([]);
   const usage: Record<string, BackendUsage> = $derived(backendUsage(routes, streams));
+  // Set when the routes or the streams could not be listed: the usage
+  // above is then partial, and the delete dialog must not call a
+  // backend unused.
+  let usageUnknown = $state(false);
   let error = $state('');
   let loading = $state(true);
 
@@ -173,8 +183,10 @@
   function validate(): string {
     const addrErr = validateAddress(formAddress);
     if (addrErr) return addrErr;
-    if (formWeight < 1 || formWeight > 1000) return 'Weight must be between 1 and 1000';
-    if (formHealthCheckInterval != null && (formHealthCheckInterval < 5 || formHealthCheckInterval > 3600)) return 'Health check interval must be between 5 and 3600 seconds';
+    if (formWeight < BACKEND_WEIGHT_MIN || formWeight > BACKEND_WEIGHT_MAX) return `Weight must be between ${BACKEND_WEIGHT_MIN} and ${BACKEND_WEIGHT_MAX}`;
+    if (formHealthCheckInterval != null && (formHealthCheckInterval < BACKEND_HEALTH_CHECK_INTERVAL_S_MIN || formHealthCheckInterval > BACKEND_HEALTH_CHECK_INTERVAL_S_MAX)) {
+      return `Health check interval must be between ${BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} and ${BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} seconds`;
+    }
     if (formHealthCheckKind === 'http' && !formHealthCheckPath.trim()) return 'An HTTP health check needs a path (e.g. /healthz)';
     if (formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect') {
       return validateExchange();
@@ -334,8 +346,8 @@
   let hcPathError = $state('');
   function handleWeightBlur() {
     const n = Number(formWeight);
-    if (!Number.isInteger(n) || n < 1 || n > 1000) {
-      weightError = 'Weight must be an integer in 1..1000';
+    if (!Number.isInteger(n) || n < BACKEND_WEIGHT_MIN || n > BACKEND_WEIGHT_MAX) {
+      weightError = `Weight must be an integer in ${BACKEND_WEIGHT_MIN}..${BACKEND_WEIGHT_MAX}`;
     } else {
       weightError = '';
     }
@@ -343,8 +355,8 @@
   function handleHcIntervalBlur() {
     if (formHealthCheckInterval == null) { hcIntervalError = ''; return; }
     const n = Number(formHealthCheckInterval);
-    if (!Number.isInteger(n) || n < 5 || n > 3600) {
-      hcIntervalError = 'Interval must be an integer in 5..3600 s';
+    if (!Number.isInteger(n) || n < BACKEND_HEALTH_CHECK_INTERVAL_S_MIN || n > BACKEND_HEALTH_CHECK_INTERVAL_S_MAX) {
+      hcIntervalError = `Interval must be an integer in ${BACKEND_HEALTH_CHECK_INTERVAL_S_MIN}..${BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} s`;
     } else {
       hcIntervalError = '';
     }
@@ -373,6 +385,7 @@
     }
     routes = routesRes.data?.routes ?? [];
     streams = streamsRes.data?.streams ?? [];
+    usageUnknown = !!(routesRes.error || streamsRes.error);
     loading = false;
   }
 
@@ -430,10 +443,12 @@
     formError = '';
 
     if (editingBackend) {
+      // An emptied name or group is sent empty, which clears it; left
+      // out, the server would keep the old one.
       const body: UpdateBackendRequest = {
         address: formAddress,
-        name: formName || undefined,
-        group_name: formGroupName || undefined,
+        name: formName,
+        group_name: formGroupName,
         weight: formWeight,
         health_check_enabled: formHealthCheckEnabled,
         health_check_interval_s: formHealthCheckInterval ?? undefined,
@@ -497,7 +512,11 @@
         `Streams ${streamNames.join(', ')} lose it: their connections to it drain for the drain timeout (Settings), then close.`,
       );
     }
-    if (parts.length === 1) parts.push('No route or stream uses it.');
+    if (usageUnknown) {
+      parts.push('The routes and streams could not all be listed: check what uses it before deleting.');
+    } else if (parts.length === 1) {
+      parts.push('No route or stream uses it.');
+    }
     return parts.join(' ');
   }
 
@@ -506,6 +525,8 @@
     const res = await api.deleteBackend(deletingBackend.id);
     if (res.error) {
       error = res.error.message;
+    } else if (res.data?.lifecycle_state === 'closing') {
+      showToast('Backend draining: it takes no new traffic and is removed once its connections end', 'success');
     } else {
       showToast('Backend deleted', 'success');
     }
@@ -582,7 +603,14 @@
               </td>
               <td>{b.group_name || '-'}</td>
               <td class="mono">{b.address}</td>
-              <td><StatusBadge status={b.health_status as 'healthy' | 'degraded' | 'down' | 'unknown'} /></td>
+              <td>
+                <StatusBadge status={b.health_status as 'healthy' | 'degraded' | 'down' | 'unknown'} />
+                {#if b.lifecycle_state === 'closing'}
+                  <span class="badge-lifecycle" title="Deleted: takes no new traffic and is removed once its connections end">Draining</span>
+                {:else if b.lifecycle_state === 'closed'}
+                  <span class="badge-lifecycle" title="Out of rotation">Closed</span>
+                {/if}
+              </td>
               <td>{b.weight}</td>
               <td>
                 {#if b.health_check_enabled}
@@ -695,12 +723,12 @@
         <div class="form-row">
           <div class="form-group">
             <label for="backend-weight">Weight</label>
-            <input id="backend-weight" type="number" bind:value={formWeight} min="1" max="1000" onblur={handleWeightBlur} oninput={handleWeightBlur} />
+            <input id="backend-weight" type="number" bind:value={formWeight} min={BACKEND_WEIGHT_MIN} max={BACKEND_WEIGHT_MAX} onblur={handleWeightBlur} oninput={handleWeightBlur} />
             {#if weightError}<span class="field-error">{weightError}</span>{/if}
           </div>
           <div class="form-group">
             <label for="backend-healthcheck-interval">Health Check Interval (s)</label>
-            <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min="5" max="3600" placeholder="Default (Settings)" onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
+            <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder="Default (Settings)" onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
             {#if hcIntervalError}<span class="field-error">{hcIntervalError}</span>{/if}
           </div>
         </div>
@@ -843,6 +871,7 @@
 
 <style>
   .backends-page { max-width: none; }
+  .badge-lifecycle { display: inline-block; margin-left: var(--space-1); padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-orange-subtle); color: var(--color-orange-text); }
   .badge-on { display: inline-block; padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-green-subtle); color: var(--color-green-text); }
   .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
   .filter-bar { margin-bottom: var(--space-4); }

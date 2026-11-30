@@ -178,8 +178,8 @@ pub fn random_seed(at: &Instant) -> u64 {
 ///   addresses, weights `max(1)`.
 /// - `consistent_hash`: a ketama ring over `ring_addresses`, or the
 ///   backends' configured addresses when `None`, weighted, keyed on
-///   `client_ip`; smooth weighted round robin when there is no client
-///   IP or no ring address parses as a socket address.
+///   `client_ip`, an address named by hostname hashed by its name;
+///   smooth weighted round robin when there is no client IP.
 /// - `random`: `random_seed` modulo the candidate count, weights
 ///   ignored.
 /// - `least_conn`: the fewest open connections in `state.connections`,

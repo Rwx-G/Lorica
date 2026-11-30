@@ -55,7 +55,11 @@ pub use automation_token::{
     AUTOMATION_TOKEN_MAX_TTL_SECONDS_CAP, AUTOMATION_TOKEN_PUBLIC_ID_LEN,
     AUTOMATION_TOKEN_SECRET_LEN, AUTOMATION_TOKEN_SUBJECT,
 };
-pub use backend::{backend_address_host, backend_address_port, Backend, RouteBackend};
+pub use backend::{
+    backend_address_host, backend_address_port, Backend, RouteBackend,
+    BACKEND_HEALTH_CHECK_INTERVAL_S_MAX, BACKEND_HEALTH_CHECK_INTERVAL_S_MIN, BACKEND_WEIGHT_MAX,
+    BACKEND_WEIGHT_MIN,
+};
 pub use capture::{
     CaptureEmit, CaptureLimits, CaptureMatch, CaptureOutput, CaptureRedaction, CaptureRule,
     CaptureScope, HeaderMatch, StatusMatch, CAPTURE_BODY_MAX_BYTES_CAP,
@@ -84,8 +88,11 @@ pub use health_check::{
 };
 pub use hostname_pattern::{matches_any_depth, matches_one_label, specificity};
 pub use loadtest::{
-    LoadTestComparison, LoadTestConfig, LoadTestResult, SAFE_LIMIT_CONCURRENCY,
-    SAFE_LIMIT_DURATION_S, SAFE_LIMIT_RPS,
+    LoadTestComparison, LoadTestConfig, LoadTestResult, LOAD_TEST_CONCURRENCY_MAX,
+    LOAD_TEST_CONCURRENCY_MIN, LOAD_TEST_DURATION_S_MAX, LOAD_TEST_DURATION_S_MIN,
+    LOAD_TEST_ERROR_THRESHOLD_PCT_MAX, LOAD_TEST_ERROR_THRESHOLD_PCT_MIN, LOAD_TEST_METHODS,
+    LOAD_TEST_RPS_MAX, LOAD_TEST_RPS_MIN, SAFE_LIMIT_CONCURRENCY, SAFE_LIMIT_DURATION_S,
+    SAFE_LIMIT_RPS,
 };
 pub use notification::NotificationConfig;
 pub use oidc_issuer::{
@@ -94,7 +101,11 @@ pub use oidc_issuer::{
     OIDC_ISSUER_DEFAULT_JWKS_PATH, OIDC_ISSUER_URL_MAX_LEN, OIDC_OWNERSHIP_BOUND_CLAIMS,
 };
 pub use preferences::{User, UserPreference, CREATABLE_PREFERENCE_KEYS};
-pub use probes::{ProbeConfig, ProbeResultRow};
+pub use probes::{
+    ProbeConfig, ProbeResultRow, PROBE_EXPECTED_STATUS_MAX, PROBE_EXPECTED_STATUS_MIN,
+    PROBE_INTERVAL_S_MAX, PROBE_INTERVAL_S_MIN, PROBE_METHODS, PROBE_PATH_MAX_BYTES,
+    PROBE_REQUEST_TIMEOUT_MS_MAX, PROBE_REQUEST_TIMEOUT_MS_MIN,
+};
 pub use route::{
     organizations_admitted, validate_node_selector_names, AiBotPolicy, BotBypassRules,
     BotProtectionConfig, BotProtectionMode, ForwardAuthConfig, GeoIpConfig, GeoIpMode, HeaderRule,

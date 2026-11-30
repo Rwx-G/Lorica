@@ -501,17 +501,35 @@ impl ConfigStore {
     /// Unchecked writers: the attachment rule was checked on the whole
     /// snapshot in [`ConfigStore::prepare_replica`], and the links still
     /// on this node are the previous generation's.
+    ///
+    /// `health_status` is this node's own observation and is never taken
+    /// from the blob (see the `canonical` module doc), whatever a control
+    /// plane sends, an older one included: a backend already here keeps
+    /// the status this node probed, a new one lands `unknown` until this
+    /// node probes it. A backend whose check the blob turns off lands
+    /// `unknown`, as the API's own edit leaves it, since no probe will
+    /// move it again.
     fn apply_replica_backends(&self, config: &CanonicalConfig) -> Result<()> {
-        let local_ids: HashSet<String> = self.list_backends()?.into_iter().map(|b| b.id).collect();
+        let local_status: std::collections::HashMap<String, crate::models::HealthStatus> = self
+            .list_backends()?
+            .into_iter()
+            .map(|b| (b.id, b.health_status))
+            .collect();
         let blob_ids: HashSet<&str> = config.backends.iter().map(|b| b.id.as_str()).collect();
         for backend in &config.backends {
-            if local_ids.contains(&backend.id) {
-                self.update_backend_unchecked(backend)?;
+            let mut backend = backend.clone();
+            let probed = local_status.get(&backend.id);
+            backend.health_status = match probed {
+                Some(status) if backend.health_check_enabled => status.clone(),
+                _ => crate::models::HealthStatus::Unknown,
+            };
+            if probed.is_some() {
+                self.update_backend_unchecked(&backend)?;
             } else {
-                self.create_backend_unchecked(backend)?;
+                self.create_backend_unchecked(&backend)?;
             }
         }
-        for id in &local_ids {
+        for id in local_status.keys() {
             if !blob_ids.contains(id.as_str()) {
                 self.delete_backend(id)?;
             }
@@ -1738,6 +1756,111 @@ mod tests {
             vec![CompressionEncoding::Gzip]
         );
         assert_eq!(on_follower.compression_gzip_level, 1);
+    }
+
+    /// Story K3 of the 1.11.0 end-to-end audit: the follower runs its own
+    /// health loop, and a generation from the control plane used to
+    /// overwrite what it probed with what the control plane probed.
+    #[test]
+    fn a_follower_keeps_the_health_status_it_probed() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        target
+            .create_certificate(&make_certificate("cert-1", CERT_KEY))
+            .expect("target holds the key");
+        target
+            .apply_replica(&prepared(&source).expect("prepare"), "edge-1", 1, "h1")
+            .expect("first apply");
+        let landed = target
+            .get_backend("backend-2")
+            .expect("backend")
+            .expect("row");
+        assert_eq!(
+            landed.health_status,
+            crate::canonical::REPLICATED_HEALTH_STATUS,
+            "a backend new to this node lands unprobed"
+        );
+
+        // Each node probes on its own: the control plane sees the
+        // backend down, the follower sees it up.
+        source
+            .set_backend_health_status("backend-2", &HealthStatus::Down)
+            .expect("control plane probe");
+        target
+            .set_backend_health_status("backend-2", &HealthStatus::Healthy)
+            .expect("follower probe");
+        source
+            .update_backend(&{
+                let mut b = source
+                    .get_backend("backend-2")
+                    .expect("backend")
+                    .expect("row");
+                b.weight = 7;
+                b
+            })
+            .expect("an operator edit");
+        target
+            .apply_replica(&prepared(&source).expect("prepare"), "edge-1", 2, "h2")
+            .expect("second apply");
+
+        let applied = target
+            .get_backend("backend-2")
+            .expect("backend")
+            .expect("row");
+        assert_eq!(applied.weight, 7, "the operator edit replicates");
+        assert_eq!(
+            applied.health_status,
+            HealthStatus::Healthy,
+            "the follower keeps what it probed"
+        );
+        assert_eq!(
+            canonical_hash(&source).expect("source hash"),
+            canonical_hash(&target).expect("target hash"),
+            "the probed statuses differ and the replica still re-encodes alike"
+        );
+
+        // A probe flip on the control plane moves nothing replicated.
+        let before = canonical_hash(&source).expect("hash");
+        source
+            .set_backend_health_status("backend-2", &HealthStatus::Healthy)
+            .expect("a flip");
+        assert_eq!(before, canonical_hash(&source).expect("hash"));
+    }
+
+    /// A check the blob turns off leaves the status where no probe moves
+    /// it: `unknown`, as the API's own edit does.
+    #[test]
+    fn a_check_turned_off_by_the_blob_lands_unknown() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        target
+            .create_certificate(&make_certificate("cert-1", CERT_KEY))
+            .expect("target holds the key");
+        target
+            .apply_replica(&prepared(&source).expect("prepare"), "edge-1", 1, "h1")
+            .expect("first apply");
+        target
+            .set_backend_health_status("backend-2", &HealthStatus::Down)
+            .expect("follower probe");
+        let mut off = source
+            .get_backend("backend-2")
+            .expect("backend")
+            .expect("row");
+        off.health_check_enabled = false;
+        source.update_backend(&off).expect("the check turned off");
+        target
+            .apply_replica(&prepared(&source).expect("prepare"), "edge-1", 2, "h2")
+            .expect("second apply");
+        assert_eq!(
+            target
+                .get_backend("backend-2")
+                .expect("backend")
+                .expect("row")
+                .health_status,
+            HealthStatus::Unknown
+        );
     }
 
     #[test]

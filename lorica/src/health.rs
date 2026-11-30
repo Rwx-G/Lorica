@@ -32,35 +32,42 @@ use tracing::{debug, info, warn};
 
 use lorica::proxy_wiring::{BackendConnections, ProxyConfig};
 use lorica::reload::reload_proxy_config;
+use lorica_core::connectors::http::Connector as HttpConnector;
+use lorica_core::upstreams::peer::HttpPeer;
+use lorica_http::RequestHeader;
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Process-wide HTTP client for backend health probes (v1.5.1
-/// audit M-10).
+/// Process-wide connector of the HTTP health check: the proxy's own
+/// (`lorica_core`), so a check reaches a backend the way the proxy does,
+/// with its SNI override and its HTTP/2 setting (h2c in plaintext, ALPN
+/// `h2` over TLS). A check over HTTP/1.1 and plain TLS used to fail
+/// against an h2c-only backend, or one that routes by SNI.
 ///
-/// Pre-fix, `http_probe` built a fresh `reqwest::Client` per
-/// invocation - one per backend per probe interval (default 5 s).
-/// Each build allocated a connection pool, TLS context, resolver
-/// state, and forced a fresh TCP handshake (no idle-pool reuse)
-/// plus a TLS context setup on every probe ; with 100 backends and
-/// a 5 s interval that was 20 client builds / s plus the connection
-/// churn. Mirrors the static-client precedent in
-/// `proxy_wiring/mirror_rewrite.rs::MIRROR_CLIENT` and
-/// `proxy_wiring/forward_auth.rs::FORWARD_AUTH_CLIENT`.
+/// One connector for the process, so successive checks of a backend reuse
+/// an idle connection from its pool instead of paying a handshake every
+/// time (v1.5.1 audit M-10, when this was a static reqwest client).
 ///
-/// Certificate verification is off (`http_client::unverified`) because
-/// operator backends commonly run with self-signed or wildcard certs
-/// that the proxy is not expected to validate (this is a liveness
-/// probe, not an end-to-end TLS chain check). The probe target
-/// is the operator-configured backend URL ; the trust boundary
-/// is the operator's network, not the public internet.
-static HEALTH_HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
-    lorica_tls::http_client::client_builder(lorica_tls::http_client::unverified())
-        .timeout(TCP_CONNECT_TIMEOUT)
-        .pool_max_idle_per_host(8)
-        .build()
-        .expect("build health-probe reqwest client (static config is infallible)")
+/// Certificate verification is off per peer ([`HttpCheck::peer`])
+/// because operator backends commonly run with self-signed or wildcard
+/// certs that the proxy is not expected to validate (this is a liveness
+/// probe, not an end-to-end TLS chain check). The probe target is the
+/// operator-configured backend; the trust boundary is the operator's
+/// network, not the public internet.
+static HEALTH_HTTP_CONNECTOR: Lazy<HttpConnector> = Lazy::new(|| {
+    // The binary installs the provider before anything else runs
+    // (`main`); a unit test has nobody to do it, and the connector's TLS
+    // context needs one.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    HttpConnector::new(None)
 });
+
+/// How long a checked connection may idle in the connector's pool.
+const HEALTH_HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Most body bytes a check reads after its status, to hand the
+/// connection back to the pool; a longer body closes it instead.
+const HEALTH_HTTP_DRAIN_MAX_BYTES: usize = 64 * 1024;
 
 /// Default drain timeout before force-closing a Closing backend.
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -608,12 +615,8 @@ fn escape_bytes(bytes: &[u8]) -> String {
 /// What one active probe of a backend reaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProbeTarget {
-    /// A GET of this URL; a 2xx answer is healthy.
-    Http {
-        /// `http://` or `https://` (after `tls_upstream`), the address,
-        /// then the check's path.
-        url: String,
-    },
+    /// A GET of the check's path; a 2xx answer is healthy.
+    Http(HttpCheck),
     /// A TCP connection to this `host:port`.
     TcpConnect {
         /// The backend's address.
@@ -628,6 +631,70 @@ enum ProbeTarget {
     },
 }
 
+/// How an HTTP check reaches its backend: the address, TLS, SNI and
+/// HTTP version the proxy uses for it, and the path to GET.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpCheck {
+    /// The backend's address.
+    address: String,
+    /// The backend's `tls_upstream`.
+    tls: bool,
+    /// The server name sent in the TLS handshake: the backend's
+    /// `tls_sni`, else the host of its address when that is a name. A
+    /// check has no route, so the route hostname the proxy falls back on
+    /// is not available; an IP address sends none. Empty in plaintext.
+    sni: String,
+    /// The backend's `h2_upstream`: HTTP/2 only, h2c in plaintext.
+    h2: bool,
+    /// The `Host` header: the SNI override when one is set, the address
+    /// otherwise.
+    host: String,
+    /// The check's path.
+    path: String,
+}
+
+impl HttpCheck {
+    fn of(backend: &Backend, path: &str) -> Self {
+        let override_sni = backend.tls_sni.clone().filter(|sni| !sni.is_empty());
+        let address_host = lorica_config::models::backend_address_host(&backend.address);
+        let address_names_a_host = address_host.parse::<std::net::IpAddr>().is_err();
+        let sni = match (&override_sni, backend.tls_upstream) {
+            (_, false) => String::new(),
+            (Some(sni), true) => sni.clone(),
+            (None, true) if address_names_a_host => address_host.to_string(),
+            (None, true) => String::new(),
+        };
+        Self {
+            address: backend.address.clone(),
+            tls: backend.tls_upstream,
+            sni,
+            h2: backend.h2_upstream,
+            host: override_sni.unwrap_or_else(|| backend.address.clone()),
+            path: path.to_string(),
+        }
+    }
+
+    /// The URL the check requests, for the logs.
+    fn url(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}{}", self.address, self.path)
+    }
+
+    /// The peer the connector dials, set as the proxy sets its own for
+    /// this backend, certificates unverified.
+    fn peer(&self) -> lorica_error::Result<HttpPeer> {
+        let mut peer = HttpPeer::new(&*self.address, self.tls, self.sni.clone())?;
+        if self.h2 {
+            peer.options.set_http_version(2, 2);
+        }
+        peer.options.verify_cert = false;
+        peer.options.verify_hostname = false;
+        peer.options.connection_timeout = Some(TCP_CONNECT_TIMEOUT);
+        peer.options.idle_timeout = Some(HEALTH_HTTP_IDLE_TIMEOUT);
+        Ok(peer)
+    }
+}
+
 /// The probe `backend`'s typed check asks for (Story 12.1, D-2).
 ///
 /// Read from `health_check` and never from the deprecated
@@ -636,16 +703,7 @@ enum ProbeTarget {
 /// before 1.11.0, byte for byte.
 fn probe_for(backend: &Backend) -> ProbeTarget {
     match &backend.health_check {
-        HealthCheck::Http { path } => {
-            let scheme = if backend.tls_upstream {
-                "https"
-            } else {
-                "http"
-            };
-            ProbeTarget::Http {
-                url: format!("{scheme}://{}{path}", backend.address),
-            }
-        }
+        HealthCheck::Http { path } => ProbeTarget::Http(HttpCheck::of(backend, path)),
         HealthCheck::TcpConnect => ProbeTarget::TcpConnect {
             address: backend.address.clone(),
         },
@@ -669,7 +727,7 @@ fn probe_for(backend: &Backend) -> ProbeTarget {
 /// Probe `backend` the way its check asks.
 async fn probe(backend: &Backend) -> ProbeOutcome {
     match probe_for(backend) {
-        ProbeTarget::Http { url } => ProbeOutcome::reading_nothing(http_probe(&url).await),
+        ProbeTarget::Http(check) => ProbeOutcome::reading_nothing(http_probe(&check).await),
         ProbeTarget::TcpConnect { address } => {
             ProbeOutcome::reading_nothing(tcp_probe(&address).await)
         }
@@ -709,23 +767,31 @@ async fn tcp_probe(address: &str) -> ProbeResult {
     }
 }
 
-/// Attempt an HTTP GET and check for a 2xx response.
+/// GET `check`'s path and check for a 2xx response.
 /// Returns Healthy if response is 2xx within the degraded threshold, Degraded if slow, Down on failure.
 ///
-/// Uses the process-wide [`HEALTH_HTTP_CLIENT`] so successive
-/// probes against the same backend reuse an idle TCP connection
-/// from the pool instead of paying for a fresh handshake +
-/// TLS context setup every time (v1.5.1 audit M-10).
-async fn http_probe(url: &str) -> ProbeResult {
+/// One deadline, [`TCP_CONNECT_TIMEOUT`], covers the connect, the
+/// request and the response header. The connection goes back to
+/// [`HEALTH_HTTP_CONNECTOR`]'s pool when its body is read whole within
+/// the same deadline and [`HEALTH_HTTP_DRAIN_MAX_BYTES`].
+async fn http_probe(check: &HttpCheck) -> ProbeResult {
     let start = Instant::now();
-
-    match HEALTH_HTTP_CLIENT.get(url).send().await {
-        Ok(resp) => {
+    let deadline = tokio::time::Instant::now() + TCP_CONNECT_TIMEOUT;
+    let url = check.url();
+    let peer = match check.peer() {
+        Ok(peer) => peer,
+        Err(e) => {
+            debug!(url = %url, error = %e, "HTTP health check: no peer for the address");
+            return ProbeResult::Down(ProbeFailure::HttpFailed);
+        }
+    };
+    match timeout_at(deadline, http_status(check, &peer, deadline)).await {
+        Ok(Ok(status)) => {
             let elapsed_ms = start.elapsed().as_millis();
-            if !resp.status().is_success() {
+            if !(200..300).contains(&status) {
                 debug!(
                     url = %url,
-                    status = resp.status().as_u16(),
+                    status = status,
                     "HTTP health check non-2xx response"
                 );
                 return ProbeResult::Down(ProbeFailure::HttpStatus);
@@ -741,11 +807,56 @@ async fn http_probe(url: &str) -> ProbeResult {
                 ProbeResult::Healthy
             }
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             debug!(url = %url, error = %e, "HTTP health check failed");
             ProbeResult::Down(ProbeFailure::HttpFailed)
         }
+        Err(_) => {
+            debug!(url = %url, "HTTP health check timed out");
+            ProbeResult::Down(ProbeFailure::HttpFailed)
+        }
     }
+}
+
+/// The status `peer` answers a GET of `check`'s path with. The session
+/// is handed back to the pool when its body ends before `deadline` and
+/// within [`HEALTH_HTTP_DRAIN_MAX_BYTES`], and dropped otherwise.
+async fn http_status(
+    check: &HttpCheck,
+    peer: &HttpPeer,
+    deadline: tokio::time::Instant,
+) -> lorica_error::Result<u16> {
+    let (mut session, _reused) = HEALTH_HTTP_CONNECTOR.get_http_session(peer).await?;
+    let mut request = RequestHeader::build("GET", check.path.as_bytes(), None)?;
+    request.insert_header(http::header::HOST, check.host.as_str())?;
+    session.write_request_header(Box::new(request)).await?;
+    session.finish_request_body().await?;
+    session.read_response_header().await?;
+    let status = session
+        .response_header()
+        .map(|header| header.status.as_u16())
+        .ok_or_else(|| {
+            lorica_error::Error::explain(
+                lorica_error::ErrorType::InvalidHTTPHeader,
+                "no response header",
+            )
+        })?;
+    let mut drained = 0usize;
+    let body_read = timeout_at(deadline, async {
+        while let Ok(Some(chunk)) = session.read_response_body().await {
+            drained += chunk.len();
+            if drained > HEALTH_HTTP_DRAIN_MAX_BYTES {
+                break;
+            }
+        }
+    })
+    .await;
+    if body_read.is_ok() && session.response_done() {
+        HEALTH_HTTP_CONNECTOR
+            .release_http_session(session, peer, Some(HEALTH_HTTP_IDLE_TIMEOUT))
+            .await;
+    }
+    Ok(status)
 }
 
 /// Connect to `address`, send `exchange.send`, and read until one of
@@ -1116,16 +1227,101 @@ mod tests {
 
     // ---- HTTP probe ----
 
+    fn http_check_of(address: &str) -> HttpCheck {
+        let mut backend = backend_checked_by(Some("/healthz"), false);
+        backend.address = address.to_string();
+        HttpCheck::of(&backend, "/healthz")
+    }
+
     #[tokio::test]
     async fn test_http_probe_unreachable() {
-        let result = http_probe("http://192.0.2.1:1/healthz").await;
+        let result = http_probe(&http_check_of("192.0.2.1:1")).await;
         assert_eq!(result, ProbeResult::Down(ProbeFailure::HttpFailed));
     }
 
     #[tokio::test]
     async fn test_http_probe_invalid_url() {
-        let result = http_probe("not-a-url").await;
+        let result = http_probe(&http_check_of("not-a-url")).await;
         assert_eq!(result, ProbeResult::Down(ProbeFailure::HttpFailed));
+    }
+
+    /// The first bytes a check of `backend` sends to a listener that
+    /// answers nothing.
+    async fn first_bytes_of_a_check(mut backend: Backend, wanted: usize) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: listener");
+        backend.address = listener
+            .local_addr()
+            .expect("test setup: local address")
+            .to_string();
+        let read = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("the check connects");
+            let mut bytes = vec![0u8; wanted];
+            let mut filled = 0;
+            while filled < wanted {
+                match socket.read(&mut bytes[filled..]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => filled += n,
+                }
+            }
+            bytes.truncate(filled);
+            bytes
+        });
+        let ProbeTarget::Http(check) = probe_for(&backend) else {
+            panic!("an http check");
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), http_probe(&check)).await;
+        read.await.expect("the listener task ends")
+    }
+
+    #[tokio::test]
+    async fn an_h2_backend_in_plaintext_is_checked_over_h2c() {
+        let mut backend = backend_checked_by(Some("/healthz"), false);
+        backend.h2_upstream = true;
+        let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let sent = first_bytes_of_a_check(backend, preface.len()).await;
+        assert_eq!(sent, preface, "the HTTP/2 connection preface");
+    }
+
+    #[tokio::test]
+    async fn a_tls_backend_with_an_sni_override_is_checked_with_that_name() {
+        let mut backend = backend_checked_by(Some("/healthz"), true);
+        backend.tls_sni = Some("internal.example.org".to_string());
+        // A ClientHello fits in the first kilobyte read.
+        let sent = first_bytes_of_a_check(backend, 512).await;
+        assert_eq!(sent.first(), Some(&0x16), "a TLS handshake record");
+        assert!(
+            sent.windows(b"internal.example.org".len())
+                .any(|window| window == b"internal.example.org"),
+            "the ClientHello names the SNI override"
+        );
+    }
+
+    #[test]
+    fn the_check_takes_the_sni_and_http_version_the_proxy_uses() {
+        let mut backend = backend_checked_by(Some("/healthz"), true);
+        backend.address = "backend.example.com:8443".to_string();
+        let check = HttpCheck::of(&backend, "/healthz");
+        assert_eq!(check.sni, "backend.example.com", "the address names a host");
+        assert_eq!(check.host, "backend.example.com:8443");
+        assert!(!check.h2);
+
+        backend.tls_sni = Some("internal.example.org".to_string());
+        backend.h2_upstream = true;
+        let check = HttpCheck::of(&backend, "/healthz");
+        assert_eq!(check.sni, "internal.example.org");
+        assert_eq!(check.host, "internal.example.org");
+        assert!(check.h2);
+
+        backend.address = "192.0.2.10:8443".to_string();
+        backend.tls_sni = None;
+        assert_eq!(HttpCheck::of(&backend, "/").sni, "", "an IP sends no SNI");
+
+        backend.tls_upstream = false;
+        backend.tls_sni = Some("internal.example.org".to_string());
+        assert_eq!(HttpCheck::of(&backend, "/").sni, "", "plaintext sends none");
     }
 
     // ---- Probe selection ----
@@ -1167,9 +1363,12 @@ mod tests {
             for path in ["/healthz", "/ready?deep=1", "/"] {
                 let backend = backend_checked_by(Some(path), tls_upstream);
                 let expected = url_before_1_11_0(&backend).expect("a path is set");
+                let ProbeTarget::Http(check) = probe_for(&backend) else {
+                    panic!("an http check, path {path}");
+                };
                 assert_eq!(
-                    probe_for(&backend),
-                    ProbeTarget::Http { url: expected },
+                    check.url(),
+                    expected,
                     "path {path}, tls_upstream {tls_upstream}"
                 );
             }
@@ -1194,12 +1393,10 @@ mod tests {
         backend.set_health_check(HealthCheck::Http {
             path: "/typed".to_string(),
         });
-        assert_eq!(
-            probe_for(&backend),
-            ProbeTarget::Http {
-                url: "http://192.0.2.10:8080/typed".to_string()
-            }
-        );
+        let ProbeTarget::Http(check) = probe_for(&backend) else {
+            panic!("an http check");
+        };
+        assert_eq!(check.url(), "http://192.0.2.10:8080/typed");
         backend.set_health_check(HealthCheck::TcpConnect);
         assert!(matches!(
             probe_for(&backend),

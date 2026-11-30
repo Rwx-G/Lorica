@@ -3,6 +3,7 @@
   import {
     ROUTE_DEFAULTS,
     moveCompressionEncoding,
+    numberInputText,
     toggleCompressionEncoding,
     validateCompressionSettings,
   } from '../../lib/route-form';
@@ -229,8 +230,9 @@
         <div class="form-group" class:modified={isModified('cors_max_age_s')}>
           <label for="cors-max-age">Max age (s)</label>
           {#if isImported('cors_max_age_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="cors-max-age" type="number" min="0" max="86400" bind:value={form.cors_max_age_s} placeholder="No limit" onblur={checkCorsMaxAge} oninput={checkCorsMaxAge} />
+          <input id="cors-max-age" type="number" min="0" max="86400" bind:value={() => form.cors_max_age_s, (v) => { form.cors_max_age_s = numberInputText(v); }} placeholder="Not sent" onblur={checkCorsMaxAge} oninput={checkCorsMaxAge} />
           {#if corsMaxAgeError}<span class="field-error" role="alert">{corsMaxAgeError}</span>{/if}
+          <span class="hint">0 = preflight not cached. Empty = header not sent.</span>
         </div>
       </div>
     </div>
@@ -307,7 +309,7 @@
   <section class="subsection">
     <SubsectionHeader
       title="Compression"
-      description="gzip / brotli encoding of responses that advertise a matching Accept-Encoding header."
+      description="Encode responses for clients whose Accept-Encoding names one of the route's encodings."
       accent="teal"
       onhelp={() => { activeHelp = 'section:compression'; }}
     />
@@ -430,25 +432,29 @@
 {:else if activeHelp === 'section:cors'}
   <HelpModal title="CORS" onclose={() => { activeHelp = null; }}>
     <p>
-      When at least one origin is listed, Lorica emits the required
-      <code>Access-Control-*</code> headers on every response and handles
-      preflight <code>OPTIONS</code> requests automatically. No need to
-      configure these manually.
+      When at least one origin is listed, Lorica adds the
+      <code>Access-Control-*</code> headers below to every response of
+      the route, preflight <code>OPTIONS</code> answers included. The
+      preflight itself still reaches the backend, which answers it.
     </p>
     <p>Emitted on the response:</p>
     <ul>
-      <li><code>Access-Control-Allow-Origin</code> - echoes the client's
-        <code>Origin</code> header when it matches one of the listed
-        allowed origins.</li>
+      <li><code>Access-Control-Allow-Origin</code> - the client's
+        <code>Origin</code>, echoed when it is one of the listed origins,
+        with <code>Vary: Origin</code> so a shared cache keeps one answer
+        per origin. An origin that is not listed gets no
+        <code>Access-Control-Allow-Origin</code>, and the browser refuses
+        the response. With <code>*</code> listed, every response carries
+        <code>*</code>.</li>
       <li><code>Access-Control-Allow-Methods</code> - the list you
         configure.</li>
-      <li><code>Access-Control-Max-Age</code> - caches the preflight
-        on the client.</li>
+      <li><code>Access-Control-Max-Age</code> - how long the client caches
+        the preflight. 0 = not cached; empty = the header is not sent.</li>
     </ul>
     <p>
-      Using <code>*</code> for any origin disables credentials
-      (<code>Access-Control-Allow-Credentials</code> is omitted) per the
-      CORS spec.
+      Lorica never sends <code>Access-Control-Allow-Credentials</code>. A
+      backend that needs credentialed requests sends it itself, and
+      browsers refuse it next to <code>*</code>.
     </p>
   </HelpModal>
 {:else if activeHelp === 'section:path_rewrite'}
@@ -487,7 +493,7 @@
       <li><strong>Pattern</strong> + <strong>Replacement</strong>.</li>
       <li><strong>is_regex</strong>: plain-text find/replace by default,
         or Rust regex when ticked.</li>
-      <li><strong>max_replacements</strong>: cap per response (0 =
+      <li><strong>max_replacements</strong>: cap per response (empty =
         unlimited). Protects against runaway matches on large pages.</li>
     </ul>
     <p>
@@ -499,8 +505,8 @@
     <p>
       <strong>Mutually exclusive with caching</strong>. If a rule exists
       AND the route has cache enabled, Lorica silently skips the rewrite
-      to avoid serving stale rewritten bytes after a rule edit. Tracked
-      in the backlog - will turn into an inline warn banner.
+      to avoid serving stale rewritten bytes after a rule edit. The Cache
+      tab warns when both are on.
     </p>
   </HelpModal>
 {:else if activeHelp === 'section:compression'}
@@ -525,6 +531,11 @@
       as it is written. On a route with a <code>Response body rewrite</code>,
       a response the rewrite edits is compressed after it. With the cache
       on, the compressed and plain variants of a URL are cached apart.
+    </p>
+    <p>
+      A route with both a response body rewrite and the cache on skips the
+      rewrite, and the responses the rewrite would have edited also go out
+      uncompressed.
     </p>
   </HelpModal>
 {:else if activeHelp === 'compression_enabled'}

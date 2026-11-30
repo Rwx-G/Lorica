@@ -61,6 +61,17 @@
 //! AC #1). The `every_global_setting_is_explicitly_routed` test
 //! forces every future `GlobalSettings` field through an explicit
 //! replicate-or-node-local decision at compile time.
+//!
+//! A backend's `health_status` is a node-local observation, not
+//! configuration: every node runs its own health loop against the
+//! backends it reaches, and a backend down from the control plane may
+//! be up from a follower in another network. The blob keeps the field,
+//! so a decoder of any 1.11.0 build reads it, but always carries
+//! [`REPLICATED_HEALTH_STATUS`]; a follower's apply keeps the status it
+//! probed ([`crate::store::ConfigStore::apply_replica`]). The health
+//! loop's flips therefore move no fleet hash and start no replication
+//! round. `lifecycle_state` does replicate: a drain is the operator's
+//! decision, and every node must stop sending the backend new traffic.
 
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +83,11 @@ use crate::models::{
     SecurityHeaderPreset, SlaConfig, SpoofedFallback, Stream, StreamBackend, StreamSlaConfig,
 };
 use crate::store::ConfigStore;
+
+/// The `health_status` every backend carries in the blob: the value a
+/// backend nobody has probed yet holds (see the module doc).
+pub const REPLICATED_HEALTH_STATUS: crate::models::HealthStatus =
+    crate::models::HealthStatus::Unknown;
 
 /// Version stamped into every canonical blob so a future shape change
 /// is detectable instead of silently mis-decoded.
@@ -788,6 +804,9 @@ pub fn canonical_config(store: &ConfigStore) -> Result<CanonicalConfig> {
     }
     for provider in &mut cfg.dns_providers {
         provider.config = secret_digest(&provider.config);
+    }
+    for backend in &mut cfg.backends {
+        backend.health_status = REPLICATED_HEALTH_STATUS;
     }
 
     sort_by_canonical_repr(&mut cfg.routes);

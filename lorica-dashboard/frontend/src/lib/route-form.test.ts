@@ -19,6 +19,10 @@ import {
   WAF_BODY_SCAN_MAX_BYTES,
   WAF_BODY_SCAN_MIN_BYTES,
   WAF_BODY_SCAN_MIN_MB,
+  TAB_FIELDS,
+  numberInputText,
+  protectionRecordsNaming,
+  validateNodeSelectorText,
   type RouteFormState,
 } from './route-form';
 import {
@@ -530,21 +534,10 @@ describe('validateRouteForm', () => {
     expect(validateRouteForm(makeForm({ max_body_mb: '-1' }))).toContain('Max body size');
   });
 
-  it('returns error for negative rate limit RPS', () => {
-    expect(validateRouteForm(makeForm({ rate_limit_rps: '-5' }))).toContain('Rate limit RPS');
-  });
-
-  it('returns error for negative rate limit burst', () => {
-    expect(validateRouteForm(makeForm({ rate_limit_burst: '-1' }))).toContain('Rate limit burst');
-  });
-
-  it('returns error when burst < RPS', () => {
-    const err = validateRouteForm(makeForm({ rate_limit_rps: '100', rate_limit_burst: '50' }));
-    expect(err).toContain('burst must be >= RPS');
-  });
-
-  it('accepts burst equal to RPS', () => {
-    expect(validateRouteForm(makeForm({ rate_limit_rps: '100', rate_limit_burst: '100' }))).toBe('');
+  it('refuses a Basic auth username with no password, new or stored', () => {
+    expect(validateRouteForm(makeForm({ basic_auth_username: 'alice' }))).toContain('Basic auth needs a password');
+    expect(validateRouteForm(makeForm({ basic_auth_username: 'alice', basic_auth_password: 's3cret' }))).toBe('');
+    expect(validateRouteForm(makeForm({ basic_auth_username: 'alice', basic_auth_has_password: true }))).toBe('');
   });
 
   it('returns error for invalid IP allowlist', () => {
@@ -709,16 +702,46 @@ describe('routeToFormState', () => {
     expect(formStateToUpdateRequest(form).waf_body_scan_max_bytes).toBe(0);
   });
 
-  it('converts rate limits to strings', () => {
-    const form = routeToFormState(mockRoute);
-    expect(form.rate_limit_rps).toBe('100');
-    expect(form.rate_limit_burst).toBe('200');
+  it('shows a legacy rate limit as the token bucket the proxy enforces it as', () => {
+    // RateLimit::from_legacy: capacity the burst, refilled at the rate.
+    const form = routeToFormState({ ...mockRoute, rate_limit: null });
+    expect(form.rate_limit_capacity).toBe(200);
+    expect(form.rate_limit_refill_per_sec).toBe(100);
+    expect(form.rate_limit_scope).toBe('per_ip');
+    // No burst: the rate is the capacity.
+    const noBurst = routeToFormState({ ...mockRoute, rate_limit: null, rate_limit_burst: null });
+    expect(noBurst.rate_limit_capacity).toBe(100);
   });
 
-  it('converts null rate limits to empty strings', () => {
-    const form = routeToFormState({ ...mockRoute, rate_limit_rps: null, rate_limit_burst: null });
-    expect(form.rate_limit_rps).toBe('');
-    expect(form.rate_limit_burst).toBe('');
+  it('saves a legacy rate limit as rate_limit and clears the legacy pair', () => {
+    const form = routeToFormState({ ...mockRoute, rate_limit: null });
+    const req = formStateToUpdateRequest(form);
+    expect(req.rate_limit).toEqual({ capacity: 200, refill_per_sec: 100, scope: 'per_ip' });
+    expect(req.rate_limit_rps).toBe(0);
+    expect(req.rate_limit_burst).toBe(0);
+  });
+
+  it('prefers the structured rate limit over the legacy pair', () => {
+    const form = routeToFormState({
+      ...mockRoute,
+      rate_limit: { capacity: 7, refill_per_sec: 3, scope: 'per_route' },
+    });
+    expect(form.rate_limit_capacity).toBe(7);
+    expect(form.rate_limit_scope).toBe('per_route');
+  });
+
+  it('reads the forward-auth verdict cache back', () => {
+    const form = routeToFormState({
+      ...mockRoute,
+      forward_auth: { address: 'http://authelia/verify', timeout_ms: 2000, response_headers: [], verdict_cache_ttl_ms: 15000 },
+    });
+    expect(form.forward_auth_verdict_cache_ttl_ms).toBe(15000);
+  });
+
+  it('shows no rate limit when neither is set', () => {
+    const form = routeToFormState({ ...mockRoute, rate_limit: null, rate_limit_rps: null, rate_limit_burst: null });
+    expect(form.rate_limit_capacity).toBe('');
+    expect(form.rate_limit_refill_per_sec).toBe('');
   });
 
   it('converts ip_allowlist to newline-separated text', () => {
@@ -796,11 +819,10 @@ describe('formStateToCreateRequest', () => {
     expect(req.certificate_id).toBeUndefined();
   });
 
-  it('converts rate limit strings to numbers', () => {
-    const form = { ...ROUTE_DEFAULTS, hostname: 'test.com', rate_limit_rps: '100', rate_limit_burst: '200' };
-    const req = formStateToCreateRequest(form);
-    expect(req.rate_limit_rps).toBe(100);
-    expect(req.rate_limit_burst).toBe(200);
+  it('never writes the legacy rate limit pair on create', () => {
+    const req = formStateToCreateRequest({ ...ROUTE_DEFAULTS, hostname: 'test.com' });
+    expect(req.rate_limit_rps).toBeUndefined();
+    expect(req.rate_limit_burst).toBeUndefined();
   });
 
   it('converts max_body_mb to bytes', () => {
@@ -1235,7 +1257,15 @@ describe('forward_auth', () => {
       address: 'http://authelia/verify',
       timeout_ms: 2000,
       response_headers: ['Remote-User', 'Remote-Groups'],
+      verdict_cache_ttl_ms: 0,
     });
+  });
+
+  it('sends the verdict cache on every save, since the API resets an absent one to 0', () => {
+    const form = fa({ forward_auth_address: 'http://authelia/verify', forward_auth_verdict_cache_ttl_ms: 15000 });
+    expect(formStateToUpdateRequest(form).forward_auth?.verdict_cache_ttl_ms).toBe(15000);
+    expect(validateRouteForm(form)).toBe('');
+    expect(validateRouteForm({ ...form, forward_auth_verdict_cache_ttl_ms: 60001 })).toContain('verdict cache');
   });
 
   it('validateRouteForm rejects non-absolute URL', () => {
@@ -1841,9 +1871,9 @@ describe('getModifiedFields', () => {
   });
 
   it('detects changed string fields', () => {
-    const form = { ...ROUTE_DEFAULTS, rate_limit_rps: '50' };
+    const form = { ...ROUTE_DEFAULTS, max_connections: '50' };
     const modified = getModifiedFields(form);
-    expect(modified.has('rate_limit_rps')).toBe(true);
+    expect(modified.has('max_connections')).toBe(true);
   });
 
   it('detects non-empty path_rules', () => {
@@ -2203,3 +2233,189 @@ describe('route compression settings', () => {
     expect(getModifiedFields(makeForm({ compression_encodings: ['br', 'gzip', 'zstd'] })).has('compression_encodings')).toBe(true);
   });
 });
+
+describe('route drawer contract fixes (1.11.0 audit)', () => {
+  function form(overrides: Partial<RouteFormState> = {}): RouteFormState {
+    return { ...ROUTE_DEFAULTS, hostname: 'a.example.com', ...overrides };
+  }
+
+  it('numberInputText keeps a numeric input as text and a cleared one as empty', () => {
+    expect(numberInputText(12)).toBe('12');
+    expect(numberInputText(0)).toBe('0');
+    expect(numberInputText(null)).toBe('');
+    expect(numberInputText(undefined)).toBe('');
+    expect(numberInputText('7')).toBe('7');
+  });
+
+  it('spells "inherit the global" for the spoofed AI fallback with the inherit flag on update', () => {
+    const update = formStateToUpdateRequest(form({ ai_bot_spoofed_fallback: '' }));
+    expect(update.ai_bot_spoofed_fallback_inherit).toBe(true);
+    expect(update.ai_bot_spoofed_fallback).toBeUndefined();
+    const pinned = formStateToUpdateRequest(form({ ai_bot_spoofed_fallback: 'log' }));
+    expect(pinned.ai_bot_spoofed_fallback).toBe('log');
+    expect(pinned.ai_bot_spoofed_fallback_inherit).toBeUndefined();
+    const created = formStateToCreateRequest(form({ ai_bot_spoofed_fallback: '' }));
+    expect(created.ai_bot_spoofed_fallback).toBeUndefined();
+  });
+
+  it('sends 0 retries and a 0 max age as values, and clears an emptied field with null', () => {
+    const zero = formStateToUpdateRequest(form({ retry_attempts: '0', cors_max_age_s: '0' }));
+    expect(zero.retry_attempts).toBe(0);
+    expect(zero.cors_max_age_s).toBe(0);
+    const cleared = formStateToUpdateRequest(form({ retry_attempts: '', cors_max_age_s: '' }));
+    expect(cleared.retry_attempts).toBeNull();
+    expect(cleared.cors_max_age_s).toBeNull();
+    const created = formStateToCreateRequest(form({ retry_attempts: '', cors_max_age_s: '' }));
+    expect(created.retry_attempts).toBeUndefined();
+    expect(created.cors_max_age_s).toBeUndefined();
+  });
+
+  it('points a path-rule error at the Routing tab, which exists', () => {
+    const rule = {
+      path: '/api',
+      match_type: 'prefix',
+      backend_ids: [],
+      cache_enabled: null,
+      cache_ttl_s: null,
+      response_headers: '',
+      response_headers_remove: '',
+      rate_limit_rps: '',
+      rate_limit_burst: '',
+      redirect_to: '',
+      return_status: '42',
+    };
+    const result = validateRouteFormWithTab(form({ path_rules: [rule] }));
+    expect(result.message).toContain('Path rule #1');
+    expect(result.tab).toBe('routing');
+    expect(Object.keys(TAB_FIELDS)).toContain(result.tab);
+  });
+
+  it('maps an API message to its tab through the error-class prefix', () => {
+    expect(inferTabFromBackendError('bad request: max_connections must be in 0..=1000000')).toBe('protection');
+    expect(inferTabFromBackendError('unprocessable: compression_gzip_level must be 1..=9')).toBe('transform');
+    expect(inferTabFromBackendError('bad request: ip_denylist: `x` is not a valid IP or CIDR')).toBe('security');
+    expect(inferTabFromBackendError('bad request: basic_auth_password is required')).toBe('security');
+  });
+
+  it('lists enabled and group_name on the General tab', () => {
+    expect(TAB_FIELDS.general).toEqual(expect.arrayContaining(['enabled', 'group_name', 'node_selector']));
+  });
+
+  it('keeps a cache cap under half a MiB instead of rounding it to "no cap"', () => {
+    const route = routeToFormState({ ...baseRoute(), cache_max_bytes: 262_144 });
+    expect(route.cache_max_mb).toBeGreaterThan(0);
+    expect(formStateToUpdateRequest(route).cache_max_bytes).toBe(262_144);
+  });
+
+  it('round-trips the node selector and checks each name', () => {
+    const route = routeToFormState({ ...baseRoute(), node_selector: ['edge-1', 'edge-2'] });
+    expect(route.node_selector).toBe('edge-1, edge-2');
+    expect(formStateToUpdateRequest(route).node_selector).toEqual(['edge-1', 'edge-2']);
+    expect(formStateToUpdateRequest(form({ node_selector: '' })).node_selector).toEqual([]);
+    expect(formStateToCreateRequest(form({ node_selector: '' })).node_selector).toBeUndefined();
+    expect(validateNodeSelectorText('edge-1, Edge 2')).toContain('Edge 2');
+    expect(validateRouteFormWithTab(form({ node_selector: 'Bad Name' })).tab).toBe('general');
+  });
+
+  it('refuses a cleared required number field instead of sending null', () => {
+    const cleared = form({ cache_ttl_s: null as unknown as number });
+    expect(validateRouteFormWithTab(cleared)).toEqual({
+      message: expect.stringContaining('Cache TTL'),
+      tab: 'cache',
+    });
+    expect(validateRouteForm(form({ connect_timeout_s: null as unknown as number }))).toContain('Connect timeout');
+  });
+
+  it('checks IP list entries as addresses, not by the presence of a dot', () => {
+    expect(validateRouteForm(form({ ip_denylist: '10.0.0.0/8\n192.0.2.300' }))).toContain('192.0.2.300');
+    expect(validateRouteForm(form({ ip_allowlist: '10.0.0.0/8\n2001:db8::/32' }))).toBe('');
+  });
+
+  it('finds the protection records holding one of the route names', () => {
+    const record = (hostname: string, aliases: string[] = []) => ({
+      id: hostname,
+      route_id: 'gone',
+      hostname,
+      hostname_aliases: aliases,
+      path_prefix: '/',
+      deleted_by: 'token',
+      deleted_at: '2026-11-01T00:00:00Z',
+      controls: [],
+      readable: true,
+    });
+    const records = [record('shop.example.com'), record('other.example.com', ['www.example.com'])];
+    expect(protectionRecordsNaming(records, { hostname: 'SHOP.example.com', hostname_aliases: '' }).map((r) => r.id))
+      .toEqual(['shop.example.com']);
+    expect(protectionRecordsNaming(records, { hostname: 'x.example.com', hostname_aliases: 'www.example.com' }).map((r) => r.id))
+      .toEqual(['other.example.com']);
+    expect(protectionRecordsNaming(records, { hostname: 'none.example.com', hostname_aliases: '' })).toEqual([]);
+  });
+});
+
+function baseRoute(): RouteResponse {
+  return {
+    id: 'r1',
+    hostname: 'a.example.com',
+    path_prefix: '/',
+    backends: [],
+    certificate_id: null,
+    load_balancing: 'round_robin',
+    waf_enabled: false,
+    waf_mode: 'detection',
+    enabled: true,
+    force_https: false,
+    redirect_hostname: null,
+    redirect_to: null,
+    hostname_aliases: [],
+    proxy_headers: {},
+    response_headers: {},
+    security_headers: 'moderate',
+    connect_timeout_s: 5,
+    read_timeout_s: 60,
+    send_timeout_s: 60,
+    strip_path_prefix: null,
+    add_path_prefix: null,
+    path_rewrite_pattern: null,
+    path_rewrite_replacement: null,
+    access_log_enabled: true,
+    proxy_headers_remove: [],
+    response_headers_remove: [],
+    max_request_body_bytes: null,
+    waf_body_scan_max_bytes: null,
+    websocket_enabled: true,
+    rate_limit_rps: null,
+    rate_limit_burst: null,
+    ip_allowlist: [],
+    ip_denylist: [],
+    cors_allowed_origins: [],
+    cors_allowed_methods: [],
+    cors_max_age_s: null,
+    compression_enabled: false,
+    compression_encodings: ['gzip', 'br', 'zstd'],
+    compression_gzip_level: 6,
+    compression_brotli_level: 6,
+    compression_zstd_level: 6,
+    retry_attempts: null,
+    cache_enabled: false,
+    cache_ttl_s: 300,
+    cache_max_bytes: 52_428_800,
+    max_connections: null,
+    slowloris_threshold_ms: 5000,
+    auto_ban_threshold: null,
+    auto_ban_duration_s: 3600,
+    path_rules: [],
+    return_status: null,
+    sticky_session: false,
+    basic_auth_username: null,
+    stale_while_revalidate_s: 10,
+    stale_if_error_s: 60,
+    retry_on_methods: [],
+    maintenance_mode: false,
+    error_page_html: null,
+    cache_vary_headers: [],
+    header_rules: [],
+    traffic_splits: [],
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+}

@@ -546,12 +546,36 @@ fn test_pick_consistent_hash_returns_none_without_client_ip() {
     assert!(pick_consistent_hash(&backends, Some("")).is_none());
 }
 
+/// A pool of backends named by hostname used to fall back to round
+/// robin: no address parsed as a socket address, so the ring was empty.
 #[test]
-fn test_pick_consistent_hash_returns_none_for_uds_only_pool() {
-    // UDS addresses do not parse as `SocketAddr`; the helper signals the
-    // caller (via `None`) that it must fall back to weighted round-robin.
-    let backends: [(&str, i32); 2] = [("unix:/run/a.sock", 1), ("unix:/run/b.sock", 1)];
-    assert!(pick_consistent_hash(&backends, Some("203.0.113.5")).is_none());
+fn test_pick_consistent_hash_keys_a_hostname_pool_by_name() {
+    let backends: [(&str, i32); 3] = [
+        ("app-1.internal.example.org:8080", 1),
+        ("app-2.internal.example.org:8080", 1),
+        ("app-3.internal.example.org:8080", 1),
+    ];
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for i in 0..100u32 {
+        let ip: String = format!("203.0.113.{}", i % 254 + 1);
+        let first = pick_consistent_hash(&backends, Some(&ip)).expect("hashed by name");
+        assert_eq!(
+            pick_consistent_hash(&backends, Some(&ip)),
+            Some(first),
+            "the same client sticks to the same backend"
+        );
+        seen.insert(first);
+    }
+    assert!(seen.len() >= 2, "the ring holds every name: {seen:?}");
+
+    // A mixed pool keeps every member on the ring.
+    let mixed: [(&str, i32); 2] = [("10.0.0.1:8080", 1), ("app.internal.example.org:8080", 1)];
+    let mut hit: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for i in 0..100u32 {
+        let ip: String = format!("198.51.100.{}", i % 254 + 1);
+        hit.insert(pick_consistent_hash(&mixed, Some(&ip)).expect("hashed"));
+    }
+    assert_eq!(hit.len(), 2, "both members are reachable: {hit:?}");
 }
 
 #[test]
@@ -2287,39 +2311,33 @@ fn test_basic_auth_cache_key_changes_on_password() {
 // ---- Retry on methods filtering ----
 
 #[test]
-fn test_retry_on_methods_empty_allows_all() {
+fn a_route_without_retry_attempts_leaves_the_proxy_fail_safe() {
     let route = make_route("r1", "example.com", "/", true);
-    // retry_on_methods is empty by default - all methods eligible
-    assert!(route.retry_on_methods.is_empty());
-    // With retry_attempts set, max_request_retries should return Some
-    let mut r = route;
-    r.retry_attempts = Some(3);
-    assert_eq!(r.retry_attempts, Some(3));
+    assert_eq!(route_upstream_attempts(&route, "GET"), None);
 }
 
 #[test]
-fn test_retry_on_methods_filters_post() {
+fn retry_attempts_counts_retries_after_the_first_attempt() {
+    let mut route = make_route("r1", "example.com", "/", true);
+    // 0 is "never retry": one attempt, not the proxy's default.
+    route.retry_attempts = Some(0);
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(1));
+    // N retries are N + 1 attempts.
+    route.retry_attempts = Some(2);
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(3));
+    // An empty method list lists every method.
+    assert_eq!(route_upstream_attempts(&route, "POST"), Some(3));
+}
+
+#[test]
+fn a_method_the_route_does_not_list_is_never_retried() {
     let mut route = make_route("r1", "example.com", "/", true);
     route.retry_attempts = Some(2);
-    route.retry_on_methods = vec!["GET".to_string(), "HEAD".to_string()];
-
-    // POST is not in the list - should be filtered out
-    let method = "POST";
-    let eligible = route.retry_on_methods.is_empty()
-        || route
-            .retry_on_methods
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(method));
-    assert!(!eligible, "POST should not be eligible for retry");
-
-    // GET is in the list - should be eligible
-    let method = "GET";
-    let eligible = route.retry_on_methods.is_empty()
-        || route
-            .retry_on_methods
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(method));
-    assert!(eligible, "GET should be eligible for retry");
+    route.retry_on_methods = vec!["GET".to_string(), "head".to_string()];
+    // Not listed: one attempt, not the proxy's default.
+    assert_eq!(route_upstream_attempts(&route, "POST"), Some(1));
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(3));
+    assert_eq!(route_upstream_attempts(&route, "HEAD"), Some(3));
 }
 
 // ---- Stale cache config per route ----
@@ -4895,5 +4913,241 @@ mod proxy_protocol_client_address {
         assert!(!proxy.is_purge(&proxied, &ctx));
         let (direct, _client) = session(None, purge).await;
         assert!(proxy.is_purge(&direct, &ctx));
+    }
+}
+
+/// Route stages driven through the `ProxyHttp` hooks on a real HTTP/1
+/// session, for the decisions a pure helper cannot show on its own:
+/// where the mirror is set up in `request_filter`, the headers
+/// `response_filter` writes, and what the retry hooks hand the proxy.
+mod route_stage_hooks {
+    use super::*;
+    use lorica_core::protocols::l4::stream::Stream as L4Stream;
+    use lorica_core::protocols::{GetSocketDigest, SocketDigest};
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+
+    /// An HTTP/1 session reading `request` over a loopback socket. The
+    /// client half is returned so the socket stays open.
+    async fn open_session(request: &str) -> (Session, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: bind");
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("test setup: connect");
+        let (server, _peer) = listener.accept().await.expect("test setup: accept");
+        let mut stream = L4Stream::from(server);
+        let digest = SocketDigest::from_raw_fd(stream.as_raw_fd());
+        stream.set_socket_digest(digest);
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("test setup: write");
+        let mut session = Session::new_h1(Box::new(stream));
+        assert!(session
+            .downstream_session
+            .read_request()
+            .await
+            .expect("test setup: a request"));
+        (session, client)
+    }
+
+    /// A proxy serving `routes`, each linked to the first of `backends`.
+    fn proxy(routes: Vec<Route>, backends: Vec<Backend>) -> LoricaProxy {
+        let links = match backends.first() {
+            Some(first) => routes
+                .iter()
+                .map(|r| (r.id.clone(), first.id.clone()))
+                .collect(),
+            None => vec![],
+        };
+        let config = ProxyConfig::from_store(
+            routes,
+            backends,
+            vec![],
+            links,
+            ProxyConfigGlobals::default(),
+        );
+        LoricaProxy::new(
+            Arc::new(ArcSwap::from_pointee(config)),
+            Arc::new(LogBuffer::new(8)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(SlaCollector::new()),
+        )
+    }
+
+    fn mirrored_route(ip_denylist: &[&str]) -> Route {
+        let mut route = make_route("r-mirror", "mirror.example.com", "/", true);
+        route.mirror = Some(MirrorConfig {
+            backend_ids: vec!["b-shadow".into()],
+            sample_percent: 100,
+            timeout_ms: 1_000,
+            max_body_bytes: 1_024,
+        });
+        route.ip_denylist = ip_denylist.iter().map(|e| (*e).to_string()).collect();
+        route
+    }
+
+    const POST_WITH_BODY: &str =
+        "POST /submit HTTP/1.1\r\nHost: mirror.example.com\r\nContent-Length: 5\r\n\r\nhello";
+
+    #[tokio::test]
+    async fn a_request_the_route_refuses_sets_no_mirror_up() {
+        // Control: the same request on a route that lets it through
+        // has its mirror armed, so the assertion below is not vacuous.
+        let backends = vec![
+            make_backend("b-primary", "127.0.0.1:1"),
+            make_backend("b-shadow", "127.0.0.1:2"),
+        ];
+        let open = proxy(vec![mirrored_route(&[])], backends.clone());
+        let (mut session, _client) = open_session(POST_WITH_BODY).await;
+        let mut ctx = open.new_ctx();
+        let answered = open
+            .request_filter(&mut session, &mut ctx)
+            .await
+            .expect("the filter runs");
+        assert!(!answered, "an allowed request is proxied");
+        assert!(ctx.mirror_pending.is_some(), "its mirror is armed");
+
+        // The IP denylist refuses every client: no mirror copy.
+        let denied = proxy(vec![mirrored_route(&["0.0.0.0/0", "::/0"])], backends);
+        let (mut session, _client) = open_session(POST_WITH_BODY).await;
+        let mut ctx = denied.new_ctx();
+        let answered = denied
+            .request_filter(&mut session, &mut ctx)
+            .await
+            .expect("the filter runs");
+        assert!(answered, "the denylist answers the request");
+        assert!(
+            ctx.mirror_pending.is_none(),
+            "a refused request must not arm the mirror"
+        );
+    }
+
+    async fn response_headers(
+        allowed_origins: &[&str],
+        request_origin: Option<&str>,
+        upstream_vary: Option<&str>,
+    ) -> lorica_http::ResponseHeader {
+        let origin = request_origin
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        let request = format!("GET / HTTP/1.1\r\nHost: cors.example.com\r\n{origin}\r\n");
+        let (mut session, _client) = open_session(&request).await;
+        let mut route = make_route("r-cors", "cors.example.com", "/", true);
+        route.security_headers = "none".into();
+        route.cors_allowed_origins = allowed_origins.iter().map(|o| (*o).to_string()).collect();
+        let proxy = proxy(vec![], vec![]);
+        let mut ctx = proxy.new_ctx();
+        ctx.route_snapshot = Some(Arc::new(route));
+        let mut response =
+            lorica_http::ResponseHeader::build(200, None).expect("test setup: header");
+        if let Some(vary) = upstream_vary {
+            response
+                .insert_header("Vary", vary)
+                .expect("test setup: vary");
+        }
+        proxy
+            .response_filter(&mut session, &mut response, &mut ctx)
+            .await
+            .expect("the filter runs");
+        response
+    }
+
+    fn header_values(response: &lorica_http::ResponseHeader, name: &str) -> Vec<String> {
+        response
+            .headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cors_echoes_the_listed_origin_and_varies_on_it() {
+        let allowed = ["https://a.example.com", "https://b.example.com"];
+        let response = response_headers(&allowed, Some("https://b.example.com"), None).await;
+        assert_eq!(
+            header_values(&response, "access-control-allow-origin"),
+            vec!["https://b.example.com"],
+            "one origin, the request's own, never the list"
+        );
+        assert_eq!(header_values(&response, "vary"), vec!["Origin"]);
+    }
+
+    #[tokio::test]
+    async fn cors_answers_an_unlisted_origin_with_no_allow_origin() {
+        let allowed = ["https://a.example.com", "https://b.example.com"];
+        let response = response_headers(&allowed, Some("https://evil.example.net"), None).await;
+        assert!(header_values(&response, "access-control-allow-origin").is_empty());
+        assert_eq!(header_values(&response, "vary"), vec!["Origin"]);
+        let response = response_headers(&allowed, None, None).await;
+        assert!(header_values(&response, "access-control-allow-origin").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cors_wildcard_answers_star_without_varying() {
+        let response = response_headers(&["*"], Some("https://any.example.com"), None).await;
+        assert_eq!(
+            header_values(&response, "access-control-allow-origin"),
+            vec!["*"]
+        );
+        assert!(header_values(&response, "vary").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cors_adds_origin_to_the_upstream_vary_once() {
+        let allowed = ["https://a.example.com"];
+        let response = response_headers(
+            &allowed,
+            Some("https://a.example.com"),
+            Some("Accept-Encoding"),
+        )
+        .await;
+        assert_eq!(
+            header_values(&response, "vary"),
+            vec!["Accept-Encoding", "Origin"]
+        );
+        let response =
+            response_headers(&allowed, Some("https://a.example.com"), Some("origin")).await;
+        assert_eq!(header_values(&response, "vary"), vec!["origin"]);
+    }
+
+    #[tokio::test]
+    async fn the_retry_hooks_follow_the_route_budget() {
+        let mut route = make_route("r-retry", "retry.example.com", "/", true);
+        route.retry_on_methods = vec!["GET".into()];
+        let proxy = proxy(vec![], vec![]);
+        let peer = HttpPeer::new("127.0.0.1:1", false, String::new()).expect("literal");
+
+        for (retries, method, attempts, connect_retried) in [
+            // 0: one attempt, and a failed connect is final.
+            (Some(0), "GET", Some(1), false),
+            // 2 retries on a listed method: three attempts, connect retried.
+            (Some(2), "GET", Some(3), true),
+            // An unlisted method: one attempt, connect final.
+            (Some(2), "POST", Some(1), false),
+            // Unset: the proxy's own default, connect final as before.
+            (None, "GET", None, false),
+        ] {
+            route.retry_attempts = retries;
+            let request = format!("{method} / HTTP/1.1\r\nHost: retry.example.com\r\n\r\n");
+            let (mut session, _client) = open_session(&request).await;
+            let mut ctx = proxy.new_ctx();
+            ctx.route_snapshot = Some(Arc::new(route.clone()));
+            assert_eq!(
+                proxy.max_request_retries(&session, &ctx),
+                attempts,
+                "{retries:?} retries, {method}"
+            );
+            let e = proxy.fail_to_connect(
+                &mut session,
+                &peer,
+                &mut ctx,
+                Error::new(ErrorType::ConnectRefused),
+            );
+            assert_eq!(e.retry(), connect_retried, "{retries:?} retries, {method}");
+        }
     }
 }

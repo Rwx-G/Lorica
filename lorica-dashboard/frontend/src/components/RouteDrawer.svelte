@@ -1,7 +1,9 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import type { RouteResponse, BackendResponse, CertificateResponse, SecurityHeaderPreset } from '../lib/api';
+  import type { RouteResponse, BackendResponse, CertificateResponse, SecurityHeaderPreset, RouteProtectionRecord } from '../lib/api';
   import { api } from '../lib/api';
+  import { canWrite } from '../lib/auth';
+  import { navigate } from '../lib/router';
   import {
     type RouteFormState,
     ROUTE_DEFAULTS,
@@ -12,6 +14,7 @@
     getModifiedFields,
     validateRouteFormWithTab,
     inferTabFromBackendError,
+    protectionRecordsNaming,
   } from '../lib/route-form';
   import { showToast } from '../lib/toast';
   import { managedEditHint } from '../lib/managed-by';
@@ -36,16 +39,20 @@
     backends: BackendResponse[];
     certificates: CertificateResponse[];
     importedFields?: Set<string>;
+    /** Open the route to read it: every control disabled, no Save. */
+    readOnly?: boolean;
     onsave: () => void;
     onclose: () => void;
   }
 
-  let { open, editing, backends, certificates = $bindable(), importedFields, onsave, onclose }: Props = $props();
+  let { open, editing, backends, certificates = $bindable(), importedFields, readOnly = false, onsave, onclose }: Props = $props();
 
   let form: RouteFormState = $state({ ...ROUTE_DEFAULTS });
   let formError = $state('');
   let formSubmitting = $state(false);
   let customPresets: SecurityHeaderPreset[] = $state([]);
+  let builtinPresetNames: string[] = $state([]);
+  let protectionRecords: RouteProtectionRecord[] = $state([]);
   let activeTab = $state('general');
   let initialFormJson = $state('');
 
@@ -70,6 +77,17 @@
   // inside the body is disabled through the fieldset and Save is
   // refused, whatever path opened the drawer (Story 10.4 AC #8).
   let managedHint: string = $derived(editing?.managed_by ? managedEditHint(editing.managed_by) : '');
+  // Why the controls are disabled, when they are.
+  let lockedHint: string = $derived(
+    managedHint || (readOnly ? 'Read-only: your role, or this node being a fleet follower, does not allow editing routes here.' : ''),
+  );
+
+  // The automation route protection records this save would clear or
+  // narrow: an operator's write of an enabled route clears a record for
+  // the names it serves (Settings > Route protection records).
+  let recordsNamed: RouteProtectionRecord[] = $derived(
+    form.enabled ? protectionRecordsNaming(protectionRecords, form) : [],
+  );
   function tabLabel(id: string | null): string {
     if (!id) return '';
     const t = TABS.find((x) => x.id === id);
@@ -122,6 +140,18 @@
             customPresets = res.data.custom_security_presets ?? [];
           }
         });
+        // The built-in preset names, as the API publishes them.
+        api.getSettingsSchema().then((res) => {
+          builtinPresetNames = (res.data?.builtin_security_presets ?? []).map((p) => p.name);
+        });
+        // Records are an Operator read; a session that cannot write
+        // cannot save either, so it has nothing to be warned about.
+        protectionRecords = [];
+        if (!readOnly && $canWrite) {
+          api.listRouteProtectionRecords().then((res) => {
+            protectionRecords = res.data?.records ?? [];
+          });
+        }
       });
     }
   });
@@ -157,7 +187,7 @@
     }
     if (editing.waf_enabled && !form.waf_enabled) {
       warnings.push(
-        'WAF disabled: auto-ban will stop firing and incoming traffic is no longer inspected against the rule set.',
+        'WAF disabled: incoming traffic is no longer inspected against the rule set, and its findings stop feeding the global WAF auto-ban.',
       );
     }
     const initialMtlsRequired = Boolean(editing.mtls?.required);
@@ -221,7 +251,7 @@
         tone: 'red',
       });
     }
-    if (form.basic_auth_username) {
+    if (form.basic_auth_username && (form.basic_auth_password || form.basic_auth_has_password)) {
       chips.push({ label: 'Basic auth', tone: 'cyan' });
     }
     if (form.forward_auth_address) {
@@ -305,8 +335,8 @@
   }
 
   async function handleSubmit() {
-    if (managedHint) {
-      formError = managedHint;
+    if (lockedHint) {
+      formError = lockedHint;
       return;
     }
     const { message, tab } = validateRouteFormWithTab(form);
@@ -371,7 +401,7 @@
       <div class="drawer-header">
         <div class="drawer-header-left">
           <div class="drawer-title-row">
-            <h2>{editing ? 'Edit Route' : 'New Route'}</h2>
+            <h2>{readOnly ? 'Route' : editing ? 'Edit Route' : 'New Route'}</h2>
             {#if form.hostname}
               <span class="hostname-preview">{form.hostname}{form.path_prefix !== '/' ? form.path_prefix : ''}</span>
             {/if}
@@ -392,8 +422,8 @@
         </div>
       </div>
 
-      {#if managedHint}
-        <div class="managed-banner" role="note">{managedHint}</div>
+      {#if lockedHint}
+        <div class="managed-banner" role="note">{lockedHint}</div>
       {/if}
 
       {#if formError}
@@ -423,7 +453,7 @@
       </div>
 
       <!-- Tab content -->
-      <fieldset class="drawer-body" disabled={managedHint !== ''}>
+      <fieldset class="drawer-body" disabled={lockedHint !== ''}>
         {#if activeTab === 'general'}
           <GeneralTab bind:form={form} editing={!!editing} {importedFields} />
         {:else if activeTab === 'routing'}
@@ -431,9 +461,9 @@
         {:else if activeTab === 'transform'}
           <TransformTab bind:form={form} {importedFields} />
         {:else if activeTab === 'cache'}
-          <CachingTab bind:form={form} {importedFields} />
+          <CachingTab bind:form={form} {importedFields} routeId={readOnly ? null : editing?.id ?? null} />
         {:else if activeTab === 'security'}
-          <SecurityTab bind:form={form} {importedFields} {customPresets} {backends} initialMtlsCaCertPem={editing?.mtls?.ca_cert_pem ?? ''} />
+          <SecurityTab bind:form={form} {importedFields} {customPresets} {builtinPresetNames} {backends} initialMtlsCaCertPem={editing?.mtls?.ca_cert_pem ?? ''} />
         {:else if activeTab === 'protection'}
           <ProtectionTab bind:form={form} {importedFields} routeId={editing?.id ?? null} />
         {:else if activeTab === 'upstream'}
@@ -453,7 +483,17 @@
             </ul>
           </div>
         {/if}
-        {#if liveValidation.message}
+        {#if recordsNamed.length > 0 && !lockedHint}
+          <div class="risky-banner" role="note">
+            <strong>Route protection record{recordsNamed.length > 1 ? 's' : ''}:</strong>
+            Saving this route clears {recordsNamed.length > 1 ? `${recordsNamed.length} records` : 'the record'} an
+            automation token's deletion left on
+            {recordsNamed.map((r) => r.hostname).join(', ')}, for the names and paths
+            this route serves.
+            <button type="button" class="link-button" onclick={() => { onclose(); navigate('/settings'); }}>Review in Settings</button>
+          </div>
+        {/if}
+        {#if liveValidation.message && !readOnly}
           <div class="validation-banner" role="alert">
             <strong>Fix before saving:</strong>
             <span>{liveValidation.message}</span>
@@ -467,15 +507,17 @@
           </div>
         {/if}
         <div class="drawer-footer-actions">
-          <button class="btn btn-cancel" onclick={handleClose}>Cancel</button>
-          <button
-            class="btn btn-primary"
-            disabled={formSubmitting || liveValidation.message !== '' || managedHint !== ''}
-            title={managedHint ? managedHint : liveValidation.message ? liveValidation.message : ''}
-            onclick={handleSubmit}
-          >
-            {formSubmitting ? 'Saving...' : editing ? 'Update' : 'Create'}
-          </button>
+          <button class="btn btn-cancel" onclick={handleClose}>{readOnly ? 'Close' : 'Cancel'}</button>
+          {#if !readOnly}
+            <button
+              class="btn btn-primary"
+              disabled={formSubmitting || liveValidation.message !== '' || managedHint !== ''}
+              title={managedHint ? managedHint : liveValidation.message ? liveValidation.message : ''}
+              onclick={handleSubmit}
+            >
+              {formSubmitting ? 'Saving...' : editing ? 'Update' : 'Create'}
+            </button>
+          {/if}
         </div>
       </div>
     </div>
@@ -764,6 +806,15 @@
   .risky-banner ul { margin: 0; padding-left: 1.125rem; }
   .risky-banner li { margin-bottom: 0.25rem; }
   .risky-banner li:last-child { margin-bottom: 0; }
+  .link-button {
+    border: none;
+    background: none;
+    padding: 0;
+    color: var(--color-primary);
+    text-decoration: underline;
+    cursor: pointer;
+    font-size: inherit;
+  }
 
   .validation-banner {
     display: flex;

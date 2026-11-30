@@ -252,6 +252,37 @@ fn requested_health_check(
     }
 }
 
+/// Refuse a `weight` or a `health_check_interval_s` a request sends
+/// outside the bounds `lorica_config::models` publishes (and the
+/// dashboard reads from its generated module).
+///
+/// # Errors
+///
+/// `BadRequest` naming the field and its bounds.
+fn check_backend_ranges(weight: Option<i32>, interval_s: Option<i32>) -> Result<(), ApiError> {
+    use lorica_config::models::{
+        BACKEND_HEALTH_CHECK_INTERVAL_S_MAX, BACKEND_HEALTH_CHECK_INTERVAL_S_MIN,
+        BACKEND_WEIGHT_MAX, BACKEND_WEIGHT_MIN,
+    };
+    let ranges = [
+        ("weight", weight, BACKEND_WEIGHT_MIN, BACKEND_WEIGHT_MAX),
+        (
+            "health_check_interval_s",
+            interval_s,
+            BACKEND_HEALTH_CHECK_INTERVAL_S_MIN,
+            BACKEND_HEALTH_CHECK_INTERVAL_S_MAX,
+        ),
+    ];
+    for (field, value, min, max) in ranges {
+        if let Some(value) = value.filter(|value| !(min..=max).contains(value)) {
+            return Err(ApiError::BadRequest(format!(
+                "{field} must be in {min}..={max} (got {value})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Look up active connections for a backend address from shared state.
 async fn get_backend_connections_async(state: &crate::server::AppState, addr: &str) -> i32 {
     // Direct counters (single-process mode)
@@ -397,6 +428,7 @@ pub(crate) async fn create_backend_as(
     if body.address.is_empty() {
         return Err(ApiError::BadRequest("address is required".into()));
     }
+    check_backend_ranges(body.weight, body.health_check_interval_s)?;
     let health_check =
         requested_health_check(body.health_check, body.health_check_path.as_deref())?
             .unwrap_or_default();
@@ -544,6 +576,7 @@ pub(crate) async fn update_backend_as(
     guard: crate::target::BackendGuard,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     refuse_client_managed_by(body.managed_by.as_ref())?;
+    check_backend_ranges(body.weight, body.health_check_interval_s)?;
     let legacy_only = body.health_check.is_none();
     let health_check =
         requested_health_check(body.health_check, body.health_check_path.as_deref())?;
@@ -936,6 +969,62 @@ mod tests {
             check
         );
         assert_eq!(stored.health_check_path.as_deref(), path);
+    }
+
+    /// The dashboard said these ranges were checked server-side; they
+    /// were not, and a weight of 0 or an interval of a day was stored.
+    #[tokio::test]
+    async fn a_weight_or_an_interval_out_of_bounds_is_refused() {
+        use lorica_config::models::{
+            BACKEND_HEALTH_CHECK_INTERVAL_S_MAX, BACKEND_HEALTH_CHECK_INTERVAL_S_MIN,
+            BACKEND_WEIGHT_MAX, BACKEND_WEIGHT_MIN,
+        };
+        let node = Node::new().await;
+        for (field, below, above) in [
+            ("weight", BACKEND_WEIGHT_MIN - 1, BACKEND_WEIGHT_MAX + 1),
+            (
+                "health_check_interval_s",
+                BACKEND_HEALTH_CHECK_INTERVAL_S_MIN - 1,
+                BACKEND_HEALTH_CHECK_INTERVAL_S_MAX + 1,
+            ),
+        ] {
+            for value in [below, above] {
+                let mut body = json!({ "address": "192.0.2.40:8080" });
+                body[field] = json!(value);
+                let (status, answer) = node.create(body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}: {answer}");
+                assert!(answer.to_string().contains(field), "{answer}");
+            }
+        }
+        let (status, created) = node
+            .create(json!({
+                "address": "192.0.2.40:8080",
+                "weight": BACKEND_WEIGHT_MAX,
+                "health_check_interval_s": BACKEND_HEALTH_CHECK_INTERVAL_S_MIN,
+            }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["data"]["id"].as_str().expect("an id").to_string();
+        let (status, _) = node.update(&id, json!({ "weight": 0 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(node.stored(&id).await.weight, BACKEND_WEIGHT_MAX);
+    }
+
+    /// The dashboard clears a name or a group by sending it empty.
+    #[tokio::test]
+    async fn an_update_clears_the_name_and_the_group_sent_empty() {
+        let node = Node::new().await;
+        let (_, created) = node
+            .create(json!({ "address": "192.0.2.41:8080", "name": "web", "group_name": "prod" }))
+            .await;
+        let id = created["data"]["id"].as_str().expect("an id").to_string();
+        let (status, answer) = node
+            .update(&id, json!({ "name": "", "group_name": "" }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let stored = node.stored(&id).await;
+        assert_eq!(stored.name, "");
+        assert_eq!(stored.group_name, "");
     }
 
     #[tokio::test]

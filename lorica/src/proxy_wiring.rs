@@ -295,9 +295,10 @@ pub mod helpers;
 // because they're re-exported by integration tests under `tests/`
 // (canary_e2e_test, mtls_e2e_test).
 pub(crate) use helpers::{
-    cache_vary_for_request, downstream_ssl_digest, extract_host, forwarded_client, forwarded_proto,
-    host_without_port, path_after_strip, pick_consistent_hash, request_host, sanitize_html,
-    upstream_forwarded_for, ForwardedClient,
+    cache_vary_for_request, cors_allow_origin, downstream_ssl_digest, extract_host,
+    forwarded_client, forwarded_proto, host_without_port, path_after_strip, pick_consistent_hash,
+    request_host, route_upstream_attempts, sanitize_html, upstream_forwarded_for, vary_covers,
+    ForwardedClient,
 };
 pub use helpers::{
     canary_bucket, evaluate_mtls, mtls_refusal_status, route_client_cert, HandshakeName,
@@ -1241,9 +1242,6 @@ impl ProxyHttp for LoricaProxy {
             // Backend selection: header rules, canary split, path rules
             self.apply_backend_selection(session, ctx, entry);
 
-            // Request mirroring: fire-and-forget shadow copies
-            self.setup_request_mirror(session, ctx, entry);
-
             // Maintenance mode - return 503 with optional custom HTML
             if let Some(handled) = self.check_maintenance_mode(session, ctx).await? {
                 return Ok(handled);
@@ -1333,6 +1331,15 @@ impl ProxyHttp for LoricaProxy {
             {
                 return Ok(true);
             }
+
+            // Request mirroring: fire-and-forget shadow copies. After
+            // every stage that can refuse the request on security
+            // grounds, so a shadow backend never sees a request the
+            // primary was protected from. Before the body hold, which
+            // feeds the held body through `request_body_filter`: that is
+            // where a body-bearing mirror buffers its copy, and where a
+            // body the WAF refuses cancels it.
+            self.setup_request_mirror(session, ctx, entry);
 
             // Blocking-mode body hold: the body is read and scanned before
             // the upstream is dialled
@@ -2562,10 +2569,19 @@ impl ProxyHttp for LoricaProxy {
         }
 
         // CORS headers
-        if !route.cors_allowed_origins.is_empty() {
-            let origins = route.cors_allowed_origins.join(", ");
-            headers_to_set.push(("Access-Control-Allow-Origin".to_string(), origins));
+        let request_origin = session
+            .req_header()
+            .headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok());
+        let cors = cors_allow_origin(&route.cors_allowed_origins, request_origin);
+        if let Some(origin) = cors.allow_origin {
+            headers_to_set.push((
+                "Access-Control-Allow-Origin".to_string(),
+                origin.to_string(),
+            ));
         }
+        let vary_on_origin = cors.vary_on_origin;
         if !route.cors_allowed_methods.is_empty() {
             let methods = route.cors_allowed_methods.join(", ");
             headers_to_set.push(("Access-Control-Allow-Methods".to_string(), methods));
@@ -2597,6 +2613,16 @@ impl ProxyHttp for LoricaProxy {
         }
         for (name, value) in headers_to_set {
             let _ = upstream_response.insert_header(name, value);
+        }
+        // Added to the upstream's own `Vary`, never in place of it.
+        if vary_on_origin
+            && !upstream_response
+                .headers
+                .get_all("vary")
+                .iter()
+                .any(|v| v.to_str().is_ok_and(|v| vary_covers(v, "Origin")))
+        {
+            let _ = upstream_response.append_header("Vary", "Origin");
         }
 
         // Inject sticky session cookie
@@ -2631,10 +2657,9 @@ impl ProxyHttp for LoricaProxy {
         // so naively combining the two would either double-rewrite
         // (if the cache stored rewritten bytes) or silently break
         // the stream framing (the cache relies on the
-        // upstream-reported Content-Length we would strip). Pick
-        // one per route; rewriting wins over caching with a loud
-        // warning, because rewriting is typically the stricter
-        // security / integrity requirement.
+        // upstream-reported Content-Length we would strip). The
+        // cache wins: a response the cache handles is not rewritten,
+        // with a warning, so cached bytes never drift from the rules.
         let cache_active = session.cache.enabled();
         if cache_active && route.response_rewrite.is_some() {
             tracing::warn!(
@@ -2771,21 +2796,30 @@ impl ProxyHttp for LoricaProxy {
     }
 
     fn max_request_retries(&self, session: &Session, ctx: &Self::CTX) -> Option<usize> {
-        ctx.route_snapshot.as_ref().and_then(|r| {
-            let attempts = r.retry_attempts?;
-            // If retry_on_methods is configured, only retry for listed methods
-            if !r.retry_on_methods.is_empty() {
-                let method = session.req_header().method.as_str();
-                if !r
-                    .retry_on_methods
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case(method))
-                {
-                    return None; // method not eligible for retry
-                }
-            }
-            Some(attempts as usize)
-        })
+        let route = ctx.route_snapshot.as_ref()?;
+        route_upstream_attempts(route, session.req_header().method.as_str())
+    }
+
+    /// A failed connection to the backend is retried when the route
+    /// asks for retries and the request's method may be retried: no
+    /// byte of the request reached the backend, so sending it again,
+    /// to the same or another backend, cannot apply it twice. The
+    /// proxy's default leaves a connect error final.
+    fn fail_to_connect(
+        &self,
+        session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        let retries_connect = ctx.route_snapshot.as_ref().is_some_and(|route| {
+            route_upstream_attempts(route, session.req_header().method.as_str())
+                .is_some_and(|attempts| attempts > 1)
+        });
+        if retries_connect && !session.as_ref().retry_buffer_truncated() {
+            e.set_retry(true);
+        }
+        e
     }
 
     #[tracing::instrument(

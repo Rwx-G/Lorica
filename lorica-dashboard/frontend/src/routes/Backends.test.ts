@@ -11,6 +11,9 @@ import {
   SEND_MAX_BYTES,
   TCP_CHECK_TEMPLATES,
 } from '../lib/health-check-templates.generated';
+import { BACKEND_WEIGHT_MAX } from '../lib/bench-limits.generated';
+import { toasts } from '../lib/toast';
+import { get } from 'svelte/store';
 import { stream, udpSettings } from '../test-stream-fixtures';
 import Backends from './Backends.svelte';
 
@@ -441,5 +444,49 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).not.toHaveBeenCalled();
     expect(screen.getAllByText(/Invalid bracketed IPv6 literal/).length).toBeGreaterThan(0);
+  });
+});
+
+describe('Backends page: edits, drains and bounds (1.11.0 end-to-end audit)', () => {
+  it('clears a name and a group emptied on edit instead of leaving them out', async () => {
+    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
+    render(Backends);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit web-01' }));
+    await fireEvent.input(screen.getByLabelText('Name'), { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][1]).toMatchObject({ name: '', group_name: '' });
+  });
+
+  it('refuses a weight above the published bound before sending anything', async () => {
+    const update = vi.spyOn(api, 'updateBackend');
+    render(Backends);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit web-01' }));
+    await fireEvent.input(screen.getByLabelText('Weight'), { target: { value: String(BACKEND_WEIGHT_MAX + 1) } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).not.toHaveBeenCalled();
+    expect(screen.getAllByText(new RegExp(`Weight must be .*${BACKEND_WEIGHT_MAX}`)).length).toBeGreaterThan(0);
+  });
+
+  it('says a deleted backend drains rather than calling it deleted, and badges it', async () => {
+    vi.spyOn(api, 'deleteBackend').mockResolvedValue({ data: { message: 'backend draining', lifecycle_state: 'closing' } });
+    toasts.set([]);
+    render(Backends);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete web-01' }));
+    vi.mocked(api.listBackends).mockResolvedValue({ data: { backends: [backend({ lifecycle_state: 'closing' })] } });
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    expect(await screen.findByText('Draining')).toBeInTheDocument();
+    const messages = get(toasts).map((toast) => toast.message);
+    expect(messages.some((message) => message.startsWith('Backend draining'))).toBe(true);
+    expect(messages).not.toContain('Backend deleted');
+  });
+
+  it('does not call a backend unused when the routes could not be listed', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue({ error: { code: 'internal', message: 'down' } });
+    render(Backends);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete web-01' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).not.toContain('No route or stream uses it');
+    expect(dialog.textContent).toContain('could not all be listed');
   });
 });

@@ -10831,3 +10831,424 @@ async fn test_route_waf_body_scan_max_bytes_over_the_api() {
     .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+// ---- Route write contract fixes (1.11.0 end-to-end audit) ----
+
+/// `PUT /api/v1/routes/{id}` with `body`, answering the status and the
+/// stored route as the API reads it back.
+async fn put_route_and_read(
+    state: &AppState,
+    session_store: &SessionStore,
+    rate_limiter: &RateLimiter,
+    cookie: &str,
+    id: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let uri = format!("/api/v1/routes/{id}");
+    let response = send(
+        state,
+        session_store,
+        rate_limiter,
+        "PUT",
+        &uri,
+        cookie,
+        Some(body),
+    )
+    .await;
+    let status = response.status();
+    let read = send(
+        state,
+        session_store,
+        rate_limiter,
+        "GET",
+        &uri,
+        cookie,
+        None,
+    )
+    .await;
+    (status, parse_data(read).await)
+}
+
+#[tokio::test]
+async fn test_update_route_zero_retries_and_max_age_are_values_and_null_clears() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "retry-zero.example.com",
+    )
+    .await;
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": 3, "cors_max_age_s": 600 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 3);
+    assert_eq!(route["cors_max_age_s"], 600);
+
+    // 0 is "never retry" and "preflight not cached": stored as 0, not
+    // read as the clear sentinel the other numeric fields use.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": 0, "cors_max_age_s": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 0);
+    assert_eq!(route["cors_max_age_s"], 0);
+
+    // Absent leaves both alone.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "read_timeout_s": 30 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 0);
+    assert_eq!(route["cors_max_age_s"], 0);
+
+    // `null` clears.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": null, "cors_max_age_s": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["retry_attempts"].is_null(), "{route}");
+    assert!(route["cors_max_age_s"].is_null(), "{route}");
+}
+
+#[tokio::test]
+async fn test_route_basic_auth_username_needs_a_password() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    // Create: a username alone would be stored and never enforced.
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &cookie,
+        Some(serde_json::json!({
+            "hostname": "basic-alone.example.com",
+            "basic_auth_username": "alice",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "basic-pair.example.com",
+    )
+    .await;
+    // Update: the same, and an empty password does not count.
+    for body in [
+        serde_json::json!({ "basic_auth_username": "alice" }),
+        serde_json::json!({ "basic_auth_username": "alice", "basic_auth_password": "" }),
+    ] {
+        let (status, route) =
+            put_route_and_read(&state, &session_store, &rate_limiter, &cookie, &id, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(route["basic_auth_username"].is_null(), "{route}");
+    }
+
+    // With a password it is stored, and a later username change keeps
+    // the stored password.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "alice", "basic_auth_password": "s3cret-pass" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["basic_auth_username"], "alice");
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "bob" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["basic_auth_username"], "bob");
+
+    // Clearing the username and the password turns it off.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "", "basic_auth_password": "" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["basic_auth_username"].is_null(), "{route}");
+}
+
+#[tokio::test]
+async fn test_route_ip_lists_refuse_an_entry_that_is_not_an_address() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    for field in ["ip_allowlist", "ip_denylist"] {
+        let response = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "POST",
+            "/api/v1/routes",
+            &cookie,
+            Some(serde_json::json!({
+                "hostname": format!("{}.example.com", field.replace('_', "-")),
+                field: ["10.0.0.0/8", "192.0.2.300"],
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "ip-lists.example.com",
+    )
+    .await;
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ip_denylist": ["198.51.100.7", "not-an-ip"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(route["ip_denylist"], serde_json::json!([]));
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({
+            "ip_allowlist": ["10.0.0.0/8", "2001:db8::/32"],
+            "ip_denylist": ["198.51.100.7"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        route["ip_allowlist"],
+        serde_json::json!(["10.0.0.0/8", "2001:db8::/32"])
+    );
+    assert_eq!(route["ip_denylist"], serde_json::json!(["198.51.100.7"]));
+}
+
+#[tokio::test]
+async fn test_route_security_headers_must_name_a_preset() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &cookie,
+        Some(serde_json::json!({
+            "hostname": "preset-typo.example.com",
+            "security_headers": "stirct",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "preset.example.com",
+    )
+    .await;
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "security_headers": "does-not-exist" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(route["security_headers"], "moderate");
+
+    // Every built-in preset is accepted, read from the one list.
+    for preset in lorica_config::models::builtin_security_presets() {
+        let (status, route) = put_route_and_read(
+            &state,
+            &session_store,
+            &rate_limiter,
+            &cookie,
+            &id,
+            serde_json::json!({ "security_headers": preset.name }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", preset.name);
+        assert_eq!(route["security_headers"], preset.name);
+    }
+
+    // A custom preset from the settings is accepted too.
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "PUT",
+        "/api/v1/settings",
+        &cookie,
+        Some(serde_json::json!({
+            "custom_security_presets": [
+                { "name": "house", "headers": { "X-Frame-Options": "DENY" } }
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "security_headers": "house" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["security_headers"], "house");
+}
+
+#[tokio::test]
+async fn test_route_cache_purge_is_refused_where_there_is_no_cache_to_purge() {
+    // Single process: the purge clears the shared cache and says so.
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "DELETE",
+        "/api/v1/cache/routes/r1",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Under --workers the supervisor holds no cache: refusing beats a
+    // 200 that cleared nothing.
+    let (state, session_store, rate_limiter) = test_state_with_workers().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "DELETE",
+        "/api/v1/cache/routes/r1",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn test_route_spoofed_ai_fallback_round_trips_and_inherits_again() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "spoofed.example.com",
+    )
+    .await;
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ai_bot_policy": "deny", "ai_bot_spoofed_fallback": "log" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["ai_bot_spoofed_fallback"], "log");
+
+    // `null` alone leaves the override in place: the dashboard has to
+    // send the inherit flag, which is what it now does.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ai_bot_spoofed_fallback": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["ai_bot_spoofed_fallback"], "log");
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({
+            "ai_bot_spoofed_fallback": null,
+            "ai_bot_spoofed_fallback_inherit": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["ai_bot_spoofed_fallback"].is_null(), "{route}");
+}

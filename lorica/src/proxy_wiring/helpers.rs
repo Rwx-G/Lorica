@@ -351,18 +351,94 @@ pub(crate) fn forwarded_proto(req: &lorica_http::RequestHeader) -> Option<&'stat
     }
 }
 
+/// How a route's CORS origin list answers one request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CorsOriginAnswer<'a> {
+    /// The `Access-Control-Allow-Origin` value, `None` to send none.
+    pub allow_origin: Option<&'a str>,
+    /// Whether the answer depends on the request's `Origin`, so the
+    /// response must carry `Vary: Origin` for a shared cache.
+    pub vary_on_origin: bool,
+}
+
+/// The CORS origin answer for a request whose `Origin` header reads
+/// `request_origin`, under the route's `allowed` list.
+///
+/// `Access-Control-Allow-Origin` holds a single origin or `*`, never a
+/// list, so a list naming several origins is answered by echoing the
+/// request's own `Origin` when the list names it and with no header
+/// otherwise. A `*` entry answers `*` to every request, and that answer
+/// does not vary. Origins compare ASCII case-insensitively, as the
+/// scheme and host they are made of do.
+pub(crate) fn cors_allow_origin<'a>(
+    allowed: &'a [String],
+    request_origin: Option<&'a str>,
+) -> CorsOriginAnswer<'a> {
+    if allowed.is_empty() {
+        return CorsOriginAnswer {
+            allow_origin: None,
+            vary_on_origin: false,
+        };
+    }
+    if allowed.iter().any(|o| o.trim() == "*") {
+        return CorsOriginAnswer {
+            allow_origin: Some("*"),
+            vary_on_origin: false,
+        };
+    }
+    let allow_origin = request_origin.filter(|origin| {
+        allowed
+            .iter()
+            .any(|o| o.trim().eq_ignore_ascii_case(origin.trim()))
+    });
+    CorsOriginAnswer {
+        allow_origin,
+        vary_on_origin: true,
+    }
+}
+
+/// Whether a `Vary` header value already covers `name`: it lists the
+/// header, in any case, or it is `*`.
+pub(crate) fn vary_covers(vary: &str, name: &str) -> bool {
+    vary.split(',')
+        .map(str::trim)
+        .any(|token| token == "*" || token.eq_ignore_ascii_case(name))
+}
+
+/// How many attempts the proxy makes at the upstream for a `method`
+/// request on `route`: the first one plus `retry_attempts` retries, so
+/// `0` is a single attempt, never retried. A method the route's
+/// `retry_on_methods` does not list (an empty list lists every method)
+/// gets a single attempt too. `None` when the route sets no
+/// `retry_attempts`, which leaves the proxy's own fail-safe.
+pub(crate) fn route_upstream_attempts(route: &Route, method: &str) -> Option<usize> {
+    let retries = route.retry_attempts?;
+    let method_listed = route.retry_on_methods.is_empty()
+        || route
+            .retry_on_methods
+            .iter()
+            .any(|m| m.trim().eq_ignore_ascii_case(method));
+    if method_listed {
+        Some(retries as usize + 1)
+    } else {
+        Some(1)
+    }
+}
+
 /// Pick a backend index using the Ketama consistent-hash ring keyed
 /// by `client_ip`. Each input is a `(address, weight)` pair extracted
 /// from the route's healthy backends, in the order the caller wants
 /// indices to refer to.
 ///
-/// Returns `None` when:
-///   - `client_ip` is `None` or empty (no key to hash on),
-///   - no input parses as `SocketAddr` (e.g. all backends are on
-///     Unix-domain sockets; ketama only handles Inet addresses).
+/// An `ip:port` address is its own point on the ring, as ketama places
+/// it. Any other address (a backend named by hostname) is placed by
+/// [`ring_point_of_name`], so it is hashed by name rather than left off
+/// the ring: such a pool used to fall back to round robin, silently
+/// dropping the stickiness the route asked for.
 ///
-/// The caller must fall back to another strategy (round-robin) in
-/// either case so the request is not stalled.
+/// Returns `None` when `client_ip` is `None` or empty (no key to hash
+/// on), or when there is no backend; the caller falls back to another
+/// strategy (round-robin) so the request is not stalled.
 pub(crate) fn pick_consistent_hash(
     backends: &[(&str, i32)],
     client_ip: Option<&str>,
@@ -375,15 +451,16 @@ pub(crate) fn pick_consistent_hash(
     let mut buckets: Vec<Bucket> = Vec::with_capacity(backends.len());
     let mut addr_to_idx: HashMap<SocketAddr, usize> = HashMap::with_capacity(backends.len());
     for (i, (addr_str, weight)) in backends.iter().enumerate() {
-        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-            let w: u32 = u32::try_from((*weight).max(1)).unwrap_or(1);
-            buckets.push(Bucket::new(addr, w));
-            // The first parse for a given address wins; duplicate
-            // addresses across backends never reach this helper
-            // (the route store enforces uniqueness), but be
-            // defensive about it.
-            addr_to_idx.entry(addr).or_insert(i);
-        }
+        let addr = addr_str
+            .parse::<SocketAddr>()
+            .unwrap_or_else(|_| ring_point_of_name(addr_str));
+        let w: u32 = u32::try_from((*weight).max(1)).unwrap_or(1);
+        buckets.push(Bucket::new(addr, w));
+        // The first parse for a given address wins; duplicate
+        // addresses across backends never reach this helper
+        // (the route store enforces uniqueness), but be
+        // defensive about it.
+        addr_to_idx.entry(addr).or_insert(i);
     }
     if buckets.is_empty() {
         return None;
@@ -392,6 +469,19 @@ pub(crate) fn pick_consistent_hash(
     let ring: Continuum = Continuum::new(&buckets);
     ring.node(key.as_bytes())
         .and_then(|addr| addr_to_idx.get(&addr).copied())
+}
+
+/// The ring point of a backend address that is not an `ip:port`: an
+/// IPv6 address made of the first 16 bytes of the SHA-256 of its text,
+/// port 0. Stable across processes and restarts, so every worker and
+/// every reload places the name at the same point, and distinct names
+/// do not meet in practice.
+fn ring_point_of_name(address: &str) -> std::net::SocketAddr {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(address.as_bytes());
+    let mut octets = [0u8; 16];
+    octets.copy_from_slice(&digest[..16]);
+    std::net::SocketAddr::new(std::net::IpAddr::V6(octets.into()), 0)
 }
 
 /// Evaluate header-based routing rules against a request's headers.

@@ -148,6 +148,45 @@ fn the_settings_write_documents_exactly_the_fields_its_request_reads() {
 }
 
 #[test]
+fn the_route_schemas_document_exactly_the_fields_the_route_structs_carry() {
+    // The route schemas covered about fifteen fields of seventy until the
+    // 1.11.0 end-to-end audit: CORS, the cache, mTLS, forward auth, bot
+    // protection and the rest were written and answered undocumented.
+    let openapi_src: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.yaml"));
+    let bodies = extract_request_body_refs(openapi_src);
+    for (method, path, strukt) in [
+        ("POST", "/api/v1/routes", "CreateRouteRequest"),
+        ("PUT", "/api/v1/routes/{}", "UpdateRouteRequest"),
+        ("GET", "", "RouteResponse"),
+    ] {
+        let schema = if method == "GET" {
+            "Route".to_string()
+        } else {
+            bodies
+                .get(&(method.to_string(), path.to_string()))
+                .unwrap_or_else(|| panic!("{method} {path} documents its request body by $ref"))
+                .clone()
+        };
+        let documented = extract_schema_properties(openapi_src, &schema);
+        let (file, src) = source_declaring(strukt).unwrap_or_else(|| {
+            panic!("`pub struct {strukt}` is declared in a source this test reads")
+        });
+        let carried = serde_field_names(src, strukt);
+        assert!(
+            !carried.is_empty() && !documented.is_empty(),
+            "an extraction came back empty for {strukt}; the parse went blind"
+        );
+        let undocumented: Vec<&String> = carried.difference(&documented).collect();
+        let stale: Vec<&String> = documented.difference(&carried).collect();
+        assert!(
+            undocumented.is_empty() && stale.is_empty(),
+            "\n`{schema}` in openapi.yaml and `{strukt}` in {file} disagree.\n  carried and not \
+             documented: {undocumented:?}\n  documented and not carried: {stale:?}\n"
+        );
+    }
+}
+
+#[test]
 fn automation_openapi_matches_automation_routes() {
     let spec_src: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

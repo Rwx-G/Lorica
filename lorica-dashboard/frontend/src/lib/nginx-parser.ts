@@ -133,6 +133,13 @@ export interface LoricaRouteImport {
   _securityHeaders?: Record<string, string>;
   /** Backends need tls_skip_verify (detected from proxy_pass https:// or proxy_ssl_verify off). */
   _backendTlsSkipVerify?: boolean;
+  /** `proxy_pass https://` targets, as written (an address or an upstream name). */
+  _tlsProxyPass?: string[];
+  /**
+   * The resolved backend addresses, the route's and its path rules',
+   * that are reached over TLS (`tls_upstream` on the backend).
+   */
+  _tlsBackendAddresses?: string[];
   strip_path_prefix: string | null;
   add_path_prefix: string | null;
   path_rewrite_pattern: string | null;
@@ -153,6 +160,11 @@ export interface LoricaRouteImport {
    * server is read (`resolveCompression`).
    */
   _nginxCompression?: NginxCompression;
+  /**
+   * The `limit_req_zone` rates in scope, requests per second by zone
+   * name, so a `limit_req zone=<name>` can read the rate its zone sets.
+   */
+  _limitReqZones?: Record<string, number>;
   path_rules: PathRuleImport[];
   return_status: number | null;
   /** Detected ssl_certificate path from Nginx config. */
@@ -265,10 +277,30 @@ export function parseNginxSize(s: string): number {
 export function extractHostPort(proxyPass: string): string {
   const trimmed = proxyPass.trim().replace(/;$/, '');
   // Strip scheme
-  const withoutScheme = trimmed.replace(/^https?:\/\//, '');
+  const withoutScheme = trimmed.replace(/^https?:\/\//i, '');
   // Strip path
   const hostPort = withoutScheme.split('/')[0];
   return hostPort;
+}
+
+/** Whether a `proxy_pass` value reaches its target over TLS. */
+export function proxyPassIsTls(proxyPass: string): boolean {
+  return /^https:\/\//i.test(proxyPass.trim());
+}
+
+/**
+ * `address` with the port nginx uses when it names none: 443 for an
+ * `https://` `proxy_pass` target, 80 otherwise (an `http://` target, and
+ * every `server` of an `upstream` block whatever the scheme). A Unix
+ * socket and an address built from a variable are left as written: the
+ * first is no TCP backend, the second is only known at request time.
+ */
+export function withDefaultPort(address: string, defaultPort: number): string {
+  if (address.startsWith('unix:') || address.includes('$')) return address;
+  if (address.startsWith('[')) {
+    return address.includes(']:') ? address : `${address}:${defaultPort}`;
+  }
+  return address.includes(':') ? address : `${address}:${defaultPort}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -337,10 +369,14 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
   },
 
   proxy_pass: (v, r) => {
-    r.backend_addresses.push(extractHostPort(v));
+    const target = extractHostPort(v);
+    r.backend_addresses.push(target);
     r.importedFields.add('backend_addresses');
-    // Detect HTTPS backend (proxy_pass https://...)
-    if (v.trim().startsWith('https://')) {
+    // An HTTPS backend: reached over TLS, and, as nginx leaves
+    // `proxy_ssl_verify` off by default, without checking its
+    // certificate.
+    if (proxyPassIsTls(v)) {
+      r._tlsProxyPass = [...(r._tlsProxyPass ?? []), target];
       r._backendTlsSkipVerify = true;
     }
   },
@@ -432,15 +468,35 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
     r.importedFields.add('max_request_body_bytes');
   },
 
+  limit_req_zone: (v, r, diagnostics, line) => {
+    const zone = v.match(/zone=([^:\s]+)/);
+    if (!zone) return;
+    const perSecond = v.match(/rate=(\d+)r\/s/);
+    if (perSecond) {
+      r._limitReqZones = { ...r._limitReqZones, [zone[1]]: parseInt(perSecond[1], 10) };
+    } else if (/rate=\d+r\/m/.test(v)) {
+      diagnostics.push({
+        level: 'warning',
+        line,
+        message: `limit_req_zone "${zone[1]}" sets a per-minute rate; Lorica rate limits are per second, so routes using this zone are imported without a rate limit.`,
+        directive: 'limit_req_zone',
+      });
+    }
+  },
+
   limit_req: (v, r) => {
     const burst = v.match(/burst=(\d+)/);
     if (burst) {
       r.rate_limit_burst = parseInt(burst[1], 10);
       r.importedFields.add('rate_limit_burst');
     }
+    // The rate lives on the zone the directive names.
+    const zone = v.match(/zone=(\S+)/);
+    const zoneRate = zone ? r._limitReqZones?.[zone[1]] : undefined;
     const rate = v.match(/rate=(\d+)r\/s/);
-    if (rate) {
-      r.rate_limit_rps = parseInt(rate[1], 10);
+    const rps = zoneRate ?? (rate ? parseInt(rate[1], 10) : undefined);
+    if (rps !== undefined) {
+      r.rate_limit_rps = rps;
       r.importedFields.add('rate_limit_rps');
     }
   },
@@ -948,7 +1004,7 @@ export function parseNginxConfig(text: string): NginxParseResult {
           currentLocation.proxyPass = value;
         }
       } else if (
-        COMPRESSION_DIRECTIVES.has(nameLower) &&
+        (COMPRESSION_DIRECTIVES.has(nameLower) || nameLower === 'limit_req_zone') &&
         (currentFrame?.type === 'root' || (currentFrame?.type === 'other' && currentFrame.name === 'http'))
       ) {
         httpDirectives.push(directive);
@@ -1246,7 +1302,7 @@ export const LORICA_HANDLED_DIRECTIVES: Record<string, string> = {
   grpc_pass: 'ignored: not supported',
   grpc_set_header: 'ignored: not supported',
   // Rate limiting zones (handled differently)
-  limit_req_zone: 'Lorica: rate_limit_rps',
+  limit_req_zone: 'Lorica: rate_limit (token bucket)',
   limit_conn: 'Lorica: max_connections',
   limit_conn_zone: 'Lorica: max_connections',
   limit_rate: 'ignored: not applicable',
@@ -1331,21 +1387,15 @@ function resolveUpstreams(
   route: LoricaRouteImport,
   upstreams: NginxUpstream[],
 ): void {
-  const upstreamMap = new Map<string, NginxUpstream>();
-  for (const u of upstreams) {
-    upstreamMap.set(u.name, u);
-  }
+  const resolved = resolveBackendAddresses(route.backend_addresses, upstreams, route._tlsProxyPass ?? []);
+  route.backend_addresses = resolved.addresses;
+  addTlsBackendAddresses(route, resolved.tls);
+}
 
-  const resolved: string[] = [];
-  for (const addr of route.backend_addresses) {
-    const upstream = upstreamMap.get(addr);
-    if (upstream) {
-      resolved.push(...upstream.servers);
-    } else {
-      resolved.push(addr);
-    }
-  }
-  route.backend_addresses = resolved;
+/** Record `addresses` as reached over TLS on `route`, once each. */
+function addTlsBackendAddresses(route: LoricaRouteImport, addresses: string[]): void {
+  if (addresses.length === 0) return;
+  route._tlsBackendAddresses = [...new Set([...(route._tlsBackendAddresses ?? []), ...addresses])];
 }
 
 /**
@@ -1529,18 +1579,30 @@ export function mergeRelatedRoutes(routes: LoricaRouteImport[]): LoricaRouteImpo
  * @param upstreams - Parsed upstream blocks
  * @returns Resolved address list
  */
-function resolveBackendAddresses(addresses: string[], upstreams: NginxUpstream[]): string[] {
+/**
+ * Resolve `proxy_pass` targets to backend addresses: an upstream name to
+ * its servers, every address given the port nginx would use when it
+ * names none (`withDefaultPort`). `tlsTargets` are the targets written
+ * with `https://`; the addresses they resolve to come back in `tls`.
+ */
+export function resolveBackendAddresses(
+  addresses: string[],
+  upstreams: NginxUpstream[],
+  tlsTargets: readonly string[],
+): { addresses: string[]; tls: string[] } {
   const upstreamMap = new Map(upstreams.map(u => [u.name, u]));
   const resolved: string[] = [];
+  const tls: string[] = [];
   for (const addr of addresses) {
+    const overTls = tlsTargets.includes(addr);
     const upstream = upstreamMap.get(addr);
-    if (upstream) {
-      resolved.push(...upstream.servers);
-    } else {
-      resolved.push(addr);
-    }
+    const targets = upstream
+      ? upstream.servers.map((server) => withDefaultPort(server, 80))
+      : [withDefaultPort(addr, overTls ? 443 : 80)];
+    resolved.push(...targets);
+    if (overTls) tls.push(...targets);
   }
-  return resolved;
+  return { addresses: resolved, tls };
 }
 
 /**
@@ -1563,6 +1625,8 @@ function locationToPathRule(
 ): PathRuleImport | null {
   // Build a temporary route to apply directives and detect what changed
   const tempRoute = createDefaultRoute();
+  // The zones are declared in http {}, which only the parent saw.
+  tempRoute._limitReqZones = parentRoute._limitReqZones;
   // Do NOT copy parent backends - let applyDirective populate from scratch
 
   for (const dir of location.directives) {
@@ -1581,10 +1645,11 @@ function locationToPathRule(
   // Detect what's different from parent route
   // Backend override: if proxy_pass in location points to a different upstream than parent
   if (tempRoute.importedFields.has('backend_addresses') && tempRoute.backend_addresses.length > 0) {
-    const resolvedAddrs = resolveBackendAddresses(tempRoute.backend_addresses, upstreams);
-    const parentAddrs = resolveBackendAddresses(parentRoute.backend_addresses, upstreams);
-    if (JSON.stringify(resolvedAddrs) !== JSON.stringify(parentAddrs)) {
-      rule.backend_addresses = resolvedAddrs;
+    const resolved = resolveBackendAddresses(tempRoute.backend_addresses, upstreams, tempRoute._tlsProxyPass ?? []);
+    const parentAddrs = resolveBackendAddresses(parentRoute.backend_addresses, upstreams, parentRoute._tlsProxyPass ?? []).addresses;
+    if (JSON.stringify(resolved.addresses) !== JSON.stringify(parentAddrs)) {
+      rule.backend_addresses = resolved.addresses;
+      addTlsBackendAddresses(parentRoute, resolved.tls);
     }
   }
 

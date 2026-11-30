@@ -738,6 +738,11 @@
   font-size: var(--text-xs);
 }
 
+.result-warning {
+  color: var(--color-orange, #f59e0b);
+  font-size: var(--text-xs);
+}
+
 .cert-notice {
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md);

@@ -135,3 +135,50 @@ describe('Routes page: rows the automation API owns (Story 10.4 AC #8)', () => {
     expect(screen.getByRole('dialog')).not.toHaveTextContent('environment');
   });
 });
+
+describe('Routes page: errors and read-only access (1.11.0 audit)', () => {
+  it('toasts a failed delete, which the reload would otherwise wipe from the banner', async () => {
+    const { get } = await import('svelte/store');
+    const { toasts } = await import('../lib/toast');
+    toasts.set([]);
+    vi.spyOn(api, 'deleteRoute').mockResolvedValue({
+      error: { code: 'conflict', message: 'route is referenced' },
+    });
+    render(Routes);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete shop.example.com/' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await vi.waitFor(() => {
+      const failure = get(toasts).find((t) => t.type === 'error');
+      expect(failure?.message).toContain('route is referenced');
+    });
+  });
+
+  it('shows the error alone when the routes cannot be read, not "no routes"', async () => {
+    vi.spyOn(api, 'listRoutes').mockResolvedValue({
+      error: { code: 'internal', message: 'store unavailable' },
+    });
+    render(Routes);
+    expect(await screen.findByText(/Routes: store unavailable/)).toBeInTheDocument();
+    expect(screen.queryByText('No routes configured yet.')).not.toBeInTheDocument();
+  });
+
+  it('names a failed backend or certificate read beside the routes', async () => {
+    vi.spyOn(api, 'listBackends').mockResolvedValue({
+      error: { code: 'internal', message: 'backends down' },
+    });
+    render(Routes);
+    expect(await screen.findByText(/Backends: backends down/)).toBeInTheDocument();
+    expect(screen.getByText('shop.example.com')).toBeInTheDocument();
+  });
+
+  it('lets a Viewer open a route read-only', async () => {
+    auth.set({ status: 'authenticated', username: 'v', role: 'viewer' });
+    vi.spyOn(api, 'getSettings').mockResolvedValue({ data: undefined });
+    vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: {} });
+    render(Routes);
+    expect(screen.queryByRole('button', { name: 'Edit shop.example.com/' })).not.toBeInTheDocument();
+    await fireEvent.click(await screen.findByRole('button', { name: 'View shop.example.com/' }));
+    expect(screen.getByRole('heading', { name: 'Route' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Update' })).not.toBeInTheDocument();
+  });
+});

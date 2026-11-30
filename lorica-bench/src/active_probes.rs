@@ -44,7 +44,8 @@ pub struct ProbeScheduler {
     store: Arc<TokioMutex<ConfigStore>>,
     dispatcher: Option<Arc<TokioMutex<NotifyDispatcher>>>,
     http_client: reqwest::Client,
-    tasks: TokioMutex<HashMap<String, JoinHandle<()>>>,
+    /// Each running probe, with the configuration its task runs.
+    tasks: TokioMutex<HashMap<String, (ProbeConfig, JoinHandle<()>)>>,
     /// Set by [`Self::stop`]: no probe runs or starts again.
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -76,13 +77,17 @@ impl ProbeScheduler {
     pub async fn stop(&self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
-        for (_, handle) in self.tasks.lock().await.drain() {
+        for (_, (_, handle)) in self.tasks.lock().await.drain() {
             handle.abort();
         }
     }
 
-    /// Reload probe configurations from the database and restart probe tasks.
-    /// Enforces the system-wide max_active_probes limit from global settings.
+    /// Reload probe configurations from the database: start the probes
+    /// new or changed since the last reload, stop the ones gone,
+    /// disabled or over the cap, and leave every unchanged probe running
+    /// on its own cadence, since any configuration change reloads.
+    /// Enforces the system-wide `max_active_probes` limit from global
+    /// settings ([`probes_within_cap`]).
     pub async fn reload(&self) {
         if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
             return;
@@ -105,30 +110,40 @@ impl ProbeScheduler {
 
         let mut tasks = self.tasks.lock().await;
 
-        // Cancel all existing tasks
-        for (_, handle) in tasks.drain() {
-            handle.abort();
-        }
-
-        // Enforce the system-wide probe cap
-        let capped = if probes.len() > max_probes {
+        if probes.len() > max_probes {
             warn!(
                 total = probes.len(),
                 max = max_probes,
                 "probe count exceeds max_active_probes limit, only first {} will run",
                 max_probes
             );
-            &probes[..max_probes]
-        } else {
-            &probes[..]
-        };
-
-        // Start new probe tasks
-        for probe in capped {
-            let id = probe.id.clone();
-            let handle = self.spawn_probe_task(probe.clone());
-            tasks.insert(id, handle);
         }
+        let capped = probes_within_cap(&probes, max_probes);
+
+        let mut running = HashMap::with_capacity(capped.len());
+        for probe in capped {
+            // Dropping a JoinHandle detaches its task: a changed probe's
+            // old task is aborted, never just dropped.
+            let kept = match tasks.remove(&probe.id) {
+                Some((config, handle)) if config == *probe && !handle.is_finished() => {
+                    Some((config, handle))
+                }
+                Some((_, handle)) => {
+                    handle.abort();
+                    None
+                }
+                None => None,
+            };
+            let entry = match kept {
+                Some(entry) => entry,
+                None => (probe.clone(), self.spawn_probe_task(probe.clone())),
+            };
+            running.insert(probe.id.clone(), entry);
+        }
+        for (_, (_, handle)) in tasks.drain() {
+            handle.abort();
+        }
+        *tasks = running;
 
         info!(
             count = tasks.len(),
@@ -238,6 +253,29 @@ impl ProbeScheduler {
     }
 }
 
+/// The probes the scheduler runs among `enabled`, in the order
+/// `ConfigStore::list_enabled_probes` returns them: the first `max`.
+pub fn probes_within_cap(enabled: &[ProbeConfig], max: usize) -> &[ProbeConfig] {
+    &enabled[..enabled.len().min(max)]
+}
+
+/// The ids of the probes this node's scheduler runs: enabled and within
+/// `max_active_probes`, as [`ProbeScheduler::reload`] selects them.
+///
+/// # Errors
+///
+/// The store's, when the probes or the settings cannot be read.
+pub fn running_probe_ids(
+    store: &ConfigStore,
+) -> lorica_config::Result<std::collections::HashSet<String>> {
+    let enabled = store.list_enabled_probes()?;
+    let max = usize::try_from(store.get_global_settings()?.max_active_probes).unwrap_or(0);
+    Ok(probes_within_cap(&enabled, max)
+        .iter()
+        .map(|probe| probe.id.clone())
+        .collect())
+}
+
 /// The alert a failed probe raises, naming the route as `route`.
 fn probe_failure_alert(route: String, result: &ProbeResult, probe_id: &str) -> AlertEvent {
     AlertEvent::new(
@@ -254,28 +292,36 @@ fn probe_failure_alert(route: String, result: &ProbeResult, probe_id: &str) -> A
     .with_detail("latency_ms", result.latency_ms.to_string())
 }
 
-/// Resolve the first healthy backend address for a route from the database.
-async fn resolve_backend_address(
+/// The backend a probe of `route_id` targets: the first of the route's
+/// backends not marked down, else its first backend whatever its health.
+async fn resolve_probe_backend(
     store: &TokioMutex<ConfigStore>,
     route_id: &str,
-) -> Option<String> {
+) -> Option<lorica_config::models::Backend> {
     let s = store.lock().await;
     let backend_ids = s.list_backends_for_route(route_id).ok()?;
     let backends = s.list_backends().ok()?;
-    for id in &backend_ids {
-        if let Some(b) = backends.iter().find(|b| &b.id == id) {
-            if b.health_status != lorica_config::models::HealthStatus::Down {
-                return Some(b.address.clone());
-            }
-        }
-    }
-    // Fallback: return first backend regardless of health
-    backend_ids.first().and_then(|id| {
-        backends
+    let of_route = || {
+        backend_ids
             .iter()
-            .find(|b| &b.id == id)
-            .map(|b| b.address.clone())
-    })
+            .filter_map(|id| backends.iter().find(|b| &b.id == id))
+    };
+    of_route()
+        .find(|b| b.health_status != lorica_config::models::HealthStatus::Down)
+        .or_else(|| of_route().next())
+        .cloned()
+}
+
+/// The URL a probe of `path` requests from `backend`: `https` when the
+/// proxy reaches the backend over TLS (`tls_upstream`), `http` otherwise,
+/// so the probe speaks to the backend the way the proxy does.
+fn probe_url(backend: &lorica_config::models::Backend, path: &str) -> String {
+    let scheme = if backend.tls_upstream {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}://{}{path}", backend.address)
 }
 
 /// Map a [`ProbeResult`] to its `lorica_active_probe_outcome_total`
@@ -311,9 +357,8 @@ async fn execute_probe(
 ) -> ProbeResult {
     let start = std::time::Instant::now();
 
-    // Resolve backend address from route configuration
-    let backend_addr = match resolve_backend_address(store, &probe.route_id).await {
-        Some(addr) => addr,
+    let backend = match resolve_probe_backend(store, &probe.route_id).await {
+        Some(backend) => backend,
         None => {
             return ProbeResult {
                 route_id: probe.route_id.clone(),
@@ -328,15 +373,19 @@ async fn execute_probe(
         }
     };
 
-    // Determine scheme based on backend TLS configuration
-    let scheme = "http";
-    let url = format!("{scheme}://{backend_addr}{}", probe.path);
+    let url = probe_url(&backend, &probe.path);
 
-    let request = match probe.method.as_str() {
-        "GET" => client.get(&url),
-        "HEAD" => client.head(&url),
-        "POST" => client.post(&url),
-        _ => client.get(&url),
+    let request = match reqwest::Method::from_bytes(probe.method.as_bytes()) {
+        Ok(method) => client.request(method, &url),
+        Err(_) => {
+            return ProbeResult {
+                route_id: probe.route_id.clone(),
+                status_code: 0,
+                latency_ms: 0,
+                success: false,
+                error: Some(format!("invalid method `{}`", probe.method)),
+            };
+        }
     };
 
     let result = request.timeout(timeout).send().await;
@@ -512,6 +561,85 @@ mod tests {
         }
     }
 
+    fn backend(address: &str, tls_upstream: bool) -> lorica_config::models::Backend {
+        serde_json::from_value(serde_json::json!({
+            "id": "b1",
+            "address": address,
+            "weight": 100,
+            "health_status": "healthy",
+            "health_check_enabled": false,
+            "health_check_interval_s": 10,
+            "lifecycle_state": "normal",
+            "active_connections": 0,
+            "tls_upstream": tls_upstream,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a backend")
+    }
+
+    #[test]
+    fn a_tls_backend_is_probed_over_https_and_a_plain_one_over_http() {
+        assert_eq!(
+            probe_url(&backend("192.0.2.10:8443", true), "/health"),
+            "https://192.0.2.10:8443/health"
+        );
+        assert_eq!(
+            probe_url(&backend("192.0.2.10:8080", false), "/health"),
+            "http://192.0.2.10:8080/health"
+        );
+    }
+
+    /// The first bytes a probe of a `tls_upstream` backend sends: a TLS
+    /// handshake record (content type 0x16), where the probe used to send
+    /// a plain `GET` and fail on every run.
+    #[tokio::test]
+    async fn a_probe_of_a_tls_backend_opens_a_tls_handshake() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: bind");
+        let address = listener.local_addr().expect("test setup: address");
+        let first_byte = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("the probe connects");
+            let mut byte = [0u8; 1];
+            socket.read_exact(&mut byte).await.expect("the probe sends");
+            byte[0]
+        });
+
+        let store = ConfigStore::open_in_memory().expect("test setup: open in-memory store");
+        store
+            .create_route(&route("r1"))
+            .expect("test setup: create route");
+        store
+            .create_backend(&backend(&address.to_string(), true))
+            .expect("test setup: create backend");
+        store
+            .link_route_backend("r1", "b1")
+            .expect("test setup: link backend");
+        let store = TokioMutex::new(store);
+        let scheduler = ProbeScheduler::new(
+            Arc::new(TokioMutex::new(
+                ConfigStore::open_in_memory().expect("test setup: open in-memory store"),
+            )),
+            None,
+        );
+
+        let result = execute_probe(
+            &scheduler.http_client,
+            &make_probe_config("p1", "r1"),
+            Duration::from_secs(2),
+            &store,
+        )
+        .await;
+        assert!(!result.success, "the listener answers no handshake");
+        assert_eq!(
+            first_byte.await.expect("the listener task ends"),
+            0x16,
+            "a TLS handshake record, not a plain request"
+        );
+    }
+
     #[test]
     fn test_probe_config_creation() {
         let probe = make_probe_config("p1", "r1");
@@ -628,6 +756,86 @@ mod tests {
             scheduler.active_count().await,
             0,
             "a reload after the stop starts nothing"
+        );
+    }
+
+    /// A reload used to restart every probe, resetting its phase, on any
+    /// configuration change; and a probe over the cap read as active.
+    #[tokio::test]
+    async fn a_reload_restarts_only_the_probes_that_changed_and_honours_the_cap() {
+        let store = ConfigStore::open_in_memory().expect("test setup: open in-memory store");
+        store
+            .create_route(&route("r1"))
+            .expect("test setup: create route");
+        for id in ["p1", "p2", "p3"] {
+            store
+                .create_probe_config(&make_probe_config(id, "r1"))
+                .expect("test setup: create probe config");
+        }
+        let mut settings = store.get_global_settings().expect("settings");
+        settings.max_active_probes = 2;
+        store.update_global_settings(&settings).expect("settings");
+        let store = Arc::new(TokioMutex::new(store));
+        let scheduler = ProbeScheduler::new(Arc::clone(&store), None);
+        scheduler.reload().await;
+
+        let running = running_probe_ids(&*store.lock().await).expect("ids");
+        let mut tasks_ids: Vec<String> = scheduler.tasks.lock().await.keys().cloned().collect();
+        tasks_ids.sort();
+        let mut expected: Vec<String> = running.into_iter().collect();
+        expected.sort();
+        assert_eq!(tasks_ids, expected, "the API names what the scheduler runs");
+        assert_eq!(tasks_ids.len(), 2);
+
+        let task_of = |tasks: &HashMap<String, (ProbeConfig, JoinHandle<()>)>, id: &str| {
+            tasks.get(id).map(|(_, handle)| handle.id())
+        };
+        let (first, second, replaced) = {
+            let tasks = scheduler.tasks.lock().await;
+            let replaced = tasks
+                .get(&tasks_ids[1])
+                .map(|(_, handle)| handle.abort_handle())
+                .expect("a task");
+            (
+                task_of(&tasks, &tasks_ids[0]),
+                task_of(&tasks, &tasks_ids[1]),
+                replaced,
+            )
+        };
+        let mut edited = store
+            .lock()
+            .await
+            .get_probe_config(&tasks_ids[1])
+            .expect("read")
+            .expect("row");
+        edited.interval_s = 60;
+        store
+            .lock()
+            .await
+            .update_probe_config(&edited)
+            .expect("an edit");
+        scheduler.reload().await;
+        let tasks = scheduler.tasks.lock().await;
+        assert_eq!(
+            task_of(&tasks, &tasks_ids[0]),
+            first,
+            "an unchanged probe keeps its task"
+        );
+        assert_ne!(
+            task_of(&tasks, &tasks_ids[1]),
+            second,
+            "an edited probe restarts"
+        );
+        drop(tasks);
+        for _ in 0..100 {
+            if replaced.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            replaced.is_finished(),
+            "the task it replaces is stopped, not left running detached"
         );
     }
 

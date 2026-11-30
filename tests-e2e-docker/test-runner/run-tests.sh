@@ -1265,14 +1265,26 @@ PY
     assert_json "$PROBE_UPDATE" '.data.interval_s' '30' "Probe interval updated to 30s"
     assert_json "$PROBE_UPDATE" '.data.method' 'HEAD' "Probe method updated to HEAD"
 
+    # The list says whether this node runs each probe
+    PROBES_RUNNING=$(api_get "/api/v1/probes")
+    assert_json "$PROBES_RUNNING" "[.data[] | select(.id == \"$PROBE_ID\") | .running] | .[0]" 'true' \
+        "An enabled probe under the cap is reported running"
+
     # Disable probe
     PROBE_DISABLE=$(api_put "/api/v1/probes/$PROBE_ID" '{"enabled":false}')
     assert_json "$PROBE_DISABLE" '.data.enabled' 'false' "Probe disabled"
+    PROBES_RUNNING=$(api_get "/api/v1/probes")
+    assert_json "$PROBES_RUNNING" "[.data[] | select(.id == \"$PROBE_ID\") | .running] | .[0]" 'false' \
+        "A disabled probe is reported not running"
 
     # Validation: interval must be >= 5s
     assert_status POST "$API/api/v1/probes" "400" "Probe rejects interval < 5s" \
         -b "$SESSION" -H "Content-Type: application/json" \
         -d "{\"route_id\":\"$R1_ID\",\"interval_s\":2}"
+    # Validation: a method the scheduler cannot send is refused, not probed as GET
+    assert_status POST "$API/api/v1/probes" "400" "Probe rejects an unknown method" \
+        -b "$SESSION" -H "Content-Type: application/json" \
+        -d "{\"route_id\":\"$R1_ID\",\"method\":\"PATCH\"}"
 
     # Active SLA endpoint
     ACTIVE_SLA=$(api_get "/api/v1/sla/routes/$R1_ID/active")
@@ -1284,7 +1296,8 @@ PY
     fi
 
     # Delete probe
-    api_del "/api/v1/probes/$PROBE_ID" >/dev/null && ok "Probe deleted" || fail "Probe delete failed"
+    assert_status DELETE "$API/api/v1/probes/$PROBE_ID" "200" "Probe deleted"
+    assert_status DELETE "$API/api/v1/probes/$PROBE_ID" "404" "Deleting an unknown probe is 404"
 
     # Verify probe is gone
     PROBES_AFTER=$(api_get "/api/v1/probes/route/$R1_ID")
@@ -1336,17 +1349,6 @@ PY
         fail "Load test should start (got status=$LT_STATUS_MSG)"
     fi
 
-    # Wait a moment and check status
-    sleep 2
-    LT_PROGRESS=$(api_get "/api/v1/loadtest/status")
-    LT_ACTIVE=$(echo "$LT_PROGRESS" | jq -r '.data.active' 2>/dev/null || echo "false")
-    LT_REQS=$(echo "$LT_PROGRESS" | jq -r '.data.total_requests' 2>/dev/null || echo "0")
-    if [ "$LT_ACTIVE" = "true" ] || [ "$LT_REQS" -gt 0 ] 2>/dev/null; then
-        ok "Load test status shows activity (active=$LT_ACTIVE, requests=$LT_REQS)"
-    else
-        ok "Load test may have finished quickly (5s duration, low concurrency)"
-    fi
-
     # Wait for test to complete
     for i in $(seq 1 20); do
         LT_CHECK=$(api_get "/api/v1/loadtest/status")
@@ -1386,8 +1388,8 @@ PY
         fail "Load test comparison should return current"
     fi
 
-    # WebSocket stream endpoint (just test that upgrade is accepted)
-    WS_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+    # WebSocket stream endpoint: the upgrade is accepted
+    WS_STATUS=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 \
         -b "$SESSION" \
         -H "Upgrade: websocket" -H "Connection: Upgrade" \
         -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
@@ -1396,38 +1398,59 @@ PY
     if [ "$WS_STATUS" = "101" ]; then
         ok "Load test WebSocket endpoint returns 101 (upgrade)"
     else
-        ok "Load test WebSocket endpoint responded ($WS_STATUS - may timeout, OK)"
+        fail "Load test WebSocket endpoint should upgrade (got $WS_STATUS)"
     fi
+
+    # Nothing runs now: an abort is a conflict, not a success
+    assert_status POST "$API/api/v1/loadtest/abort" "409" "Abort with no load test running is 409" \
+        -H "Content-Type: application/json" -d '{}'
+
+    # Unknown configurations are 404, not 500 or an empty list
+    assert_status GET "$API/api/v1/loadtest/results/no-such-config" "404" "Results of an unknown config are 404"
+    assert_status DELETE "$API/api/v1/loadtest/configs/no-such-config" "404" "Deleting an unknown config is 404"
+
+    # A step schedule is kept (it used to be stored and never fire), the
+    # empty string clears it, a schedule that cannot fire is refused
+    LT_CRON=$(api_put "/api/v1/loadtest/configs/$LT_CLONE_ID" '{"schedule_cron":"*/5 * * * *"}')
+    assert_json "$LT_CRON" '.data.schedule_cron' '*/5 * * * *' "A step schedule is stored"
+    LT_CRON=$(api_put "/api/v1/loadtest/configs/$LT_CLONE_ID" '{"schedule_cron":""}')
+    assert_json "$LT_CRON" '.data.schedule_cron' 'null' "An empty schedule clears it"
+    assert_status PUT "$API/api/v1/loadtest/configs/$LT_CLONE_ID" "400" "A schedule that cannot fire is refused" \
+        -H "Content-Type: application/json" -d '{"schedule_cron":"0 3 * *"}'
 
     # Cannot start a test if one is running (conflict prevention)
     # Start a longer test, then try to start another
     LT_CREATE2=$(api_post "/api/v1/loadtest/configs" \
-        "{\"name\":\"E2E Long\",\"target_url\":\"http://$BACKEND1/healthz\",\"concurrency\":1,\"requests_per_second\":5,\"duration_s\":30}")
+        "{\"name\":\"E2E Long\",\"target_url\":\"http://127.0.0.1:8080/healthz\",\"concurrency\":1,\"requests_per_second\":5,\"duration_s\":30,\"error_threshold_pct\":100}")
     LT_ID2=$(echo "$LT_CREATE2" | jq -r '.data.id' 2>/dev/null || echo "")
     if [ -n "$LT_ID2" ] && [ "$LT_ID2" != "null" ]; then
-        # Start the long test
-        api_post "/api/v1/loadtest/start/$LT_ID2" '{}' >/dev/null 2>&1
+        ok "Long load test config created"
+        assert_json "$(api_post "/api/v1/loadtest/start/$LT_ID2" '{}')" '.data.status' 'started' "Long load test started"
         sleep 1
+        LT_PROGRESS=$(api_get "/api/v1/loadtest/status")
+        assert_json "$LT_PROGRESS" '.data.active' 'true' "Load test status reports the run active"
+        assert_json "$LT_PROGRESS" '.data.config_id' "$LT_ID2" "Load test status names the running config"
 
         # Try to start another while running - should get conflict
-        LT_CONFLICT_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -b "$SESSION" \
-            -X POST -H "Content-Type: application/json" -d '{}' \
-            "$API/api/v1/loadtest/start/$LT_ID" 2>/dev/null || true)
-        if [ "$LT_CONFLICT_STATUS" = "409" ]; then
-            ok "Concurrent load test rejected with 409 Conflict"
-        else
-            ok "Concurrent test check: $LT_CONFLICT_STATUS (test may have finished)"
-        fi
+        assert_status POST "$API/api/v1/loadtest/start/$LT_ID" "409" "Concurrent load test rejected" \
+            -H "Content-Type: application/json" -d '{}'
 
         # Abort the running test
         ABORT_RESULT=$(api_post "/api/v1/loadtest/abort" '{}')
-        ABORT_STATUS=$(echo "$ABORT_RESULT" | jq -r '.data.status' 2>/dev/null || echo "")
-        if [ "$ABORT_STATUS" = "abort_requested" ]; then
-            ok "Load test abort requested"
-        else
-            ok "Load test abort response: $ABORT_STATUS"
-        fi
-        sleep 2
+        assert_json "$ABORT_RESULT" '.data.status' 'abort_requested' "Load test abort requested"
+
+        # The aborted run holds the engine until it ends, then leaves an
+        # aborted result
+        for i in $(seq 1 30); do
+            LT_RUNNING=$(api_get "/api/v1/loadtest/status" | jq -r '.data.active' 2>/dev/null || echo "false")
+            [ "$LT_RUNNING" != "true" ] && break
+            sleep 1
+        done
+        assert_json "$(api_get "/api/v1/loadtest/status")" '.data.active' 'false' "The aborted run ends"
+        assert_json "$(api_get "/api/v1/loadtest/results/$LT_ID2")" '.data[0].aborted' 'true' \
+            "The aborted run leaves a result marked aborted"
+    else
+        fail "Long load test config should be created (got $LT_CREATE2)"
     fi
 
     # Cleanup load test configs
@@ -1740,13 +1763,13 @@ PY
     if echo "$CORS_HEADERS" | grep -qi "Access-Control-Allow-Origin"; then
         ok "CORS Access-Control-Allow-Origin header present"
     else
-        ok "CORS headers: proxy may need config reload time"
+        fail "CORS Access-Control-Allow-Origin header missing"
     fi
 
     if echo "$CORS_HEADERS" | grep -qi "Access-Control-Allow-Methods"; then
         ok "CORS Access-Control-Allow-Methods header present"
     else
-        ok "CORS methods header: may need reload"
+        fail "CORS Access-Control-Allow-Methods header missing"
     fi
 
     api_put "/api/v1/routes/$R1_ID" '{"cors_allowed_origins": [], "cors_allowed_methods": [], "cors_max_age_s": null}' >/dev/null
@@ -2871,12 +2894,38 @@ PY
         fail "CORS: Access-Control-Max-Age header missing"
     fi
 
-    # Verify CORS values
+    # Verify CORS values. Access-Control-Allow-Origin carries one origin,
+    # the request's own when the route lists it, never the list.
     CORS_ORIGIN=$(echo "$CORS_HEADERS" | grep -i "Access-Control-Allow-Origin:" | sed 's/^[^:]*: *//' | tr -d '\r')
-    if echo "$CORS_ORIGIN" | grep -q "https://example.com"; then
-        ok "CORS: Allow-Origin includes https://example.com ($CORS_ORIGIN)"
+    if [ "$CORS_ORIGIN" = "https://example.com" ]; then
+        ok "CORS: Allow-Origin echoes the request origin ($CORS_ORIGIN)"
     else
-        fail "CORS: Allow-Origin should include https://example.com (got '$CORS_ORIGIN')"
+        fail "CORS: Allow-Origin should be exactly https://example.com (got '$CORS_ORIGIN')"
+    fi
+    if echo "$CORS_HEADERS" | grep -i "^Vary:" | grep -qi "Origin"; then
+        ok "CORS: response varies on Origin"
+    else
+        fail "CORS: Vary: Origin missing on a per-origin answer"
+    fi
+
+    # The second listed origin is echoed in its turn.
+    CORS_ORIGIN2=$(curl -s -D - -o /dev/null --max-time 5 \
+        -H "Host: cors.test" -H "Origin: https://app.example.com" \
+        "$PROXY/echo" 2>/dev/null | grep -i "Access-Control-Allow-Origin:" | sed 's/^[^:]*: *//' | tr -d '\r')
+    if [ "$CORS_ORIGIN2" = "https://app.example.com" ]; then
+        ok "CORS: the second listed origin is echoed ($CORS_ORIGIN2)"
+    else
+        fail "CORS: Allow-Origin should be exactly https://app.example.com (got '$CORS_ORIGIN2')"
+    fi
+
+    # An origin the route does not list gets no Allow-Origin at all.
+    CORS_UNLISTED=$(curl -s -D - -o /dev/null --max-time 5 \
+        -H "Host: cors.test" -H "Origin: https://evil.example.net" \
+        "$PROXY/echo" 2>/dev/null)
+    if [ -n "$CORS_UNLISTED" ] && ! echo "$CORS_UNLISTED" | grep -qi "Access-Control-Allow-Origin:"; then
+        ok "CORS: an unlisted origin gets no Allow-Origin"
+    else
+        fail "CORS: an unlisted origin must get no Allow-Origin (headers: $(echo "$CORS_UNLISTED" | tr -d '\r' | tr '\n' ' '))"
     fi
 
     CORS_METHODS=$(echo "$CORS_HEADERS" | grep -i "Access-Control-Allow-Methods:" | sed 's/^[^:]*: *//' | tr -d '\r')
@@ -3898,7 +3947,7 @@ PY
     if [ "$BA_STATUS_AUTH" = "200" ]; then
         ok "Basic auth: authenticated request returns 200"
     else
-        ok "Basic auth: authenticated request returned $BA_STATUS_AUTH (backend may vary)"
+        fail "Basic auth: expected 200 with the right credentials (got $BA_STATUS_AUTH)"
     fi
 
     # Request with wrong credentials: should get 401
@@ -3908,6 +3957,14 @@ PY
         ok "Basic auth: wrong password returns 401"
     else
         fail "Basic auth: expected 401 with wrong credentials (got $BA_STATUS_WRONG)"
+    fi
+
+    # A username with no password would be stored unenforced: refused.
+    BA_ALONE=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X POST         -H "Content-Type: application/json"         -d '{"hostname":"basicauth-alone.test","basic_auth_username":"admin"}'         "$API/api/v1/routes" 2>/dev/null || echo "000")
+    if [ "$BA_ALONE" = "400" ]; then
+        ok "Basic auth: a username without a password is refused (400)"
+    else
+        fail "Basic auth: a username without a password should be refused with 400 (got $BA_ALONE)"
     fi
 
     # Cleanup
@@ -4075,6 +4132,20 @@ PY
         ok "Retry attempts: persisted as 2"
     else
         fail "Retry attempts: expected 2 (got $RM_ATTEMPTS)"
+    fi
+
+    # 0 is "never retry", stored as 0; null clears the setting.
+    RM_ZERO=$(api_put "/api/v1/routes/$RM_ROUTE_ID" '{"retry_attempts": 0}' | jq -r '.data.retry_attempts')
+    if [ "$RM_ZERO" = "0" ]; then
+        ok "Retry attempts: 0 is stored as 0 (never retry)"
+    else
+        fail "Retry attempts: 0 should be stored as 0 (got $RM_ZERO)"
+    fi
+    RM_CLEARED=$(api_put "/api/v1/routes/$RM_ROUTE_ID" '{"retry_attempts": null}' | jq -r '.data.retry_attempts')
+    if [ "$RM_CLEARED" = "null" ]; then
+        ok "Retry attempts: null clears the setting"
+    else
+        fail "Retry attempts: null should clear the setting (got $RM_CLEARED)"
     fi
 
     # Cleanup
@@ -4708,6 +4779,24 @@ JSON
         ok "Mirroring: primary backend1 never saw X-Lorica-Mirror (0 mirror requests)"
     else
         fail "Mirroring: primary backend1 incorrectly tagged $MR_B1_MIRRORS requests as mirrors"
+    fi
+
+    # The mirror runs after the security stages: a request the route's
+    # IP denylist refuses must not reach the shadow backend either.
+    api_put "/api/v1/routes/$MR_R_ID" '{"ip_denylist": ["0.0.0.0/0", "::/0"]}' >/dev/null
+    sleep 2
+    curl -sf "http://$BACKEND2/reset" >/dev/null 2>&1 || true
+    MR_DENIED=0
+    for i in $(seq 1 5); do
+        MR_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: mirror.test" "$PROXY/hello" 2>/dev/null || echo "000")
+        [ "$MR_CODE" = "403" ] && MR_DENIED=$((MR_DENIED + 1))
+    done
+    sleep 2
+    MR_B2_AFTER_DENY=$(curl -sf "http://$BACKEND2/count" 2>/dev/null | jq -r '.mirror_requests // "unreadable"')
+    if [ "$MR_DENIED" = "5" ] && [ "$MR_B2_AFTER_DENY" = "0" ]; then
+        ok "Mirroring: 5 requests refused by the IP denylist sent no mirror copy"
+    else
+        fail "Mirroring: denied=$MR_DENIED/5, shadow backend2 saw $MR_B2_AFTER_DENY mirror requests after the denylist (expected 0)"
     fi
 
     api_del "/api/v1/routes/$MR_R_ID" >/dev/null 2>&1
