@@ -125,7 +125,9 @@ CA-wide pass, or a certificate-signing request an attacker can enrich.
 ### Tokens
 
 A SuperAdmin mints a join token on the control plane, from the
-dashboard's join dialog, from `POST /api/v1/cluster/tokens`, or with
+dashboard's join dialog (whose join command dials the address the
+control plane advertises, `--cluster-advertise` and the operational
+port, editable when a node reaches it by another name), from `POST /api/v1/cluster/tokens`, or with
 `lorica cluster token --user <superadmin> --password-file <path>` (the
 password also comes from `--password-stdin` or `LORICA_ADMIN_PASSWORD`;
 `--password` on the command line is accepted with a warning, because it
@@ -139,6 +141,11 @@ rest and rotated with the master key); a stolen database yields no
 usable token, and a redemption is exactly one lookup and one
 constant-time verification whether or not the id exists, so the
 enrollment path cannot be turned into a CPU or memory amplifier.
+
+The Cluster page lists every token with its bound name, source, minter,
+expiry and state (`GET /api/v1/cluster/tokens`), and a SuperAdmin
+withdraws a live one there (`DELETE /api/v1/cluster/tokens/{public_id}`),
+which closes the enrollment window once no live token is left.
 
 Tokens live at most 24 hours (one hour by default). Every token is
 bound at mint time to the node name it may be redeemed under, and may
@@ -679,7 +686,9 @@ evicted, rejected, committed, split) and the generation in flight, so
 the dashboard can show the fleet outcome of a mutation without the
 mutation itself blocking on fleet latency. `GET /api/v1/cluster/drift`
 lists nodes whose applied generation or hash differs, with the age of
-the divergence. Drift alerts are suppressed per node by an exponential
+the divergence. The Cluster page shows both to Operators and above, in
+its **Replication and drift** panel, refreshed every ten seconds, and
+flags a node that runs another build than the control plane (`skew`). Drift alerts are suppressed per node by an exponential
 backoff, from one minute up to one hour, so a flapping node cannot
 consume the notification budget that genuine certificate-expiry and
 backend-down alerts share. Prometheus carries

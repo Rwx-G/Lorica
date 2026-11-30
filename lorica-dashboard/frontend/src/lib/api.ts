@@ -43,9 +43,12 @@ export function sanitizeFilenameFromHeader(
 import type {
   ClusterNodeResponse,
   ClusterStatus,
+  DriftReport,
   FleetAccessRow,
   FleetBanRow,
   FleetWafRow,
+  JoinTokenResponse,
+  ReplicationStatus,
   RevokeNodeResponse,
 } from './cluster';
 import type {
@@ -1955,9 +1958,6 @@ export const api = {
 
   listClusterNodes: () => request<ClusterNodeResponse[]>('GET', '/cluster/nodes'),
 
-  getClusterNode: (id: string) =>
-    request<ClusterNodeResponse>('GET', `/cluster/nodes/${encodeURIComponent(id)}`),
-
   activateClusterNode: (id: string) =>
     request<ClusterNodeResponse>(
       'POST',
@@ -1969,6 +1969,19 @@ export const api = {
 
   mintClusterToken: (body: MintTokenRequest) =>
     request<MintedTokenResponse>('POST', '/cluster/tokens', body),
+
+  /** Every join token's public facts, newest first (SuperAdmin, control plane). */
+  listClusterTokens: () => request<JoinTokenResponse[]>('GET', '/cluster/tokens'),
+
+  /** Withdraw an unused join token (SuperAdmin, control plane). */
+  revokeClusterToken: (publicId: string) =>
+    request<void>('DELETE', `/cluster/tokens/${encodeURIComponent(publicId)}`),
+
+  /** The last replication round and the generation in flight (Operator+, control plane). */
+  getClusterReplication: () => request<ReplicationStatus>('GET', '/cluster/replication'),
+
+  /** The nodes whose applied configuration differs (Operator+, control plane). */
+  getClusterDrift: () => request<DriftReport>('GET', '/cluster/drift'),
 
   /**
    * The fleet's access logs (Story 9.6 AC #9).
@@ -1992,9 +2005,6 @@ export const api = {
    * are how an operator gets out of read-only mode, so gating them on
    * read-only mode would lock the door from the inside.
    */
-  getBreakGlass: () =>
-    request<BreakGlassState>('GET', '/cluster/break-glass'),
-
   openBreakGlass: (duration_s: number) =>
     request<BreakGlassState>('POST', '/cluster/break-glass', { duration_s }),
 

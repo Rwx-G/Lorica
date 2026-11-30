@@ -11,6 +11,8 @@ import {
   nodeScope,
   joinCommand,
   secondsUntil,
+  tokenIsLive,
+  versionSkew,
   type ClusterStatus,
   type FleetEntry,
 } from './cluster';
@@ -179,14 +181,27 @@ describe('fleet badge', () => {
     expect(fleetBadge(s, NOW)?.reason).toBe('A break-glass window is open');
   });
 
-  it('reports a follower as a follower, warning only under break-glass', () => {
-    expect(fleetBadge(status({ role: 'follower' }), NOW)).toEqual({
+  it('reports a follower as a follower, warning under break-glass', () => {
+    expect(fleetBadge(status({ role: 'follower', connection_state: 'connected' }), NOW)).toEqual({
       tone: 'ok',
       label: 'Follower',
       reason: null,
     });
-    const glass = status({ role: 'follower', break_glass_until: '2026-09-09T12:30:00Z' });
+    const glass = status({
+      role: 'follower',
+      connection_state: 'connected',
+      break_glass_until: '2026-09-09T12:30:00Z',
+    });
     expect(fleetBadge(glass, NOW)?.tone).toBe('warning');
+  });
+
+  it('warns on a follower whose session to the control plane is down', () => {
+    const badge = fleetBadge(
+      status({ role: 'follower', connection_state: 'disconnected', control_plane: 'cp.internal:9444' }),
+      NOW,
+    );
+    expect(badge?.tone).toBe('warning');
+    expect(badge?.reason).toContain('Not connected to cp.internal:9444');
   });
 });
 
@@ -198,6 +213,42 @@ describe('join command', () => {
     expect(cmd).toContain('--token-stdin');
     expect(cmd).not.toContain('--token ');
     expect(cmd).toBe('lorica cluster join --control-plane cp.example.com:9444 --token-stdin');
+  });
+
+  it('names the enrollment listener only when it is not the derived next port', () => {
+    expect(joinCommand('cp.example.com:9444', null)).not.toContain('--enrollment');
+    expect(joinCommand('cp.example.com:9444', 'cp.example.com:9500')).toBe(
+      'lorica cluster join --control-plane cp.example.com:9444 --enrollment cp.example.com:9500 --token-stdin',
+    );
+  });
+});
+
+describe('versionSkew', () => {
+  it('flags another build, and not a node that never reported one', () => {
+    expect(versionSkew('1.10.9', '1.11.0')).toBe(true);
+    expect(versionSkew('1.11.0', '1.11.0')).toBe(false);
+    expect(versionSkew('', '1.11.0')).toBe(false);
+    expect(versionSkew('1.11.0', null)).toBe(false);
+  });
+});
+
+describe('tokenIsLive', () => {
+  const token = {
+    public_id: 'p',
+    state: 'unused' as const,
+    created_at: '2026-09-09T11:00:00Z',
+    expires_at: '2026-09-09T13:00:00Z',
+    created_by: 'admin',
+    bound_node_name: 'edge-01',
+    bound_source_cidr: null,
+    burned_at: null,
+    burned_by_node_id: null,
+  };
+  it('is an unused token before its expiry, and nothing else', () => {
+    expect(tokenIsLive(token, NOW)).toBe(true);
+    expect(tokenIsLive({ ...token, expires_at: '2026-09-09T11:59:00Z' }, NOW)).toBe(false);
+    expect(tokenIsLive({ ...token, state: 'burned' }, NOW)).toBe(false);
+    expect(tokenIsLive({ ...token, state: 'revoked' }, NOW)).toBe(false);
   });
 });
 

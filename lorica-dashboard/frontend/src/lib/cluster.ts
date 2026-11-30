@@ -28,7 +28,14 @@ export interface ClusterStatus {
   build_version: string;
   node_id: string | null;
   node_name: string | null;
+  /**
+   * `host:port`: on a follower the control plane it dials, on a control
+   * plane the address it advertises to joining nodes (null when it
+   * advertises no dialable host).
+   */
   control_plane: string | null;
+  /** Control plane only: the enrollment `host:port` when it is not the next port. */
+  enrollment?: string | null;
   connection_state: string | null;
   applied_config_generation: number;
   applied_config_hash: string;
@@ -77,6 +84,12 @@ export interface RevokeNodeResponse {
   newly_revoked: boolean;
   session_ended: boolean;
   certificates_to_reissue: string[];
+  /**
+   * `false` when the revocation list could not be rebuilt: the node is
+   * revoked and its session ended, but a retry is owed. The list above
+   * is answered all the same, since a retry lists nothing.
+   */
+  revocation_list_refreshed: boolean;
 }
 
 /**
@@ -155,6 +168,95 @@ export interface ClusterNodeResponse {
    * of them open it. Empty on a revoked node.
    */
   stream_ports: StreamPortsEntry[];
+}
+
+/**
+ * A join token's public facts, as `GET /api/v1/cluster/tokens` lists it
+ * (`lorica_config::models::JoinToken`). The secret half is never stored,
+ * so it can never be shown again.
+ */
+export interface JoinTokenResponse {
+  public_id: string;
+  state: 'unused' | 'burned' | 'revoked';
+  created_at: string;
+  expires_at: string;
+  created_by: string;
+  bound_node_name: string | null;
+  bound_source_cidr: string | null;
+  burned_at: string | null;
+  burned_by_node_id: string | null;
+}
+
+/**
+ * Whether a token can still be redeemed: unused and not expired. The
+ * enrollment window stays open while one exists, so this is what an
+ * operator withdraws.
+ */
+export function tokenIsLive(token: JoinTokenResponse, now: Date = new Date()): boolean {
+  return token.state === 'unused' && Date.parse(token.expires_at) > now.getTime();
+}
+
+/** A per-node failure of a replication round, with its reason. */
+export interface NodeOutcome {
+  node_id: string;
+  reason: string;
+}
+
+/** One completed replication round (`ReplicationRoundResponse`). */
+export interface ReplicationRound {
+  generation: number;
+  hash: string;
+  targets: string[];
+  prepared: string[];
+  evicted: NodeOutcome[];
+  rejected: NodeOutcome[];
+  committed: string[];
+  commit_failed: NodeOutcome[];
+  skipped_quarantined: string[];
+  skipped_break_glass: string[];
+  aborted: boolean;
+  split_fleet: boolean;
+}
+
+/** Payload of `GET /api/v1/cluster/replication` (Story 9.4 AC #8). */
+export interface ReplicationStatus {
+  current_generation: number;
+  current_hash: string;
+  in_flight: number | null;
+  last: ReplicationRound | null;
+  /** `last` is null only because this process has not run a round yet. */
+  policy_state_reset_by_restart: boolean;
+}
+
+/** One drifted node in the drift report. */
+export interface DriftEntry {
+  node_id: string;
+  name: string;
+  status: 'pending' | 'active' | 'revoked';
+  connected: boolean;
+  applied_generation: number;
+  applied_hash: string;
+  break_glass: boolean;
+  quarantined: boolean;
+  since: string | null;
+  age_s: number | null;
+}
+
+/** Payload of `GET /api/v1/cluster/drift` (Story 9.4 AC #12). */
+export interface DriftReport {
+  current_generation: number;
+  current_hash: string;
+  drifted: DriftEntry[];
+  in_sync: number;
+  quarantined: string[];
+}
+
+/**
+ * Whether a node runs another build than this control plane. An empty
+ * version is a node that never reported one, which is not a skew.
+ */
+export function versionSkew(nodeVersion: string, controlPlaneVersion: string | null | undefined): boolean {
+  return nodeVersion !== '' && !!controlPlaneVersion && nodeVersion !== controlPlaneVersion;
 }
 
 /**
@@ -365,10 +467,11 @@ export const STALE_AFTER_MS = 6 * HEARTBEAT_INTERVAL_MS;
 /**
  * Build the header badge (AC #6).
  *
- * Warns on three distinct conditions, and names WHICH one in the
- * reason, because "something is wrong with the fleet" is not
- * actionable at 03:00:
+ * Warns on distinct conditions, and names WHICH one in the reason,
+ * because "something is wrong with the fleet" is not actionable at
+ * 03:00:
  *
+ * - on a follower, its own session to the control plane is down,
  * - a node the control plane expects is not connected,
  * - a connected node has not been heard from recently,
  * - a break-glass window is open somewhere.
@@ -383,6 +486,13 @@ export function fleetBadge(
   if (!isClustered(status) || status === null) return null;
 
   if (status.role === 'follower') {
+    if (status.connection_state !== 'connected') {
+      return {
+        tone: 'warning',
+        label: 'Follower',
+        reason: `Not connected to ${status.control_plane ?? 'the control plane'}: this node serves what it last applied and receives no change until it reconnects`,
+      };
+    }
     const glass = breakGlassActive(status, now);
     return {
       tone: glass ? 'warning' : 'ok',
@@ -431,8 +541,9 @@ export function fleetBadge(
  * configuration-management `command` modules, so the token goes on
  * stdin and is offered in its own copy field.
  */
-export function joinCommand(controlPlane: string): string {
-  return `lorica cluster join --control-plane ${controlPlane} --token-stdin`;
+export function joinCommand(controlPlane: string, enrollment?: string | null): string {
+  const enrollmentArg = enrollment ? ` --enrollment ${enrollment}` : '';
+  return `lorica cluster join --control-plane ${controlPlane}${enrollmentArg} --token-stdin`;
 }
 
 /**
