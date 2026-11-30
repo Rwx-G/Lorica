@@ -3,6 +3,16 @@ use serde::{Deserialize, Serialize};
 
 use super::enums::{PreferenceValue, Role};
 
+/// The preference keys the dashboard writes before any row for them
+/// exists, and so the only keys `PUT /api/v1/preferences/{id}` creates.
+///
+/// A closed set on purpose: the write is open to every Operator, and an
+/// open create would let any of them grow the table with keys nothing
+/// reads. A row reached some other way (an import, a key the dashboard
+/// stopped writing) stays readable, updatable and deletable whatever
+/// its key.
+pub const CREATABLE_PREFERENCE_KEYS: &[&str] = &["theme"];
+
 /// Persistent UI preference for the dashboard ("never show this dialog
 /// again", etc.). `preference_key` is unique; lookup is via
 /// `ConfigStore::get_user_preference_by_key`.

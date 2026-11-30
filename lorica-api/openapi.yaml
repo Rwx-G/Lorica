@@ -434,15 +434,22 @@ paths:
                 type: object
                 properties:
                   data:
-                    type: object
+                    $ref: "#/components/schemas/SettingsDocument"
         "401":
           $ref: "#/components/responses/Unauthorized"
     put:
       tags: [Settings]
       summary: Update global settings
       description: |
-        Updates global settings. All fields are optional - only provided fields
-        are changed. The `trusted_proxies` field accepts an array of CIDR ranges
+        Updates global settings. SuperAdmin. All fields are optional - only
+        provided fields are changed (see `UpdateSettingsRequest` for the two
+        a `null` clears). The answer is the whole settings document after the
+        write, secrets masked, as `GET` reads it; a write that changes no
+        stored value stores nothing, records no audit row and answers the
+        document as it stands. A value out of its own bounds is `400` or
+        `422` depending on the field; a pair left inconsistent on the merged
+        settings (certificate thresholds, flood rates, PROXY protocol) is
+        `400`. The `trusted_proxies` field accepts an array of CIDR ranges
         or IP addresses. X-Forwarded-For is only trusted when the direct TCP
         client IP matches a trusted proxy entry, and is then read from the
         right: the client is the first entry that is not itself a trusted
@@ -454,255 +461,17 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                trusted_proxies:
-                  type: array
-                  items:
-                    type: string
-                  description: CIDR ranges or IPs of trusted reverse proxies
-                  example: ["192.168.0.0/16", "10.0.0.0/8"]
-                proxy_protocol_http:
-                  type: string
-                  enum: [off, required, optional]
-                  default: "off"
-                  description: >-
-                    Whether the HTTP listener reads a PROXY protocol header (v1
-                    or v2) from the peers in `proxy_protocol_trusted_cidrs`
-                    (Story 12.8). `required` closes a trusted peer that sends
-                    none; `optional` serves it on its socket address (load
-                    balancer health checks). A peer outside the list is always
-                    a direct client, and a header from it closes the
-                    connection. Node-local, never replicated; applies to
-                    connections accepted after the save. Refused on the
-                    automation API and MCP.
-                proxy_protocol_https:
-                  type: string
-                  enum: [off, required, optional]
-                  default: "off"
-                  description: >-
-                    The same for the HTTPS listener (Story 12.8).
-                proxy_protocol_trusted_cidrs:
-                  type: array
-                  items:
-                    type: string
-                  description: >-
-                    Peers allowed to send a PROXY protocol header, typically the
-                    load balancers in front of the node (Story 12.8). Separate
-                    from `trusted_proxies`: a connection whose client address
-                    came from a header never has its `X-Forwarded-For` read.
-                    A `/0` of either family is refused, and so is an empty list
-                    while either listener's mode is not `off` (checked on the
-                    merged settings, so clearing the list while a mode is on is
-                    refused too). Node-local, never replicated.
-                  example: ["10.0.0.0/24"]
-                waf_whitelist_ips:
-                  type: array
-                  items:
-                    type: string
-                  description: IPs or CIDRs that bypass WAF, rate limiting, IP blocklist, and auto-ban
-                  example: ["203.0.113.50", "10.0.0.0/8"]
-                connection_deny_cidrs:
-                  type: array
-                  items:
-                    type: string
-                  description: IPs or CIDRs dropped at TCP accept time, before TLS handshake. Evaluated after the allow list; deny always wins.
-                  example: ["198.51.100.0/24"]
-                connection_allow_cidrs:
-                  type: array
-                  items:
-                    type: string
-                  description: When non-empty, only listed IPs are accepted at TCP accept (default-deny mode). Leave empty for default-allow.
-                  example: ["10.0.0.0/8", "192.168.0.0/16"]
-                automation_allowed_cidrs:
-                  type: array
-                  items:
-                    type: string
-                  description: Source networks allowed to reach the automation API listener (--automation-listen). Always default-deny; the listener refuses to open while this is empty.
-                  example: ["10.0.0.0/8", "192.0.2.10"]
-                syslog_access_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship access-log rows to the syslog sink (Story 9.8). Only meaningful while `syslog_endpoint` is set.
-                syslog_waf_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship WAF events to the syslog sink.
-                syslog_audit_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship audit entries to the syslog sink.
-                syslog_capture_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship traffic capture records (Story 10.2) to the syslog sink. Its own toggle since backlog #50 closed; it used to follow `syslog_access_enabled`.
-                otlp_logs_enabled:
-                  type: boolean
-                  default: false
-                  description: Export logs as OTLP log records to the `otlp_endpoint` collector (needs a binary built with `--features otel`).
-                otlp_logs_access_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship access-log rows on the OTLP logs lane (backlog #50). Only meaningful while `otlp_logs_enabled` is set.
-                otlp_logs_waf_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship WAF events on the OTLP logs lane.
-                otlp_logs_audit_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship audit entries on the OTLP logs lane.
-                otlp_logs_capture_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship traffic capture records on the OTLP logs lane.
-                syslog_stream_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship stream access-log rows to the syslog sink (Story 12.9), MSGID `stream`, at the access-log severity. Node-local.
-                otlp_logs_stream_enabled:
-                  type: boolean
-                  default: true
-                  description: Ship stream access-log rows on the OTLP logs lane (Story 12.9). Node-local.
-                stream_access_log_retention:
-                  type: integer
-                  minimum: 0
-                  default: 100000
-                  description: >-
-                    Stream access-log rows kept (Story 12.9), `0` unlimited.
-                    Its own setting, so a chatty UDP stream cannot evict HTTP
-                    rows nor the reverse. Replicated to every node.
-                flood_strict_rps:
-                  type: integer
-                  description: >-
-                    Per-IP admission rate while the proxy is in flood mode
-                    (Story 8.10). `0` = auto, half of `flood_threshold_rps`.
-                    While both are set it must be below the threshold. Bounds:
-                    `GET /api/v1/settings/schema`.
-                header_timeout_s:
-                  type: integer
-                  description: >-
-                    Seconds an HTTP/1.1 client has to send its whole request
-                    header, from its first byte, before it is answered 408
-                    and disconnected, on every route (Story 8.10). Default
-                    10; there is no `0`, because a route's slowloris
-                    threshold is judged only once the header is complete
-                    and cannot cut one still arriving. Bounds:
-                    `GET /api/v1/settings/schema`.
-                downstream_idle_timeout_s:
-                  type: integer
-                  description: >-
-                    Seconds a downstream connection may sit idle before it is
-                    closed: an HTTP/1.1 keepalive connection waiting for its
-                    next request, an HTTP/2 connection with no stream in
-                    flight. A response in progress and an upgraded
-                    (WebSocket) connection are not idle. Default 75; there is
-                    no `0`. Applies to connections and keepalive waits that
-                    start after the save. Bounds:
-                    `GET /api/v1/settings/schema`.
-                worker_drain_timeout_s:
-                  type: integer
-                  minimum: 1
-                  maximum: 3600
-                  default: 30
-                  description: >-
-                    Seconds established stream connections and in-flight
-                    HTTP requests are given to finish when a stop, or a
-                    stream that is removed, disabled or moved, ends them
-                    (Story 12.2). What is left at the deadline is closed,
-                    a stream connection with the end reason
-                    `node_shutdown` or `config_removed`. A stop takes as
-                    long as the traffic needs and no longer, and under
-                    systemd extends the unit's stop timeout while it
-                    drains. The hard maximum is one hour. Replicated to
-                    every node.
-                stream_listen_socket_cap:
-                  type: integer
-                  minimum: 1
-                  maximum: 16384
-                  default: 2048
-                  description: >-
-                    Listening sockets the streams of one node may hold in
-                    all, one per port (Story 12.2). A stream write that
-                    would take a node past it is refused `422`
-                    (`stream_fd_budget`); see `GET /api/v1/streams/budget`.
-                    Replicated to every node.
-                max_active_probes:
-                  type: integer
-                  description: >-
-                    Synthetic probes that run at once; enabled probes past it do
-                    not run (backlog #89). Bounds: `GET /api/v1/settings/schema`.
-                loadtest_max_concurrency:
-                  type: integer
-                  description: >-
-                    Load-test concurrency above which a run asks for
-                    confirmation (backlog #89). Bounds:
-                    `GET /api/v1/settings/schema`.
-                loadtest_max_duration_s:
-                  type: integer
-                  description: >-
-                    Load-test duration, in seconds, above which a run asks for
-                    confirmation (backlog #89). Bounds:
-                    `GET /api/v1/settings/schema`.
-                loadtest_max_rps:
-                  type: integer
-                  description: >-
-                    Load-test request rate above which a run asks for
-                    confirmation (backlog #89). Bounds:
-                    `GET /api/v1/settings/schema`.
-                audit_log_retention_days:
-                  type: integer
-                  description: >-
-                    Days of audit-log history kept (Story 8.9). `0` keeps it
-                    forever. Bounds: `GET /api/v1/settings/schema`.
-                connection_limits_per_ip:
-                  type: integer
-                  description: >-
-                    Simultaneous connections allowed from one source IP, per
-                    worker process (Story 8.9). `0` lifts the cap; `null` or an
-                    absent field leaves it as stored. Bounds:
-                    `GET /api/v1/settings/schema`.
-                bot_stash_max_entries:
-                  type: integer
-                  description: >-
-                    Global cap on pending bot challenges (Story 8.9). Bounds:
-                    `GET /api/v1/settings/schema`.
-                bot_stash_per_prefix_max:
-                  type: integer
-                  description: >-
-                    Per source-prefix cap on pending bot challenges (Story 8.9).
-                    Bounds: `GET /api/v1/settings/schema`.
-                mirror_max_concurrent_per_route:
-                  type: integer
-                  description: >-
-                    Cap on in-flight mirror sub-requests per route (Story 8.9).
-                    Bounds: `GET /api/v1/settings/schema`.
-                mirror_max_concurrent_global:
-                  type: integer
-                  description: >-
-                    Cap on in-flight mirror sub-requests across every route
-                    (Story 8.9). Bounds: `GET /api/v1/settings/schema`.
-                waf_body_scan_max_inflight_bytes:
-                  type: integer
-                  format: int64
-                  minimum: 1048576
-                  maximum: 17179869184
-                  default: 268435456
-                  description: >-
-                    Process-wide ceiling, in bytes, on every in-flight WAF
-                    body-scan buffer taken together (Story 10.6). A request that
-                    would push the total past it is forwarded unscanned rather
-                    than refused, so lowering this trades inspection coverage for
-                    memory, never availability. Per process: under `--workers N`
-                    the effective fleet ceiling is N times this value.
-                  example: 268435456
+              $ref: "#/components/schemas/UpdateSettingsRequest"
       responses:
         "200":
-          description: Settings updated
+          description: The whole settings document after the write, secrets masked
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/SettingsDocument"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -724,6 +493,19 @@ paths:
         Numeric bounds are the same values the `PUT /api/v1/settings`
         validator enforces. Read-only metadata, Viewer+ like
         `GET /api/v1/settings`.
+
+        Two keys describe the document rather than one field, and no
+        setting carries either name:
+
+        - `builtin_security_presets`: every built-in security header
+          preset as `{ name, headers }`, `headers` mapping each response
+          header the preset emits to its value. Read from the presets the
+          proxy applies; a custom preset with the same name replaces the
+          built-in one on the routes that use it.
+        - `node_local_fields`: the names of the settings that are
+          node-local and never replicate to the other nodes of a fleet,
+          sorted. Derived from the replication projection itself; every
+          setting absent from it is fleet-wide.
       security:
         - sessionCookie: []
       responses:
@@ -736,6 +518,15 @@ paths:
                 properties:
                   data:
                     type: object
+                    properties:
+                      builtin_security_presets:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/SecurityHeaderPreset"
+                      node_local_fields:
+                        type: array
+                        items:
+                          type: string
                     additionalProperties:
                       $ref: "#/components/schemas/SettingsFieldSchema"
         "401":
@@ -4928,13 +4719,27 @@ paths:
           $ref: "#/components/responses/Unauthorized"
 
   /api/v1/preferences/{id}:
-    parameters:
-      - $ref: "#/components/parameters/ResourceId"
     put:
       tags: [Preferences]
-      summary: Update a preference
+      summary: Set a preference, creating it when missing
+      description: |
+        `id` names the row by its `id` or by its `preference_key`, the id
+        first. When neither is stored, a key the dashboard writes (the
+        server's `CREATABLE_PREFERENCE_KEYS` constant in `lorica-config`)
+        creates the row with a fresh id and both timestamps set to now,
+        and the answer is
+        `201`; any other `id` is a `404`. An existing row is updated and
+        the answer is `200`. The audit log records `preference.create` or
+        `preference.update` accordingly, naming the row's id.
       security:
         - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The row's id, or its `preference_key`.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -4951,6 +4756,17 @@ paths:
                 properties:
                   data:
                     $ref: "#/components/schemas/UserPreference"
+        "201":
+          description: Preference created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/UserPreference"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4960,6 +4776,8 @@ paths:
       summary: Delete a preference
       security:
         - sessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
       responses:
         "200":
           description: Preference deleted
@@ -10680,6 +10498,21 @@ components:
           description: Allowed values (enum fields only).
       required: [type]
 
+    SecurityHeaderPreset:
+      type: object
+      description: |
+        A named set of HTTP response headers a route applies by naming it
+        in `security_headers`. Unknown keys are refused.
+      properties:
+        name:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Response header name to the value the preset sends.
+      required: [name, headers]
+
     # v1.5.1 audit L-14 : richer schemas for the
     # Notification + Preference endpoints that previously
     # surfaced as `type: object` (no fields). External
@@ -10782,6 +10615,524 @@ components:
         updated_at:
           type: string
           format: date-time
+
+    UpdateSettingsRequest:
+      type: object
+      description: |
+        Body of `PUT /api/v1/settings`. Every field is optional: an absent
+        field leaves the stored value as it is, and so does `null`, except
+        on the two fields whose description says `null` clears them.
+        Unknown keys are ignored. Numeric bounds, enum choices and defaults
+        are published by `GET /api/v1/settings/schema`, which also names
+        the node-local fields (`node_local_fields`); every other field
+        replicates to the whole fleet.
+      properties:
+        management_port:
+          type: integer
+          description: >-
+            TCP port of the management API. No range check beyond the
+            16-bit type.
+        log_level:
+          type: string
+          description: >-
+            `tracing` filter of the node. Choices: `GET /api/v1/settings/schema`.
+        default_health_check_interval_s:
+          type: integer
+          description: >-
+            Health-check interval, in seconds, a backend created without one
+            of its own stores. A stored backend keeps its own interval.
+            Bounds: `GET /api/v1/settings/schema`.
+        health_max_concurrent_probes:
+          type: integer
+          description: >-
+            Backend health-check probes that run at once. Bounds:
+            `GET /api/v1/settings/schema`.
+        cert_warning_days:
+          type: integer
+          description: >-
+            Days before expiry at which a certificate raises a warning alert.
+            Must stay above `cert_critical_days` (checked on the merged
+            settings, 400). Bounds: `GET /api/v1/settings/schema`.
+        cert_critical_days:
+          type: integer
+          description: >-
+            Days before expiry at which a certificate raises a critical
+            alert. Bounds: `GET /api/v1/settings/schema`.
+        max_global_connections:
+          type: integer
+          description: >-
+            Proxy connections across every route; past it a new request is
+            answered 503. `0` is unlimited. Bounds:
+            `GET /api/v1/settings/schema`.
+        flood_threshold_rps:
+          type: integer
+          description: >-
+            Proxy-wide requests per second above which flood mode tightens
+            the per-IP limits. `0` turns flood mode off. Bounds:
+            `GET /api/v1/settings/schema`.
+        waf_ban_threshold:
+          type: integer
+          description: >-
+            WAF blocks after which a source address is banned. `0` turns the
+            auto-ban off. Bounds and default: `GET /api/v1/settings/schema`.
+        waf_ban_duration_s:
+          type: integer
+          description: >-
+            Seconds a WAF ban lasts. Each ban copies the value when it is
+            issued. Bounds: `GET /api/v1/settings/schema`.
+        access_log_retention:
+          type: integer
+          format: int64
+          description: >-
+            Access-log rows kept, `0` unlimited. Bounds:
+            `GET /api/v1/settings/schema`.
+        waf_event_retention:
+          type: integer
+          format: int64
+          description: >-
+            WAF event rows kept, `0` unlimited. Bounds:
+            `GET /api/v1/settings/schema`.
+        sla_purge_enabled:
+          type: boolean
+          description: Whether old SLA buckets are purged on schedule.
+        sla_purge_retention_days:
+          type: integer
+          description: >-
+            Days of SLA buckets kept. Bounds: `GET /api/v1/settings/schema`.
+        sla_purge_schedule:
+          type: string
+          description: >-
+            When the SLA purge runs: `first_of_month`, `daily`, or a day of
+            the month `1` to `28`.
+        custom_security_presets:
+          type: array
+          items:
+            $ref: "#/components/schemas/SecurityHeaderPreset"
+          description: >-
+            The operator's security header presets, the whole list. A preset
+            named like a built-in one replaces it on the routes that use it;
+            the built-in presets are in `GET /api/v1/settings/schema`
+            (`builtin_security_presets`).
+        otlp_endpoint:
+          type: string
+          description: >-
+            OTLP collector URL, `http://` or `https://` (plaintext is
+            accepted and logged as a warning). Empty clears it, which turns
+            tracing off.
+        otlp_protocol:
+          type: string
+          description: >-
+            OTLP transport. Choices: `GET /api/v1/settings/schema`.
+        otlp_service_name:
+          type: string
+          description: >-
+            `service.name` reported to the collector, 1 to 256 characters,
+            no control character.
+        otlp_sampling_ratio:
+          type: number
+          format: double
+          description: >-
+            Head sampler ratio, a finite number. `0` samples nothing.
+            Bounds: `GET /api/v1/settings/schema`.
+        geoip_db_path:
+          type: string
+          description: >-
+            Absolute path of the GeoIP `.mmdb`. Empty clears it, which turns
+            GeoIP rules into no-ops.
+        geoip_auto_update_enabled:
+          type: boolean
+          description: Refresh the GeoIP database weekly.
+        asn_db_path:
+          type: string
+          description: >-
+            Absolute path of the ASN `.mmdb`. Empty clears it.
+        asn_auto_update_enabled:
+          type: boolean
+          description: Refresh the ASN database weekly.
+        cert_export_enabled:
+          type: boolean
+          description: >-
+            Write every issued certificate and its key under
+            `cert_export_dir`. The key is written in plain text.
+        cert_export_dir:
+          type: string
+          description: >-
+            Absolute path of the export directory. Empty clears it.
+        cert_export_owner_uid:
+          type: integer
+          nullable: true
+          description: >-
+            Owner uid set on exported files. Absent keeps the stored value;
+            `null` clears it, and the files keep the Lorica process uid.
+        cert_export_group_gid:
+          type: integer
+          nullable: true
+          description: >-
+            Group gid set on exported files. Absent keeps the stored value;
+            `null` clears it, and the files keep the Lorica process gid.
+        cert_export_file_mode:
+          type: integer
+          description: >-
+            Permission bits of each exported file, sent as a decimal number
+            (`0o640` is `416`). Bounds: `GET /api/v1/settings/schema`.
+        cert_export_dir_mode:
+          type: integer
+          description: >-
+            Permission bits of the export directories, as a decimal number.
+            Bounds: `GET /api/v1/settings/schema`.
+        ai_bot_treat_spoofed_as:
+          type: string
+          description: >-
+            What a request claiming to be a known AI crawler gets when its
+            verification fails, unless the route overrides it. Choices:
+            `GET /api/v1/settings/schema`.
+        ai_bot_inject_headers:
+          type: boolean
+          description: >-
+            Send `X-Lorica-Verified-Bot` and `X-Lorica-Bot-Verification`
+            upstream on a verified AI crawler's request.
+        upgrade_signing_pubkey_path:
+          type: string
+          description: >-
+            Absolute path of the Ed25519 public key a hot binary upgrade is
+            verified against. Empty clears it, which refuses every upload.
+        metrics_require_auth:
+          type: boolean
+          description: >-
+            Require a session or `prometheus_scrape_token` on `/metrics`.
+        password_min_length:
+          type: integer
+          description: >-
+            Shortest password accepted from now on, when an account is
+            created, reset or changes its own; stored hashes are never
+            re-checked. Out of bounds is `422`. Bounds and default:
+            `GET /api/v1/settings/schema`.
+        password_require_complexity:
+          type: boolean
+          description: >-
+            Require an upper-case letter, a lower-case letter, a digit and a
+            symbol (a space counts) in a password set from now on.
+        prometheus_scrape_token:
+          type: string
+          description: >-
+            Bearer token accepted on `/metrics`. Secret: empty clears it,
+            and `**REDACTED**`, what a read answers, leaves it unchanged.
+        management_cert_pem_path:
+          type: string
+          description: >-
+            Absolute path of the operator certificate chain for the
+            management listener. Empty clears it.
+        management_key_pem_path:
+          type: string
+          description: >-
+            Absolute path of the private key paired with
+            `management_cert_pem_path`. Empty clears it.
+        syslog_endpoint:
+          type: string
+          description: >-
+            Syslog collector as `host:port` (bracketed IPv6 accepted). Empty
+            clears it, which turns the sink off.
+        syslog_transport:
+          type: string
+          description: >-
+            Syslog transport. Choices: `GET /api/v1/settings/schema`.
+        syslog_facility:
+          type: integer
+          description: >-
+            RFC 5424 facility of every exported message. Bounds:
+            `GET /api/v1/settings/schema`.
+        syslog_severity_access:
+          type: integer
+          description: >-
+            RFC 5424 severity of access-log messages. Bounds:
+            `GET /api/v1/settings/schema`.
+        syslog_severity_waf:
+          type: integer
+          description: >-
+            RFC 5424 severity of WAF event messages. Bounds:
+            `GET /api/v1/settings/schema`.
+        syslog_severity_audit:
+          type: integer
+          description: >-
+            RFC 5424 severity of audit messages. Bounds:
+            `GET /api/v1/settings/schema`.
+        syslog_tls_ca_pem:
+          type: string
+          description: >-
+            PEM CA bundle trusted for `tcp-tls`. Empty clears it (platform
+            trust store).
+        syslog_tls_client_cert_pem:
+          type: string
+          description: >-
+            PEM client certificate chain presented to the collector. Empty
+            clears it.
+        syslog_tls_client_key_pem:
+          type: string
+          description: >-
+            PEM key paired with the client certificate. Secret: empty clears
+            it, `**REDACTED**` leaves it unchanged.
+        syslog_extra_sd:
+          type: string
+          description: >-
+            Extra structured-data parameters as comma-separated `key=value`
+            pairs, at most 512 characters. Empty clears it.
+        otlp_logs_auth_header:
+          type: string
+          description: >-
+            `Authorization` header the OTLP logs exporter sends. Secret: empty
+            clears it, `**REDACTED**` leaves it unchanged.
+        trusted_proxies:
+          type: array
+          items:
+            type: string
+          description: CIDR ranges or IPs of trusted reverse proxies
+          example: ["192.168.0.0/16", "10.0.0.0/8"]
+        proxy_protocol_http:
+          type: string
+          enum: [off, required, optional]
+          default: "off"
+          description: >-
+            Whether the HTTP listener reads a PROXY protocol header (v1
+            or v2) from the peers in `proxy_protocol_trusted_cidrs`
+            (Story 12.8). `required` closes a trusted peer that sends
+            none; `optional` serves it on its socket address (load
+            balancer health checks). A peer outside the list is always
+            a direct client, and a header from it closes the
+            connection. Node-local, never replicated; applies to
+            connections accepted after the save. Refused on the
+            automation API and MCP.
+        proxy_protocol_https:
+          type: string
+          enum: [off, required, optional]
+          default: "off"
+          description: >-
+            The same for the HTTPS listener (Story 12.8).
+        proxy_protocol_trusted_cidrs:
+          type: array
+          items:
+            type: string
+          description: >-
+            Peers allowed to send a PROXY protocol header, typically the
+            load balancers in front of the node (Story 12.8). Separate
+            from `trusted_proxies`: a connection whose client address
+            came from a header never has its `X-Forwarded-For` read.
+            A `/0` of either family is refused, and so is an empty list
+            while either listener's mode is not `off` (checked on the
+            merged settings, so clearing the list while a mode is on is
+            refused too). Node-local, never replicated.
+          example: ["10.0.0.0/24"]
+        waf_whitelist_ips:
+          type: array
+          items:
+            type: string
+          description: IPs or CIDRs that bypass WAF, rate limiting, IP blocklist, and auto-ban
+          example: ["203.0.113.50", "10.0.0.0/8"]
+        connection_deny_cidrs:
+          type: array
+          items:
+            type: string
+          description: IPs or CIDRs dropped at TCP accept time, before TLS handshake. Evaluated after the allow list; deny always wins.
+          example: ["198.51.100.0/24"]
+        connection_allow_cidrs:
+          type: array
+          items:
+            type: string
+          description: When non-empty, only listed IPs are accepted at TCP accept (default-deny mode). Leave empty for default-allow.
+          example: ["10.0.0.0/8", "192.168.0.0/16"]
+        automation_allowed_cidrs:
+          type: array
+          items:
+            type: string
+          description: Source networks allowed to reach the automation API listener (--automation-listen). Always default-deny; the listener refuses to open while this is empty.
+          example: ["10.0.0.0/8", "192.0.2.10"]
+        syslog_access_enabled:
+          type: boolean
+          default: true
+          description: Ship access-log rows to the syslog sink (Story 9.8). Only meaningful while `syslog_endpoint` is set.
+        syslog_waf_enabled:
+          type: boolean
+          default: true
+          description: Ship WAF events to the syslog sink.
+        syslog_audit_enabled:
+          type: boolean
+          default: true
+          description: Ship audit entries to the syslog sink.
+        syslog_capture_enabled:
+          type: boolean
+          default: true
+          description: Ship traffic capture records (Story 10.2) to the syslog sink. Its own toggle since backlog #50 closed; it used to follow `syslog_access_enabled`.
+        otlp_logs_enabled:
+          type: boolean
+          default: false
+          description: Export logs as OTLP log records to the `otlp_endpoint` collector (needs a binary built with `--features otel`).
+        otlp_logs_access_enabled:
+          type: boolean
+          default: true
+          description: Ship access-log rows on the OTLP logs lane (backlog #50). Only meaningful while `otlp_logs_enabled` is set.
+        otlp_logs_waf_enabled:
+          type: boolean
+          default: true
+          description: Ship WAF events on the OTLP logs lane.
+        otlp_logs_audit_enabled:
+          type: boolean
+          default: true
+          description: Ship audit entries on the OTLP logs lane.
+        otlp_logs_capture_enabled:
+          type: boolean
+          default: true
+          description: Ship traffic capture records on the OTLP logs lane.
+        syslog_stream_enabled:
+          type: boolean
+          default: true
+          description: Ship stream access-log rows to the syslog sink (Story 12.9), MSGID `stream`, at the access-log severity. Node-local.
+        otlp_logs_stream_enabled:
+          type: boolean
+          default: true
+          description: Ship stream access-log rows on the OTLP logs lane (Story 12.9). Node-local.
+        stream_access_log_retention:
+          type: integer
+          minimum: 0
+          default: 100000
+          description: >-
+            Stream access-log rows kept (Story 12.9), `0` unlimited.
+            Its own setting, so a chatty UDP stream cannot evict HTTP
+            rows nor the reverse. Replicated to every node.
+        flood_strict_rps:
+          type: integer
+          description: >-
+            Per-IP admission rate while the proxy is in flood mode
+            (Story 8.10). `0` = auto, half of `flood_threshold_rps`.
+            While both are set it must be below the threshold. Bounds:
+            `GET /api/v1/settings/schema`.
+        header_timeout_s:
+          type: integer
+          description: >-
+            Seconds an HTTP/1.1 client has to send its whole request
+            header, from its first byte, before it is answered 408
+            and disconnected, on every route (Story 8.10). Default
+            10; there is no `0`, because a route's slowloris
+            threshold is judged only once the header is complete
+            and cannot cut one still arriving. Bounds:
+            `GET /api/v1/settings/schema`.
+        downstream_idle_timeout_s:
+          type: integer
+          description: >-
+            Seconds a downstream connection may sit idle before it is
+            closed: an HTTP/1.1 keepalive connection waiting for its
+            next request, an HTTP/2 connection with no stream in
+            flight. A response in progress and an upgraded
+            (WebSocket) connection are not idle. Default 75; there is
+            no `0`. Applies to connections and keepalive waits that
+            start after the save. Bounds:
+            `GET /api/v1/settings/schema`.
+        worker_drain_timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          default: 30
+          description: >-
+            Seconds established stream connections and in-flight
+            HTTP requests are given to finish when a stop, or a
+            stream that is removed, disabled or moved, ends them
+            (Story 12.2). What is left at the deadline is closed,
+            a stream connection with the end reason
+            `node_shutdown` or `config_removed`. A stop takes as
+            long as the traffic needs and no longer, and under
+            systemd extends the unit's stop timeout while it
+            drains. The hard maximum is one hour. Replicated to
+            every node.
+        stream_listen_socket_cap:
+          type: integer
+          minimum: 1
+          maximum: 16384
+          default: 2048
+          description: >-
+            Listening sockets the streams of one node may hold in
+            all, one per port (Story 12.2). A stream write that
+            would take a node past it is refused `422`
+            (`stream_fd_budget`); see `GET /api/v1/streams/budget`.
+            Replicated to every node.
+        max_active_probes:
+          type: integer
+          description: >-
+            Synthetic probes that run at once; enabled probes past it do
+            not run (backlog #89). Bounds: `GET /api/v1/settings/schema`.
+        loadtest_max_concurrency:
+          type: integer
+          description: >-
+            Load-test concurrency above which a run asks for
+            confirmation (backlog #89). Bounds:
+            `GET /api/v1/settings/schema`.
+        loadtest_max_duration_s:
+          type: integer
+          description: >-
+            Load-test duration, in seconds, above which a run asks for
+            confirmation (backlog #89). Bounds:
+            `GET /api/v1/settings/schema`.
+        loadtest_max_rps:
+          type: integer
+          description: >-
+            Load-test request rate above which a run asks for
+            confirmation (backlog #89). Bounds:
+            `GET /api/v1/settings/schema`.
+        audit_log_retention_days:
+          type: integer
+          description: >-
+            Days of audit-log history kept (Story 8.9). `0` keeps it
+            forever. Bounds: `GET /api/v1/settings/schema`.
+        connection_limits_per_ip:
+          type: integer
+          description: >-
+            Simultaneous connections allowed from one source IP, per
+            worker process (Story 8.9). `0` lifts the cap; `null` or an
+            absent field leaves it as stored. Bounds:
+            `GET /api/v1/settings/schema`.
+        bot_stash_max_entries:
+          type: integer
+          description: >-
+            Global cap on pending bot challenges (Story 8.9). Bounds:
+            `GET /api/v1/settings/schema`.
+        bot_stash_per_prefix_max:
+          type: integer
+          description: >-
+            Per source-prefix cap on pending bot challenges (Story 8.9).
+            Bounds: `GET /api/v1/settings/schema`.
+        mirror_max_concurrent_per_route:
+          type: integer
+          description: >-
+            Cap on in-flight mirror sub-requests per route (Story 8.9).
+            Bounds: `GET /api/v1/settings/schema`.
+        mirror_max_concurrent_global:
+          type: integer
+          description: >-
+            Cap on in-flight mirror sub-requests across every route
+            (Story 8.9). Bounds: `GET /api/v1/settings/schema`.
+        waf_body_scan_max_inflight_bytes:
+          type: integer
+          format: int64
+          minimum: 1048576
+          maximum: 17179869184
+          default: 268435456
+          description: >-
+            Process-wide ceiling, in bytes, on every in-flight WAF
+            body-scan buffer taken together (Story 10.6). A request that
+            would push the total past it is forwarded unscanned rather
+            than refused, so lowering this trades inspection coverage for
+            memory, never availability. Per process: under `--workers N`
+            the effective fleet ceiling is N times this value.
+          example: 268435456
+
+    SettingsDocument:
+      type: object
+      additionalProperties: true
+      description: |
+        The whole global settings document, one key per setting, as
+        `GET /api/v1/settings` reads it and `PUT /api/v1/settings` answers
+        it after a write. Secret fields are masked: a set secret reads
+        `**REDACTED**` and an unset one `null`, except the bot cookie HMAC
+        key, which reads `""` until it is generated. Sending the sentinel
+        back leaves the stored secret unchanged. For a Viewer, `GET` also
+        blanks the log pipeline's destinations and TLS material.
 
     UpdatePreferenceRequest:
       type: object

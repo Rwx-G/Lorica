@@ -703,7 +703,7 @@ The automation routes answer on `--automation-listen`, authenticate with `Author
 |--------|------|-------------|
 | `GET` | `/api/v1/settings` | Global settings |
 | `PUT` | `/api/v1/settings` | Update settings (rejects cross-field-inconsistent values with 400) |
-| `GET` | `/api/v1/settings/schema` | Settings field schema (bounds, defaults) |
+| `GET` | `/api/v1/settings/schema` | Settings field schema (bounds, defaults), the built-in security header presets and the node-local settings |
 | `POST` | `/api/v1/settings/otel/test` | Test the OpenTelemetry exporter connection |
 | `POST` | `/api/v1/settings/syslog/test` | Send a test message over the syslog export sink |
 | `POST` | `/api/v1/settings/otlp-logs/test` | Probe the OTLP collector's logs signal path |
@@ -726,7 +726,7 @@ The automation routes answer on `--automation-listen`, authenticate with `Author
 | `POST` | `/api/v1/notifications/{id}/test` | Test notification channel |
 | `GET` | `/api/v1/notifications/history` | Notification dispatch history |
 | `GET` | `/api/v1/preferences` | List user preferences |
-| `PUT` | `/api/v1/preferences/{id}` | Update preference |
+| `PUT` | `/api/v1/preferences/{id}` | Set a preference by id or key; creates a dashboard-written key (`201`) when missing |
 | `DELETE` | `/api/v1/preferences/{id}` | Delete preference |
 
 ## Building from Source
