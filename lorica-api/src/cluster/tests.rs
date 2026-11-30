@@ -113,6 +113,7 @@ fn super_admin() -> Session {
         role: Role::SuperAdmin,
         created_at: Utc::now(),
         expires_at: Utc::now() + chrono::Duration::hours(1),
+        must_change_password: false,
     }
 }
 

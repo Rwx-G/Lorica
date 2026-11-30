@@ -98,6 +98,27 @@ fn extract_session_cookie(response: &http::Response<Body>) -> Option<String> {
     None
 }
 
+/// The first-run admin, with the forced password change already made,
+/// as an operator leaves the account after the first sign-in. Returns
+/// its password.
+///
+/// A first-run session may do nothing but change its password (the
+/// authorize layer's `password_change_admits`), and the tests that use
+/// this exercise everything else. The tests of the first-run path call
+/// `ensure_admin_user` themselves.
+pub(crate) fn bootstrap_admin(store: &lorica_config::ConfigStore) -> String {
+    let password = ensure_admin_user(store)
+        .expect("test setup: admin bootstrap")
+        .expect("test setup: a fresh store has no admin yet");
+    let mut admin = store
+        .get_user_by_username("admin")
+        .expect("test setup: admin read")
+        .expect("test setup: admin exists");
+    admin.must_change_password = false;
+    store.update_user(&admin).expect("test setup: admin update");
+    password
+}
+
 /// Helper: create admin user and login, returning session cookie string.
 pub(crate) async fn setup_admin_and_login(
     state: &AppState,
@@ -106,9 +127,7 @@ pub(crate) async fn setup_admin_and_login(
 ) -> String {
     let password = {
         let store = state.store.lock().await;
-        ensure_admin_user(&store)
-            .expect("test setup")
-            .expect("test setup")
+        bootstrap_admin(&store)
     };
 
     let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
@@ -506,6 +525,131 @@ async fn test_auth_me_returns_identity_and_role() {
     assert_eq!(json["data"]["username"], "admin");
     assert_eq!(json["data"]["role"], "super_admin");
     assert!(json["data"]["session_expires_at"].is_string());
+}
+
+#[tokio::test]
+async fn test_a_first_run_session_may_only_change_its_password() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let password = {
+        let store = state.store.lock().await;
+        ensure_admin_user(&store)
+            .expect("test setup")
+            .expect("test setup")
+    };
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"username": "admin", "password": password}).to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = format!(
+        "lorica_session={}",
+        extract_session_cookie(&response).expect("test setup")
+    );
+
+    // Anything but the change and `me` is refused, reads included, with
+    // a code of its own: a client that skips the change screen (or a
+    // page refresh that used to) gets nothing.
+    for (method, path) in [
+        ("GET", "/api/v1/routes"),
+        ("GET", "/api/v1/settings"),
+        ("POST", "/api/v1/backends"),
+    ] {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            method,
+            path,
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(
+            body_json(resp).await["error"]["code"],
+            crate::middleware::authorize::PASSWORD_CHANGE_REQUIRED,
+            "{method} {path}"
+        );
+    }
+
+    // `me` says so, and carries the policy the change must meet.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let me = body_json(resp).await;
+    assert_eq!(me["data"]["must_change_password"], true);
+    let defaults = lorica_config::models::GlobalSettings::default();
+    assert_eq!(
+        me["data"]["password_policy"]["min_length"],
+        defaults.password_min_length
+    );
+    assert_eq!(
+        me["data"]["password_policy"]["require_complexity"],
+        defaults.password_require_complexity
+    );
+    assert_eq!(
+        me["data"]["password_policy"]["max_length_bytes"],
+        lorica_config::models::GlobalSettings::PASSWORD_MAX_LENGTH
+    );
+
+    // The same session changes the password, and the session it gets
+    // back reaches everything its role allows.
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/auth/password")
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .body(Body::from(
+            serde_json::json!({
+                "current_password": password,
+                "new_password": "Rotated-first-run-42!"
+            })
+            .to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let rotated = format!(
+        "lorica_session={}",
+        extract_session_cookie(&response).expect("a fresh session")
+    );
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/routes",
+        &rotated,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &rotated,
+        None,
+    )
+    .await;
+    assert_eq!(body_json(resp).await["data"]["must_change_password"], false);
 }
 
 #[tokio::test]
@@ -4375,6 +4519,7 @@ async fn test_session_purge_expired() {
                 role: lorica_config::models::Role::SuperAdmin,
                 created_at: chrono::Utc::now() - chrono::Duration::hours(2),
                 expires_at: chrono::Utc::now() - chrono::Duration::hours(1),
+                must_change_password: false,
             },
         );
     }
@@ -4828,7 +4973,7 @@ async fn test_change_password_too_short_returns_400() {
 }
 
 #[tokio::test]
-async fn test_change_password_wrong_current_returns_401() {
+async fn test_change_password_wrong_current_returns_400_and_keeps_the_session() {
     let (state, session_store, rate_limiter) = test_state().await;
     let known_password = "test_password_123";
 
@@ -4862,7 +5007,7 @@ async fn test_change_password_wrong_current_returns_401() {
         extract_session_cookie(&response).expect("test setup")
     );
 
-    let router = app(state, session_store, rate_limiter);
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
     let body = serde_json::json!({
         "current_password": "wrong_password",
         "new_password": "New_secure_password_456"
@@ -4872,14 +5017,31 @@ async fn test_change_password_wrong_current_returns_401() {
         .method("PUT")
         .uri("/api/v1/auth/password")
         .header("Content-Type", "application/json")
-        .header("Cookie", cookie)
+        .header("Cookie", &cookie)
         .body(Body::from(
             serde_json::to_string(&body).expect("test setup"),
         ))
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // A 400, not a 401: the dashboard reads 401 as a session that ended
+    // and would sign the user out for a typo.
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the session survives a wrong current password"
+    );
 }
 
 #[tokio::test]

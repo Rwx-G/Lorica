@@ -132,6 +132,11 @@ paths:
                         $ref: "#/components/schemas/Role"
                       must_change_password:
                         type: boolean
+                        description: >-
+                          When `true`, the session may only change the
+                          password (`PUT /api/v1/auth/password`), read
+                          `GET /api/v1/auth/me` and log out; every other
+                          call answers 403 `password_change_required`.
                       session_expires_at:
                         type: string
                         format: date-time
@@ -144,6 +149,12 @@ paths:
     get:
       tags: [Auth]
       summary: Identity and role behind the current session
+      description: >-
+        Reachable by a session that owes a password change, which reads
+        `must_change_password` here to know it does, and the policy the new
+        password must meet.
+      security:
+        - sessionCookie: []
       responses:
         "200":
           description: Session identity
@@ -162,6 +173,29 @@ paths:
                       session_expires_at:
                         type: string
                         format: date-time
+                      must_change_password:
+                        type: boolean
+                        description: >-
+                          `true` while the account must change its
+                          password; every call of this session other than
+                          the change, this one and logout answers 403
+                          `password_change_required`.
+                      password_policy:
+                        type: object
+                        description: The policy `PUT /api/v1/auth/password` enforces.
+                        properties:
+                          min_length:
+                            type: integer
+                            description: Fewest characters (Unicode scalar values).
+                          max_length_bytes:
+                            type: integer
+                            description: Most bytes of UTF-8, whatever the settings.
+                          require_complexity:
+                            type: boolean
+                            description: >-
+                              An uppercase letter, a lowercase letter, an
+                              ASCII digit and a character that is neither a
+                              letter nor a number are required.
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -221,7 +255,13 @@ paths:
   /api/v1/auth/password:
     put:
       tags: [Auth]
-      summary: Change admin password
+      summary: Change the signed-in account's password (every role)
+      description: >-
+        Verifies the current password, applies the policy to the new one,
+        then ends every session of the account, this one included, and
+        answers with a fresh session cookie. Reachable by a session that owes
+        a password change (first run, admin reset), which may do nothing
+        else until it is made.
       security:
         - sessionCookie: []
       requestBody:
@@ -243,14 +283,29 @@ paths:
       responses:
         "200":
           description: Password updated
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: >-
+                The new session cookie. The previous session is ended, so a
+                client that keeps the old cookie gets 401 on its next call.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/MessageResponse"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: >-
+            The current password is wrong, or the new one fails the policy.
+            The session stays valid: a wrong current password is not a 401.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 
   # ---------------------------------------------------------------------------
   # Users (SuperAdmin only, Story 8.3)
@@ -6368,6 +6423,12 @@ components:
       type: apiKey
       in: cookie
       name: lorica_session
+      description: >-
+        The session expires after 30 minutes without a request the user
+        made. Every authenticated request slides that window, except one
+        sent with `X-Lorica-Background: 1`, which is checked and does not
+        renew it: the dashboard sets it on the requests no click or key
+        press caused (its polls), so a tab left open lets its session expire.
 
   parameters:
     SlaNode:
@@ -11212,7 +11273,10 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     Forbidden:
-      description: Authenticated but the session role is insufficient
+      description: >-
+        Authenticated but the session role is insufficient (`forbidden`), or
+        the session owes a password change and may only make it
+        (`password_change_required`)
       content:
         application/json:
           schema:
