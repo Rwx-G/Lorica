@@ -214,7 +214,31 @@ pub async fn apply_per_process_reload_state(store: &Arc<Mutex<ConfigStore>>) {
     rebuild_merged_crawlers(store).await;
     apply_log_sinks_from_store(store).await;
     apply_automation_allowlist_from_store(store).await;
+    apply_route_sla_configs_from_store(store).await;
     apply_stream_sla_configs_from_store(store).await;
+}
+
+/// The route SLA collector of this process, registered by a worker's
+/// startup ([`register_route_sla_collector`]).
+static ROUTE_SLA_COLLECTOR: std::sync::OnceLock<Arc<lorica_bench::SlaCollector>> =
+    std::sync::OnceLock::new();
+
+/// Register the process's route SLA collector, whose configs every
+/// reload re-reads. A worker judges each request against the cached
+/// latency bound and success range, and used to read them once at
+/// start, so an SLA edit on the dashboard never reached it under
+/// `--workers`. The supervisor and the single process reload theirs on
+/// their own reload paths. A second call keeps the first.
+pub fn register_route_sla_collector(collector: Arc<lorica_bench::SlaCollector>) {
+    let _ = ROUTE_SLA_COLLECTOR.set(collector);
+}
+
+/// Reload the registered route SLA collector's configs; a no-op in a
+/// process that registered none.
+async fn apply_route_sla_configs_from_store(store: &Arc<Mutex<ConfigStore>>) {
+    if let Some(collector) = ROUTE_SLA_COLLECTOR.get() {
+        collector.load_configs(&*store.lock().await);
+    }
 }
 
 /// The stream SLA collector of this process, registered by its startup
