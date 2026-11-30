@@ -1093,6 +1093,7 @@ mod tests {
             worker_metrics: std::sync::Arc::new(crate::workers::WorkerMetrics::new()),
             aggregated_metrics: std::sync::Arc::new(crate::workers::AggregatedMetrics::new()),
             metrics_refresher: None,
+            worker_telemetry_clearer: None,
             upgrade_trigger: tokio::sync::mpsc::channel(1).0,
             worker_directives: tokio::sync::broadcast::channel(1).0,
         };

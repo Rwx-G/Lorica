@@ -64,6 +64,7 @@ fn supervisor_mode(state: &mut AppState, route_id_for_count: Option<String>) -> 
         metrics_refresher: None,
         worker_telemetry_clearer: Some(clearer),
         upgrade_trigger: tokio::sync::mpsc::channel(1).0,
+        worker_directives: tokio::sync::broadcast::channel(1).0,
     };
     asked
 }

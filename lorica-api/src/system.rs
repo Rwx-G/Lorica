@@ -379,6 +379,7 @@ mod tests {
             metrics_refresher: None,
             worker_telemetry_clearer: None,
             upgrade_trigger: tokio::sync::mpsc::channel(1).0,
+            worker_directives: tokio::sync::broadcast::channel(1).0,
         };
         let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
         let response = send(
