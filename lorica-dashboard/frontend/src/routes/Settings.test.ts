@@ -34,9 +34,13 @@ function answerPageLoad(settings: GlobalSettingsResponse = settingsDocument()): 
   vi.spyOn(api, 'listDnsProviders').mockResolvedValue({ data: { dns_providers: [] } });
 }
 
-/** The section whose collapsible header reads `name`. */
-function section(name: RegExp): HTMLElement {
-  const header = screen.getByRole('button', { name });
+/**
+ * The section whose collapsible header reads `name`, once the page has
+ * finished its first load: until then it shows a loading line and no
+ * section at all.
+ */
+async function section(name: RegExp): Promise<HTMLElement> {
+  const header = await screen.findByRole('button', { name });
   const owner = header.closest('section');
   if (!owner) throw new Error(`no section around ${name}`);
   return owner;
@@ -77,13 +81,13 @@ describe('Settings save', () => {
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
 
     // Then a log level change, saved from its own section.
-    const global = section(/global configuration/i);
+    const global = await section(/global configuration/i);
     await fireEvent.change(within(global).getByLabelText(/^log level$/i), { target: { value: 'debug' } });
     await fireEvent.click(within(global).getByRole('button', { name: 'Save changes' }));
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
     expect(update.mock.calls[1][0]).toEqual({ log_level: 'debug' });
-    expect(within(section(/security header presets/i)).getByText('api-strict')).toBeInTheDocument();
+    expect(within(await section(/security header presets/i)).getByText('api-strict')).toBeInTheDocument();
   });
 
   it('leaves an edit in another section unsaved, and still there', async () => {
@@ -93,11 +97,11 @@ describe('Settings save', () => {
       .mockResolvedValue({ data: settingsDocument({ log_level: 'debug' }) });
     render(Settings);
 
-    const network = section(/^network$/i);
+    const network = await section(/^network$/i);
     const trusted = (await within(network).findByLabelText(/^trusted proxies/i)) as HTMLTextAreaElement;
     await fireEvent.input(trusted, { target: { value: '10.0.0.0/8\n192.0.2.10' } });
 
-    const global = section(/global configuration/i);
+    const global = await section(/global configuration/i);
     await fireEvent.change(within(global).getByLabelText(/^log level$/i), { target: { value: 'debug' } });
     await fireEvent.click(within(global).getByRole('button', { name: 'Save changes' }));
 
@@ -115,12 +119,12 @@ describe('Settings save', () => {
     });
     render(Settings);
 
-    const global = section(/global configuration/i);
+    const global = await section(/global configuration/i);
     await fireEvent.change(await within(global).findByLabelText(/^log level$/i), { target: { value: 'trace' } });
     await fireEvent.click(within(global).getByRole('button', { name: 'Save changes' }));
 
     expect(await within(global).findByText('log_level is not a valid filter')).toBeInTheDocument();
-    expect(within(section(/^network$/i)).queryByText('log_level is not a valid filter')).not.toBeInTheDocument();
+    expect(within(await section(/^network$/i)).queryByText('log_level is not a valid filter')).not.toBeInTheDocument();
   });
 });
 
@@ -130,12 +134,12 @@ describe('Settings access', () => {
     answerPageLoad();
     render(Settings);
 
-    const global = section(/global configuration/i);
+    const global = await section(/global configuration/i);
     const logLevel = (await within(global).findByLabelText(/^log level$/i)) as HTMLSelectElement;
     expect(logLevel).toBeDisabled();
     expect(within(global).getByRole('note')).toHaveTextContent('only a super admin can change these settings');
     expect(within(global).queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
-    expect(within(section(/^network$/i)).getByLabelText(/^trusted proxies/i)).toBeDisabled();
+    expect(within(await section(/^network$/i)).getByLabelText(/^trusted proxies/i)).toBeDisabled();
   });
 
   it('disables them on a follower outside break-glass, and keeps the probes a follower serves', async () => {
@@ -143,7 +147,7 @@ describe('Settings access', () => {
     answerPageLoad();
     render(Settings);
 
-    const observability = section(/observability/i);
+    const observability = await section(/observability/i);
     expect(await within(observability).findByLabelText(/^OTLP endpoint/i)).toBeDisabled();
     expect(within(observability).getAllByRole('note').some((n) => /this node is a follower/i.test(n.textContent ?? ''))).toBe(true);
     expect(within(observability).getByRole('button', { name: 'Test connection' })).toBeEnabled();
@@ -156,7 +160,7 @@ describe('Settings access', () => {
     vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: { node_local_fields: ['log_level'] } });
     render(Settings);
 
-    const global = section(/global configuration/i);
+    const global = await section(/global configuration/i);
     const logLevelRow = (await within(global).findByLabelText(/^log level$/i)).closest('.settings-form-row') as HTMLElement;
     const banRow = within(global).getByLabelText(/^waf auto-ban threshold$/i).closest('.settings-form-row') as HTMLElement;
     expect(within(logLevelRow).getByText('Node-local')).toBeInTheDocument();
@@ -170,7 +174,7 @@ describe('Settings access', () => {
     vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: { node_local_fields: ['log_level'] } });
     render(Settings);
 
-    await within(section(/global configuration/i)).findByLabelText(/^log level$/i);
+    await within(await section(/global configuration/i)).findByLabelText(/^log level$/i);
     expect(screen.queryByText('Node-local')).not.toBeInTheDocument();
     expect(screen.queryByText('Fleet-wide')).not.toBeInTheDocument();
     expect(screen.queryByTestId('settings-node-banner')).not.toBeInTheDocument();
@@ -181,7 +185,7 @@ describe('Settings access', () => {
     answerPageLoad(settingsDocument({ syslog_endpoint: null }));
     render(Settings);
 
-    const logExport = section(/log export/i);
+    const logExport = await section(/log export/i);
     expect(await within(logExport).findByText(/withheld from the Viewer role/)).toBeInTheDocument();
   });
 });
@@ -239,12 +243,14 @@ describe('Settings load', () => {
     });
     render(Settings);
 
-    expect(await screen.findByText(/The settings could not be loaded: store unavailable/)).toBeInTheDocument();
+    // The sections that read their own data are still there; waiting for
+    // one first means the page has left its loading state, so the
+    // absences below are not just the loading line.
+    expect(await screen.findByRole('button', { name: /dns providers/i })).toBeInTheDocument();
+    expect(screen.getByText(/The settings could not be loaded: store unavailable/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /global configuration/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^network$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
-    // The sections that read their own data are still there.
-    expect(screen.getByRole('button', { name: /dns providers/i })).toBeInTheDocument();
   });
 
   it('shows a list that failed to load as a failure, not as empty', async () => {
@@ -252,7 +258,7 @@ describe('Settings load', () => {
     vi.spyOn(api, 'listDnsProviders').mockResolvedValue({ error: { code: 'internal', message: 'boom' } });
     render(Settings);
 
-    const dns = section(/dns providers/i);
+    const dns = await section(/dns providers/i);
     expect(await within(dns).findByText(/The DNS providers could not be loaded: boom/)).toBeInTheDocument();
     expect(within(dns).queryByText('No DNS providers configured.')).not.toBeInTheDocument();
   });
@@ -281,12 +287,12 @@ describe('Settings load', () => {
     vi.spyOn(api, 'importConfig').mockResolvedValue({ data: { message: 'imported', warnings: [] } });
     render(Settings);
 
-    const network = section(/^network$/i);
+    const network = await section(/^network$/i);
     const trusted = (await within(network).findByLabelText(/^trusted proxies/i)) as HTMLTextAreaElement;
     await fireEvent.input(trusted, { target: { value: '192.0.2.0/24' } });
     const aclReadsBefore = listAcls.mock.calls.length;
 
-    const transfer = section(/configuration export/i);
+    const transfer = await section(/configuration export/i);
     const file = new File(['version = 1\n'], 'lorica-config.toml', { type: 'text/plain' });
     await fireEvent.change(transfer.querySelector('input[type="file"]') as HTMLInputElement, {
       target: { files: [file] },
@@ -296,7 +302,7 @@ describe('Settings load', () => {
     await fireEvent.click(await within(transfer).findByRole('button', { name: 'Apply Import' }));
 
     await waitFor(() => expect(getSettings).toHaveBeenCalledTimes(2));
-    const global = section(/global configuration/i);
+    const global = await section(/global configuration/i);
     await waitFor(() =>
       expect((within(global).getByLabelText(/^waf auto-ban threshold$/i) as HTMLInputElement).value).toBe('9'),
     );
