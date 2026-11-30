@@ -81,7 +81,7 @@ export const LORICA_ANNOTATION: Record<string, string> = {
   proxy_connect_timeout: 'connect_timeout_s',
   client_max_body_size: 'max_body_mb',
   proxy_cache_valid: 'cache_ttl_s',
-  limit_req: 'rate_limit_rps',
+  limit_req: 'rate_limit (token bucket)',
   rewrite: 'path_rewrite',
   return: 'force_https / redirect_to',
   location: 'path_prefix',
@@ -89,26 +89,6 @@ export const LORICA_ANNOTATION: Record<string, string> = {
   gzip_comp_level: 'compression_gzip_level',
   brotli: 'compression_enabled, compression_encodings',
   brotli_comp_level: 'compression_brotli_level',
-};
-
-// Builtin security header presets for comparison.
-export const BUILTIN_PRESETS: Record<string, Record<string, string>> = {
-  strict: {
-    'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
-    'X-Frame-Options': 'DENY',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'self'",
-    'Permissions-Policy': 'geolocation=(), camera=(), microphone=()',
-    'X-XSS-Protection': '1; mode=block',
-  },
-  moderate: {
-    'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'SAMEORIGIN',
-    'X-XSS-Protection': '1; mode=block',
-    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-  },
 };
 
 export const WIZARD_STEP_LABELS = ['Paste', 'Analysis', 'Preview', 'Apply'];

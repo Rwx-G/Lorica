@@ -12,7 +12,6 @@ import {
   type RouteFormState,
 } from '../../lib/route-form';
 import type { LoricaRouteImport, PathRuleImport } from '../../lib/nginx-parser';
-import { BUILTIN_PRESETS } from './maps';
 import type { ApplyResult, BackendCheck, CertEntry } from './types';
 
 /**
@@ -56,9 +55,7 @@ export function buildCreateRequest(
       route.max_request_body_bytes != null
         ? String(route.max_request_body_bytes / (1024 * 1024))
         : '',
-    rate_limit_rps: route.rate_limit_rps != null ? String(route.rate_limit_rps) : '',
-    rate_limit_burst:
-      route.rate_limit_burst != null ? String(route.rate_limit_burst) : '',
+    ...importedRateLimit(route),
     proxy_headers: Object.entries(route.proxy_headers)
       .map(([k, v]) => `${k}=${v}`)
       .join('\n'),
@@ -92,6 +89,28 @@ export function buildCreateRequest(
   return formStateToCreateRequest(form);
 }
 
+/**
+ * The token bucket an nginx `limit_req` becomes: the same limit the API
+ * synthesises from a legacy `rate_limit_rps` / `rate_limit_burst` pair
+ * (`RateLimit::from_legacy`), capacity the burst (or the rate when no
+ * burst is set) and refilled at the rate, per client IP. Written as the
+ * route's `rate_limit`, which the route drawer shows and edits.
+ */
+function importedRateLimit(
+  route: LoricaRouteImport,
+): Pick<RouteFormState, 'rate_limit_capacity' | 'rate_limit_refill_per_sec' | 'rate_limit_scope'> {
+  const rps = route.rate_limit_rps ?? 0;
+  if (rps <= 0) {
+    return { rate_limit_capacity: '', rate_limit_refill_per_sec: '', rate_limit_scope: 'per_ip' };
+  }
+  const burst = route.rate_limit_burst ?? 0;
+  return {
+    rate_limit_capacity: Math.max(burst > 0 ? burst : rps, 1),
+    rate_limit_refill_per_sec: rps,
+    rate_limit_scope: 'per_ip',
+  };
+}
+
 /** Case-insensitive equality of two header maps. */
 function headersMatch(
   a: Record<string, string>,
@@ -110,9 +129,43 @@ function headersMatch(
 }
 
 /**
+ * The built-in preset sharing the most headers (name and value) with
+ * `imported`, `none` when none shares any. Name and value compare as
+ * `headersMatch` compares them.
+ */
+export function nearestBuiltinPreset(
+  imported: Record<string, string>,
+  builtins: readonly { name: string; headers: Record<string, string> }[],
+): string {
+  const wanted = new Map(Object.entries(imported).map(([k, v]) => [k.toLowerCase(), v]));
+  let best = 'none';
+  let bestShared = 0;
+  for (const preset of builtins) {
+    const shared = Object.entries(preset.headers).filter(
+      ([k, v]) => wanted.get(k.toLowerCase()) === v,
+    ).length;
+    if (shared > bestShared) {
+      best = preset.name;
+      bestShared = shared;
+    }
+  }
+  return best;
+}
+
+/** What the import may do beyond creating backends and routes. */
+export interface ImportPermissions {
+  /**
+   * Creating a custom security preset writes the settings, a Super
+   * Admin action. Without it, a route whose headers match no existing
+   * preset gets the nearest built-in one, with a warning.
+   */
+  canCreatePresets: boolean;
+}
+
+/**
  * Resolve `security_headers === 'auto'` references on imported routes by
  * matching their _securityHeaders against known builtin/custom presets,
- * creating new custom presets for unmatched configurations.
+ * creating new custom presets for unmatched configurations when allowed.
  *
  * Mutates `importRoutes[i].security_headers` in place and appends to
  * `applyResults`.
@@ -120,21 +173,23 @@ function headersMatch(
 export async function resolveSecurityPresets(
   importRoutes: LoricaRouteImport[],
   appendResult: (r: ApplyResult) => void,
+  permissions: ImportPermissions,
 ): Promise<void> {
   const routesWithAuto = importRoutes.filter(
     (r) => r.security_headers === 'auto' && r._securityHeaders,
   );
   if (routesWithAuto.length === 0) return;
 
-  const settingsRes = await api.getSettings();
-  const customPresets: Record<string, Record<string, string>> = {};
-  if (settingsRes.data?.custom_security_presets) {
-    for (const p of settingsRes.data.custom_security_presets) {
-      customPresets[p.name] = p.headers;
-    }
+  const [settingsRes, schemaRes] = await Promise.all([api.getSettings(), api.getSettingsSchema()]);
+  const builtins = schemaRes.data?.builtin_security_presets ?? [];
+  const allPresets: Record<string, Record<string, string>> = {};
+  for (const p of builtins) {
+    allPresets[p.name] = p.headers;
+  }
+  for (const p of settingsRes.data?.custom_security_presets ?? []) {
+    allPresets[p.name] = p.headers;
   }
 
-  const allPresets = { ...BUILTIN_PRESETS, ...customPresets };
   const newPresets: { name: string; headers: Record<string, string> }[] = [];
 
   for (const route of routesWithAuto) {
@@ -150,6 +205,15 @@ export async function resolveSecurityPresets(
 
     if (matched) {
       route.security_headers = matched;
+    } else if (!permissions.canCreatePresets) {
+      const nearest = nearestBuiltinPreset(imported, builtins);
+      route.security_headers = nearest;
+      appendResult({
+        type: 'route',
+        label: `${route.hostname}${route.path_prefix} security headers`,
+        success: true,
+        warning: `Its headers match no existing preset, and creating one needs a Super Admin: the built-in "${nearest}" preset is used instead.`,
+      });
     } else {
       const presetName = route.hostname || 'imported';
       if (!allPresets[presetName]) {
@@ -194,35 +258,59 @@ export async function resolveSecurityPresets(
  * Returns the ordered list of ApplyResult entries. Mutates
  * `importRoutes[i].security_headers` as a side-effect of preset resolution.
  */
+/**
+ * The backend addresses an import reaches over TLS (`proxy_pass
+ * https://`), and those whose certificate goes unchecked: the TLS ones,
+ * as nginx leaves `proxy_ssl_verify` off by default, and every backend
+ * of a route that turns it off.
+ */
+export function importedBackendTls(
+  importRoutes: readonly LoricaRouteImport[],
+): { tls: Set<string>; skipVerify: Set<string> } {
+  const tls = new Set<string>();
+  const skipVerify = new Set<string>();
+  for (const route of importRoutes) {
+    for (const addr of route._tlsBackendAddresses ?? []) {
+      tls.add(addr);
+      skipVerify.add(addr);
+    }
+    if (route._backendTlsSkipVerify) {
+      for (const addr of route.backend_addresses) skipVerify.add(addr);
+    }
+  }
+  return { tls, skipVerify };
+}
+
 export async function runImport(
   importRoutes: LoricaRouteImport[],
   backendChecks: BackendCheck[],
   certEntries: CertEntry[],
+  permissions: ImportPermissions,
 ): Promise<ApplyResult[]> {
   const applyResults: ApplyResult[] = [];
   const appendResult = (r: ApplyResult) => {
     applyResults.push(r);
   };
 
-  // Collect backend addresses that need tls_skip_verify
-  const tlsSkipVerifyAddresses = new Set<string>();
-  for (const route of importRoutes) {
-    if (route._backendTlsSkipVerify) {
-      for (const addr of route.backend_addresses) {
-        tlsSkipVerifyAddresses.add(addr);
-      }
-    }
-  }
+  const { tls: tlsAddresses, skipVerify: tlsSkipVerifyAddresses } = importedBackendTls(importRoutes);
 
   const backendIdMap = new Map<string, string>();
 
-  // Update tls_skip_verify on existing backends where needed
+  // An existing backend the import reaches over TLS, or without
+  // checking its certificate, is switched to it.
   for (const check of backendChecks) {
     if (check.exists && check.existingId) {
       backendIdMap.set(check.address, check.existingId);
-      if (tlsSkipVerifyAddresses.has(check.address)) {
-        await api.updateBackend(check.existingId, { tls_skip_verify: true });
-      }
+      const update: { tls_upstream?: boolean; tls_skip_verify?: boolean } = {};
+      if (tlsAddresses.has(check.address)) update.tls_upstream = true;
+      if (tlsSkipVerifyAddresses.has(check.address)) update.tls_skip_verify = true;
+      if (Object.keys(update).length === 0) continue;
+      const res = await api.updateBackend(check.existingId, update);
+      appendResult(
+        res.error
+          ? { type: 'backend', label: `${check.address} (TLS settings)`, success: false, error: res.error.message }
+          : { type: 'backend', label: `${check.address} (TLS settings updated)`, success: true },
+      );
     }
   }
 
@@ -232,6 +320,7 @@ export async function runImport(
       const body: CreateBackendRequest = {
         address: check.address,
         name: check.address,
+        tls_upstream: tlsAddresses.has(check.address) || undefined,
         tls_skip_verify: tlsSkipVerifyAddresses.has(check.address) || undefined,
       };
       const res = await api.createBackend(body);
@@ -250,7 +339,7 @@ export async function runImport(
   }
 
   // Resolve / create security presets
-  await resolveSecurityPresets(importRoutes, appendResult);
+  await resolveSecurityPresets(importRoutes, appendResult, permissions);
 
   // Create TLS certificates
   const certIdMap = new Map<string, string>();

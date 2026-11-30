@@ -712,3 +712,63 @@ server {
     expect(request.compression_brotli_level).toBe(6);
   });
 });
+
+describe('proxy_pass targets: scheme and default port', () => {
+  function routesOf(config: string): LoricaRouteImport[] {
+    return convertToLoricaRoutes(parseNginxConfig(config));
+  }
+
+  it('gives a portless http target port 80 and an https one port 443, reached over TLS', () => {
+    const [plain] = routesOf(`server {
+    listen 80;
+    server_name plain.example.com;
+    location / {
+        proxy_pass http://app.internal;
+    }
+}`);
+    expect(plain.backend_addresses).toEqual(['app.internal:80']);
+    expect(plain._tlsBackendAddresses ?? []).toEqual([]);
+
+    const [secure] = routesOf(`server {
+    listen 80;
+    server_name secure.example.com;
+    location / {
+        proxy_pass https://app.internal/;
+    }
+}`);
+    expect(secure.backend_addresses).toEqual(['app.internal:443']);
+    expect(secure._tlsBackendAddresses).toEqual(['app.internal:443']);
+  });
+
+  it('keeps an explicit port and gives upstream servers port 80 whatever the scheme', () => {
+    const [route] = routesOf(`upstream pool {
+    server 10.0.0.1;
+    server 10.0.0.2:8443;
+}
+server {
+    listen 80;
+    server_name pool.example.com;
+    location / {
+        proxy_pass https://pool;
+    }
+}`);
+    expect(route.backend_addresses).toEqual(['10.0.0.1:80', '10.0.0.2:8443']);
+    expect(route._tlsBackendAddresses).toEqual(['10.0.0.1:80', '10.0.0.2:8443']);
+  });
+
+  it('carries a TLS target of a location path rule to the route', () => {
+    const [route] = routesOf(`server {
+    listen 80;
+    server_name mixed.example.com;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+    location /secure {
+        proxy_pass https://vault.internal;
+    }
+}`);
+    expect(route.backend_addresses).toEqual(['127.0.0.1:8080']);
+    expect(route.path_rules[0].backend_addresses).toEqual(['vault.internal:443']);
+    expect(route._tlsBackendAddresses).toEqual(['vault.internal:443']);
+  });
+});

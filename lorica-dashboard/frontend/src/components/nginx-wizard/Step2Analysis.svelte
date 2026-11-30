@@ -15,6 +15,7 @@
     certEntries: CertEntry[];
     backendChecks: BackendCheck[];
     tlsSkipVerifyAddressesPreview: Set<string>;
+    tlsAddressesPreview: Set<string>;
     hasBlockingErrors: boolean;
     onReparse: () => void;
     onBack: () => void;
@@ -29,6 +30,7 @@
     certEntries = $bindable(),
     backendChecks = $bindable(),
     tlsSkipVerifyAddressesPreview,
+    tlsAddressesPreview,
     hasBlockingErrors,
     onReparse,
     onBack,
@@ -254,6 +256,9 @@
                 <input type="checkbox" bind:checked={backendChecks[i].willCreate} />
                 <span class="badge badge-create">Will be created</span>
               </label>
+            {/if}
+            {#if tlsAddressesPreview.has(check.address)}
+              <span class="badge badge-tls">TLS</span>
             {/if}
             {#if tlsSkipVerifyAddressesPreview.has(check.address)}
               <span class="badge badge-tls">TLS skip verify</span>
