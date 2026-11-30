@@ -205,8 +205,8 @@ pub(super) fn should_auto_renew_adcs(
 /// unbound ACME cert renewed in place would never be served and, in
 /// the old insert-then-reassign design, spawned an unbound duplicate
 /// on every cycle (the 2026-06-16 `mail.kaliaops.com` incident). The
-/// `bound_ids` set is built from `routes.certificate_id` exactly like
-/// the resolver's active-cert derivation in `reload_cert_resolver`.
+/// `bound_ids` set is `ConfigStore::certificate_ids_in_use`: every
+/// route's certificate and every certificate a stream names.
 pub(super) fn is_bound(cert_id: &str, bound_ids: &HashSet<String>) -> bool {
     bound_ids.contains(cert_id)
 }
@@ -340,7 +340,7 @@ pub fn spawn_renewal_task(
 /// One pass of the renewal loop, dispatched by derived source (Epic 13
 /// D14).
 ///
-/// Both sources renew the certificates bound to at least one route
+/// Both sources renew the certificates a route or a stream uses
 /// (unbound certs are never auto-renewed, see [`is_bound`]), opted in
 /// with `acme_auto_renew`, with at most `renewal_threshold_days` left.
 ///
@@ -365,17 +365,13 @@ pub(crate) async fn renewal_tick(
         }
     };
 
-    // Build the set of cert ids referenced by at least one
-    // route, using the same derivation as the resolver
-    // reload, so we never auto-renew an unbound cert.
+    // The certificates a route or a stream uses, so an unbound cert is
+    // never auto-renewed and a stream's is.
     let bound_ids: HashSet<String> =
-        match db_blocking(&state.store, |store| store.list_routes()).await {
-            Ok(routes) => routes
-                .iter()
-                .filter_map(|r| r.certificate_id.clone())
-                .collect(),
+        match db_blocking(&state.store, |store| store.certificate_ids_in_use()).await {
+            Ok(ids) => ids,
             Err(e) => {
-                warn!(error = %e, "certificate renewal: failed to list routes");
+                warn!(error = %e, "certificate renewal: failed to list the certificates in use");
                 return;
             }
         };
