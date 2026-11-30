@@ -2162,7 +2162,9 @@ describe('route compression settings', () => {
         [spec.maxLevel + 1, false],
         [2.5, false],
       ] as const) {
-        const message = validateCompressionSettings(makeForm({ [spec.levelField]: level }));
+        const form = makeForm();
+        form[spec.levelField] = level;
+        const message = validateCompressionSettings(form);
         expect(message === null, `${spec.token} at ${level}`).toBe(valid);
         if (message !== null) expect(message).toContain(spec.token);
       }
