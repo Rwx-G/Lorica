@@ -2655,10 +2655,9 @@ impl ProxyHttp for LoricaProxy {
         // so naively combining the two would either double-rewrite
         // (if the cache stored rewritten bytes) or silently break
         // the stream framing (the cache relies on the
-        // upstream-reported Content-Length we would strip). Pick
-        // one per route; rewriting wins over caching with a loud
-        // warning, because rewriting is typically the stricter
-        // security / integrity requirement.
+        // upstream-reported Content-Length we would strip). The
+        // cache wins: a response the cache handles is not rewritten,
+        // with a warning, so cached bytes never drift from the rules.
         let cache_active = session.cache.enabled();
         if cache_active && route.response_rewrite.is_some() {
             tracing::warn!(
