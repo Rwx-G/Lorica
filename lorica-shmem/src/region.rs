@@ -263,7 +263,7 @@ mod tests {
     fn supervisor_and_worker_see_same_hash_key() {
         let (sup, fd) = SharedRegion::create_supervisor().expect("create");
 
-        // Duplicate the fd so both sides hold their own OwnedFd. nix 0.31
+        // Duplicate the fd so both sides hold their own OwnedFd. nix's
         // `dup` takes an `AsFd` and yields an `OwnedFd`; `open_worker`
         // adopts a `RawFd`, so release ownership with `into_raw_fd`.
         let dup_fd = nix::unistd::dup(&fd).expect("dup").into_raw_fd();
