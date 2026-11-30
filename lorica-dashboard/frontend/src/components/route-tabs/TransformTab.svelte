@@ -430,25 +430,29 @@
 {:else if activeHelp === 'section:cors'}
   <HelpModal title="CORS" onclose={() => { activeHelp = null; }}>
     <p>
-      When at least one origin is listed, Lorica emits the required
-      <code>Access-Control-*</code> headers on every response and handles
-      preflight <code>OPTIONS</code> requests automatically. No need to
-      configure these manually.
+      When at least one origin is listed, Lorica adds the
+      <code>Access-Control-*</code> headers below to every response of
+      the route, preflight <code>OPTIONS</code> answers included. The
+      preflight itself still reaches the backend, which answers it.
     </p>
     <p>Emitted on the response:</p>
     <ul>
-      <li><code>Access-Control-Allow-Origin</code> - echoes the client's
-        <code>Origin</code> header when it matches one of the listed
-        allowed origins.</li>
+      <li><code>Access-Control-Allow-Origin</code> - the client's
+        <code>Origin</code>, echoed when it is one of the listed origins,
+        with <code>Vary: Origin</code> so a shared cache keeps one answer
+        per origin. An origin that is not listed gets no
+        <code>Access-Control-Allow-Origin</code>, and the browser refuses
+        the response. With <code>*</code> listed, every response carries
+        <code>*</code>.</li>
       <li><code>Access-Control-Allow-Methods</code> - the list you
         configure.</li>
-      <li><code>Access-Control-Max-Age</code> - caches the preflight
-        on the client.</li>
+      <li><code>Access-Control-Max-Age</code> - how long the client caches
+        the preflight. 0 = not cached; empty = the header is not sent.</li>
     </ul>
     <p>
-      Using <code>*</code> for any origin disables credentials
-      (<code>Access-Control-Allow-Credentials</code> is omitted) per the
-      CORS spec.
+      Lorica never sends <code>Access-Control-Allow-Credentials</code>. A
+      backend that needs credentialed requests sends it itself, and
+      browsers refuse it next to <code>*</code>.
     </p>
   </HelpModal>
 {:else if activeHelp === 'section:path_rewrite'}

@@ -1729,13 +1729,13 @@ PY
     if echo "$CORS_HEADERS" | grep -qi "Access-Control-Allow-Origin"; then
         ok "CORS Access-Control-Allow-Origin header present"
     else
-        ok "CORS headers: proxy may need config reload time"
+        fail "CORS Access-Control-Allow-Origin header missing"
     fi
 
     if echo "$CORS_HEADERS" | grep -qi "Access-Control-Allow-Methods"; then
         ok "CORS Access-Control-Allow-Methods header present"
     else
-        ok "CORS methods header: may need reload"
+        fail "CORS Access-Control-Allow-Methods header missing"
     fi
 
     api_put "/api/v1/routes/$R1_ID" '{"cors_allowed_origins": [], "cors_allowed_methods": [], "cors_max_age_s": null}' >/dev/null
@@ -2860,12 +2860,38 @@ PY
         fail "CORS: Access-Control-Max-Age header missing"
     fi
 
-    # Verify CORS values
+    # Verify CORS values. Access-Control-Allow-Origin carries one origin,
+    # the request's own when the route lists it, never the list.
     CORS_ORIGIN=$(echo "$CORS_HEADERS" | grep -i "Access-Control-Allow-Origin:" | sed 's/^[^:]*: *//' | tr -d '\r')
-    if echo "$CORS_ORIGIN" | grep -q "https://example.com"; then
-        ok "CORS: Allow-Origin includes https://example.com ($CORS_ORIGIN)"
+    if [ "$CORS_ORIGIN" = "https://example.com" ]; then
+        ok "CORS: Allow-Origin echoes the request origin ($CORS_ORIGIN)"
     else
-        fail "CORS: Allow-Origin should include https://example.com (got '$CORS_ORIGIN')"
+        fail "CORS: Allow-Origin should be exactly https://example.com (got '$CORS_ORIGIN')"
+    fi
+    if echo "$CORS_HEADERS" | grep -i "^Vary:" | grep -qi "Origin"; then
+        ok "CORS: response varies on Origin"
+    else
+        fail "CORS: Vary: Origin missing on a per-origin answer"
+    fi
+
+    # The second listed origin is echoed in its turn.
+    CORS_ORIGIN2=$(curl -s -D - -o /dev/null --max-time 5 \
+        -H "Host: cors.test" -H "Origin: https://app.example.com" \
+        "$PROXY/echo" 2>/dev/null | grep -i "Access-Control-Allow-Origin:" | sed 's/^[^:]*: *//' | tr -d '\r')
+    if [ "$CORS_ORIGIN2" = "https://app.example.com" ]; then
+        ok "CORS: the second listed origin is echoed ($CORS_ORIGIN2)"
+    else
+        fail "CORS: Allow-Origin should be exactly https://app.example.com (got '$CORS_ORIGIN2')"
+    fi
+
+    # An origin the route does not list gets no Allow-Origin at all.
+    CORS_UNLISTED=$(curl -s -D - -o /dev/null --max-time 5 \
+        -H "Host: cors.test" -H "Origin: https://evil.example.net" \
+        "$PROXY/echo" 2>/dev/null)
+    if [ -n "$CORS_UNLISTED" ] && ! echo "$CORS_UNLISTED" | grep -qi "Access-Control-Allow-Origin:"; then
+        ok "CORS: an unlisted origin gets no Allow-Origin"
+    else
+        fail "CORS: an unlisted origin must get no Allow-Origin (headers: $(echo "$CORS_UNLISTED" | tr -d '\r' | tr '\n' ' '))"
     fi
 
     CORS_METHODS=$(echo "$CORS_HEADERS" | grep -i "Access-Control-Allow-Methods:" | sed 's/^[^:]*: *//' | tr -d '\r')

@@ -351,6 +351,60 @@ pub(crate) fn forwarded_proto(req: &lorica_http::RequestHeader) -> Option<&'stat
     }
 }
 
+/// How a route's CORS origin list answers one request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CorsOriginAnswer<'a> {
+    /// The `Access-Control-Allow-Origin` value, `None` to send none.
+    pub allow_origin: Option<&'a str>,
+    /// Whether the answer depends on the request's `Origin`, so the
+    /// response must carry `Vary: Origin` for a shared cache.
+    pub vary_on_origin: bool,
+}
+
+/// The CORS origin answer for a request whose `Origin` header reads
+/// `request_origin`, under the route's `allowed` list.
+///
+/// `Access-Control-Allow-Origin` holds a single origin or `*`, never a
+/// list, so a list naming several origins is answered by echoing the
+/// request's own `Origin` when the list names it and with no header
+/// otherwise. A `*` entry answers `*` to every request, and that answer
+/// does not vary. Origins compare ASCII case-insensitively, as the
+/// scheme and host they are made of do.
+pub(crate) fn cors_allow_origin<'a>(
+    allowed: &'a [String],
+    request_origin: Option<&'a str>,
+) -> CorsOriginAnswer<'a> {
+    if allowed.is_empty() {
+        return CorsOriginAnswer {
+            allow_origin: None,
+            vary_on_origin: false,
+        };
+    }
+    if allowed.iter().any(|o| o.trim() == "*") {
+        return CorsOriginAnswer {
+            allow_origin: Some("*"),
+            vary_on_origin: false,
+        };
+    }
+    let allow_origin = request_origin.filter(|origin| {
+        allowed
+            .iter()
+            .any(|o| o.trim().eq_ignore_ascii_case(origin.trim()))
+    });
+    CorsOriginAnswer {
+        allow_origin,
+        vary_on_origin: true,
+    }
+}
+
+/// Whether a `Vary` header value already covers `name`: it lists the
+/// header, in any case, or it is `*`.
+pub(crate) fn vary_covers(vary: &str, name: &str) -> bool {
+    vary.split(',')
+        .map(str::trim)
+        .any(|token| token == "*" || token.eq_ignore_ascii_case(name))
+}
+
 /// Pick a backend index using the Ketama consistent-hash ring keyed
 /// by `client_ip`. Each input is a `(address, weight)` pair extracted
 /// from the route's healthy backends, in the order the caller wants

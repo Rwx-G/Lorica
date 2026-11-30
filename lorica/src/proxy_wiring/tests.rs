@@ -4899,8 +4899,9 @@ mod proxy_protocol_client_address {
 }
 
 /// Route stages driven through the `ProxyHttp` hooks on a real HTTP/1
-/// session, for the decisions a pure helper cannot show on its own,
-/// such as where the mirror is set up in `request_filter`.
+/// session, for the decisions a pure helper cannot show on its own:
+/// where the mirror is set up in `request_filter` and the headers
+/// `response_filter` writes.
 mod route_stage_hooks {
     use super::*;
     use lorica_core::protocols::l4::stream::Stream as L4Stream;
@@ -5004,5 +5005,94 @@ mod route_stage_hooks {
             ctx.mirror_pending.is_none(),
             "a refused request must not arm the mirror"
         );
+    }
+
+    async fn response_headers(
+        allowed_origins: &[&str],
+        request_origin: Option<&str>,
+        upstream_vary: Option<&str>,
+    ) -> lorica_http::ResponseHeader {
+        let origin = request_origin
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        let request = format!("GET / HTTP/1.1\r\nHost: cors.example.com\r\n{origin}\r\n");
+        let (mut session, _client) = open_session(&request).await;
+        let mut route = make_route("r-cors", "cors.example.com", "/", true);
+        route.security_headers = "none".into();
+        route.cors_allowed_origins = allowed_origins.iter().map(|o| (*o).to_string()).collect();
+        let proxy = proxy(vec![], vec![]);
+        let mut ctx = proxy.new_ctx();
+        ctx.route_snapshot = Some(Arc::new(route));
+        let mut response =
+            lorica_http::ResponseHeader::build(200, None).expect("test setup: header");
+        if let Some(vary) = upstream_vary {
+            response
+                .insert_header("Vary", vary)
+                .expect("test setup: vary");
+        }
+        proxy
+            .response_filter(&mut session, &mut response, &mut ctx)
+            .await
+            .expect("the filter runs");
+        response
+    }
+
+    fn header_values(response: &lorica_http::ResponseHeader, name: &str) -> Vec<String> {
+        response
+            .headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cors_echoes_the_listed_origin_and_varies_on_it() {
+        let allowed = ["https://a.example.com", "https://b.example.com"];
+        let response = response_headers(&allowed, Some("https://b.example.com"), None).await;
+        assert_eq!(
+            header_values(&response, "access-control-allow-origin"),
+            vec!["https://b.example.com"],
+            "one origin, the request's own, never the list"
+        );
+        assert_eq!(header_values(&response, "vary"), vec!["Origin"]);
+    }
+
+    #[tokio::test]
+    async fn cors_answers_an_unlisted_origin_with_no_allow_origin() {
+        let allowed = ["https://a.example.com", "https://b.example.com"];
+        let response = response_headers(&allowed, Some("https://evil.example.net"), None).await;
+        assert!(header_values(&response, "access-control-allow-origin").is_empty());
+        assert_eq!(header_values(&response, "vary"), vec!["Origin"]);
+        let response = response_headers(&allowed, None, None).await;
+        assert!(header_values(&response, "access-control-allow-origin").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cors_wildcard_answers_star_without_varying() {
+        let response = response_headers(&["*"], Some("https://any.example.com"), None).await;
+        assert_eq!(
+            header_values(&response, "access-control-allow-origin"),
+            vec!["*"]
+        );
+        assert!(header_values(&response, "vary").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cors_adds_origin_to_the_upstream_vary_once() {
+        let allowed = ["https://a.example.com"];
+        let response = response_headers(
+            &allowed,
+            Some("https://a.example.com"),
+            Some("Accept-Encoding"),
+        )
+        .await;
+        assert_eq!(
+            header_values(&response, "vary"),
+            vec!["Accept-Encoding", "Origin"]
+        );
+        let response =
+            response_headers(&allowed, Some("https://a.example.com"), Some("origin")).await;
+        assert_eq!(header_values(&response, "vary"), vec!["origin"]);
     }
 }

@@ -295,9 +295,9 @@ pub mod helpers;
 // because they're re-exported by integration tests under `tests/`
 // (canary_e2e_test, mtls_e2e_test).
 pub(crate) use helpers::{
-    cache_vary_for_request, downstream_ssl_digest, extract_host, forwarded_client, forwarded_proto,
-    host_without_port, path_after_strip, pick_consistent_hash, request_host, sanitize_html,
-    upstream_forwarded_for, ForwardedClient,
+    cache_vary_for_request, cors_allow_origin, downstream_ssl_digest, extract_host,
+    forwarded_client, forwarded_proto, host_without_port, path_after_strip, pick_consistent_hash,
+    request_host, sanitize_html, upstream_forwarded_for, vary_covers, ForwardedClient,
 };
 pub use helpers::{
     canary_bucket, evaluate_mtls, mtls_refusal_status, route_client_cert, HandshakeName,
@@ -2566,10 +2566,19 @@ impl ProxyHttp for LoricaProxy {
         }
 
         // CORS headers
-        if !route.cors_allowed_origins.is_empty() {
-            let origins = route.cors_allowed_origins.join(", ");
-            headers_to_set.push(("Access-Control-Allow-Origin".to_string(), origins));
+        let request_origin = session
+            .req_header()
+            .headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok());
+        let cors = cors_allow_origin(&route.cors_allowed_origins, request_origin);
+        if let Some(origin) = cors.allow_origin {
+            headers_to_set.push((
+                "Access-Control-Allow-Origin".to_string(),
+                origin.to_string(),
+            ));
         }
+        let vary_on_origin = cors.vary_on_origin;
         if !route.cors_allowed_methods.is_empty() {
             let methods = route.cors_allowed_methods.join(", ");
             headers_to_set.push(("Access-Control-Allow-Methods".to_string(), methods));
@@ -2601,6 +2610,16 @@ impl ProxyHttp for LoricaProxy {
         }
         for (name, value) in headers_to_set {
             let _ = upstream_response.insert_header(name, value);
+        }
+        // Added to the upstream's own `Vary`, never in place of it.
+        if vary_on_origin
+            && !upstream_response
+                .headers
+                .get_all("vary")
+                .iter()
+                .any(|v| v.to_str().is_ok_and(|v| vary_covers(v, "Origin")))
+        {
+            let _ = upstream_response.append_header("Vary", "Origin");
         }
 
         // Inject sticky session cookie
