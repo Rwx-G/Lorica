@@ -1239,9 +1239,6 @@ impl ProxyHttp for LoricaProxy {
             // Backend selection: header rules, canary split, path rules
             self.apply_backend_selection(session, ctx, entry);
 
-            // Request mirroring: fire-and-forget shadow copies
-            self.setup_request_mirror(session, ctx, entry);
-
             // Maintenance mode - return 503 with optional custom HTML
             if let Some(handled) = self.check_maintenance_mode(session, ctx).await? {
                 return Ok(handled);
@@ -1331,6 +1328,15 @@ impl ProxyHttp for LoricaProxy {
             {
                 return Ok(true);
             }
+
+            // Request mirroring: fire-and-forget shadow copies. After
+            // every stage that can refuse the request on security
+            // grounds, so a shadow backend never sees a request the
+            // primary was protected from. Before the body hold, which
+            // feeds the held body through `request_body_filter`: that is
+            // where a body-bearing mirror buffers its copy, and where a
+            // body the WAF refuses cancels it.
+            self.setup_request_mirror(session, ctx, entry);
 
             // Blocking-mode body hold: the body is read and scanned before
             // the upstream is dialled

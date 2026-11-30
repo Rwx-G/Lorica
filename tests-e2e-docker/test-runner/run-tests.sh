@@ -4699,6 +4699,24 @@ JSON
         fail "Mirroring: primary backend1 incorrectly tagged $MR_B1_MIRRORS requests as mirrors"
     fi
 
+    # The mirror runs after the security stages: a request the route's
+    # IP denylist refuses must not reach the shadow backend either.
+    api_put "/api/v1/routes/$MR_R_ID" '{"ip_denylist": ["0.0.0.0/0", "::/0"]}' >/dev/null
+    sleep 2
+    curl -sf "http://$BACKEND2/reset" >/dev/null 2>&1 || true
+    MR_DENIED=0
+    for i in $(seq 1 5); do
+        MR_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: mirror.test" "$PROXY/hello" 2>/dev/null || echo "000")
+        [ "$MR_CODE" = "403" ] && MR_DENIED=$((MR_DENIED + 1))
+    done
+    sleep 2
+    MR_B2_AFTER_DENY=$(curl -sf "http://$BACKEND2/count" 2>/dev/null | jq -r '.mirror_requests // "unreadable"')
+    if [ "$MR_DENIED" = "5" ] && [ "$MR_B2_AFTER_DENY" = "0" ]; then
+        ok "Mirroring: 5 requests refused by the IP denylist sent no mirror copy"
+    else
+        fail "Mirroring: denied=$MR_DENIED/5, shadow backend2 saw $MR_B2_AFTER_DENY mirror requests after the denylist (expected 0)"
+    fi
+
     api_del "/api/v1/routes/$MR_R_ID" >/dev/null 2>&1
     api_del "/api/v1/backends/$MR_B1_ID" >/dev/null 2>&1
     api_del "/api/v1/backends/$MR_B2_ID" >/dev/null 2>&1
