@@ -50,6 +50,7 @@ name	source	story	profiles	level	lot	state	matrix
 12.4-ac5-two-cas-two-streams	12.4 AC #5	12.4	streams	full	D	live	TLS termination at L4
 12.4-ac4-upstream-mtls	12.4 AC #4	12.4	streams	full	D	live	Upstream TLS / mTLS
 12.4-x-key-replication-targeted	12.4 Lot H	12.4	cluster	full	D	live	-
+12.4-x-edit-changes-shape	end-to-end audit, Streams B1	12.4	streams	full	D	live	-
 12.5-iv1-reflection-bounded	12.5 IV1	12.5	streams	full	E	live	UDP request/response bounds
 12.5-ac2-byte-bound	12.5 AC #2	12.5	streams	full	E	live	UDP request/response bounds
 12.5-ac5-table-isolation	12.5 AC #5	12.5	streams	full	E	live	-

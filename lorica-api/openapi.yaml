@@ -1626,13 +1626,24 @@ paths:
         source pool) is never refused for that node's budget, so a
         stream on a node over its budget or past its session ceiling
         can still be renamed, moved, narrowed, lowered or disabled. A
-        switch of protocol replaces `udp` with the new protocol's: the
-        defaults on a switch to UDP, under the `udp` object the body
-        carries. On a TLS stream `match_rules` replaces the rules and
-        every link with the backends its rules carry, and left out
-        keeps both; a stream leaving TLS sends `match_rules: []` and its
-        new `backend_ids`, since a link serving a rule is refused on a
-        stream that reads no ClientHello (422). `null` on
+        change of `protocol` or `tls_mode` first resets what the old shape
+        stored and the new one refuses, then applies the body over it, so
+        the body carries the new shape's fields only: a switch of protocol
+        replaces `udp` with the new protocol's (the defaults on a switch
+        to UDP, under the `udp` object the body carries); a switch to UDP
+        also clears every TLS field, puts every TCP setting UDP keeps at
+        its default back there, drops `peak_ewma` and PROXY v1, and takes
+        UDP's idle timeout where the stream held TCP's default or a value
+        UDP refuses; a switch of `tls_mode` clears what the new mode
+        refuses (`none`: the rules, `clienthello_timeout_ms`,
+        `tls_terminate` and `no_sni_acknowledged`; `passthrough`:
+        `tls_terminate` and `upstream_tls`; any mode but `terminate`: an
+        upstream `server_name` of `client`). A value the body sends is
+        kept over the reset and judged as sent. On a TLS stream
+        `match_rules` replaces the rules and every link with the backends
+        its rules carry, and left out keeps both; a stream leaving TLS
+        sends its new `backend_ids`, which replace the links its rules
+        carried. `null` on
         `clienthello_timeout_ms` restores the default, on
         `tls_terminate` or `upstream_tls` removes the object.
       security:

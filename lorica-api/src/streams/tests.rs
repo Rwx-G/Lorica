@@ -4401,3 +4401,46 @@ async fn the_published_status_schemas_name_exactly_the_fields_the_status_answers
     .expect("serialises");
     assert_eq!(schema_properties("StreamReasonCount"), keys(&reason));
 }
+
+#[tokio::test]
+async fn an_edit_that_changes_the_shape_sends_only_the_new_shape() {
+    // Audit B1: an edit carrying the new mode or protocol and its own
+    // fields used to be refused for the fields the old shape left
+    // stored, which no surface but the dashboard knew to reset.
+    let node = Node::standalone().await;
+    let created = node.created(terminating_body(&node).await).await;
+    let id = created["id"].as_str().expect("an id").to_string();
+    let backend = node.backend("192.0.2.61:8443").await;
+
+    let (status, answer) = node
+        .update(&id, json!({ "tls_mode": "none", "backend_ids": [backend] }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let view = &answer["data"];
+    assert_eq!(view["tls_mode"], "none");
+    assert_eq!(view["match_rules"], json!([]));
+    assert!(view["tls_terminate"].is_null(), "{view}");
+    assert!(view["clienthello_timeout_ms"].is_null(), "{view}");
+    // Upstream TLS has a meaning on a plain TCP stream and is kept.
+    assert!(!view["upstream_tls"].is_null(), "{view}");
+
+    let (status, answer) = node
+        .update(
+            &id,
+            json!({ "protocol": "udp", "udp": exposed_udp(), "backend_ids": [backend] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let view = &answer["data"];
+    assert_eq!(view["protocol"], "udp");
+    assert!(view["upstream_tls"].is_null(), "{view}");
+    assert_eq!(
+        view["udp"]["source_session_cap"],
+        lorica_config::models::UDP_EXPOSED_SOURCE_SESSION_CAP_MAX
+    );
+
+    // A field the new shape refuses, sent by the edit itself, is still
+    // refused: the reset clears the old shape, not the request.
+    let (status, answer) = node.update(&id, json!({ "tls_mode": "passthrough" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+}
