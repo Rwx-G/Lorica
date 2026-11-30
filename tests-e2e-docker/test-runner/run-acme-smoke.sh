@@ -211,6 +211,32 @@ else
     fail "no certificate for ${HTTP01_DOMAIN} in: $(echo "$CERTS" | jq -c '.data.certificates | map(.domain)' 2>/dev/null)"
 fi
 
+# The stored row states what the issued leaf states (validity,
+# fingerprint), and `part=cert` is the leaf alone while `part=chain`
+# carries the CA's intermediate too.
+HTTP01_ROW=$(echo "$CERTS" | jq -c --arg d "$HTTP01_DOMAIN" \
+    '[.data.certificates[]? | select(.domain == $d)][0] // {}')
+HTTP01_ID=$(echo "$HTTP01_ROW" | jq -r '.id // empty')
+LEAF_PEM=$(curl -sk -b "$SESSION" "$API/api/v1/certificates/$HTTP01_ID/download?part=cert")
+CHAIN_PEM=$(curl -sk -b "$SESSION" "$API/api/v1/certificates/$HTTP01_ID/download?part=chain")
+LEAF_BLOCKS=$(printf '%s\n' "$LEAF_PEM" | grep -c 'BEGIN CERTIFICATE' || true)
+CHAIN_BLOCKS=$(printf '%s\n' "$CHAIN_PEM" | grep -c 'BEGIN CERTIFICATE' || true)
+if [ "$LEAF_BLOCKS" = "1" ] && [ "$CHAIN_BLOCKS" -ge 2 ] 2>/dev/null; then
+    ok "part=cert is the leaf alone ($CHAIN_BLOCKS blocks in part=chain)"
+else
+    fail "part=cert carries $LEAF_BLOCKS block(s), part=chain $CHAIN_BLOCKS"
+fi
+LEAF_END=$(printf '%s\n' "$LEAF_PEM" | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+# busybox `date -d` reads neither form; python3 reads both.
+LEAF_EPOCH=$(python3 -c 'import sys, datetime; print(int(datetime.datetime.strptime(sys.argv[1].strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc).timestamp()))' "$LEAF_END" 2>/dev/null || echo "none")
+ROW_EPOCH=$(python3 -c 'import sys, datetime; print(int(datetime.datetime.fromisoformat(sys.argv[1]).timestamp()))' "$(echo "$HTTP01_ROW" | jq -r '.not_after // empty')" 2>/dev/null || echo "row")
+HTTP01_FP=$(echo "$HTTP01_ROW" | jq -r '.fingerprint // empty')
+if [ "$LEAF_EPOCH" = "$ROW_EPOCH" ] && [ "${HTTP01_FP#acme:}" = "$HTTP01_FP" ]; then
+    ok "the ACME row carries the leaf's not_after and a real fingerprint"
+else
+    fail "ACME row metadata: leaf ends $LEAF_END, row says $(echo "$HTTP01_ROW" | jq -r '.not_after'), fingerprint $HTTP01_FP"
+fi
+
 # --- DNS-01 issuance via the manual flow + mock DNS provider ---
 log "=== ACME smoke: DNS-01 issuance (manual flow, challtestsrv TXT) ==="
 DNS_START=$(api_post /api/v1/acme/provision-dns-manual \

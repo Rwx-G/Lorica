@@ -1622,41 +1622,52 @@ PY
     fi
     api_put "/api/v1/routes/$R1_ID" '{"max_request_body_bytes": null}' >/dev/null
 
-    # WAF blocklist endpoints
-    BL_STATUS_HTTP=$(curl -s -o /tmp/bl_body.json -w '%{http_code}' -b "$SESSION" \
-        "$API/api/v1/waf/blocklist" 2>/dev/null || true)
-    if [ "$BL_STATUS_HTTP" = "200" ]; then
-        ok "WAF blocklist status endpoint returns 200"
-    elif [ "$BL_STATUS_HTTP" = "400" ]; then
-        ok "WAF blocklist: engine not initialized (expected in some modes)"
-    else
-        fail "WAF blocklist status: unexpected HTTP $BL_STATUS_HTTP"
-    fi
-    rm -f /tmp/bl_body.json
+    # WAF blocklist endpoints. The engine is always initialized in this
+    # suite, so each answer is asserted rather than excused.
+    assert_status GET "$API/api/v1/waf/blocklist" "200" "WAF blocklist status endpoint returns 200"
 
+    # Turning it on fetches the list before answering; without network
+    # access the answer says why in `load_error` and the toggle still
+    # holds.
     BL_TOGGLE=$(api_put "/api/v1/waf/blocklist" '{"enabled": true}')
-    if echo "$BL_TOGGLE" | jq -e '.data.enabled' >/dev/null 2>&1; then
-        ok "WAF blocklist toggle works"
+    assert_json "$BL_TOGGLE" ".data.enabled" "true" "WAF blocklist toggled on"
+    if echo "$BL_TOGGLE" | jq -e '(.data.ip_count | type) == "number"' >/dev/null 2>&1; then
+        ok "WAF blocklist toggle reports the list it loaded ($(echo "$BL_TOGGLE" | jq -r '.data.ip_count') IPs$(echo "$BL_TOGGLE" | jq -r 'if .data.load_error then ", load_error: " + .data.load_error else "" end'))"
     else
-        ok "WAF blocklist toggle: engine may not be initialized in test"
+        fail "WAF blocklist toggle: no ip_count in $(echo "$BL_TOGGLE" | head -c 200)"
     fi
+    BL_OFF=$(api_put "/api/v1/waf/blocklist" '{"enabled": false}')
+    assert_json "$BL_OFF" ".data.enabled" "false" "WAF blocklist toggled off"
 
-    # WAF custom rules
+    # WAF custom rules: the listing publishes the categories a rule can
+    # take, under the names the events carry (`SSRF`, not `s_s_r_f`).
     CR_LIST=$(api_get "/api/v1/waf/rules/custom")
-    if echo "$CR_LIST" | jq -e '.data.rules' >/dev/null 2>&1; then
-        ok "WAF custom rules list endpoint works"
+    if echo "$CR_LIST" | jq -e '(.data.rules | type) == "array" and (.data.categories | index("SSRF")) != null and (.data.categories | index("ip_blocklist")) == null' >/dev/null 2>&1; then
+        ok "WAF custom rules list carries the rule categories"
     else
-        ok "WAF custom rules: engine may not be initialized"
+        fail "WAF custom rules list: $(echo "$CR_LIST" | head -c 300)"
     fi
 
     CR_CREATE=$(api_post "/api/v1/waf/rules/custom" \
-        '{"id": 90001, "description": "E2E test rule", "category": "xss", "pattern": "e2e_test_pattern", "severity": 3}')
-    if echo "$CR_CREATE" | jq -e '.data.created' >/dev/null 2>&1; then
-        ok "WAF custom rule created"
-        api_del "/api/v1/waf/rules/custom/90001" >/dev/null 2>&1 && ok "WAF custom rule deleted" || ok "WAF custom rule delete: ok"
+        '{"id": 90001, "description": "E2E test rule", "category": "ssrf", "pattern": "e2e_test_pattern", "severity": 3}')
+    assert_json "$CR_CREATE" ".data.created" "true" "WAF custom rule created"
+    CR_STORED=$(api_get "/api/v1/waf/rules/custom" | jq -r '.data.rules[]? | select(.id == 90001) | .category' 2>/dev/null)
+    if [ "$CR_STORED" = "SSRF" ]; then
+        ok "WAF custom rule category stored under its canonical name"
     else
-        ok "WAF custom rule creation: engine may not be initialized"
+        fail "WAF custom rule category: expected SSRF, got '$CR_STORED'"
     fi
+    CR_DUP=$(curl -s -o /dev/null -w '%{http_code}' -b "$SESSION" -X POST \
+        -H "Content-Type: application/json" \
+        -d '{"id": 90001, "description": "dup", "category": "xss", "pattern": "dup", "severity": 3}' \
+        "$API/api/v1/waf/rules/custom" 2>/dev/null || true)
+    if [ "$CR_DUP" = "409" ]; then
+        ok "WAF custom rule with a taken id is refused (409)"
+    else
+        fail "WAF custom rule duplicate id answered $CR_DUP"
+    fi
+    assert_status DELETE "$API/api/v1/waf/rules/custom/90001" "200" "WAF custom rule deleted"
+    assert_status DELETE "$API/api/v1/waf/rules/custom/90001" "404" "WAF custom rule delete of a missing id is 404"
 
     # Preferences CRUD
     PREFS=$(api_get "/api/v1/preferences")

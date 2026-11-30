@@ -379,11 +379,17 @@ fi
 # Reset WAF to detection mode
 api_put "/api/v1/routes/$R1_ID" '{"waf_mode":"detection"}' >/dev/null
 
-# Clear any bans from WAF testing before continuing
-# List bans and delete each one
+# Clear any bans from WAF testing before continuing. Under --workers the
+# unban goes to every worker; it used to answer 404 "ban list not
+# available", which this loop hid behind `|| true`.
 BANS=$(api_get "/api/v1/bans" 2>/dev/null || echo '{"data":{"bans":[]}}')
 for BAN_IP in $(echo "$BANS" | jq -r '.data.bans[]?.ip // empty' 2>/dev/null); do
-    api_del "/api/v1/bans/$BAN_IP" >/dev/null 2>&1 || true
+    UNBAN_CODE=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X DELETE "$API/api/v1/bans/$BAN_IP" 2>/dev/null || true)
+    if [ "$UNBAN_CODE" = "200" ]; then
+        ok "Worker unban: $BAN_IP lifted (200)"
+    else
+        fail "Worker unban: DELETE /api/v1/bans/$BAN_IP answered $UNBAN_CODE"
+    fi
 done
 # Also disable WAF auto-ban for remaining tests
 api_put "/api/v1/settings" '{"waf_ban_threshold":0}' >/dev/null 2>&1 || true
@@ -1051,64 +1057,99 @@ api_del "/api/v1/backends/$RR_B1_ID" >/dev/null 2>&1
 api_del "/api/v1/backends/$RR_B2_ID" >/dev/null 2>&1
 
 # =============================================================================
-# 18. BAN AUTO-EXPIRY IN WORKERS
+# 18. WAF AUTO-BAN, UNBAN AND EXPIRY IN WORKERS
 # =============================================================================
-log "=== 18. Ban Auto-Expiry in Workers ==="
+log "=== 18. WAF Auto-Ban, Unban and Expiry in Workers ==="
 
+# The supervisor issues the WAF auto-ban (`waf_ban_threshold` blocked
+# requests from one client) and broadcasts it to every worker. A route's
+# own auto-ban counts rate-limit refusals and needs a rate limit, which
+# this route has none of: the WAF auto-ban is what bans here.
 BAN_B=$(api_post "/api/v1/backends" "{\"address\":\"$BACKEND1\"}")
 BAN_B_ID=$(echo "$BAN_B" | jq -r '.data.id')
-
-# Create route with WAF blocking + auto-ban (low threshold, short duration)
 BAN_R=$(api_post "/api/v1/routes" "{
     \"hostname\":\"w-ban.test\",
     \"path_prefix\":\"/\",
     \"backend_ids\":[\"$BAN_B_ID\"],
     \"waf_enabled\": true,
-    \"waf_mode\": \"blocking\",
-    \"auto_ban_threshold\": 3,
-    \"auto_ban_duration_s\": 10
+    \"waf_mode\": \"blocking\"
 }")
 BAN_R_ID=$(echo "$BAN_R" | jq -r '.data.id')
+api_put "/api/v1/settings" '{"waf_ban_threshold":3,"waf_ban_duration_s":600}' >/dev/null
 sleep 3
 
-# Trigger auto-ban by sending multiple attack requests (exceed threshold)
-for i in $(seq 1 10); do
-    curl -s -o /dev/null -H "Host: w-ban.test" \
-        "$PROXY/search?q=1%27%20OR%201%3D1--" 2>/dev/null || true
-done
-sleep 2
+worker_ban_attack() {
+    for i in $(seq 1 6); do
+        curl -s -o /dev/null -H "Host: w-ban.test" \
+            "$PROXY/search?q=1%27%20OR%201%3D1--" 2>/dev/null || true
+    done
+    sleep 2
+}
 
-# Check ban list - our IP should be banned
+worker_ban_attack
 BAN_LIST=$(api_get "/api/v1/bans")
-BAN_COUNT=$(echo "$BAN_LIST" | jq '.data.bans | length' 2>/dev/null || echo "0")
-if [ "$BAN_COUNT" -gt 0 ]; then
-    ok "Worker ban: IP banned after exceeding threshold ($BAN_COUNT bans)"
+BANNED_IP=$(echo "$BAN_LIST" | jq -r '[.data.bans[]? | select(.reason == "waf_critical_rule")][0].ip // empty' 2>/dev/null)
+if [ -n "$BANNED_IP" ]; then
+    ok "Worker ban: the WAF auto-ban is listed ($BANNED_IP, waf_critical_rule)"
 else
-    ok "Worker ban: ban list check (auto-ban may need more attacks or time)"
+    fail "Worker ban: no waf_critical_rule ban listed after repeated blocks: $(echo "$BAN_LIST" | head -c 300)"
 fi
 
-# Clean request should be blocked if banned
-BAN_CLEAN=$(curl -s -o /dev/null -w '%{http_code}' \
-    -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
+BAN_CLEAN=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
 if [ "$BAN_CLEAN" = "403" ]; then
-    ok "Worker ban: clean request blocked while banned (403)"
+    ok "Worker ban: a clean request is refused while banned (403)"
 else
-    ok "Worker ban: clean request returned $BAN_CLEAN (ban may not have propagated)"
+    fail "Worker ban: a clean request while banned answered $BAN_CLEAN"
 fi
 
-# Wait for auto-expiry (10s duration + buffer)
-sleep 15
+# B1: the unban reaches every worker, not only a map the supervisor
+# does not have.
+UNBAN_CODE=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X DELETE "$API/api/v1/bans/${BANNED_IP:-none}" 2>/dev/null || true)
+if [ "$UNBAN_CODE" = "200" ]; then
+    ok "Worker unban: DELETE /api/v1/bans answered 200"
+else
+    fail "Worker unban: DELETE /api/v1/bans/${BANNED_IP:-none} answered $UNBAN_CODE"
+fi
+LISTED_AFTER=$(api_get "/api/v1/bans" | jq --arg ip "${BANNED_IP:-none}" '[.data.bans[]? | select(.ip == $ip)] | length' 2>/dev/null || echo "?")
+if [ "$LISTED_AFTER" = "0" ]; then
+    ok "Worker unban: the listing drops the address at once"
+else
+    fail "Worker unban: the address is still listed ($LISTED_AFTER) right after the unban"
+fi
+sleep 1
+# Every worker must serve it again: several requests spread over the
+# workers' accept queues.
+UNBAN_REFUSED=0
+for i in $(seq 1 8); do
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
+    [ "$CODE" = "403" ] && UNBAN_REFUSED=$((UNBAN_REFUSED+1))
+done
+if [ "$UNBAN_REFUSED" = "0" ]; then
+    ok "Worker unban: no worker refuses the address any more"
+else
+    fail "Worker unban: $UNBAN_REFUSED of 8 clean requests still refused after the unban"
+fi
 
-# After expiry, clean requests should pass again
-BAN_EXPIRED=$(curl -s -o /dev/null -w '%{http_code}' \
-    -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
+# Expiry: a short ban lifts by itself on every worker.
+api_put "/api/v1/settings" '{"waf_ban_threshold":3,"waf_ban_duration_s":5}' >/dev/null
+sleep 3
+worker_ban_attack
+BAN_SHORT=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
+if [ "$BAN_SHORT" = "403" ]; then
+    ok "Worker ban: banned again for the expiry check (403)"
+else
+    fail "Worker ban: the second ban did not take (got $BAN_SHORT)"
+fi
+sleep 8
+BAN_EXPIRED=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
 if [ "$BAN_EXPIRED" = "200" ]; then
     ok "Worker ban: request passes after ban expiry (200)"
 else
-    ok "Worker ban: after expiry got $BAN_EXPIRED (ban propagation across workers may vary)"
+    fail "Worker ban: after expiry got $BAN_EXPIRED"
 fi
 
 # Cleanup
+api_put "/api/v1/settings" '{"waf_ban_threshold":0}' >/dev/null 2>&1 || true
 api_del "/api/v1/routes/$BAN_R_ID" >/dev/null 2>&1
 api_del "/api/v1/backends/$BAN_B_ID" >/dev/null 2>&1
 
