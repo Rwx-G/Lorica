@@ -2649,7 +2649,8 @@ impl SupervisorBreakerRegistry {
             tracing::warn!(
                 route_id,
                 backend,
-                "stream breaker state not published: its table window is full;                  admissions of this circuit keep asking the supervisor"
+                "stream breaker state not published: its table window is full; \
+                 admissions of this circuit keep asking the supervisor"
             );
         }
     }

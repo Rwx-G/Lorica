@@ -734,7 +734,8 @@ pub(crate) fn parse_reserved_ports_arg(value: &str) -> Result<ReservedPorts, Str
     let fields: Vec<&str> = value.split(',').collect();
     let [management, http, https, cluster, enrollment, automation] = fields[..] else {
         return Err(format!(
-            "`{value}`: six comma-separated ports expected (management, http, https,              cluster, enrollment, automation; `{NO_PORT}` for a listener that is off)"
+            "`{value}`: six comma-separated ports expected (management, http, https, \
+             cluster, enrollment, automation; `{NO_PORT}` for a listener that is off)"
         ));
     };
     let port = |text: &str| {
@@ -1657,6 +1658,8 @@ mod tests {
         ] {
             assert!(parse_reserved_ports_arg(bad).is_err(), "{bad:?}");
         }
+        let arity = parse_reserved_ports_arg("9443,8080,8443").expect_err("three fields");
+        assert!(arity.contains("https, cluster,"), "{arity}");
     }
 
     #[test]
