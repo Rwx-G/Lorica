@@ -10,6 +10,7 @@
   } from '../lib/api';
   import { canWrite } from '../lib/auth';
   import { modalFocus } from '../lib/modal-focus';
+  import { visibleInterval } from '../lib/visible-interval';
 
   interface Props {
     /** The stream a link opened the page on, `''` for none. */
@@ -138,8 +139,7 @@
 
   onMount(() => {
     if (initialStreamId) void select(initialStreamId);
-    const timer = setInterval(() => void refresh(), REFRESH_MS);
-    return () => clearInterval(timer);
+    return visibleInterval(() => void refresh(), REFRESH_MS);
   });
 
   function openConfig() {
