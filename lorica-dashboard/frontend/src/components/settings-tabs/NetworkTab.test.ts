@@ -180,9 +180,11 @@ describe('NetworkTab PROXY protocol', () => {
     const onSave = vi.fn();
     render(NetworkTab, { props: props({ onSave, dirty: true }) });
     await fireEvent.input(screen.getByLabelText(PEERS), { target: { value: '10.0.0.0/24\nnot-a-cidr' } });
-    const save = screen.getByRole('button', { name: 'Save changes' });
-    expect(save).toBeDisabled();
-    await fireEvent.click(save);
+    // No click: a disabled button dispatches none in a browser, while a
+    // synthetic one reaches the handler through Svelte's delegation,
+    // which runs it when the disabled element is the event's own target.
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(screen.getByText('Correct the fields marked above to save.')).toBeInTheDocument();
     expect(onSave).not.toHaveBeenCalled();
   });
 
