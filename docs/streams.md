@@ -1661,7 +1661,11 @@ Connection, UDP and Protection, showing only those the stream's protocol
 and TLS mode take (`STREAM_TABS` and `tabsFor` in
 `lorica-dashboard/frontend/src/lib/stream-form.ts`). The form copies no
 range: the server validates, and an error is shown on the tab holding
-the field. Every cap is labelled "per node". A Viewer gets the drawer
+the field, or on General when the stream's shape does not show that
+tab. Switching the protocol or the TLS mode on an edit sends the new
+shape's fields only: the server resets what the old shape held and the
+new one does not take before it applies them (see `PUT
+/api/v1/streams/{id}` in the OpenAPI document). Every cap is labelled "per node". A Viewer gets the drawer
 read-only.
 
 **Badges** mark a setting that widens what a stream exposes, or a state

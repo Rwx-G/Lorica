@@ -3062,8 +3062,9 @@ export interface StreamBudgetShare {
   listen_sockets: number;
   /**
    * The connection cap of a TCP stream or the session ceiling of a UDP
-   * one. `null` while the stream's engine declares none, which is not a
-   * ceiling of 0: the stream then counts only its listening sockets.
+   * one. `null` only for a UDP stream stored without its settings, which
+   * validation never stores: both engines declare a ceiling. Not a
+   * ceiling of 0; such a stream counts only its listening sockets.
    */
   ceiling: number | null;
   /** Fds each connection or session holds; `null` as `ceiling`. */

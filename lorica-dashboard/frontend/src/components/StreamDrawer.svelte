@@ -72,7 +72,11 @@
       : await api.createStream(buildCreateBody(draft));
     submitting = false;
     if (res.error) {
-      const tab = fieldTab(res.error.message);
+      // A refusal can name a field on a tab this shape does not show (a
+      // field the stored stream still holds); it is then shown on
+      // General, which every shape has, rather than nowhere.
+      const named = fieldTab(res.error.message);
+      const tab = tabs.some((t) => t.id === named) ? named : 'general';
       tabError = { tab, message: res.error.message };
       activeTab = tab;
       return;
@@ -134,7 +138,7 @@
         {#if shownTab === 'general'}
           <GeneralTab bind:draft {fields} protocol={shape.protocol} {creating} />
         {:else if shownTab === 'backends'}
-          <BackendsTab bind:draft {backends} perRule={fields.has('match_rules')} />
+          <BackendsTab bind:draft {backends} perRule={fields.has('match_rules')} protocol={shape.protocol} />
         {:else if shownTab === 'tls'}
           <TlsTab bind:draft {fields} protocol={shape.protocol} {creating} {certificates} />
         {:else if shownTab === 'connection'}

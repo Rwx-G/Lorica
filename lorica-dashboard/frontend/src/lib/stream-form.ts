@@ -170,10 +170,13 @@ const FIELDS_LONGEST_FIRST = (Object.keys(FIELD_TAB) as StreamField[]).sort((a, 
  * field is named (a port conflict, the fd budget).
  */
 export function fieldTab(message: string): StreamTab {
+  // The server opens with the stream's own name (stream `udp`: ...),
+  // which may spell a field: only what follows names one.
+  const reason = message.replace(/^stream `[^`]*`:\s*/, '');
   for (const field of FIELDS_LONGEST_FIRST) {
-    const named = new RegExp(`(^|[^a-z_])${field}([^a-z_]|$)`).test(message);
+    const named = new RegExp(`(^|[^a-z_])${field}([^a-z_]|$)`).test(reason);
     if (!named) continue;
-    if (field === 'match_rules' && /backend/.test(message)) return 'backends';
+    if (field === 'match_rules' && /backend/.test(reason)) return 'backends';
     return FIELD_TAB[field];
   }
   return 'general';
@@ -511,7 +514,7 @@ function ruleOf(rule: RuleDraft): StreamMatchRule {
   };
 }
 
-function udpOf(draft: StreamDraft): StreamUdpSettingsInput {
+function udpOf(draft: StreamDraft, mode: 'create' | 'edit'): StreamUdpSettingsInput {
   const out: Record<string, number | boolean | null> = {};
   for (const field of Object.keys(UDP_SPECS) as UdpField[]) {
     const value = draft.udp[field];
@@ -519,6 +522,10 @@ function udpOf(draft: StreamDraft): StreamUdpSettingsInput {
       out[field] = null;
     } else if (value !== null && value !== '') {
       out[field] = value as number | boolean;
+    } else if (mode === 'edit' && UDP_SPECS[field].kind === 'optional') {
+      // An emptied optional setting goes back to its default, which is
+      // `null` on the wire: left out, an edit keeps the stored value.
+      out[field] = null;
     }
   }
   return out as StreamUdpSettingsInput;
@@ -584,7 +591,7 @@ export function buildBody(draft: StreamDraft, mode: 'create' | 'edit'): UpdateSt
         if (mode === 'edit' || draft.rules.length > 0) body[field] = draft.rules.map(ruleOf);
         break;
       case 'udp': {
-        const udp = udpOf(draft);
+        const udp = udpOf(draft, mode);
         if (mode === 'edit' || Object.keys(udp).length > 0) body[field] = udp;
         break;
       }

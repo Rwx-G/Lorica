@@ -142,16 +142,41 @@ describe('a protocol switch', () => {
     expect('udp' in body).toBe(false);
   });
 
-  it('sends no TCP-only or TLS key once a TCP stream turns UDP, and lets the server fill udp', () => {
+  it('sends the new shape only once a TCP stream turns UDP: the server resets the old one', () => {
+    // The stored TLS fields and TCP-only settings are not sent at their
+    // reset values: an edit that changes the protocol or the TLS mode is
+    // reset to the new shape by the server (`Stream::reset_for_shape`),
+    // for every caller, before the body is applied. Sending them would
+    // be refused, since UDP takes none of them.
     const draft = draftOf(storedFor('tcp', 'terminate'));
     draft.scalars.protocol = 'udp';
     const body = buildBody(draft, 'edit');
     for (const field of REFUSED['udp/none']) expect(field in body, field).toBe(false);
-    expect(body.udp).toEqual({});
+    // Every UDP setting left empty takes its default from the server; the
+    // one that is nullable says so.
+    expect(body.udp).toEqual({ source_session_cap: null });
+  });
+
+  it('sends a TLS-mode switch to none with the stream-level links and no TLS field', () => {
+    const draft = draftOf(storedFor('tcp', 'terminate'));
+    draft.scalars.tls_mode = 'none';
+    const body = buildBody(draft, 'edit');
+    expect(body.tls_mode).toBe('none');
+    for (const field of REFUSED['tcp/none']) expect(field in body, field).toBe(false);
+    expect(body.backend_ids).toEqual(draft.backend_ids);
   });
 });
 
 describe('UDP settings', () => {
+  it('clears source_session_cap on an edit by sending null, and sends nothing for it on a create', () => {
+    // Left out, an edit keeps the stored cap: only null restores the
+    // default, so an emptied field must say null.
+    const draft = draftOf(stream({ protocol: 'udp', udp: { ...udpSettings(), source_session_cap: 8 } }));
+    draft.udp.source_session_cap = null;
+    expect(buildBody(draft, 'edit').udp?.source_session_cap).toBeNull();
+    expect('source_session_cap' in (buildBody(draft, 'create').udp ?? {})).toBe(false);
+  });
+
   it('sends requests_per_session null for no bound, and an empty one not at all', () => {
     const draft = draftOf(stream({ protocol: 'udp', udp: udpSettings() }));
     draft.udpRequestsUnbounded = true;
@@ -167,6 +192,12 @@ describe('UDP settings', () => {
 });
 
 describe('fieldTab', () => {
+  it('reads the reason, not the stream name the server opens with', () => {
+    // A stream named after a field used to route its refusal there.
+    expect(fieldTab('stream `udp`: name is taken')).toBe('general');
+    expect(fieldTab('stream `enabled`: max_connections is out of range')).toBe(FIELD_TAB.max_connections);
+  });
+
   it('routes a refusal naming each field to the tab holding it', () => {
     for (const field of Object.keys(FIELD_TAB) as StreamField[]) {
       expect(fieldTab(`${field} is out of range`), field).toBe(FIELD_TAB[field]);

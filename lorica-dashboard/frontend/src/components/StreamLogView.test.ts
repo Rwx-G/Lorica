@@ -129,6 +129,19 @@ describe('StreamLogView', () => {
     });
     render(StreamLogView, { props: { autoRefresh: false } });
     expect(await screen.findByRole('alert')).toHaveTextContent('unknown end_reason');
+    // A failed read is not an empty log: the empty-state sentence would
+    // contradict the banner above it.
+    expect(screen.queryByText(/No stream log entries/)).toBeNull();
+  });
+
+  it('applies the client IP filter when the field is left, not only on Enter', async () => {
+    render(StreamLogView, { props: { autoRefresh: false } });
+    const input = await screen.findByLabelText('Client IP');
+    await fireEvent.input(input, { target: { value: '192.0.2.10' } });
+    await fireEvent.change(input);
+    await waitFor(() =>
+      expect(vi.mocked(api.getStreamLogs).mock.lastCall?.[0]).toMatchObject({ client_ip: '192.0.2.10' }),
+    );
   });
 
   it('offers Clear to an Operator and not to a Viewer', async () => {

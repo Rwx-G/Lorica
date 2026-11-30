@@ -1,9 +1,11 @@
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
+import { get } from 'svelte/store';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { api, type GlobalSettingsResponse } from '../lib/api';
 import { auth, type Role } from '../lib/auth';
 import { streamLogsHref, streamSlaHref } from '../lib/stream-links';
+import { toasts } from '../lib/toast';
 import { status, stream, udpSettings } from '../test-stream-fixtures';
 import Streams from './Streams.svelte';
 
@@ -157,5 +159,57 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     await fireEvent.click(await screen.findByRole('button', { name: '+ New Stream' }));
     expect(await screen.findByRole('heading', { name: 'New Stream' })).toBeInTheDocument();
     expect(api.listBackends).toHaveBeenCalled();
+  });
+
+  it('does not open the drawer on lists it could not read', async () => {
+    vi.spyOn(api, 'listBackends').mockResolvedValue({ data: { backends: [] } });
+    vi.spyOn(api, 'listCertificates').mockResolvedValue({
+      error: { code: 'internal_error', message: 'internal error', status: 500 },
+    });
+    toasts.set([]);
+    render(Streams);
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Stream' }));
+    await waitFor(() =>
+      expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('certificates'))).toBe(true),
+    );
+    expect(screen.queryByRole('heading', { name: 'New Stream' })).toBeNull();
+  });
+
+  it('says the bind states could not be read rather than showing them unbound', async () => {
+    vi.mocked(api.getStreamStatus).mockResolvedValue({
+      error: { code: 'internal_error', message: 'internal error', status: 500 },
+    });
+    render(Streams);
+    expect(await screen.findByText(/Could not read the bind states and counters/)).toBeInTheDocument();
+  });
+
+  it('shows the refused, ended and dropped totals with their reasons', async () => {
+    vi.mocked(api.getStreamStatus).mockResolvedValue({
+      data: {
+        streams: [
+          status({
+            id: 'dns-id',
+            name: 'dns',
+            protocol: 'udp',
+            counters: {
+              node_name: null,
+              active: 1,
+              pending: 0,
+              accepted_total: 4,
+              bytes_upload_total: 0,
+              bytes_download_total: 0,
+              refused: [{ reason: 'source_denied', count: 3 }],
+              ended: [{ reason: 'idle_timeout', count: 2 }, { reason: 'client_close', count: 5 }],
+              datagrams_dropped: [{ reason: 'rate_limited', count: 9 }],
+            },
+          }),
+        ],
+      },
+    });
+    render(Streams);
+    const dns = await waitFor(() => rowOf('dns'));
+    await waitFor(() => expect(within(dns).getByText('3 refused')).toHaveAttribute('title', 'source_denied: 3'));
+    expect(within(dns).getByText('7 ended')).toHaveAttribute('title', 'client_close: 5, idle_timeout: 2');
+    expect(within(dns).getByText('9 datagrams dropped')).toHaveAttribute('title', 'rate_limited: 9');
   });
 });
