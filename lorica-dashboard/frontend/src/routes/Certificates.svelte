@@ -8,8 +8,10 @@
     type CertificateResponse,
     type CertificateDetailResponse,
     type RouteResponse,
+    type StreamResponse,
     type DnsProviderResponse,
   } from '../lib/api';
+  import { acmeRenewable, certificateUsers, type CertificateUsers } from '../lib/cert-usage';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import CertificateAcmeForm from '../components/certificates/CertificateAcmeForm.svelte';
   import AdcsAdoptionPanel from '../components/certificates/AdcsAdoptionPanel.svelte';
@@ -36,6 +38,7 @@
 
   let certificates: CertificateResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
+  let streams: StreamResponse[] = $state([]);
   let dnsProviders: DnsProviderResponse[] = $state([]);
   let error = $state('');
   let loading = $state(true);
@@ -59,7 +62,7 @@
 
   // Delete state
   let deletingCert: CertificateResponse | null = $state(null);
-  let deleteRoutes: RouteResponse[] = $state([]);
+  let deleteUsers: CertificateUsers = $state({ routes: [], streams: [] });
 
   // Renew state
   let renewingId = $state('');
@@ -136,8 +139,11 @@
 
   // ACME provisioning state
   let showAcmeForm = $state(false);
+  /** The manual DNS-01 certificate the ACME form renews in place, if any. */
+  let acmeRenewing: CertificateResponse | null = $state(null);
 
   function openAcmeForm() {
+    acmeRenewing = null;
     showAcmeForm = true;
   }
 
@@ -160,11 +166,11 @@
     // Any other certificate change can add or remove a candidate, so
     // the candidates are re-read with the list, in parallel with it.
     const adoptionRead = candidates ? loadAdoptionCandidates() : Promise.resolve();
-    const [certsRes, routesRes, settingsRes, , dnsRes] = await Promise.all([
+    const [certsRes, routesRes, streamsRes, settingsRes, dnsRes] = await Promise.all([
       api.listCertificates(),
       api.listRoutes(),
+      api.listStreams(),
       api.getSettings(),
-      api.listPreferences(),
       api.listDnsProviders(),
     ]);
     if (certsRes.error) {
@@ -174,6 +180,9 @@
     }
     if (routesRes.data) {
       routes = routesRes.data.routes;
+    }
+    if (streamsRes.data) {
+      streams = streamsRes.data.streams;
     }
     if (settingsRes.data) {
       warningDays = settingsRes.data.cert_warning_days;
@@ -190,10 +199,6 @@
     void loadData();
     void loadAdcsState();
   });
-
-  function getRoutesForCert(certId: string): RouteResponse[] {
-    return routes.filter((r) => r.certificate_id === certId);
-  }
 
   function openEditForm(cert: CertificateResponse) {
     editingCert = cert;
@@ -216,7 +221,7 @@
 
   function openDelete(cert: CertificateResponse) {
     deletingCert = cert;
-    deleteRoutes = getRoutesForCert(cert.id);
+    deleteUsers = certificateUsers(cert.id, routes, streams);
   }
 
   async function handleDelete() {
@@ -228,13 +233,20 @@
       showToast('Certificate deleted', 'success');
     }
     deletingCert = null;
-    deleteRoutes = [];
+    deleteUsers = { routes: [], streams: [] };
     await loadData();
   }
 
   async function handleRenew(cert: CertificateResponse) {
     if (cert.source === 'adcs') {
       adcsRenewConfirm = cert;
+      return;
+    }
+    if (!acmeRenewable(cert)) {
+      // The renew endpoint refuses a manual DNS-01 certificate: it is
+      // renewed by publishing new TXT records, in the ACME form.
+      acmeRenewing = cert;
+      showAcmeForm = true;
       return;
     }
     renewingId = cert.id;
@@ -312,17 +324,22 @@
       deletingCert.source === 'adcs'
         ? `${question} Deleting it in Lorica does not revoke it: the AD CS authority still holds it as issued, and only its administrators can revoke it.`
         : question;
-    if (deleteRoutes.length === 0) {
-      return `${base} No routes are using this certificate.`;
+    const { routes: usingRoutes, streams: usingStreams } = deleteUsers;
+    if (usingRoutes.length === 0 && usingStreams.length === 0) {
+      return `${base} No route or stream uses this certificate.`;
     }
-    const routeNames = deleteRoutes.map((r) => `${r.hostname}${r.path_prefix}`).join(', ');
-    return `${base} WARNING: ${deleteRoutes.length} route(s) will lose TLS: ${routeNames}. Deletion will be blocked by the server if routes still reference this certificate.`;
+    const users = [
+      ...usingRoutes.map((r) => `route ${r.hostname}${r.path_prefix}`),
+      ...usingStreams.map((s) => `stream ${s.name}`),
+    ].join(', ');
+    return `${base} It is still used by ${users}. The server refuses to delete a certificate a route or a stream references: detach it there first.`;
   }
 
-  // Self-signed generation
+  // Self-signed generation. "Never" is a choice remembered in this
+  // browser, not a lock: the button asks again rather than doing
+  // nothing, which read as a broken button.
   function openSelfSigned() {
-    if (selfSignedPref === 'never') return;
-    if (selfSignedPref === null) {
+    if (selfSignedPref === null || selfSignedPref === 'never') {
       showSelfSignedPrefPrompt = true;
       return;
     }
@@ -342,7 +359,10 @@
     selfSignedPref = choice;
     showSelfSignedPrefPrompt = false;
     localStorage.setItem(SS_PREF_KEY, choice);
-    if (choice === 'never') return;
+    if (choice === 'never') {
+      showToast('No self-signed certificate generated. The button asks again next time.', 'warning');
+      return;
+    }
     showSelfSigned = true;
   }
 
@@ -449,6 +469,7 @@
     <CertificateList
       {certificates}
       {routes}
+      {streams}
       {warningDays}
       {criticalDays}
       {renewingId}
@@ -482,6 +503,7 @@
     {detailCert}
     {detailLoading}
     {routes}
+    {streams}
     {warningDays}
     {criticalDays}
     onClose={() => { showDetail = false; detailCert = null; }}
@@ -493,7 +515,7 @@
     title="Delete Certificate"
     message={deleteMessage()}
     onconfirm={handleDelete}
-    oncancel={() => { deletingCert = null; deleteRoutes = []; }}
+    oncancel={() => { deletingCert = null; deleteUsers = { routes: [], streams: [] }; }}
   />
 {/if}
 
@@ -567,7 +589,12 @@
 {/if}
 
 {#if showAcmeForm}
-  <CertificateAcmeForm {dnsProviders} onClose={() => showAcmeForm = false} onReload={loadData} />
+  <CertificateAcmeForm
+    {dnsProviders}
+    renewing={acmeRenewing}
+    onClose={() => { showAcmeForm = false; acmeRenewing = null; }}
+    onReload={loadData}
+  />
 {/if}
 
 {#if showAdcsForm}
