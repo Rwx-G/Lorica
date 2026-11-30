@@ -4897,3 +4897,112 @@ mod proxy_protocol_client_address {
         assert!(proxy.is_purge(&direct, &ctx));
     }
 }
+
+/// Route stages driven through the `ProxyHttp` hooks on a real HTTP/1
+/// session, for the decisions a pure helper cannot show on its own,
+/// such as where the mirror is set up in `request_filter`.
+mod route_stage_hooks {
+    use super::*;
+    use lorica_core::protocols::l4::stream::Stream as L4Stream;
+    use lorica_core::protocols::{GetSocketDigest, SocketDigest};
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+
+    /// An HTTP/1 session reading `request` over a loopback socket. The
+    /// client half is returned so the socket stays open.
+    async fn open_session(request: &str) -> (Session, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: bind");
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("test setup: connect");
+        let (server, _peer) = listener.accept().await.expect("test setup: accept");
+        let mut stream = L4Stream::from(server);
+        let digest = SocketDigest::from_raw_fd(stream.as_raw_fd());
+        stream.set_socket_digest(digest);
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("test setup: write");
+        let mut session = Session::new_h1(Box::new(stream));
+        assert!(session
+            .downstream_session
+            .read_request()
+            .await
+            .expect("test setup: a request"));
+        (session, client)
+    }
+
+    /// A proxy serving `routes`, each linked to the first of `backends`.
+    fn proxy(routes: Vec<Route>, backends: Vec<Backend>) -> LoricaProxy {
+        let links = match backends.first() {
+            Some(first) => routes
+                .iter()
+                .map(|r| (r.id.clone(), first.id.clone()))
+                .collect(),
+            None => vec![],
+        };
+        let config = ProxyConfig::from_store(
+            routes,
+            backends,
+            vec![],
+            links,
+            ProxyConfigGlobals::default(),
+        );
+        LoricaProxy::new(
+            Arc::new(ArcSwap::from_pointee(config)),
+            Arc::new(LogBuffer::new(8)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(SlaCollector::new()),
+        )
+    }
+
+    fn mirrored_route(ip_denylist: &[&str]) -> Route {
+        let mut route = make_route("r-mirror", "mirror.example.com", "/", true);
+        route.mirror = Some(MirrorConfig {
+            backend_ids: vec!["b-shadow".into()],
+            sample_percent: 100,
+            timeout_ms: 1_000,
+            max_body_bytes: 1_024,
+        });
+        route.ip_denylist = ip_denylist.iter().map(|e| (*e).to_string()).collect();
+        route
+    }
+
+    const POST_WITH_BODY: &str =
+        "POST /submit HTTP/1.1\r\nHost: mirror.example.com\r\nContent-Length: 5\r\n\r\nhello";
+
+    #[tokio::test]
+    async fn a_request_the_route_refuses_sets_no_mirror_up() {
+        // Control: the same request on a route that lets it through
+        // has its mirror armed, so the assertion below is not vacuous.
+        let backends = vec![
+            make_backend("b-primary", "127.0.0.1:1"),
+            make_backend("b-shadow", "127.0.0.1:2"),
+        ];
+        let open = proxy(vec![mirrored_route(&[])], backends.clone());
+        let (mut session, _client) = open_session(POST_WITH_BODY).await;
+        let mut ctx = open.new_ctx();
+        let answered = open
+            .request_filter(&mut session, &mut ctx)
+            .await
+            .expect("the filter runs");
+        assert!(!answered, "an allowed request is proxied");
+        assert!(ctx.mirror_pending.is_some(), "its mirror is armed");
+
+        // The IP denylist refuses every client: no mirror copy.
+        let denied = proxy(vec![mirrored_route(&["0.0.0.0/0", "::/0"])], backends);
+        let (mut session, _client) = open_session(POST_WITH_BODY).await;
+        let mut ctx = denied.new_ctx();
+        let answered = denied
+            .request_filter(&mut session, &mut ctx)
+            .await
+            .expect("the filter runs");
+        assert!(answered, "the denylist answers the request");
+        assert!(
+            ctx.mirror_pending.is_none(),
+            "a refused request must not arm the mirror"
+        );
+    }
+}
