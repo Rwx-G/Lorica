@@ -701,6 +701,11 @@ pub(crate) fn run_worker(
     lorica_proxy.request_counts = worker_request_counts;
     lorica_proxy.waf_counts = worker_waf_counts;
     lorica_proxy.waf_engine = waf_engine;
+    // Set before the RPC listener is spawned below: it takes its own
+    // clone of this slot, and a listener holding the default empty slot
+    // answered every TelemetryClear without draining the writer, so a
+    // Logs Clear was undone by the rows this worker still had queued.
+    lorica_proxy.log_store = worker_log_store.clone();
     // Worker mode needs the SQLite-backed bot-protection stash so
     // a challenge stashed here is visible to the POST handler on
     // a sibling worker. The in-memory default would stash only
@@ -861,7 +866,6 @@ pub(crate) fn run_worker(
         stream_breaker.install(lorica_proxy.circuit_breaker_engine.clone());
     }
     drop(_rt_guard);
-    lorica_proxy.log_store = worker_log_store.clone();
     let exit_log_store = worker_log_store.clone();
     let served_log_store = worker_log_store.clone();
     let exit_sla = (
