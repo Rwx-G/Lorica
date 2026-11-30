@@ -2271,7 +2271,7 @@ mod tests {
     /// compressing as before. Pinned by
     /// `route_compression_settings_ride_the_blob_and_decode_to_their_defaults_when_absent`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "0018b0caa2ccd5567c85cfaa1c672d31e625b8c384c2ae9666c6efe13dfb210c";
+        "b6b0b57c6fda14d09f27860a2bbc08d21115d6f1fa151245c195fa342f93666d";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.

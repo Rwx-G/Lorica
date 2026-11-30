@@ -982,15 +982,30 @@ fn gunzip(encoded: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// What `encoded`, the start of a gzip body, decodes to so far.
+/// What `encoded`, the start of a gzip body cut where the encoder
+/// sync-flushed, decodes to so far.
+///
+/// The gzip decoder of `lorica-core` hands over what one write decoded
+/// only on its next write, or at the end, so the prefix alone decodes to
+/// nothing. The empty stored block a sync flush ends with is written
+/// after it to push that out: at a flush boundary it is a valid
+/// continuation that adds no output. A prefix cut anywhere else may
+/// decode to an error or to garbage, which is why a caller compares the
+/// result with what it expects rather than looking for any byte.
 fn gunzip_prefix(encoded: &[u8]) -> Vec<u8> {
+    const EMPTY_STORED_BLOCK: [u8; 5] = [0x00, 0x00, 0x00, 0xff, 0xff];
     if encoded.is_empty() {
         return Vec::new();
     }
-    gzip_decoder()
-        .response_body_filter(Some(&bytes::Bytes::copy_from_slice(encoded)), false)
-        .map(|b| b.to_vec())
-        .unwrap_or_default()
+    let mut decoder = gzip_decoder();
+    let mut decoded = Vec::new();
+    for input in [encoded, &EMPTY_STORED_BLOCK[..]] {
+        match decoder.response_body_filter(Some(&bytes::Bytes::copy_from_slice(input)), false) {
+            Some(out) => decoded.extend_from_slice(&out),
+            None => return Vec::new(),
+        }
+    }
+    decoded
 }
 
 fn compressing(mut route: Route) -> Route {
@@ -1113,11 +1128,12 @@ async fn a_compressed_body_without_content_length_reaches_the_client_chunk_by_ch
     // first line must reach the client decodable before the second is
     // sent, where an encoder holding its block would deliver nothing
     // until the end.
+    const FIRST_LINE: &[u8] = b"{\"line\":1,\"text\":\"the first line of the tail\"}\n";
     let between = Duration::from_millis(400);
     let origin = spawn_streaming_origin(
         "application/json",
         vec![
-            b"{\"line\":1,\"text\":\"the first line of the tail\"}\n".to_vec(),
+            FIRST_LINE.to_vec(),
             b"{\"line\":2,\"text\":\"the second line of the tail\"}\n".to_vec(),
         ],
         between,
@@ -1134,7 +1150,7 @@ async fn a_compressed_body_without_content_length_reaches_the_client_chunk_by_ch
         .unwrap();
     assert_eq!(content_encoding(&resp), Some("gzip"));
     let mut received = Vec::new();
-    while !gunzip_prefix(&received).contains(&b'\n') {
+    while gunzip_prefix(&received) != FIRST_LINE {
         let chunk = resp
             .chunk()
             .await

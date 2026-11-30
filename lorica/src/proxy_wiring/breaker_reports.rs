@@ -528,11 +528,26 @@ mod tests {
         );
         held.record_success(&engine, circuit());
         held.observe(&circuit().0, &circuit().1, true);
-        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 3).await;
+        // The entry goes only after the window that held the success has
+        // ended, so its fate is settled once the entry is gone.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !held.circuits.lock().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the circuit's entry outlived its windows"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(*reports.lock(), [true], "dropped: the circuit left Closed");
 
-        // Closed again by the time the window ends: sent.
+        // Closed again by the time the window ends: sent. The success that
+        // opens the window must be sent before the next is recorded, or
+        // the two coalesce into one report and nothing is held.
         held.record_success(&engine, circuit());
+        assert_eq!(
+            reports_within(&reports, 2, Duration::from_secs(2)).await,
+            [true, true]
+        );
         held.record_success(&engine, circuit());
         held.observe(&circuit().0, &circuit().1, true);
         held.observe(&circuit().0, &circuit().1, false);
