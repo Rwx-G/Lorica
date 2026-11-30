@@ -578,6 +578,46 @@ state machine; on success after `ALLOW_PROBE`, the breaker closes.
 Supervisor reuses the existing scoped breaker logic, just relocated
 behind the RPC boundary.
 
+**Outcome reports are not awaited by the request (v1.11.0).** A
+report's answer changes nothing for the attempt that made it, so
+neither plane makes its connection wait for it: the stream engines
+since Phase 1 audit C9, HTTP since backlog #99, where `logging()`
+used to await each report, up to the 500 ms RPC timeout, before
+Pingora handed the keep-alive connection back. Both report through
+one per-worker reporter, `HeldSuccesses`
+(`lorica/src/proxy_wiring/breaker_reports.rs`), by the same rules:
+
+- a probe's success (an `ALLOW_PROBE` admission) is sent at once;
+- a non-probe success is coalesced per circuit: the first at once,
+  then at most one per `SUCCESS_REPORT_WINDOW` (100 ms), the last of a
+  window when it ends. The registry reads a run of successes as one,
+  so a worker's own sequence of outcomes means what it meant; what can
+  move, by at most the window, is where a held success lands among
+  other workers' reports;
+- every failure is sent, and after the success of the same circuit
+  held back before it; a success recorded after a failure is sent
+  after it. The order is fixed when the outcome is recorded, so it
+  holds whether the caller awaits the send or spawns it. Failures
+  between two success sends go out side by side;
+- a held success is dropped once its circuit has left Closed: it
+  belongs to an attempt admitted before the circuit opened, and sent
+  late it would close a circuit other workers' failures had just
+  opened. A stream reads that from the published state below. HTTP
+  circuits are not published, so an HTTP worker reads it from the
+  answers to its own admissions of the circuit while the success is
+  held: an open or half-open answer drops it, a closed one keeps it.
+
+The planes differ in one place. A stream failure is still awaited by
+its connection, so that the failure that opens a circuit lands before
+the worker's next admission; an HTTP failure leaves from a task of its
+own, so the next request of the same worker can be admitted an instant
+before the registry counts it, the same race a request of another
+worker always had. What the supervisor sees from HTTP: about ten
+success reports a second per busy circuit and worker instead of one
+per request, and every failure as before, sent from a task rather
+than from the request. The local breaker of single-process mode
+records inline on both planes.
+
 **Stream admissions read published states (v1.11.0, Story 12.3 D-g,
 amended 2026-11-24).** HTTP still asks on every request. For the stream
 plane, one query per connection put a supervisor round trip in front of

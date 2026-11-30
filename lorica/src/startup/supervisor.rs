@@ -4102,6 +4102,241 @@ mod supervisor_tests {
         );
     }
 
+    const HTTP_ROUTE_ID: &str = "7c2e9a41-3f5b-4d6e-8a7c-9b0d1e2f3a4b";
+    const HTTP_BACKEND: &str = "192.0.2.20:8080";
+
+    /// Two workers' HTTP breaker engines over one registry, each over an
+    /// RPC endpoint of its own, as `LoricaProxy` holds them in worker
+    /// mode: every admission asks (a route's circuit is never published),
+    /// and every outcome is reported with
+    /// [`lorica::proxy_wiring::BreakerEngine::record_detached`], as
+    /// `logging()` does. The breaker traffic of each worker that reaches
+    /// the registry is recorded in `traffic`.
+    struct HttpWorkers {
+        registry: Arc<SupervisorBreakerRegistry>,
+        engines: Vec<lorica::proxy_wiring::BreakerEngine>,
+        traffic: Vec<Arc<BreakerTraffic>>,
+    }
+
+    impl HttpWorkers {
+        fn new(threshold: u32, cooldown: Duration) -> Self {
+            let registry = Arc::new(SupervisorBreakerRegistry::new(threshold, cooldown));
+            let traffic: Vec<Arc<BreakerTraffic>> = (0..2).map(|_| Arc::default()).collect();
+            let engines = traffic
+                .iter()
+                .map(|traffic| {
+                    lorica::proxy_wiring::BreakerEngine::rpc(
+                        counted_breaker_rpc_worker(Arc::clone(&registry), Arc::clone(traffic)),
+                        Duration::from_millis(500),
+                    )
+                })
+                .collect();
+            HttpWorkers {
+                registry,
+                engines,
+                traffic,
+            }
+        }
+
+        /// The reports of `worker` the registry applied, in order.
+        fn reports(&self, worker: usize) -> Vec<(bool, bool)> {
+            self.traffic[worker].reports.lock().clone()
+        }
+
+        /// The reports of `worker` once there are at least `count`, or
+        /// as they stand after `within`.
+        async fn reports_within(
+            &self,
+            worker: usize,
+            count: usize,
+            within: Duration,
+        ) -> Vec<(bool, bool)> {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let reports = self.reports(worker);
+                if reports.len() >= count || tokio::time::Instant::now() >= deadline {
+                    return reports;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// The admission of the next request of `worker`. Its channel
+        /// serves one command at a time, in order, so the answer follows
+        /// every report of `worker` the registry has already received.
+        async fn admit(&self, worker: usize) -> lorica::proxy_wiring::BreakerAdmission {
+            self.engines[worker]
+                .admit(HTTP_ROUTE_ID, HTTP_BACKEND)
+                .await
+        }
+
+        /// The outcome of a request of `worker`, reported as `logging()`
+        /// reports it: the call returns before anything is sent.
+        fn record(&self, worker: usize, success: bool, was_probe: bool) {
+            self.engines[worker].record_detached(HTTP_ROUTE_ID, HTTP_BACKEND, success, was_probe);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_of_http_successes_is_one_report_then_one_at_the_end_of_its_window() {
+        use lorica::proxy_wiring::breaker_reports::SUCCESS_REPORT_WINDOW;
+        let w = HttpWorkers::new(5, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(
+            w.reports_within(0, 1, DELIVERY).await,
+            [SUCCESS],
+            "the first success of a circuit is sent at once"
+        );
+
+        for _ in 0..200 {
+            w.record(0, true, false);
+        }
+        assert_eq!(w.reports(0), [SUCCESS], "held back inside the window");
+        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 4).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS, SUCCESS],
+            "one trailing report for the whole burst, then nothing"
+        );
+        assert!(w.reports(1).is_empty(), "the other worker reported nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_back_http_success_reaches_the_supervisor_before_the_failure_after_it() {
+        use lorica::proxy_wiring::breaker_reports::SUCCESS_REPORT_WINDOW;
+        use lorica::proxy_wiring::BreakerAdmission;
+        let w = HttpWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, false, false);
+        for _ in 0..10 {
+            w.record(0, true, false);
+        }
+        // Neither failure is awaited, and the success held back between
+        // them still lands between them: no waiting for the window here.
+        w.record(0, false, false);
+        assert_eq!(
+            w.reports_within(0, 4, DELIVERY).await,
+            [SUCCESS, FAILURE, SUCCESS, FAILURE]
+        );
+        assert_eq!(
+            w.admit(0).await,
+            BreakerAdmission::Allow,
+            "failure, success, failure: one consecutive failure, below the threshold"
+        );
+
+        // The other worker's failure is the second consecutive one.
+        w.record(1, false, false);
+        assert_eq!(w.reports_within(1, 1, DELIVERY).await, [FAILURE]);
+        assert_eq!(w.admit(1).await, BreakerAdmission::Deny);
+        assert_eq!(w.admit(0).await, BreakerAdmission::Deny);
+        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS, FAILURE, SUCCESS, FAILURE],
+            "the success sent before the failure is not sent again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_http_probe_success_is_reported_at_once_inside_a_window() {
+        let w = HttpWorkers::new(5, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        for _ in 0..5 {
+            w.record(0, true, false);
+        }
+        w.record(0, true, true);
+        // The probe lands while the successes before it are still held.
+        assert_eq!(
+            w.reports_within(0, 2, DELIVERY).await,
+            [SUCCESS, PROBE_SUCCESS]
+        );
+        assert_eq!(
+            w.reports_within(0, 3, DELIVERY).await,
+            [SUCCESS, PROBE_SUCCESS, SUCCESS]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_http_probe_a_worker_is_granted_closes_the_circuit_for_both_workers() {
+        use lorica::proxy_wiring::BreakerAdmission;
+        let cooldown = Duration::from_millis(50);
+        let w = HttpWorkers::new(1, cooldown);
+        w.record(0, false, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [FAILURE]);
+        assert_eq!(w.admit(0).await, BreakerAdmission::Deny);
+
+        // Past the cooldown the supervisor grants one probe: the request
+        // it admits is the one `logging()` reports with `was_probe`.
+        tokio::time::sleep(cooldown + Duration::from_millis(20)).await;
+        assert_eq!(w.admit(0).await, BreakerAdmission::Probe);
+        assert_eq!(w.admit(1).await, BreakerAdmission::Deny);
+        w.record(0, true, true);
+        assert_eq!(
+            w.reports_within(0, 2, DELIVERY).await,
+            [FAILURE, PROBE_SUCCESS]
+        );
+        for worker in 0..2 {
+            assert_eq!(w.admit(worker).await, BreakerAdmission::Allow);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_http_success_is_dropped_once_another_worker_opens_its_circuit() {
+        use lorica::proxy_wiring::breaker_reports::SUCCESS_REPORT_WINDOW;
+        use lorica::proxy_wiring::BreakerAdmission;
+        let w = HttpWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        // Held: its request was admitted while the circuit was closed.
+        w.record(0, true, false);
+        // The backend dies; the other worker's failures open the circuit.
+        w.record(1, false, false);
+        w.record(1, false, false);
+        assert_eq!(w.reports_within(1, 2, DELIVERY).await, [FAILURE, FAILURE]);
+        assert_eq!(w.admit(1).await, BreakerAdmission::Deny);
+        // This worker's next request asks, and learns the circuit is open.
+        assert_eq!(w.admit(0).await, BreakerAdmission::Deny);
+
+        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS],
+            "a stale success would close the circuit the failures opened"
+        );
+        assert_eq!(
+            w.registry.query(HTTP_ROUTE_ID, HTTP_BACKEND),
+            lorica_command::BreakerDecision::Deny,
+            "still open, inside its cooldown"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_http_success_is_dropped_before_a_failure_of_its_open_circuit() {
+        use lorica::proxy_wiring::breaker_reports::SUCCESS_REPORT_WINDOW;
+        use lorica::proxy_wiring::BreakerAdmission;
+        let w = HttpWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, true, false);
+        w.record(1, false, false);
+        w.record(1, false, false);
+        assert_eq!(w.reports_within(1, 2, DELIVERY).await, [FAILURE, FAILURE]);
+        assert_eq!(w.admit(0).await, BreakerAdmission::Deny);
+
+        // The failure of a request admitted before the circuit opened: the
+        // held success is not sent ahead of it.
+        w.record(0, false, false);
+        assert_eq!(w.reports_within(0, 2, DELIVERY).await, [SUCCESS, FAILURE]);
+        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE]);
+        assert_eq!(
+            w.registry.query(HTTP_ROUTE_ID, HTTP_BACKEND),
+            lorica_command::BreakerDecision::Deny
+        );
+    }
+
     /// A worker on the far end of a real RPC socketpair that answers
     /// the two-phase reload, accepting it or refusing the Prepare.
     fn fake_worker(accept_prepare: bool) -> lorica_command::RpcEndpoint {
