@@ -107,7 +107,7 @@ async fn iv1_a_route_created_through_the_automation_plane_is_the_dashboards_rout
         "connect_timeout_s": 7,
         "group_name": "prod",
         "hostname_aliases": ["app-alias.write.example.com"],
-        "basic_auth_username": "user01",
+        "access_log_enabled": false,
     });
 
     let response = automation_call(
