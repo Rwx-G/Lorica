@@ -251,7 +251,11 @@ do, the revoked machine holds a valid private key for every hostname
 its routes selected. The dashboard keeps the list on screen until it is
 dismissed. On a retry of the same revocation the list is empty, because
 a revoked node is entitled to nothing; the first call's audit row has
-it.
+it. When the revocation list could not be rebuilt, the
+first answer still carries the list and says
+`revocation_list_refreshed: false`: the node is revoked, its session
+ended and the roster refuses it, but retry until the flag is `true` so
+the TLS layer refuses its certificate too.
 
 ### Leaving
 

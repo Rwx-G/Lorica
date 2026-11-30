@@ -121,6 +121,7 @@ const AUTOMATION_READ_FIELD_NAMES: &[&str] = &[
     "duration_ms",
     "enabled",
     "end_reason",
+    "enrollment",
     "entry",
     "error",
     "ewma_score_us",

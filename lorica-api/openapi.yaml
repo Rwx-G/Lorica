@@ -5763,13 +5763,18 @@ paths:
           application/json:
             schema:
               type: object
+              required: [node_name]
               properties:
                 ttl_seconds:
                   type: integer
-                  description: Lifetime in seconds (default 3600, max 86400).
+                  minimum: 1
+                  description: Lifetime in seconds (default 3600, from 1 to 86400).
                 node_name:
                   type: string
-                  description: When set, only a node presenting exactly this name may redeem.
+                  description: >-
+                    Required (Story 9.5 D15): only a node presenting exactly
+                    this name may redeem, because the name is what route
+                    selectors resolve against. Absent, the mint answers 400.
                 source_cidr:
                   type: string
                   description: When set, only a connection from this CIDR may redeem.
@@ -5849,6 +5854,8 @@ paths:
                       $ref: "#/components/schemas/ClusterNode"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           description: This node is not a control plane
   /api/v1/cluster/nodes/{id}:
@@ -5875,6 +5882,8 @@ paths:
                     $ref: "#/components/schemas/ClusterNode"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -5888,7 +5897,10 @@ paths:
         ended synchronously. The registry row stays, marked `revoked`.
         Idempotent: revoking an already revoked node answers 200 and
         re-runs the CRL rebuild and the session kill, so a first attempt
-        that failed half-way (500) can simply be retried.
+        whose refresh failed (`revocation_list_refreshed: false`) can simply
+        be retried. That failure is answered 200 with the flag rather than
+        an error status, because the certificates to re-issue are listed on
+        the first call only.
 
         Revocation cuts the node's access. It does not take back the
         certificate private keys the node already holds (Story 9.5), so
@@ -5925,6 +5937,14 @@ paths:
                         description: >-
                           Certificate ids whose private key the node was
                           entitled to at the moment of revocation.
+                      revocation_list_refreshed:
+                        type: boolean
+                        description: >-
+                          `false` when the revocation list and the acceptor
+                          could not be rebuilt: the node is revoked and its
+                          session ended, and the roster refuses it, but its
+                          certificate may still pass TLS until a retry
+                          succeeds.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -6026,6 +6046,8 @@ paths:
                     $ref: "#/components/schemas/ReplicationStatus"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           description: This node is not a control plane
   /api/v1/cluster/drift:
@@ -6053,6 +6075,8 @@ paths:
                     $ref: "#/components/schemas/DriftReport"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           description: This node is not a control plane
   /api/v1/cluster/bans:
@@ -6584,6 +6608,19 @@ components:
         control_plane:
           type: string
           nullable: true
+          description: >-
+            `host:port`. On a follower, the control plane it dials; on a
+            control plane, the address it advertises to joining nodes
+            (`--cluster-advertise` host, `--cluster-listen` port), null when
+            it advertises no dialable host (a wildcard bind without
+            `--cluster-advertise`).
+        enrollment:
+          type: string
+          nullable: true
+          description: >-
+            Control plane only: the enrollment listener's `host:port` when it
+            is not the operational port + 1 that `lorica cluster join`
+            derives, which the join command then passes as `--enrollment`.
         connection_state:
           type: string
           nullable: true

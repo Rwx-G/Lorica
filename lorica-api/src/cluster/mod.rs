@@ -1041,6 +1041,27 @@ pub struct RevokeNodeResponse {
     /// keeps its copy. Empty on a retry, because a revoked node is
     /// entitled to nothing; the first call's audit row has the list.
     pub certificates_to_reissue: Vec<String>,
+    /// Whether the revocation list and the acceptor built over it were
+    /// refreshed. `false` when that refresh failed: the row is revoked,
+    /// the session ended and the roster refuses the node, but the
+    /// acceptor may still admit its certificate at the TLS layer until a
+    /// retry succeeds. Answered rather than turned into an error, because
+    /// the list above is only on the first call and an error would lose
+    /// it; the failure's detail is in the journal and the audit row.
+    pub revocation_list_refreshed: bool,
+}
+
+impl RevokeNodeResponse {
+    fn of(node_id: String, outcome: lorica_fleet::runtime::RevokeOutcome) -> Self {
+        RevokeNodeResponse {
+            node_id,
+            name: outcome.node.name,
+            newly_revoked: outcome.newly_revoked,
+            session_ended: outcome.session_ended,
+            certificates_to_reissue: outcome.certificates_to_reissue,
+            revocation_list_refreshed: outcome.refresh_error.is_none(),
+        }
+    }
 }
 
 /// DELETE /api/v1/cluster/nodes/{id} - revoke (SuperAdmin, AC #7):
@@ -1049,7 +1070,9 @@ pub struct RevokeNodeResponse {
 /// revoked node re-runs the CRL rebuild and the session kill, so a
 /// half-applied first attempt can be retried; only an absent node is
 /// 404. A refresh failure is audited (the row flip and the session
-/// kill happened) and then answered 500, so the operator retries.
+/// kill happened) and answered with `revocation_list_refreshed: false`
+/// beside the certificates to re-issue, which a retry would no longer
+/// list; the operator retries.
 ///
 /// Answers 200 with [`RevokeNodeResponse`] rather than 204, because
 /// the list of certificates to re-issue is the part of a revocation
@@ -1108,16 +1131,7 @@ pub async fn revoke_node(
     })
     .await??
     .ok_or_else(|| ApiError::NotFound("node not found".into()))?;
-    if let Some(refresh_error) = outcome.refresh_error {
-        return Err(refresh_error.into());
-    }
-    Ok(json_data(RevokeNodeResponse {
-        node_id: id,
-        name: outcome.node.name,
-        newly_revoked: outcome.newly_revoked,
-        session_ended: outcome.session_ended,
-        certificates_to_reissue: outcome.certificates_to_reissue,
-    }))
+    Ok(json_data(RevokeNodeResponse::of(id, outcome)))
 }
 
 // ---- Status and leave ----
@@ -1152,8 +1166,15 @@ pub struct ClusterStatusResponse {
     pub node_id: Option<String>,
     /// This node's name (follower).
     pub node_name: Option<String>,
-    /// The control plane dialed (follower).
+    /// The control plane's operational `host:port`: on a follower the
+    /// one it dials, on a control plane the one it advertises to joining
+    /// nodes (`--cluster-advertise` and the `--cluster-listen` port),
+    /// `None` there when it advertises no dialable host.
     pub control_plane: Option<String>,
+    /// The enrollment listener a joining node dials (control plane),
+    /// only when it is not the operational port + 1 that
+    /// `lorica cluster join` derives.
+    pub enrollment: Option<String>,
     /// `connected` / `disconnected` (follower).
     pub connection_state: Option<&'static str>,
     /// The live session's generation (follower).
@@ -1209,6 +1230,7 @@ pub async fn get_status(
             node_id: None,
             node_name: None,
             control_plane: None,
+            enrollment: None,
             connection_state: None,
             session_generation: None,
             applied_config_generation,
@@ -1254,12 +1276,14 @@ pub async fn get_status(
             })
             .collect();
             let version = control.config_version();
+            let join = control.join_endpoints.clone();
             ClusterStatusResponse {
                 role: "control_plane",
                 build_version,
                 node_id: None,
                 node_name: None,
-                control_plane: None,
+                control_plane: join.as_ref().map(|j| j.control_plane.clone()),
+                enrollment: join.and_then(|j| j.enrollment),
                 connection_state: None,
                 session_generation: None,
                 applied_config_generation: i64::try_from(version.generation).unwrap_or(i64::MAX),
@@ -1276,6 +1300,7 @@ pub async fn get_status(
                 node_id: Some(follower.node_id.clone()),
                 node_name: Some(follower.node_name.clone()),
                 control_plane: Some(follower.control_plane.clone()),
+                enrollment: None,
                 connection_state: Some(if session.is_some() {
                     "connected"
                 } else {

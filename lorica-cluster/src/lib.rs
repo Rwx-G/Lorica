@@ -152,8 +152,9 @@ pub use replication::{
     MAX_HONOURED_BREAK_GLASS, MAX_REJECTION_REASON_BYTES,
 };
 pub use roster::{
-    ControlPlane, LiveSession, LiveSessionSnapshot, NodeIdentity, NodeState, RefreshGuard, Roster,
-    SessionGuard, SessionRegistry, MAX_SESSIONS_PER_NODE_PER_WINDOW, SESSION_RATE_WINDOW,
+    ControlPlane, JoinEndpoints, LiveSession, LiveSessionSnapshot, NodeIdentity, NodeState,
+    RefreshGuard, Roster, SessionGuard, SessionRegistry, MAX_SESSIONS_PER_NODE_PER_WINDOW,
+    SESSION_RATE_WINDOW,
 };
 pub use session::SessionContext;
 pub use telemetry::{

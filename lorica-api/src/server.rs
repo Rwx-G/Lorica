@@ -773,9 +773,11 @@ pub fn build_router(
         )
         .route(
             "/api/v1/cluster/nodes/{id}",
-            get(crate::cluster::get_node)
-                .delete(crate::cluster::revoke_node)
-                .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
+            get(crate::cluster::get_node).layer(rl("cluster_read", RL_CLUSTER_READ, RL_WINDOW_S)),
+        )
+        .route(
+            "/api/v1/cluster/nodes/{id}",
+            delete(crate::cluster::revoke_node).layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )
         .route(
             "/api/v1/cluster/nodes/{id}/activate",
@@ -802,11 +804,17 @@ pub fn build_router(
         // Telemetry fan-in (Story 9.6 AC #9). Cursor-paginated with no
         // total: a COUNT(*) per page on an aggregated table is a full
         // scan under the store lock, which would stall ingest.
+        // The reads of this path and the two below sit in the read
+        // bucket like every other cluster read: the Security bans tab
+        // polls the fan-in every ten seconds, which would spend the
+        // mutation bucket's 30 a minute on its own.
         .route(
             "/api/v1/cluster/bans",
-            get(crate::cluster::fleet_bans)
-                .post(crate::cluster::fleet_ban)
-                .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
+            get(crate::cluster::fleet_bans).layer(rl("cluster_read", RL_CLUSTER_READ, RL_WINDOW_S)),
+        )
+        .route(
+            "/api/v1/cluster/bans",
+            post(crate::cluster::fleet_ban).layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )
         .route(
             "/api/v1/cluster/logs",
@@ -822,8 +830,15 @@ pub fn build_router(
         )
         .route(
             "/api/v1/cluster/break-glass",
-            get(crate::cluster::get_break_glass)
-                .post(crate::cluster::open_break_glass)
+            get(crate::cluster::get_break_glass).layer(rl(
+                "cluster_read",
+                RL_CLUSTER_READ,
+                RL_WINDOW_S,
+            )),
+        )
+        .route(
+            "/api/v1/cluster/break-glass",
+            post(crate::cluster::open_break_glass)
                 .delete(crate::cluster::close_break_glass)
                 .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )

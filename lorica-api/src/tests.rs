@@ -7448,17 +7448,20 @@ pub(crate) fn test_control_plane() -> (
         std::sync::Arc::new(config),
     ));
     let (liveness_tx, liveness_rx) = tokio::sync::watch::channel(0u32);
-    let control = std::sync::Arc::new(lorica_cluster::ControlPlane::new(
-        ca,
-        &leaf_cert,
-        &leaf_key,
-        acceptor,
-        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        liveness_tx,
-        false,
-        "cp.internal",
-        "test",
-    ));
+    let control = std::sync::Arc::new(
+        lorica_cluster::ControlPlane::new(
+            ca,
+            &leaf_cert,
+            &leaf_key,
+            acceptor,
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            liveness_tx,
+            false,
+            "cp.internal",
+            "test",
+        )
+        .with_join_endpoints(lorica_cluster::JoinEndpoints::of("cp.internal", 9444, 9445)),
+    );
     (
         std::sync::Arc::new(crate::cluster::ControlPlaneRuntime::new(control)),
         liveness_rx,
@@ -7813,6 +7816,10 @@ async fn test_cluster_tokens_and_nodes_on_a_control_plane() {
     let status = body_json(resp).await;
     assert_eq!(status["data"]["role"], "control_plane");
     assert_eq!(status["data"]["fleet"][0]["status"], "revoked");
+    // The address a joining node dials, for the dashboard's join
+    // command; the enrollment port is the derived one, so not named.
+    assert_eq!(status["data"]["control_plane"], "cp.internal:9444");
+    assert!(status["data"]["enrollment"].is_null());
 }
 
 // ---- Story 9.4: replication, drift, break-glass, follower read-only ----
