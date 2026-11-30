@@ -132,7 +132,7 @@ pub async fn provision_certificate(
         }
         Err(e) => {
             warn!(domains = ?domains, error = %e, "ACME provisioning failed");
-            Err(ApiError::Internal(format!("ACME provisioning failed: {e}")))
+            Err(e)
         }
     }
 }
@@ -171,9 +171,7 @@ pub(super) async fn provision_with_acme(
     config: &AcmeConfig,
     domains: &[String],
     existing_cert_id: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let primary_domain = &domains[0];
-
+) -> Result<String, ApiError> {
     // Drive the pure ACME protocol via `lorica-acme`. Tokens are
     // published through the challenge store, wrapped since Story 9.5 so
     // that on a control plane they also reach every follower that could
@@ -192,46 +190,22 @@ pub(super) async fn provision_with_acme(
         }
         None => lorica_acme::issue_http01(config, domains, &NoopHttp01Solver).await?,
     };
-    let cert_pem = issued.cert_pem;
-    let key_pem = issued.key_pem;
 
     // Store certificate in database. On renewal (`existing_cert_id`
     // is `Some`) update the row in place so the id and every route
     // binding survive ; on first issuance insert a fresh row.
-    let now = chrono::Utc::now();
     let is_renewal = existing_cert_id.is_some();
     let cert_id =
         existing_cert_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToString::to_string);
-    let san_domains: Vec<String> = domains.to_vec();
-    let fingerprint = format!("acme:{}", domains.join(","));
-
-    let cert = lorica_config::models::Certificate {
-        id: cert_id.clone(),
-        domain: primary_domain.clone(),
-        san_domains,
-        fingerprint,
-        cert_pem,
-        key_pem,
-        issuer: if config.staging {
-            "(STAGING) Let's Encrypt".to_string()
-        } else {
-            "Let's Encrypt".to_string()
-        },
-        not_before: now,
-        not_after: now + chrono::Duration::days(90),
-        is_acme: true,
-        acme_auto_renew: true,
-        // `update_certificate` does not touch `created_at`, so the
-        // original insert timestamp is preserved on a renewal.
-        created_at: now,
-        acme_method: Some("http01".into()),
-
-        acme_dns_provider_id: None,
-        adcs_authority_id: None,
-        adcs_template: None,
-        adcs_template_oid: None,
-        adcs_request_id: None,
-    };
+    let cert = super::issued_certificate(
+        cert_id.clone(),
+        domains,
+        issued.cert_pem,
+        issued.key_pem,
+        "http01",
+        None,
+        true,
+    );
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
         if is_renewal {

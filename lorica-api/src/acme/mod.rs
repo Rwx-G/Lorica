@@ -72,6 +72,52 @@ pub use renewal::{
 pub use store::{AcmeChallengeStore, CHALLENGE_TTL};
 pub use types::{PendingDnsChallenge, PendingDnsChallenges};
 
+/// The certificate row an ACME issuance stores.
+///
+/// The order's identity (`domains`, the first one primary), its method
+/// and its DNS provider come from the caller; everything the
+/// certificate itself states, the issuer, the validity window and the
+/// fingerprint, is read from the issued leaf. They used to be invented
+/// (`not_after` = now + 90 days, a fixed issuer, `acme:<names>` for a
+/// fingerprint), and the expiry alerts and the renewal window ran on
+/// the invented date.
+///
+/// `san_domains` stays the names the order asked for: renewal orders
+/// them again, so they must be the order's, whatever the leaf lists.
+pub(crate) fn issued_certificate(
+    id: String,
+    domains: &[String],
+    cert_pem: String,
+    key_pem: String,
+    acme_method: &str,
+    acme_dns_provider_id: Option<String>,
+    acme_auto_renew: bool,
+) -> lorica_config::models::Certificate {
+    let parsed = crate::certificates::parse_cert_pem(&cert_pem);
+    lorica_config::models::Certificate {
+        id,
+        domain: domains[0].clone(),
+        san_domains: domains.to_vec(),
+        fingerprint: parsed.fingerprint,
+        cert_pem,
+        key_pem,
+        issuer: parsed.issuer,
+        not_before: parsed.not_before,
+        not_after: parsed.not_after,
+        is_acme: true,
+        acme_auto_renew,
+        // `update_certificate` does not touch `created_at`, so the
+        // original insert timestamp is preserved on a renewal.
+        created_at: chrono::Utc::now(),
+        acme_method: Some(acme_method.to_string()),
+        acme_dns_provider_id,
+        adcs_authority_id: None,
+        adcs_template: None,
+        adcs_template_oid: None,
+        adcs_request_id: None,
+    }
+}
+
 /// The shared tail of every certificate issuance path (HTTP-01,
 /// DNS-01, manual DNS-01, and renewal).
 ///

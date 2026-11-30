@@ -46,6 +46,9 @@ pub struct PendingDnsChallenge {
     pub contact_email: Option<String>,
     /// When this pending challenge was created (for expiry).
     pub created_at: Instant,
+    /// The manual DNS-01 certificate this order renews in place, when
+    /// the flow was started for one; `None` issues a new certificate.
+    pub certificate_id: Option<String>,
 }
 
 /// Response body common to all ACME provisioning endpoints.

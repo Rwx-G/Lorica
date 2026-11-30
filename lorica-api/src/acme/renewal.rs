@@ -704,7 +704,7 @@ pub(crate) async fn renew_certificate_as(
         if let Some(until) = cooldown_from_error(&e.to_string(), Utc::now()) {
             state.renewals.record_cooldown(&cert.id, until);
         }
-        return Err(ApiError::Internal(format!("ACME renewal failed: {e}")));
+        return Err(e);
     }
     state.renewals.clear_cooldown(&cert.id);
 
@@ -818,7 +818,7 @@ fn renewal_domains(cert: &lorica_config::models::Certificate) -> Vec<String> {
 /// order, and a `dns01-manual` certificate previewed as "would renew"
 /// and then failed on apply.
 #[derive(Debug)]
-enum RenewalPlan {
+pub(super) enum RenewalPlan {
     /// HTTP-01, the method a row without `acme_method` gets.
     Http01,
     /// DNS-01 through a global DNS provider whose configuration parsed
@@ -843,7 +843,7 @@ enum RenewalPlan {
 ///
 /// The reason the certificate cannot be renewed this way, in the words
 /// the operator reads.
-fn plan_renewal(
+pub(super) fn plan_renewal(
     cert: &lorica_config::models::Certificate,
     provider: Option<&lorica_config::models::DnsProvider>,
 ) -> Result<RenewalPlan, String> {
@@ -901,7 +901,7 @@ async fn execute_renewal(
     domains: &[String],
     plan: RenewalPlan,
     existing_cert_id: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<String, ApiError> {
     match plan {
         RenewalPlan::Http01 => provision_with_acme(state, config, domains, existing_cert_id).await,
         RenewalPlan::Dns01 {
@@ -909,9 +909,9 @@ async fn execute_renewal(
             provider_id,
             config: dns_config,
         } => {
-            let challenger = build_dns_challenger(&dns_config)
-                .await
-                .map_err(|e| format!("failed to build DNS challenger for renewal: {e}"))?;
+            let challenger = build_dns_challenger(&dns_config).await.map_err(|e| {
+                ApiError::BadRequest(format!("failed to build DNS challenger for renewal: {e}"))
+            })?;
 
             provision_with_acme_dns(
                 state,
@@ -919,7 +919,7 @@ async fn execute_renewal(
                 domains,
                 challenger.as_ref(),
                 &method,
-                provider_id,
+                provider_id.map(super::dns01::RenewalProvider::Existing),
                 existing_cert_id,
             )
             .await
@@ -938,7 +938,7 @@ async fn renew_with_method(
     config: &AcmeConfig,
     domains: &[String],
     existing_cert_id: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<String, ApiError> {
     let provider = match cert.acme_dns_provider_id.clone() {
         Some(pid) => {
             db_blocking(&state.store, move |store| {
@@ -950,6 +950,6 @@ async fn renew_with_method(
         }
         None => None,
     };
-    let plan = plan_renewal(cert, provider.as_ref())?;
+    let plan = plan_renewal(cert, provider.as_ref()).map_err(ApiError::BadRequest)?;
     execute_renewal(state, config, domains, plan, existing_cert_id).await
 }
