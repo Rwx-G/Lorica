@@ -10,6 +10,17 @@
     type UpdateLoadTestRequest,
     type RouteResponse,
   } from '../lib/api';
+  import {
+    LOAD_TEST_CONCURRENCY_MAX,
+    LOAD_TEST_CONCURRENCY_MIN,
+    LOAD_TEST_DURATION_S_MAX,
+    LOAD_TEST_DURATION_S_MIN,
+    LOAD_TEST_ERROR_THRESHOLD_PCT_MAX,
+    LOAD_TEST_ERROR_THRESHOLD_PCT_MIN,
+    LOAD_TEST_METHODS,
+    LOAD_TEST_RPS_MAX,
+    LOAD_TEST_RPS_MIN,
+  } from '../lib/bench-limits.generated';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { showToast } from '../lib/toast';
   import { canWrite, canWriteRole } from '../lib/auth';
@@ -40,6 +51,7 @@
   let results: LoadTestResultResponse[] = $state([]);
   let comparison: LoadTestComparison | null = $state(null);
   let resultsLoading = $state(false);
+  let resultsError = $state('');
 
   // Form
   let showForm = $state(false);
@@ -110,16 +122,12 @@
     const ws = new WebSocket(`${proto}//${location.host}/api/v1/loadtest/ws`);
     ws.onmessage = (e) => {
       try {
-        const data = JSON.parse(e.data);
+        const data = JSON.parse(e.data) as LoadTestProgress | { active: false };
         if (data.active === false) {
-          if (progress?.active) {
-            progress = null;
-            if (selectedConfigId) loadResults(selectedConfigId);
-          } else {
-            progress = null;
-          }
+          if (progress) runEnded(progress);
+          progress = null;
         } else {
-          progress = data;
+          progress = data as LoadTestProgress;
         }
       } catch { /* ignore malformed messages */ }
     };
@@ -140,6 +148,62 @@
     wsConn = ws;
   }
 
+  /// The run `last` described has ended and its result is stored: say
+  /// how it ended and show the results of its configuration.
+  function runEnded(last: LoadTestProgress) {
+    if (last.aborted) {
+      showToast(`Load test ${last.config_name} aborted: ${last.abort_reason ?? 'no reason given'}`, 'warning');
+    } else {
+      showToast(`Load test ${last.config_name} finished`, 'success');
+    }
+    loadResults(last.config_id);
+  }
+
+  /// The path a route's prefix adds before the suffix the form takes:
+  /// empty for `/`, the prefix without its trailing slash otherwise.
+  function routePrefix(route: RouteResponse): string {
+    return route.path_prefix === '/' ? '' : route.path_prefix.replace(/\/+$/, '');
+  }
+
+  function suffixOf(path: string): string {
+    return path.startsWith('/') ? path : `/${path}`;
+  }
+
+  /// The URL a configuration on `route` with path `suffix` targets: the
+  /// route's hostname on the proxy's port, its prefix, then the suffix.
+  function targetUrlFor(route: RouteResponse, suffix: string): string {
+    const hasHttps = route.certificate_id || route.force_https;
+    const proto = hasHttps ? 'https' : 'http';
+    const port = hasHttps ? proxyHttpsPort : proxyHttpPort;
+    return `${proto}://${route.hostname}:${port}${routePrefix(route)}${suffixOf(suffix)}`;
+  }
+
+  /// The route a stored target belongs to, the one with the longest
+  /// prefix matching its path, and the path below that prefix.
+  function routeAndSuffixOf(config: LoadTestConfigResponse): { routeId: string; suffix: string } {
+    let host = config.headers?.Host ?? '';
+    let pathname = '/';
+    try {
+      const u = new URL(config.target_url);
+      if (!host) host = u.hostname;
+      pathname = u.pathname || '/';
+    } catch { /* keep the defaults */ }
+    const under = (route: RouteResponse) => {
+      const prefix = routePrefix(route);
+      return prefix === '' || pathname === prefix || pathname.startsWith(`${prefix}/`);
+    };
+    const matched = routes
+      .filter((r) => r.hostname === host && under(r))
+      .sort((a, b) => routePrefix(b).length - routePrefix(a).length)[0];
+    if (!matched) return { routeId: '', suffix: pathname };
+    return { routeId: matched.id, suffix: pathname.slice(routePrefix(matched).length) || '/' };
+  }
+
+  let formTarget: string = $derived.by(() => {
+    const route = routes.find((r) => r.id === formRouteId);
+    return route ? targetUrlFor(route, formPathSuffix) : '';
+  });
+
   function openCreateForm() {
     editingConfig = null;
     formName = '';
@@ -159,17 +223,9 @@
     editingConfig = config;
     formName = config.name;
 
-    // Parse route + path from the target URL hostname or Host header
-    let targetHost = config.headers?.Host ?? '';
-    try {
-      const u = new URL(config.target_url);
-      if (!targetHost) targetHost = u.hostname;
-      formPathSuffix = u.pathname || '/';
-    } catch {
-      formPathSuffix = '/';
-    }
-    const matched = routes.find((r) => r.hostname === targetHost);
-    formRouteId = matched?.id ?? '';
+    const target = routeAndSuffixOf(config);
+    formRouteId = target.routeId;
+    formPathSuffix = target.suffix;
 
     formMethod = config.method;
     formConcurrency = config.concurrency;
@@ -184,10 +240,18 @@
   function validate(): string {
     if (!formName.trim()) return 'Name is required';
     if (!formRouteId) return 'Select a route';
-    if (formConcurrency < 1 || formConcurrency > 10000) return 'Concurrency must be between 1 and 10000';
-    if (formRps < 1 || formRps > 100000) return 'Requests/sec must be between 1 and 100000';
-    if (formDuration < 5 || formDuration > 3600) return 'Duration must be between 5 and 3600 seconds';
-    if (formErrorThreshold < 1 || formErrorThreshold > 100) return 'Error threshold must be between 1 and 100%';
+    if (formConcurrency < LOAD_TEST_CONCURRENCY_MIN || formConcurrency > LOAD_TEST_CONCURRENCY_MAX) {
+      return `Concurrency must be between ${LOAD_TEST_CONCURRENCY_MIN} and ${LOAD_TEST_CONCURRENCY_MAX}`;
+    }
+    if (formRps < LOAD_TEST_RPS_MIN || formRps > LOAD_TEST_RPS_MAX) {
+      return `Requests/sec must be between ${LOAD_TEST_RPS_MIN} and ${LOAD_TEST_RPS_MAX}`;
+    }
+    if (formDuration < LOAD_TEST_DURATION_S_MIN || formDuration > LOAD_TEST_DURATION_S_MAX) {
+      return `Duration must be between ${LOAD_TEST_DURATION_S_MIN} and ${LOAD_TEST_DURATION_S_MAX} seconds`;
+    }
+    if (formErrorThreshold < LOAD_TEST_ERROR_THRESHOLD_PCT_MIN || formErrorThreshold > LOAD_TEST_ERROR_THRESHOLD_PCT_MAX) {
+      return `Error threshold must be between ${LOAD_TEST_ERROR_THRESHOLD_PCT_MIN} and ${LOAD_TEST_ERROR_THRESHOLD_PCT_MAX}%`;
+    }
     return '';
   }
 
@@ -204,14 +268,9 @@
       return;
     }
 
-    // Build target URL using the route hostname with the correct port.
     // The load test engine resolves the hostname to 127.0.0.1 internally,
     // ensuring correct SNI for TLS while keeping traffic local.
-    const hasHttps = selectedRoute.certificate_id || selectedRoute.force_https;
-    const proto = hasHttps ? 'https' : 'http';
-    const port = hasHttps ? proxyHttpsPort : proxyHttpPort;
-    const suffix = formPathSuffix.startsWith('/') ? formPathSuffix : `/${formPathSuffix}`;
-    const targetUrl = `${proto}://${selectedRoute.hostname}:${port}${suffix}`;
+    const targetUrl = targetUrlFor(selectedRoute, formPathSuffix);
     const headers: Record<string, string> = {};
 
     formSubmitting = true;
@@ -227,7 +286,8 @@
         requests_per_second: formRps,
         duration_s: formDuration,
         error_threshold_pct: formErrorThreshold,
-        schedule_cron: formCron || undefined,
+        // Sent even when empty: the empty string clears a schedule.
+        schedule_cron: formCron.trim(),
       };
       const res = await api.updateLoadTestConfig(editingConfig.id, body);
       formSubmitting = false;
@@ -243,7 +303,7 @@
         requests_per_second: formRps,
         duration_s: formDuration,
         error_threshold_pct: formErrorThreshold,
-        schedule_cron: formCron || undefined,
+        schedule_cron: formCron.trim() || undefined,
       };
       const res = await api.createLoadTestConfig(body);
       formSubmitting = false;
@@ -276,12 +336,20 @@
   }
 
   async function handleAbort() {
-    await api.abortLoadTest();
-    showToast('Load test aborted', 'success');
+    const res = await api.abortLoadTest();
+    if (res.error) {
+      showToast(`Abort failed: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast('Abort requested: the run stops once its in-flight requests end', 'success');
   }
 
   async function handleClone(id: string, name: string) {
-    await api.cloneLoadTestConfig(id, `${name} (copy)`);
+    const res = await api.cloneLoadTestConfig(id, `${name} (copy)`);
+    if (res.error) {
+      showToast(`Test config not cloned: ${res.error.message}`, 'error');
+      return;
+    }
     showToast('Test config cloned', 'success');
     await loadData();
   }
@@ -289,9 +357,13 @@
   async function handleDelete() {
     if (!deletingConfig) return;
     const deletedId = deletingConfig.id;
-    await api.deleteLoadTestConfig(deletedId);
-    showToast('Test config deleted', 'success');
+    const res = await api.deleteLoadTestConfig(deletedId);
     deletingConfig = null;
+    if (res.error) {
+      showToast(`Test config not deleted: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast('Test config deleted', 'success');
     if (selectedConfigId === deletedId) {
       selectedConfigId = '';
       results = [];
@@ -307,8 +379,11 @@
       api.getLoadTestResults(configId),
       api.compareLoadTestResults(configId),
     ]);
-    if (resResults.data) results = resResults.data;
-    if (resCompare.data) comparison = resCompare.data;
+    // A configuration with no run answers the comparison 404: nothing
+    // to compare, not an error to show.
+    results = resResults.data ?? [];
+    resultsError = resResults.error?.message ?? '';
+    comparison = resCompare.data ?? null;
     resultsLoading = false;
   }
 
@@ -350,7 +425,7 @@
     <div class="live-panel">
       <div class="live-header">
         <span class="live-dot"></span>
-        <span class="live-title">Test Running</span>
+        <span class="live-title">{progress.aborted ? 'Aborting' : 'Test Running'}: {progress.config_name}</span>
         <!--
           Running and aborting a test are probes, not configuration:
           `follower_local_request` names `/api/v1/loadtest/abort` and
@@ -359,7 +434,7 @@
           would have honoured. Editing a test config is a different
           matter and stays on `canWrite` below.
         -->
-        {#if $canWriteRole}
+        {#if $canWriteRole && !progress.aborted}
           <button class="btn btn-danger-small" onclick={handleAbort}>Abort</button>
         {/if}
       </div>
@@ -388,7 +463,7 @@
         </div>
       </div>
       {#if progress.aborted}
-        <div class="abort-reason">Aborted: {progress.abort_reason}</div>
+        <div class="abort-reason">Aborted: {progress.abort_reason}. The run ends once its in-flight requests do.</div>
       {/if}
     </div>
   {/if}
@@ -426,7 +501,7 @@
               <td>{c.concurrency}</td>
               <td>{c.requests_per_second}</td>
               <td>{c.duration_s}s</td>
-              <td class="mono small">{c.schedule_cron ?? 'Manual'}</td>
+              <td class="mono small">{c.schedule_cron ? `${c.schedule_cron} (UTC)` : 'Manual'}</td>
               <td class="actions">
                 {#if $canWriteRole}
                   <button class="btn btn-small btn-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run this test'}>
@@ -461,6 +536,8 @@
       <h2>Results</h2>
       {#if resultsLoading}
         <p class="loading">Loading results...</p>
+      {:else if resultsError}
+        <div class="error-banner">Results not loaded: {resultsError}</div>
       {:else if results.length === 0}
         <div class="empty-state">
           <p>No test runs yet for this configuration.</p>
@@ -586,44 +663,53 @@
         <div class="form-group">
           <label for="loadtest-path">Path</label>
           <input id="loadtest-path" type="text" bind:value={formPathSuffix} placeholder="/" />
-          <span class="hint">Path suffix appended to the route (e.g., /api/health)</span>
+          <span class="hint">Path under the route's prefix, e.g. /health.</span>
+          {#if formTarget}
+            <span class="hint" data-testid="loadtest-target">Target: <code>{formTarget}</code></span>
+          {/if}
         </div>
 
         <div class="form-row">
           <div class="form-group">
             <label for="loadtest-method">Method</label>
             <select id="loadtest-method" bind:value={formMethod}>
-              <option>GET</option><option>POST</option><option>PUT</option><option>HEAD</option>
+              {#each LOAD_TEST_METHODS as m (m)}
+                <option value={m}>{m}</option>
+              {/each}
             </select>
           </div>
           <div class="form-group">
             <label for="loadtest-duration">Duration (s)</label>
-            <input id="loadtest-duration" type="number" bind:value={formDuration} min="5" max="3600" />
+            <input id="loadtest-duration" type="number" bind:value={formDuration} min={LOAD_TEST_DURATION_S_MIN} max={LOAD_TEST_DURATION_S_MAX} />
           </div>
         </div>
 
         <div class="form-row">
           <div class="form-group">
             <label for="loadtest-concurrency">Concurrency</label>
-            <input id="loadtest-concurrency" type="number" bind:value={formConcurrency} min="1" max="10000" />
+            <input id="loadtest-concurrency" type="number" bind:value={formConcurrency} min={LOAD_TEST_CONCURRENCY_MIN} max={LOAD_TEST_CONCURRENCY_MAX} />
             <span class="hint">Number of simultaneous connections to the target.</span>
           </div>
           <div class="form-group">
             <label for="loadtest-rps">Requests/sec</label>
-            <input id="loadtest-rps" type="number" bind:value={formRps} min="1" max="100000" />
+            <input id="loadtest-rps" type="number" bind:value={formRps} min={LOAD_TEST_RPS_MIN} max={LOAD_TEST_RPS_MAX} />
             <span class="hint">Target throughput. Total requests = RPS x Duration.</span>
           </div>
         </div>
 
         <div class="form-group">
           <label for="loadtest-error-threshold">Error Abort Threshold (%)</label>
-          <input id="loadtest-error-threshold" type="number" bind:value={formErrorThreshold} min="1" max="100" step="0.5" />
+          <input id="loadtest-error-threshold" type="number" bind:value={formErrorThreshold} min={LOAD_TEST_ERROR_THRESHOLD_PCT_MIN} max={LOAD_TEST_ERROR_THRESHOLD_PCT_MAX} step="0.5" />
         </div>
 
         <div class="form-group">
-          <label for="loadtest-cron">Schedule (cron, optional)</label>
-          <input id="loadtest-cron" type="text" bind:value={formCron} placeholder="0 3 * * 1 (Mon 03:00)" />
-          <span class="hint">5-field cron: min hour dom month dow</span>
+          <label for="loadtest-cron">Schedule (cron in UTC, optional)</label>
+          <input id="loadtest-cron" type="text" bind:value={formCron} placeholder="0 3 * * 1 (Mon 03:00 UTC)" />
+          <span class="hint">
+            5 fields, min hour dom month dow, evaluated in UTC. A field takes *, a number, a list (0,30),
+            a range (1-5) or a step (*/15). A run beyond the safe limits (Settings) is skipped, since
+            nobody is there to confirm it. Empty for manual runs only.
+          </span>
         </div>
 
         <div class="form-actions">

@@ -2430,8 +2430,13 @@ export const api = {
   updateBackend: (id: string, body: UpdateBackendRequest) =>
     request<BackendResponse>('PUT', `/backends/${id}`, body),
 
+  /**
+   * A backend in service is drained first: the answer then carries
+   * `lifecycle_state: 'closing'` and the row stays until its connections
+   * end. One already closing or closed is removed at once.
+   */
   deleteBackend: (id: string) =>
-    request<{ message: string }>('DELETE', `/backends/${id}`),
+    request<{ message: string; lifecycle_state?: string }>('DELETE', `/backends/${id}`),
 
   // SLA
   getSlaOverview: (node?: string) =>
@@ -3428,6 +3433,11 @@ export interface ProbeConfigResponse {
   interval_s: number;
   timeout_ms: number;
   enabled: boolean;
+  /**
+   * Whether this node's probe scheduler runs it: enabled, and within the
+   * `max_active_probes` setting.
+   */
+  running: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -3503,6 +3513,7 @@ export interface UpdateLoadTestRequest {
   requests_per_second?: number;
   duration_s?: number;
   error_threshold_pct?: number;
+  /** A 5-field cron in UTC; the empty string clears it (manual runs only). */
   schedule_cron?: string;
   enabled?: boolean;
 }
@@ -3526,7 +3537,14 @@ export interface LoadTestResultResponse {
   abort_reason: string | null;
 }
 
+/**
+ * The run holding the engine. `active` stays true until the run's result
+ * is stored, an aborted run included: `aborted` and `abort_reason` say
+ * why it stops.
+ */
 export interface LoadTestProgress {
+  config_id: string;
+  config_name: string;
   total_requests: number;
   successful_requests: number;
   failed_requests: number;
