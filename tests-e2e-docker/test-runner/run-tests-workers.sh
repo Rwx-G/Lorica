@@ -690,6 +690,70 @@ else
     fail "Workers: SLA config should return target_pct"
 fi
 
+# An SLA edit reaches every worker. Each worker judges requests against
+# its own cached copy of the config, and the minute bucket it flushes
+# records the bounds it judged with, so a bucket carrying the edited
+# maximum proves a worker re-read the config. Before 1.11.0 the workers
+# read it once at start and every bucket kept the old bounds. A worker
+# flushes a finished minute on a 60 s tick, hence the long bound.
+SLA_DEFAULT_MAX=$(echo "$SLA_CFG" | jq -r '.data.success_status_max')
+SLA_EDITED_MAX=$(( SLA_DEFAULT_MAX == 298 ? 297 : 298 ))
+SLA_PUT=$(api_put "/api/v1/sla/routes/$R1_ID/config" "{\"success_status_max\":$SLA_EDITED_MAX}")
+if echo "$SLA_PUT" | jq -e ".data.success_status_max == $SLA_EDITED_MAX" >/dev/null 2>&1; then
+    ok "Workers: SLA config edit accepted"
+else
+    fail "Workers: SLA config edit should be accepted (got: $SLA_PUT)"
+fi
+SLA_REFUSED=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X PUT -H "Content-Type: application/json" \
+    -d '{"success_status_min":500,"success_status_max":200}' "$API/api/v1/sla/routes/$R1_ID/config" 2>/dev/null || true)
+if [ "$SLA_REFUSED" = "400" ]; then
+    ok "Workers: an inverted SLA success range is refused (400)"
+else
+    fail "Workers: an inverted SLA success range should be refused (got $SLA_REFUSED)"
+fi
+sleep 3
+SLA_FROM=$(date -u -d '-2 minutes' +%Y-%m-%dT%H:%M:%SZ)
+for i in $(seq 1 20); do
+    curl -s -o /dev/null -H "Host: app1.test" "$PROXY/" 2>/dev/null || true
+done
+SLA_REACHED=""
+for i in $(seq 1 75); do
+    SLA_B=$(api_get "/api/v1/sla/routes/$R1_ID/buckets?from=$SLA_FROM")
+    if echo "$SLA_B" | jq -e "[.data[] | select(.source == \"passive\" and .cfg_status_max == $SLA_EDITED_MAX)] | length > 0" >/dev/null 2>&1; then
+        SLA_REACHED=1
+        break
+    fi
+    sleep 2
+done
+if [ -n "$SLA_REACHED" ]; then
+    ok "Workers: the edited SLA config reached the workers (a flushed bucket carries it)"
+else
+    fail "Workers: no flushed bucket carries the edited SLA config (last: $SLA_B)"
+fi
+api_put "/api/v1/sla/routes/$R1_ID/config" "{\"success_status_max\":$SLA_DEFAULT_MAX}" >/dev/null
+
+# A Clear empties the SLA history, the workers' unflushed minutes
+# included. Nothing reaches app1.test after it, so any passive bucket
+# that shows up later is a minute a worker held through the clear and
+# flushed after it. The open minute ends within 60 s and a worker
+# flushes on a 60 s tick: past 125 s, every such minute would be in.
+for i in $(seq 1 10); do
+    curl -s -o /dev/null -H "Host: app1.test" "$PROXY/" 2>/dev/null || true
+done
+api_del "/api/v1/sla/routes/$R1_ID/data" >/dev/null
+SLA_STALE=0
+for i in $(seq 1 63); do
+    SLA_STALE=$(api_get "/api/v1/sla/routes/$R1_ID/buckets?from=$SLA_FROM" | \
+        jq '[.data[] | select(.source == "passive")] | length' 2>/dev/null || echo "?")
+    [ "$SLA_STALE" = "0" ] || break
+    sleep 2
+done
+if [ "$SLA_STALE" = "0" ]; then
+    ok "Workers: an SLA Clear is not undone by the workers' next flush"
+else
+    fail "Workers: minutes from before the SLA Clear came back ($SLA_STALE)"
+fi
+
 # =============================================================================
 # 12. STATUS & SYSTEM (Workers)
 # =============================================================================
@@ -702,12 +766,41 @@ else
     fail "Workers: status API should return data"
 fi
 
-# Verify version info is present
-VERSION=$(echo "$STATUS_RESP" | jq -r '.data.version // empty' 2>/dev/null || echo "")
-if [ -n "$VERSION" ]; then
-    ok "Workers: version info present ($VERSION)"
+# The System page reports the full build version, the one the cluster
+# status reports: the two used to disagree (MAJOR.MINOR against the full
+# version) at the same role floor.
+SYSTEM_RESP=$(api_get "/api/v1/system")
+SYSTEM_VERSION=$(echo "$SYSTEM_RESP" | jq -r '.data.proxy.version // empty' 2>/dev/null || echo "")
+BUILD_VERSION=$(api_get "/api/v1/cluster/status" | jq -r '.data.build_version // empty' 2>/dev/null || echo "")
+if [ -n "$SYSTEM_VERSION" ] && [ "$SYSTEM_VERSION" = "$BUILD_VERSION" ]; then
+    ok "Workers: /system reports the build version ($SYSTEM_VERSION)"
 else
-    ok "Workers: status API accessible (version field format may vary)"
+    fail "Workers: /system version '$SYSTEM_VERSION' should equal the build version '$BUILD_VERSION'"
+fi
+
+# Lorica's process figures cover the supervisor and every worker: a
+# supervisor alone does none of the proxying.
+PROCESS_COUNT=$(echo "$SYSTEM_RESP" | jq -r '.data.process.process_count // 0' 2>/dev/null || echo 0)
+WORKER_COUNT=$(api_get "/api/v1/workers" | jq -r '.data.total // 0' 2>/dev/null || echo 0)
+if [ "$WORKER_COUNT" -gt 0 ] && [ "$PROCESS_COUNT" -eq $((WORKER_COUNT + 1)) ]; then
+    ok "Workers: process figures cover the supervisor and $WORKER_COUNT workers"
+else
+    fail "Workers: process figures cover $PROCESS_COUNT processes, expected $((WORKER_COUNT + 1))"
+fi
+
+# A Logs Clear is not undone by rows a worker had queued: the supervisor
+# has every worker drain its writer before it deletes.
+CLEAR_MARK="clear-probe-$(date +%s)"
+for i in $(seq 1 30); do
+    curl -s -o /dev/null -H "Host: app1.test" "$PROXY/$CLEAR_MARK" 2>/dev/null || true
+done
+api_del "/api/v1/logs" >/dev/null
+sleep 2
+CLEAR_LEFT=$(api_get "/api/v1/logs?search=$CLEAR_MARK" | jq -r '.data.total // "?"' 2>/dev/null || echo "?")
+if [ "$CLEAR_LEFT" = "0" ]; then
+    ok "Workers: a Logs Clear leaves no row from before it"
+else
+    fail "Workers: $CLEAR_LEFT rows from before the Logs Clear came back"
 fi
 
 # =============================================================================

@@ -802,6 +802,22 @@ OWN=$(api_get "/api/v1/sla/overview")
 assert_json "$OWN" '[.data[] | select(.route_id == "'"$ROUTE_ID"'" and .total_requests > 0)] | length' '0' \
     "the control plane's own SLA is not the follower's"
 
+# An SLA target edited on the control plane reaches the followers. The
+# edit used to signal no reload, so replication, which runs on that
+# signal, never carried it.
+SLA_TARGET_BEFORE=$(api_get "/api/v1/sla/routes/$ROUTE_ID/config" | jq -r '.data.target_pct')
+SLA_TARGET_EDITED=$(echo "$SLA_TARGET_BEFORE" | awk '{ print ($1 == 97.5) ? 97.25 : 97.5 }')
+SLA_PUT=$(api_put "/api/v1/sla/routes/$ROUTE_ID/config" "{\"target_pct\":$SLA_TARGET_EDITED}")
+assert_json "$SLA_PUT" '.data.target_pct' "$SLA_TARGET_EDITED" "the control plane accepts the SLA target edit"
+for attempt in $(seq 1 30); do
+    A_SLA_CFG=$(API="$EDGE_A_API" SESSION="$SESSION_A" api_get "/api/v1/sla/routes/$ROUTE_ID/config")
+    echo "$A_SLA_CFG" | jq -e ".data.target_pct == $SLA_TARGET_EDITED" >/dev/null 2>&1 && break
+    sleep 1
+done
+assert_json "$A_SLA_CFG" '.data.target_pct' "$SLA_TARGET_EDITED" \
+    "an SLA target edited on the control plane reaches edge-a"
+api_put "/api/v1/sla/routes/$ROUTE_ID/config" "{\"target_pct\":$SLA_TARGET_BEFORE}" >/dev/null
+
 # ---------------------------------------------------------------------
 # Story 12.4, key replication (Story 12.12 Lot D, 12.4 Resolved 2): a
 # terminating stream targeted at one follower, naming a certificate and
