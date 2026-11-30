@@ -179,8 +179,7 @@ describe('NetworkTab PROXY protocol', () => {
     auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
     const onSave = vi.fn();
     render(NetworkTab, { props: props({ onSave, dirty: true }) });
-    await fireEvent.input(screen.getByLabelText(PEERS), { target: { value: '10.0.0.0/24
-not-a-cidr' } });
+    await fireEvent.input(screen.getByLabelText(PEERS), { target: { value: '10.0.0.0/24\nnot-a-cidr' } });
     const save = screen.getByRole('button', { name: 'Save changes' });
     expect(save).toBeDisabled();
     await fireEvent.click(save);
