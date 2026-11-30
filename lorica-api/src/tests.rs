@@ -1811,6 +1811,153 @@ async fn test_certificates_crud() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// `PUT /certificates/{id}` refuses what renewal could not use (G4): an
+/// empty domain, ACME settings on a non-ACME certificate, an unknown
+/// method, a DNS-01 method without a provider of its type. And an
+/// auto-renew toggle leaves the bot cookie secret alone: only a new
+/// pair rotates it.
+#[tokio::test]
+async fn test_certificate_update_validates_and_rotates_only_on_a_new_pair() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+
+    let (status, created) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/certificates",
+        &cookie,
+        Some(serde_json::json!({
+            "domain": "  example.com  ",
+            "cert_pem": TEST_CERT_RSA_PEM,
+            "key_pem": TEST_KEY_RSA_PEM,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created["data"]["domain"], "example.com",
+        "the domain is trimmed"
+    );
+    let manual_id = created["data"]["id"].as_str().expect("id").to_string();
+
+    let put = |id: &str, body: serde_json::Value| {
+        let uri = format!("/api/v1/certificates/{id}");
+        let router = router.clone();
+        let cookie = cookie.clone();
+        async move { json_call(router, "PUT", &uri, &cookie, Some(body)).await }
+    };
+    let (status, _) = put(&manual_id, serde_json::json!({"domain": "   "})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = put(&manual_id, serde_json::json!({"acme_method": "http01"})).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "ACME settings on a manual cert"
+    );
+
+    let acme_id = {
+        let store = state.store.lock().await;
+        let mut acme = store
+            .get_certificate(&manual_id)
+            .expect("read")
+            .expect("row");
+        acme.id = "acme-cert".into();
+        acme.is_acme = true;
+        acme.acme_method = Some("http01".into());
+        store
+            .create_certificate(&acme)
+            .expect("test setup: ACME row");
+        store
+            .create_dns_provider(&lorica_config::models::DnsProvider {
+                id: "dns-ovh".into(),
+                name: "ovh".into(),
+                provider_type: "ovh".into(),
+                config: "{}".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .expect("test setup: provider");
+        acme.id
+    };
+    for refused in [
+        serde_json::json!({"acme_method": "carrier-pigeon"}),
+        serde_json::json!({"acme_method": "dns01-cloudflare"}),
+        serde_json::json!({"acme_method": "dns01-cloudflare", "acme_dns_provider_id": "dns-ovh"}),
+        serde_json::json!({"acme_method": "dns01-ovh", "acme_dns_provider_id": "missing"}),
+    ] {
+        let (status, _) = put(&acme_id, refused.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    let (status, _) = put(
+        &acme_id,
+        serde_json::json!({"acme_method": "dns01-ovh", "acme_dns_provider_id": "dns-ovh"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let secret = |state: &AppState| {
+        let store = Arc::clone(&state.store);
+        async move {
+            store
+                .lock()
+                .await
+                .get_global_settings()
+                .expect("settings")
+                .bot_hmac_secret_hex
+        }
+    };
+    let before = secret(&state).await;
+    let (status, _) = put(&acme_id, serde_json::json!({"acme_auto_renew": false})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        secret(&state).await,
+        before,
+        "a toggle keeps every bot cookie valid"
+    );
+}
+
+/// The manual DNS-01 flow renews a manual DNS-01 certificate in place
+/// when given its id, and refuses any other certificate before an order
+/// is placed (L5).
+#[tokio::test]
+async fn test_manual_dns01_renewal_names_a_manual_certificate() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+    let (status, created) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/certificates",
+        &cookie,
+        Some(serde_json::json!({
+            "domain": "example.com",
+            "cert_pem": TEST_CERT_RSA_PEM,
+            "key_pem": TEST_KEY_RSA_PEM,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let manual_id = created["data"]["id"].as_str().expect("id").to_string();
+
+    for (certificate_id, expected) in [
+        (manual_id.as_str(), StatusCode::BAD_REQUEST),
+        ("no-such-certificate", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = json_call(
+            router.clone(),
+            "POST",
+            "/api/v1/acme/provision-dns-manual",
+            &cookie,
+            Some(serde_json::json!({
+                "domain": "example.com",
+                "certificate_id": certificate_id,
+            })),
+        )
+        .await;
+        assert_eq!(status, expected, "{certificate_id}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn test_certificate_delete_blocked_by_route() {
     let (state, session_store, rate_limiter) = test_state().await;

@@ -309,6 +309,16 @@ struct ReplicaHandler {
     /// refusing thousands of distinct generations has a louder problem
     /// than this map.
     alerted: StdMutex<HashSet<(u64, String)>>,
+    /// Certificates whose last applied generation announced a key this
+    /// node does not hold while it still serves the previous pair
+    /// ([`lorica_config::ReplicaOutcome::certificates_awaiting_key`]).
+    /// The key reconciler asks for them as it asks for empty keys.
+    ///
+    /// In memory: a restart between the apply and the pull forgets
+    /// them until the next generation names them again. The control
+    /// plane's push on the key change is the first delivery; this is
+    /// the fallback for a node the push missed.
+    awaiting_key: StdMutex<HashSet<String>>,
     /// Where this node's own audit entries go (Story 9.9 AC #4).
     log_store: lorica_api::server::LogStoreSlot,
     /// The last reading a background task published (Story 9.7 AC #3).
@@ -507,6 +517,8 @@ impl ReplicaHandler {
             break_glass: self.break_glass_active(),
         };
         *self.applied.lock().unwrap_or_else(|p| p.into_inner()) = applied.clone();
+        *self.awaiting_key.lock().unwrap_or_else(|p| p.into_inner()) =
+            outcome.certificates_awaiting_key.iter().cloned().collect();
         lorica_api::metrics::set_cluster_config_generation(&self.node_id, generation);
         // The store is the source of truth for every reload path and
         // the transaction above committed, so bumping the counter is
@@ -634,11 +646,15 @@ impl ReplicaHandler {
                     }
                     Err(e) => return Ok(Err(e.to_string())),
                 };
-                let row = lorica_config::models::Certificate {
+                let mut row = lorica_config::models::Certificate {
                     cert_pem: bundle.cert_pem,
                     key_pem: bundle.key_pem,
                     ..existing
                 };
+                // A replaced pair arrives without the metadata the
+                // generation carried; the row must describe the leaf it
+                // now holds, not the previous one.
+                lorica_api::certificates::refresh_derived_metadata(&mut row);
                 match store.update_certificate(&row) {
                     // Encryption at rest happens on write, under THIS
                     // node's master key, which is all AC #2 means by
@@ -651,6 +667,10 @@ impl ReplicaHandler {
             .await;
             match installed {
                 Ok(Ok(row)) => {
+                    self.awaiting_key
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&cert_id);
                     self.export_installed(row).await;
                     report.installed.push(cert_id);
                 }
@@ -739,12 +759,19 @@ impl ReplicaHandler {
     /// control plane's push is the latency optimisation on top of it
     /// (decision D2).
     async fn pull_missing_certs(&self, session: &SessionHandle) {
-        let missing = db_blocking(&self.store, |store| {
+        let awaiting: Vec<String> = self
+            .awaiting_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        let missing = db_blocking(&self.store, move |store| {
             let ids: Vec<String> = store
                 .list_certificates()
                 .map_err(internal)?
                 .into_iter()
-                .filter(|c| c.key_pem.is_empty())
+                .filter(|c| c.key_pem.is_empty() || awaiting.contains(&c.id))
                 .map(|c| c.id)
                 .take(MAX_CERT_PULL_IDS)
                 .collect();
@@ -1162,6 +1189,7 @@ pub(crate) async fn spawn_follower(
         staged: StdMutex::new(None),
         bans: opts.bans,
         alerted: StdMutex::new(HashSet::new()),
+        awaiting_key: StdMutex::new(HashSet::new()),
         connection: std::sync::OnceLock::new(),
         reading: StdMutex::new(None),
         log_store: opts.log_store,
