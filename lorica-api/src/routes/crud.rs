@@ -3318,6 +3318,40 @@ pub struct CreateRouteRequest {
     pub managed_by: Option<serde_json::Value>,
 }
 
+/// Refuse an IP allow or deny list holding an entry that is not an IP
+/// address or a CIDR. The proxy drops such an entry when it compiles the
+/// list, so a typo in a denylist would leave that client admitted.
+fn validate_ip_list(entries: &[String], field: &str) -> Result<(), ApiError> {
+    for entry in entries {
+        lorica_config::connection_filter::parse_cidr(entry)
+            .map_err(|reason| ApiError::BadRequest(format!("{field}: {reason}")))?;
+    }
+    Ok(())
+}
+
+/// Refuse a `security_headers` value that names no preset, built-in or
+/// custom. The proxy sends no security header at all for a name it
+/// cannot find, so a typo would silently strip them.
+async fn validate_security_headers_preset(state: &AppState, name: &str) -> Result<(), ApiError> {
+    if lorica_config::models::builtin_security_presets()
+        .iter()
+        .any(|preset| preset.name == name)
+    {
+        return Ok(());
+    }
+    let settings = db_blocking(&state.store, |store| store.get_global_settings()).await?;
+    if settings
+        .custom_security_presets
+        .iter()
+        .any(|preset| preset.name == name)
+    {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "security_headers: `{name}` names no built-in or custom security header preset"
+    )))
+}
+
 /// Refuse a route whose Basic auth names a user but holds no password
 /// hash. The proxy enforces Basic auth only with both, so such a row
 /// would show as protected while it lets every request through.
@@ -3972,6 +4006,15 @@ pub(crate) async fn create_route_as(
             validate_http_method(m.trim(), "cors_allowed_methods")?;
         }
     }
+    if let Some(ref entries) = body.ip_allowlist {
+        validate_ip_list(entries, "ip_allowlist")?;
+    }
+    if let Some(ref entries) = body.ip_denylist {
+        validate_ip_list(entries, "ip_denylist")?;
+    }
+    if let Some(ref preset) = body.security_headers {
+        validate_security_headers_preset(state, preset).await?;
+    }
     validate_route_numeric_bounds(
         body.connect_timeout_s,
         body.read_timeout_s,
@@ -4361,6 +4404,9 @@ pub(crate) async fn update_route_as(
     guard: crate::target::RouteGuard,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     refuse_client_managed_by(body.managed_by.as_ref())?;
+    if let Some(ref preset) = body.security_headers {
+        validate_security_headers_preset(state, preset).await?;
+    }
     // Read before the update closure takes the store lock, and only
     // when the patch actually touches the pinning.
     let node_roster = if body.node_selector.is_some() {
@@ -4727,9 +4773,11 @@ fn apply_route_patch(
         };
     }
     if let Some(ip_allowlist) = body.ip_allowlist {
+        validate_ip_list(&ip_allowlist, "ip_allowlist")?;
         route.ip_allowlist = ip_allowlist;
     }
     if let Some(ip_denylist) = body.ip_denylist {
+        validate_ip_list(&ip_denylist, "ip_denylist")?;
         route.ip_denylist = ip_denylist;
     }
     if let Some(cors_allowed_origins) = body.cors_allowed_origins {

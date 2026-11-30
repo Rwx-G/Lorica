@@ -10317,3 +10317,149 @@ async fn test_route_basic_auth_username_needs_a_password() {
     assert_eq!(status, StatusCode::OK);
     assert!(route["basic_auth_username"].is_null(), "{route}");
 }
+
+#[tokio::test]
+async fn test_route_ip_lists_refuse_an_entry_that_is_not_an_address() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    for field in ["ip_allowlist", "ip_denylist"] {
+        let response = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "POST",
+            "/api/v1/routes",
+            &cookie,
+            Some(serde_json::json!({
+                "hostname": format!("{}.example.com", field.replace('_', "-")),
+                field: ["10.0.0.0/8", "192.0.2.300"],
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "ip-lists.example.com",
+    )
+    .await;
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ip_denylist": ["198.51.100.7", "not-an-ip"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(route["ip_denylist"], serde_json::json!([]));
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({
+            "ip_allowlist": ["10.0.0.0/8", "2001:db8::/32"],
+            "ip_denylist": ["198.51.100.7"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        route["ip_allowlist"],
+        serde_json::json!(["10.0.0.0/8", "2001:db8::/32"])
+    );
+    assert_eq!(route["ip_denylist"], serde_json::json!(["198.51.100.7"]));
+}
+
+#[tokio::test]
+async fn test_route_security_headers_must_name_a_preset() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &cookie,
+        Some(serde_json::json!({
+            "hostname": "preset-typo.example.com",
+            "security_headers": "stirct",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "preset.example.com",
+    )
+    .await;
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "security_headers": "does-not-exist" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(route["security_headers"], "moderate");
+
+    // Every built-in preset is accepted, read from the one list.
+    for preset in lorica_config::models::builtin_security_presets() {
+        let (status, route) = put_route_and_read(
+            &state,
+            &session_store,
+            &rate_limiter,
+            &cookie,
+            &id,
+            serde_json::json!({ "security_headers": preset.name }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", preset.name);
+        assert_eq!(route["security_headers"], preset.name);
+    }
+
+    // A custom preset from the settings is accepted too.
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "PUT",
+        "/api/v1/settings",
+        &cookie,
+        Some(serde_json::json!({
+            "custom_security_presets": [
+                { "name": "house", "headers": { "X-Frame-Options": "DENY" } }
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "security_headers": "house" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["security_headers"], "house");
+}
