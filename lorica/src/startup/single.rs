@@ -517,10 +517,9 @@ pub(crate) fn run_single_process(cli: Cli) {
         };
 
         // Story 10.4 AC #7: collect environments past their expiry.
-        // Gated on the fleet role here and on the stored identity at
-        // every tick; a follower never sweeps, replication does.
+        // Gated on the stored identity at every tick; a follower never
+        // sweeps, replication does, and one that leaves starts to.
         let _environment_reaper = startup::environment_reaper::spawn_environment_reaper(
-            &cluster_runtime,
             Arc::clone(&store),
             log_store.clone(),
             config_reload_tx.clone(),
@@ -626,6 +625,7 @@ pub(crate) fn run_single_process(cli: Cli) {
             Some(log_store.clone()),
             alert_sender.clone(),
         )
+        .with_fleet_exit(&cluster_runtime)
         // The process's counters are the node's: a stream's ceiling
         // edges are its own.
         .with_watch(PlaneWatch::new(

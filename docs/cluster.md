@@ -275,6 +275,24 @@ alone. Replicated certificate private keys arrive with
 certificate distribution (Story 9.5) and are wiped by the same
 command.
 
+A leave through the running instance (the CLI with credentials, the
+dashboard's **Leave the fleet**, or `POST /api/v1/cluster/leave`) makes
+the node standalone at once, with no restart:
+
+- `GET /api/v1/cluster/status` answers `standalone`;
+- the follower read-only gate is lifted, so the node accepts
+  configuration writes again and keeps the configuration it last
+  applied as its own;
+- the dialer and every task that worked for the fleet (heartbeat
+  readings, certificate renewal, key reconciliation, telemetry drain)
+  stop;
+- the stream plane re-binds as a standalone node, which binds every
+  enabled stream rather than only those whose selector names it;
+- the duties a follower leaves to its control plane start on the node:
+  ACME renewal and certificate expiry alerting, the
+  superseded-certificate purge, and the automation environment reaper;
+- the TLS identity is wiped, as above.
+
 ### Status
 
 `lorica cluster status` prints the persisted role (control plane,

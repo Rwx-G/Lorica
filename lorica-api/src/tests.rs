@@ -8070,6 +8070,115 @@ async fn test_follower_read_only_gate_and_break_glass_window() {
     }
 }
 
+#[tokio::test]
+async fn test_cluster_reads_do_not_spend_the_mutation_bucket() {
+    let (mut state, session_store, rate_limiter) = test_state().await;
+    state.cluster = crate::cluster::ClusterRuntime::Follower(test_follower_runtime());
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    // Past the mutation bucket's ceiling: a read in that bucket would
+    // answer 429 before the loop ends.
+    for i in 0..=crate::server::RL_CLUSTER {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "GET",
+            "/api/v1/cluster/break-glass",
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "read {i}");
+    }
+}
+
+#[tokio::test]
+async fn test_leaving_the_fleet_makes_the_node_standalone_without_a_restart() {
+    let (mut state, session_store, rate_limiter) = test_state().await;
+    let follower = test_follower_runtime();
+    state.cluster = crate::cluster::ClusterRuntime::Follower(std::sync::Arc::clone(&follower));
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let (reload_tx, reload_rx) = tokio::sync::watch::channel(0u64);
+    state.config_reload_tx = Some(reload_tx);
+
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &admin,
+        Some(a_valid_route("before-leave.example.com")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "still a follower");
+
+    // No live session: the control plane cannot be told, the node
+    // leaves anyway.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/cluster/leave",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await["data"]["control_plane_notified"],
+        false
+    );
+    assert!(follower.has_left());
+    assert!(
+        *reload_rx.borrow() > 0,
+        "the leave starts a reload pass, so the stream plane re-binds for its new role"
+    );
+
+    // The same process, the same boot-time state: the write is accepted
+    // right after the leave.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &admin,
+        Some(a_valid_route("after-leave.example.com")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/cluster/status",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let status = body_json(resp).await;
+    assert_eq!(status["data"]["role"], "standalone");
+    assert!(status["data"]["control_plane"].is_null());
+
+    // A node that left has nothing left to leave.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/cluster/leave",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+}
+
 // ---------------------------------------------------------------------------
 // 1.7.0 hygiene pass: the OTLP signal-path helper (#55 c) and the metrics
 // document behind the session (#80).

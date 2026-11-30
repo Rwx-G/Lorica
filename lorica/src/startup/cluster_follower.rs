@@ -209,7 +209,8 @@ pub(crate) struct FollowerPlane {
     dialer: Arc<std::sync::Mutex<Option<DialerHandle>>>,
     tasks: Vec<JoinHandle<()>>,
     /// Tasks adopted after construction; see [`FollowerPlane::watch`].
-    extra: StdMutex<Vec<JoinHandle<()>>>,
+    /// Shared with the leave watcher, which stops them on a leave.
+    extra: Arc<StdMutex<Vec<JoinHandle<()>>>>,
 }
 
 impl FollowerPlane {
@@ -218,8 +219,14 @@ impl FollowerPlane {
     /// The telemetry drain is spawned after the plane exists (it
     /// needs the runtime handle), so it cannot be in `tasks` at
     /// construction; handing it over here keeps `shutdown` the single
-    /// place that stops everything.
+    /// place that stops everything, and the leave watcher the single
+    /// place that stops the fleet's tasks. A task handed over after the
+    /// node left is stopped at once.
     pub fn watch(&self, task: JoinHandle<()>) {
+        if self.runtime.has_left() {
+            task.abort();
+            return;
+        }
         self.extra
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -242,6 +249,17 @@ impl FollowerPlane {
         if let Some(dialer) = self.dialer.lock().unwrap_or_else(|p| p.into_inner()).take() {
             dialer.shutdown();
         }
+    }
+}
+
+/// Stop the tasks that work for the fleet once this node has left it:
+/// `tasks` by handle, and every task adopted into `adopted`.
+fn stop_fleet_tasks(tasks: &[tokio::task::AbortHandle], adopted: &StdMutex<Vec<JoinHandle<()>>>) {
+    for task in tasks {
+        task.abort();
+    }
+    for task in adopted.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+        task.abort();
     }
 }
 
@@ -1267,26 +1285,6 @@ pub(crate) async fn spawn_follower(
         }
     });
 
-    // Leave watcher: the API wiped the identity; stop dialing so the
-    // control plane sees the node go and no reconnect presents a
-    // certificate this node no longer owns.
-    let leave_dialer = Arc::clone(&dialer);
-    let leave_task = tokio::spawn(async move {
-        while !*left_rx.borrow() {
-            if left_rx.changed().await.is_err() {
-                return;
-            }
-        }
-        if let Some(dialer) = leave_dialer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            dialer.shutdown();
-        }
-        warn!("follower: left the fleet; cluster session closed");
-    });
-
     // Renewal task (AC #12), jittered per process.
     let lead = renewal_lead();
     let renew_dialer = Arc::clone(&dialer);
@@ -1361,6 +1359,41 @@ pub(crate) async fn spawn_follower(
         }
     });
 
+    // Leave watcher: the API wiped the identity; stop dialing so the
+    // control plane sees the node go and no reconnect presents a
+    // certificate this node no longer owns, and stop every task that
+    // works for the fleet, so the node is standalone without a restart.
+    // The tasks adopted later (the telemetry drain) are reached through
+    // the shared `extra` list.
+    let extra: Arc<StdMutex<Vec<JoinHandle<()>>>> = Arc::new(StdMutex::new(Vec::new()));
+    let leave_dialer = Arc::clone(&dialer);
+    let leave_extra = Arc::clone(&extra);
+    let fleet_tasks: Vec<tokio::task::AbortHandle> = [
+        &sampler_task,
+        &stream_usage_task,
+        &renewal_task,
+        &key_reconciler,
+    ]
+    .into_iter()
+    .map(JoinHandle::abort_handle)
+    .collect();
+    let leave_task = tokio::spawn(async move {
+        while !*left_rx.borrow() {
+            if left_rx.changed().await.is_err() {
+                return;
+            }
+        }
+        if let Some(dialer) = leave_dialer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            dialer.shutdown();
+        }
+        stop_fleet_tasks(&fleet_tasks, &leave_extra);
+        warn!("follower: left the fleet; cluster session closed and fleet tasks stopped, this node is standalone");
+    });
+
     warn!(
         node_id = %identity.node_id,
         node_name = %identity.node_name,
@@ -1387,7 +1420,7 @@ pub(crate) async fn spawn_follower(
             renewal_task,
             key_reconciler,
         ],
-        extra: StdMutex::new(Vec::new()),
+        extra,
     }))
 }
 
@@ -1460,6 +1493,19 @@ fn reserved_ports_report(ports: &crate::cli::ReservedPorts) -> lorica_cluster::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn leaving_stops_the_fleet_tasks_and_the_adopted_ones() {
+        let forever = || tokio::spawn(std::future::pending::<()>());
+        let own = forever();
+        let adopted = StdMutex::new(vec![forever()]);
+        stop_fleet_tasks(&[own.abort_handle()], &adopted);
+        assert!(own.await.expect_err("stopped").is_cancelled());
+        assert!(
+            adopted.lock().expect("list").is_empty(),
+            "every adopted task was taken and stopped"
+        );
+    }
 
     #[test]
     fn the_heartbeat_reports_every_reserved_listener_of_this_process() {

@@ -203,14 +203,20 @@ type SlotSource = fn() -> Option<&'static LogStoreSlot>;
 /// would otherwise stay invisible to the logs and WAF reads, and to the
 /// MCP tools that run them, until a restart. Runs inside the `AppState`
 /// extension so it patches the clone that layer inserts; the MCP endpoint
-/// hands that same patched state to [`in_process_router`].
+/// hands that same patched state to [`in_process_router`]. The fleet
+/// role is patched the same way ([`crate::server::adopt_cluster_role`]).
 async fn adopt_late_log_store(
     axum::extract::State(slot_source): axum::extract::State<SlotSource>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if let (Some(state), Some(slot)) = (req.extensions_mut().get_mut::<AppState>(), slot_source()) {
-        crate::server::adopt_log_store(state, slot);
+    if let Some(state) = req.extensions_mut().get_mut::<AppState>() {
+        if let Some(slot) = slot_source() {
+            crate::server::adopt_log_store(state, slot);
+        }
+        // The fleet role is boot-time state too: a follower that left
+        // answers as standalone here as on the management plane.
+        crate::server::adopt_cluster_role(state);
     }
     next.run(req).await
 }
@@ -499,7 +505,8 @@ pub(super) fn in_process_router() -> Router {
 ///    gate and the write budget, shared with [`in_process_router`].
 ///
 /// Directly inside the `AppState` extension, [`adopt_late_log_store`]
-/// gives each request's state a log store installed after boot.
+/// gives each request's state a log store installed after boot, and the
+/// fleet role the process holds now.
 ///
 /// There is deliberately NO cookie layer, NO CSRF layer and NO session
 /// store here. The two management planes share no credential, and the

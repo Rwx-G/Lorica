@@ -1460,10 +1460,13 @@ services:
     entrypoint: ["bash", "run-cluster-revocation-smoke.sh"]
     depends_on:
       - lorica-cp
+      - lorica-edge-a
     volumes:
       - shared-cluster:/shared:ro
     environment:
       - CP_API=https://lorica-cp:9443
+      - EDGE_A_API=https://lorica-edge-a:9443
+      - BACKEND1_ADDR=backend1:80
     networks:
       - e2e
 

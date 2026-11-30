@@ -641,6 +641,30 @@ async fn adopt_recovered_log_store(
     next.run(req).await
 }
 
+/// Give a request's `AppState` the fleet role this process holds now.
+///
+/// The router clones one `AppState` into every request, taken at boot,
+/// so a follower that left the fleet would otherwise keep answering as
+/// one until a restart: `/cluster/status` would still say `follower`
+/// and the read-only gate would keep refusing writes on a node nothing
+/// replicates to any more. Every handler and gate below reads the role
+/// from the patched clone, so they all switch together.
+async fn adopt_current_cluster_role(
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if let Some(state) = req.extensions_mut().get_mut::<AppState>() {
+        adopt_cluster_role(state);
+    }
+    next.run(req).await
+}
+
+/// Replace `state`'s fleet role with the one it holds now; see
+/// [`lorica_fleet::ClusterRuntime::current`].
+pub(crate) fn adopt_cluster_role(state: &mut AppState) {
+    state.cluster = state.cluster.current();
+}
+
 /// Fill the empty log-store handles of `state` from `slot`.
 ///
 /// The management router runs it from [`adopt_recovered_log_store`],
@@ -1719,6 +1743,7 @@ pub fn build_router(
         // Inside the `AppState` extension below, so it patches the
         // clone that layer has just inserted.
         .layer(middleware::from_fn(adopt_recovered_log_store))
+        .layer(middleware::from_fn(adopt_current_cluster_role))
         .layer(axum::Extension(state.clone()))
         .layer(axum::Extension(session_store))
         .layer(axum::Extension(rate_limiter))

@@ -1330,7 +1330,8 @@ pub struct LeaveResponse {
 
 /// POST /api/v1/cluster/leave - leave the fleet (SuperAdmin, AC #13,
 /// follower only): tell the control plane over the live session, wipe
-/// the local identity, audit.
+/// the local identity, audit. The node is standalone when this returns:
+/// no restart is needed for its writes to be accepted again.
 pub async fn leave(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -1400,7 +1401,15 @@ async fn leave_detached(
     // `send_replace`, not `send`: a watch send is a no-op once every
     // receiver is gone, and the value here is authoritative state the
     // API reads back, not only a wake-up for a listener.
+    //
+    // From here the node is standalone without a restart: every request
+    // reads the role through `ClusterRuntime::current`, so the status
+    // says `standalone` and the read-only gate admits writes, and the
+    // follower plane's watcher stops the dialer and its tasks.
     follower.left.send_replace(true);
+    // One reload pass, so the stream plane re-binds for its new role
+    // now rather than at the next configuration change.
+    state.notify_config_changed();
     tracing::warn!(
         node_id = %follower.node_id,
         control_plane_notified = notified,

@@ -5705,9 +5705,13 @@ paths:
       summary: This node's fleet role and connection state (Viewer+)
       description: >-
         Story 9.3 AC #14. `role` is `standalone`, `control_plane` or
-        `follower`. A control plane returns the roster in `fleet`; a
-        follower returns its node id, the control plane it dials and its
-        connection state. `applied_config_generation` is 0 until Story 9.4.
+        `follower`. A control plane returns the roster in `fleet` and the
+        address joining nodes dial in `control_plane` (and `enrollment` when
+        it is not the next port); a follower returns its node id, the
+        control plane it dials and its connection state. A follower that
+        left the fleet answers `standalone` at once. `applied_config_generation`
+        is the generation this node applied (a control plane: the one it
+        owns).
       security:
         - sessionCookie: []
       responses:
@@ -5995,7 +5999,11 @@ paths:
         (which revokes, audits and alerts on its side), then wipes this
         node's fleet identity and audits locally. When the control plane
         could not be reached, `control_plane_notified` is `false` and the
-        operator must revoke the node on the control plane.
+        operator must revoke the node on the control plane. The node is
+        standalone when this answers, with no restart: `/cluster/status`
+        reports `standalone`, configuration writes are accepted again, and
+        the dialer and the follower's background tasks are stopped. A second
+        call answers 409.
       security:
         - sessionCookie: []
       responses:

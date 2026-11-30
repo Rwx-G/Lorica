@@ -237,33 +237,36 @@ pub(crate) async fn run_api_server(
     // exposes the families at zero; an absent series reads like a
     // feature that does not exist.
     lorica_api::metrics::install_capture_and_automation_metrics();
-    let is_follower = matches!(state.cluster, lorica_fleet::ClusterRuntime::Follower(_));
-    if is_follower {
+    if let lorica_fleet::ClusterRuntime::Follower(follower) = &state.cluster {
         info!(
             "follower mode: certificate issuance, renewal and expiry alerting are the control plane's job; this node installs what it is sent and keeps stapling its own certs"
         );
+        // A follower that leaves the fleet is standalone without a
+        // restart, and these duties are a standalone node's: they start
+        // the moment the leave completes.
+        let mut left = follower.left.subscribe();
+        let mut standalone = state.clone();
+        let alerts = alert_sender.clone();
+        // Tracked, so it must end with the shutdown rather than wait on
+        // a leave that will never come and hold the drain open.
+        state.task_tracker.spawn(async move {
+            let shutdown = lorica_api::shutdown::token();
+            while !*left.borrow_and_update() {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    changed = left.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            standalone.cluster = standalone.cluster.current();
+            info!("left the fleet: certificate issuance, renewal and expiry alerting start on this node");
+            start_issuance_duties(&standalone, alerts).await;
+        });
     } else {
-        // One-shot startup purge of superseded orphan ACME certs (fix
-        // 1.5.12). Shared by both modes here so single-process and
-        // supervisor cannot drift, exactly like the renewal spawn
-        // below.
-        purge_superseded_acme_orphans(&state.store).await;
-
-        // AD CS operations run here and only here (Epic 13 D13), and
-        // `KRB5_CONFIG` already points at this file (set in `main`).
-        lorica_api::adcs::write_krb5_conf_at_startup(&state).await;
-
-        let _acme_renewal = lorica_api::acme::spawn_renewal_task(
-            state.clone(),
-            std::time::Duration::from_secs(12 * 3600),
-            30,
-            Some(alert_sender.clone()),
-        );
-        let _cert_expiry_check = lorica_api::acme::spawn_cert_expiry_check_task(
-            state.clone(),
-            std::time::Duration::from_secs(12 * 3600),
-            alert_sender,
-        );
+        start_issuance_duties(&state, alert_sender).await;
     }
 
     // `start_server` returns only when the listener could not start:
@@ -291,6 +294,33 @@ pub(crate) async fn run_api_server(
         );
         std::process::exit(1);
     }
+}
+
+/// The certificate duties a node runs when no control plane issues for
+/// it: the orphan purge, the Kerberos configuration AD CS reads, ACME
+/// renewal and expiry alerting. Started at boot on a node that is not a
+/// follower, and when a follower leaves the fleet.
+async fn start_issuance_duties(state: &AppState, alert_sender: lorica_notify::AlertSender) {
+    // One-shot purge of superseded orphan ACME certs (fix 1.5.12).
+    // Shared by both modes here so single-process and supervisor cannot
+    // drift, exactly like the renewal spawn below.
+    purge_superseded_acme_orphans(&state.store).await;
+
+    // AD CS operations run here and only here (Epic 13 D13), and
+    // `KRB5_CONFIG` already points at this file (set in `main`).
+    lorica_api::adcs::write_krb5_conf_at_startup(state).await;
+
+    let _acme_renewal = lorica_api::acme::spawn_renewal_task(
+        state.clone(),
+        std::time::Duration::from_secs(12 * 3600),
+        30,
+        Some(alert_sender.clone()),
+    );
+    let _cert_expiry_check = lorica_api::acme::spawn_cert_expiry_check_task(
+        state.clone(),
+        std::time::Duration::from_secs(12 * 3600),
+        alert_sender,
+    );
 }
 
 /// Purge superseded orphan ACME certificates left over by the old
@@ -1864,14 +1894,12 @@ mod tests {
         );
         let (reload, _reload_rx) = tokio::sync::watch::channel(0u64);
         let reaper = super::environment_reaper::spawn_environment_reaper(
-            &lorica_fleet::ClusterRuntime::Standalone,
             Arc::clone(&store),
             lorica_api::server::LogStoreSlot::default(),
             reload,
             &tracker,
             IDLE,
-        )
-        .expect("a standalone node spawns the reaper");
+        );
         let proxy = lorica::proxy_wiring::LoricaProxy::new(
             Arc::new(arc_swap::ArcSwap::from_pointee(
                 lorica::proxy_wiring::ProxyConfig::default(),
