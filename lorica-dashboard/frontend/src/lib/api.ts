@@ -1094,9 +1094,13 @@ export interface HostMetrics {
   disk_data: DiskUsage | null;
 }
 
+/** Lorica's own usage, summed over the API's process and, under `--workers`, every worker. */
 export interface ProcessMetrics {
   memory_bytes: number;
+  /** Summed over the processes and over cores: 100 is one core fully busy. */
   cpu_usage_percent: number;
+  /** How many processes the figures cover. */
+  process_count: number;
 }
 
 export interface ProxyInfo {
@@ -2454,9 +2458,17 @@ export const api = {
   clearRouteSla: (routeId: string) =>
     request<{ route_id: string; deleted_buckets: number }>('DELETE', `/sla/routes/${routeId}/data`),
 
-  exportSla: (routeId: string, format: 'json' | 'csv' = 'json') => {
-    const url = `${BASE}/sla/routes/${routeId}/export?format=${format}`;
-    return fetch(url, { credentials: 'same-origin' });
+  /** Where one route's passive SLA export downloads from; fetched with `downloadFrom`, which reports a refusal. */
+  slaExportUrl: (routeId: string, format: 'json' | 'csv') =>
+    `${BASE}/sla/routes/${encodeURIComponent(routeId)}/export?format=${format}`,
+
+  /** Where this node's access-log export downloads from, with the filters and the window given. */
+  logsExportUrl: (params: LogsQuery & { format: 'csv' | 'json' }) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== '') query.set(key, String(value));
+    }
+    return `${BASE}/logs/export?${query}`;
   },
 
   // Stream SLA (Story 12.9). The three reads take `node` as the route

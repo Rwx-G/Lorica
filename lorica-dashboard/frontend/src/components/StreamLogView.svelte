@@ -10,6 +10,7 @@
   import { nodeScope } from '../lib/cluster';
   import { formatBytes } from '../lib/format';
   import { TIME_RANGES, createScopedLoader, formatLogTimestamp, rangeStart, type LogScope } from '../lib/log-view';
+  import { visibleInterval } from '../lib/visible-interval';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import NodeFilter from './NodeFilter.svelte';
 
@@ -160,8 +161,7 @@
 
   $effect(() => {
     if (!autoRefresh) return;
-    const timer = setInterval(() => void loadRows(), REFRESH_MS);
-    return () => clearInterval(timer);
+    return visibleInterval(() => void loadRows(), REFRESH_MS);
   });
 
   function client(e: StreamLogEntry): string {

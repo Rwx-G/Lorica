@@ -543,10 +543,20 @@ pub async fn clear_logs(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state.log_buffer.clear();
     if let Some(ref store) = state.log_store {
-        // Drain the background log writer first: rows still queued at
+        // Drain the background log writers first: rows still queued at
         // wipe time would otherwise be persisted right after the
         // DELETE and "resurrect" pre-wipe traffic (backlog #24
-        // barrier). A gone writer means nothing left to flush.
+        // barrier). Under `--workers` the writers are the workers', so
+        // they are asked over the command channel; in one process it
+        // is this one's. A gone writer means nothing left to flush.
+        crate::workers::clear_worker_telemetry(
+            &state,
+            crate::workers::WorkerTelemetryClear {
+                access_logs: true,
+                ..Default::default()
+            },
+        )
+        .await;
         if let Some(ref writer) = state.log_writer {
             let _ = writer.flush().await;
         }

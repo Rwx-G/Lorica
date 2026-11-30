@@ -66,6 +66,10 @@ pub enum CommandType {
     /// again now, as `POST /api/v1/waf/blocklist/reload` asked, rather
     /// than at the next periodic refresh.
     BlocklistRefresh = 16,
+    /// Supervisor -> worker: the supervisor is about to clear stored
+    /// telemetry; hand over or drop what this worker still holds of it
+    /// ([`TelemetryClear`]), then reply.
+    TelemetryClear = 17,
 }
 
 impl CommandType {
@@ -87,6 +91,7 @@ impl CommandType {
             14 => Self::ConfigReloadAbort,
             15 => Self::UnbanIp,
             16 => Self::BlocklistRefresh,
+            17 => Self::TelemetryClear,
             _ => Self::Unspecified,
         }
     }
@@ -181,7 +186,7 @@ pub struct Command {
     /// None for legacy variants.
     #[prost(
         oneof = "command::Payload",
-        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108"
+        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109"
     )]
     pub payload: ::core::option::Option<command::Payload>,
 }
@@ -190,7 +195,7 @@ pub struct Command {
 pub mod command {
     use super::{
         BreakerQuery, BreakerReport, ConfigReloadAbort, ConfigReloadCommit, ConfigReloadPrepare,
-        RateLimitDelta, RateLimitQuery, VerdictLookup, VerdictPush,
+        RateLimitDelta, RateLimitQuery, TelemetryClear, VerdictLookup, VerdictPush,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -213,6 +218,8 @@ pub mod command {
         ConfigReloadCommit(ConfigReloadCommit),
         #[prost(message, tag = "108")]
         ConfigReloadAbort(ConfigReloadAbort),
+        #[prost(message, tag = "109")]
+        TelemetryClear(TelemetryClear),
     }
 }
 
@@ -859,6 +866,27 @@ pub struct ConfigReloadAbort {
     pub generation: u64,
 }
 
+/// Supervisor -> worker: what to hand over or drop before the
+/// supervisor clears stored telemetry.
+///
+/// A worker batches its access-log rows and holds its SLA minutes in
+/// memory until a flush. Cleared only on the supervisor, those rows and
+/// minutes land after the clear and bring back what it removed, so the
+/// supervisor asks every worker first and clears the store after.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TelemetryClear {
+    /// Flush the access-log writer, so its queued rows land before the
+    /// supervisor's delete rather than after it.
+    #[prost(bool, tag = "1")]
+    pub access_logs: bool,
+    /// Drop the unflushed SLA minutes of this route; empty for none.
+    #[prost(string, tag = "2")]
+    pub sla_route_id: ::prost::alloc::string::String,
+    /// Drop the unflushed SLA minutes of this stream; empty for none.
+    #[prost(string, tag = "3")]
+    pub sla_stream_id: ::prost::alloc::string::String,
+}
+
 // ---------------------------------------------------------------------------
 // RPC response payload types (used with `response::Payload`).
 // ---------------------------------------------------------------------------
@@ -1192,6 +1220,8 @@ mod tests {
             CommandType::BreakerReport,
             CommandType::ConfigReloadPrepare,
             CommandType::ConfigReloadCommit,
+            CommandType::ConfigReloadAbort,
+            CommandType::TelemetryClear,
         ] {
             assert_eq!(CommandType::from_i32(ct as i32), ct);
         }
@@ -1343,6 +1373,24 @@ mod tests {
             command::Payload::ConfigReloadCommit(ConfigReloadCommit { generation: 42 }),
         );
         assert_eq!(Command::decode(&c.encode_to_vec()[..]).unwrap(), c);
+    }
+
+    #[test]
+    fn test_telemetry_clear_roundtrip() {
+        use prost::Message;
+
+        let clear = Command::rpc(
+            12,
+            CommandType::TelemetryClear,
+            command::Payload::TelemetryClear(TelemetryClear {
+                access_logs: true,
+                sla_route_id: "route-1".into(),
+                sla_stream_id: String::new(),
+            }),
+        );
+        let decoded = Command::decode(&clear.encode_to_vec()[..]).unwrap();
+        assert_eq!(decoded, clear);
+        assert_eq!(decoded.typed_command(), CommandType::TelemetryClear);
     }
 
     #[test]

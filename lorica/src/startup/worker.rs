@@ -535,7 +535,8 @@ pub(crate) fn run_worker(
                     | CommandType::BreakerReport
                     | CommandType::ConfigReloadPrepare
                     | CommandType::ConfigReloadCommit
-                    | CommandType::ConfigReloadAbort => {
+                    | CommandType::ConfigReloadAbort
+                    | CommandType::TelemetryClear => {
                         warn!(
                             worker_id = id,
                             command_type = ?cmd.typed_command(),
@@ -554,12 +555,13 @@ pub(crate) fn run_worker(
         });
     });
 
-    // Create SLA collector and load configs
+    // Create SLA collector and load configs; every reload re-reads them.
     let sla_collector = Arc::new(lorica_bench::SlaCollector::new());
     rt.block_on(async {
         let s = store.lock().await;
         sla_collector.load_configs(&s);
     });
+    lorica::reload::register_route_sla_collector(Arc::clone(&sla_collector));
 
     // Worker background tasks: log forwarding + WAF event forwarding via UDS + SLA flush to DB
     let log_fwd_buffer = Arc::clone(&log_buffer);

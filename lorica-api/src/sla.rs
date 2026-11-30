@@ -606,7 +606,31 @@ pub struct UpdateSlaConfig {
     pub success_status_max: Option<i32>,
 }
 
-/// PUT /api/v1/sla/routes/:id/config - patch SLA targets and refresh the live collector cache.
+/// The HTTP status codes a success range may name.
+const HTTP_STATUS_RANGE: std::ops::RangeInclusive<i32> = 100..=599;
+
+/// `BadRequest` unless both bounds are HTTP status codes and the range
+/// is not empty: a range outside it, or inverted, judges every request
+/// a failure while reading as a target.
+fn validate_success_status_range(min: i32, max: i32) -> Result<(), ApiError> {
+    if !HTTP_STATUS_RANGE.contains(&min) || !HTTP_STATUS_RANGE.contains(&max) {
+        return Err(ApiError::BadRequest(format!(
+            "success_status_min and success_status_max must be between {} and {}",
+            HTTP_STATUS_RANGE.start(),
+            HTTP_STATUS_RANGE.end()
+        )));
+    }
+    if min > max {
+        return Err(ApiError::BadRequest(
+            "success_status_min must not exceed success_status_max".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// PUT /api/v1/sla/routes/:id/config - patch SLA targets, refresh this
+/// process's collector, and signal the reload that carries the change
+/// to the workers and the followers.
 pub async fn update_sla_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -648,6 +672,7 @@ pub async fn update_sla_config(
         if let Some(max) = body.success_status_max {
             config.success_status_max = max;
         }
+        validate_success_status_range(config.success_status_min, config.success_status_max)?;
         config.updated_at = Utc::now();
 
         store
@@ -658,10 +683,12 @@ pub async fn update_sla_config(
     })
     .await?;
 
-    // Update the in-memory collector cache
+    // This process's collector at once; the workers and the followers
+    // on the reload the signal drives.
     if let Some(ref collector) = state.sla_collector {
         collector.set_sla_config(&route_id, config.clone());
     }
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     let before = serde_json::to_value(&before_config).ok();
@@ -797,11 +824,24 @@ pub async fn clear_route_sla(
     Path(route_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_route_id = route_id.clone();
-    let deleted = db_blocking(&state.store, move |store| {
+    db_blocking(&state.store, move |store| {
         store
             .get_route(&db_route_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("route {db_route_id}")))?;
-
+            .ok_or_else(|| ApiError::NotFound(format!("route {db_route_id}")))
+    })
+    .await?;
+    // The workers' unflushed minutes go before the stored ones, or the
+    // next flush would merge them back into the emptied table.
+    crate::workers::clear_worker_telemetry(
+        &state,
+        crate::workers::WorkerTelemetryClear {
+            sla_route_id: Some(route_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let db_route_id = route_id.clone();
+    let deleted = db_blocking(&state.store, move |store| {
         store
             .delete_sla_buckets_for_route(&db_route_id)
             .map_err(|e| ApiError::Internal(e.to_string()))
@@ -1176,7 +1216,9 @@ pub struct UpdateStreamSlaConfig {
     pub max_connect_latency_ms: Option<i64>,
 }
 
-/// PUT /api/v1/sla/streams/:id/config - patch the stream's SLA target and refresh the live collector cache.
+/// PUT /api/v1/sla/streams/:id/config - patch the stream's SLA target,
+/// refresh this process's collector, and signal the reload that carries
+/// the change to the workers and the followers.
 pub async fn update_stream_sla_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -1219,6 +1261,7 @@ pub async fn update_stream_sla_config(
     if let Some(ref collector) = state.stream_sla_collector {
         collector.set_sla_config(config.clone());
     }
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     let before = serde_json::to_value(&before_config).ok();
@@ -1331,8 +1374,22 @@ pub async fn clear_stream_sla(
     Path(stream_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_stream_id = stream_id.clone();
+    db_blocking(&state.store, move |store| {
+        ensure_stream_held(store, &db_stream_id)
+    })
+    .await?;
+    // The workers' unflushed minutes go before the stored ones, as for
+    // a route.
+    crate::workers::clear_worker_telemetry(
+        &state,
+        crate::workers::WorkerTelemetryClear {
+            sla_stream_id: Some(stream_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let db_stream_id = stream_id.clone();
     let deleted = db_blocking(&state.store, move |store| {
-        ensure_stream_held(store, &db_stream_id)?;
         store
             .delete_stream_sla_buckets(&db_stream_id)
             .map_err(|e| ApiError::Internal(e.to_string()))
@@ -1360,5 +1417,7 @@ pub async fn clear_stream_sla(
     })))
 }
 
+#[cfg(test)]
+mod config_tests;
 #[cfg(test)]
 mod stream_tests;

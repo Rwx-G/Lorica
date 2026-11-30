@@ -25,6 +25,7 @@
   import Placeholder from './Placeholder.svelte';
   import { currentPath } from '../lib/router';
   import { isDynamicImportError } from '../lib/chunk-reload';
+  import { visibleInterval } from '../lib/visible-interval';
 
   // Lazy-load each route component so Vite emits a separate chunk per
   // page. The login flow no longer pays for the admin code, and a
@@ -118,11 +119,11 @@
     void loadRoute(path);
     void refreshCluster();
     void refreshLogStore();
-    const timer = setInterval(() => void refreshCluster(), CLUSTER_POLL_MS);
-    const logStoreTimer = setInterval(() => void refreshLogStore(), LOG_STORE_POLL_MS);
+    const stopCluster = visibleInterval(() => void refreshCluster(), CLUSTER_POLL_MS);
+    const stopLogStore = visibleInterval(() => void refreshLogStore(), LOG_STORE_POLL_MS);
     return () => {
-      clearInterval(timer);
-      clearInterval(logStoreTimer);
+      stopCluster();
+      stopLogStore();
     };
   });
 

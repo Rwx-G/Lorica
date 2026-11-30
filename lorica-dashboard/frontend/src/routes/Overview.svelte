@@ -11,8 +11,12 @@
     type BanListResponse,
     type WorkerStatus,
     type ProbeConfigResponse,
+    type RouteResponse,
+    type BlocklistStatus,
   } from '../lib/api';
   import Card from '../components/Card.svelte';
+  import ThisNodeNote from '../components/ThisNodeNote.svelte';
+  import { visibleInterval } from '../lib/visible-interval';
 
   let status: StatusResponse | null = $state(null);
   let system: SystemResponse | null = $state(null);
@@ -22,10 +26,20 @@
   let bans: BanListResponse | null = $state(null);
   let workers: WorkerStatus[] = $state([]);
   let probes: ProbeConfigResponse[] = $state([]);
+  /** Read only while the getting-started guide is on screen, which is all that uses them. */
+  let routes: RouteResponse[] = $state([]);
+  let blocklist: BlocklistStatus | null = $state(null);
   let error = $state('');
   let loading = $state(true);
-  let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let lastRefresh: Date | null = $state(null);
+
+  /**
+   * The reads that failed on the last refresh, by what they feed. A card
+   * fed by one shows "-" rather than a zero, which on these cards reads
+   * as "all clear" (no WAF event, no breach, a single process).
+   */
+  let failedReads: Record<string, string> = $state({});
+  const failedList = $derived(Object.entries(failedReads));
 
   // Helper / getting started guide
   const HELPER_KEY = 'lorica_helper_dismissed';
@@ -76,15 +90,15 @@
       },
       {
         key: 'waf',
-        done: (wafStats?.rule_count ?? 0) > 0 && status.routes_count > 0,
+        done: routes.some((r) => r.waf_enabled),
         label: 'Enable WAF protection',
         summary: 'Protect your routes against common web attacks.',
-        detail: 'The Web Application Firewall (WAF) inspects incoming requests for SQL injection, XSS, path traversal, SSRF, Log4Shell, and other attacks. Enable it per route in detection mode (log only) or blocking mode (reject with 403). Lorica includes 28 built-in rules inspired by OWASP Core Rule Set.',
+        detail: `The Web Application Firewall (WAF) inspects incoming requests for SQL injection, XSS, path traversal, SSRF, Log4Shell, and other attacks. Enable it per route in detection mode (log only) or blocking mode (reject with 403). Lorica includes ${wafStats ? `${wafStats.rule_count} ` : ''}built-in rules inspired by OWASP Core Rule Set.`,
         route: '/routes',
       },
       {
         key: 'ratelimit',
-        done: status.routes_count > 0,
+        done: routes.some((r) => r.rate_limit_rps !== null && r.rate_limit_rps !== undefined),
         label: 'Configure rate limiting',
         summary: 'Prevent abuse by limiting requests per IP.',
         detail: 'Rate limiting caps the number of requests a single IP can make per second to a route. Exceeding the limit returns 429 Too Many Requests. Repeated offenders are auto-banned temporarily. Configure per-route via rate_limit_rps and rate_limit_burst. Also supports global flood defense that halves all limits under extreme load.',
@@ -92,10 +106,10 @@
       },
       {
         key: 'blocklist',
-        done: (bans?.total ?? 0) >= 0,
+        done: blocklist?.enabled ?? false,
         label: 'Enable IP blocklist',
-        summary: 'Block approx. 80,000 known malicious IPs automatically.',
-        detail: 'The IPv4 blocklist contains approximately 80,000 IPs flagged for scanning, brute-force, and botnet activity (updated every 6 hours from Data-Shield). Blocked IPs receive 403 before any route lookup or WAF evaluation. Toggle it on the Security page. You can also manually ban/unban individual IPs.',
+        summary: 'Block known malicious IPs automatically.',
+        detail: `The IPv4 blocklist${blocklist && blocklist.ip_count > 0 ? ` holds ${blocklist.ip_count.toLocaleString()} IPs` : ' holds IPs'} flagged for scanning, brute-force, and botnet activity (updated every 6 hours from Data-Shield). Blocked IPs receive 403 before any route lookup or WAF evaluation. Toggle it on the Security page. You can also manually ban/unban individual IPs.`,
         route: '/security',
       },
       {
@@ -158,7 +172,7 @@
     security: {
       key: 'security',
       title: 'Security',
-      description: 'WAF events show detected or blocked attacks. Active bans are IPs temporarily blocked by the auto-ban system (triggered when an IP exceeds the rate limit threshold repeatedly). You can configure per-route rate limiting, IP allowlists/denylists, and an IPv4 blocklist with 80k+ known malicious IPs.',
+      description: 'WAF events show detected or blocked attacks. Active bans are IPs temporarily blocked by the auto-ban system (triggered when an IP exceeds the rate limit threshold repeatedly). You can configure per-route rate limiting, IP allowlists/denylists, and an IPv4 blocklist of known malicious IPs.',
     },
     performance: {
       key: 'performance',
@@ -194,17 +208,22 @@
     return 'default';
   }
 
-  // Computed SLA aggregates
+  // The last hour over every route, each request weighing the same: a
+  // mean of per-route percentages would let a route that served ten
+  // requests weigh as much as one that served a million.
+  const hourly = $derived(slaSummaries.filter(s => s.window === '1h' && s.total_requests > 0));
+
   let avgSla = $derived.by(() => {
-    const hourly = slaSummaries.filter(s => s.window === '1h' && s.total_requests > 0);
     if (hourly.length === 0) return null;
-    return hourly.reduce((sum, s) => sum + s.sla_pct, 0) / hourly.length;
+    const total = hourly.reduce((sum, s) => sum + s.total_requests, 0);
+    const successful = hourly.reduce((sum, s) => sum + s.successful_requests, 0);
+    return (successful / total) * 100;
   });
 
   let avgLatency = $derived.by(() => {
-    const hourly = slaSummaries.filter(s => s.window === '1h' && s.total_requests > 0);
     if (hourly.length === 0) return null;
-    return hourly.reduce((sum, s) => sum + s.avg_latency_ms, 0) / hourly.length;
+    const total = hourly.reduce((sum, s) => sum + s.total_requests, 0);
+    return hourly.reduce((sum, s) => sum + s.avg_latency_ms * s.total_requests, 0) / total;
   });
 
   let slaBreaches = $derived.by(() => {
@@ -227,9 +246,15 @@
     return sorted[0];
   });
 
+  /** Whether the read feeding `what` failed on the last refresh. */
+  function failed(what: string): boolean {
+    return what in failedReads;
+  }
+
   async function fetchAll() {
     try {
-      const [statusRes, systemRes, wafRes, slaRes, cacheRes, bansRes, workersRes, probesRes] =
+      const guide = !helperDismissed;
+      const [statusRes, systemRes, wafRes, slaRes, cacheRes, bansRes, workersRes, probesRes, routesRes, blocklistRes] =
         await Promise.all([
           api.getStatus(),
           api.getSystem(),
@@ -239,6 +264,8 @@
           api.listBans(),
           api.getWorkers(),
           api.listProbes(),
+          guide ? api.listRoutes() : Promise.resolve({ data: undefined }),
+          guide ? api.getBlocklistStatus() : Promise.resolve({ data: undefined }),
         ]);
 
       if (statusRes.error) {
@@ -246,14 +273,30 @@
         return;
       }
 
+      const failures: Record<string, string> = {};
+      for (const [what, res] of [
+        ['system', systemRes],
+        ['WAF statistics', wafRes],
+        ['SLA overview', slaRes],
+        ['cache statistics', cacheRes],
+        ['bans', bansRes],
+        ['workers', workersRes],
+        ['probes', probesRes],
+      ] as const) {
+        if (res.error) failures[what] = res.error.message;
+      }
+      failedReads = failures;
+
       status = statusRes.data ?? null;
       system = systemRes.data ?? null;
       wafStats = wafRes.data ?? null;
-      slaSummaries = (slaRes.data as SlaSummary[]) ?? [];
+      slaSummaries = slaRes.data ?? [];
       cacheStats = cacheRes.data ?? null;
       bans = bansRes.data ?? null;
       workers = workersRes.data?.workers ?? [];
-      probes = (probesRes.data as ProbeConfigResponse[]) ?? [];
+      probes = probesRes.data ?? [];
+      if (routesRes.data) routes = routesRes.data.routes;
+      if (blocklistRes.data) blocklist = blocklistRes.data;
       error = '';
       lastRefresh = new Date();
     } catch (e) {
@@ -264,11 +307,8 @@
   }
 
   onMount(() => {
-    fetchAll();
-    refreshTimer = setInterval(fetchAll, REFRESH_MS);
-    return () => {
-      if (refreshTimer) clearInterval(refreshTimer);
-    };
+    void fetchAll();
+    return visibleInterval(() => void fetchAll(), REFRESH_MS);
   });
 
   const refreshedEvery = `every ${REFRESH_MS / 1000}s`;
@@ -277,6 +317,10 @@
 <script lang="ts" module>
   /** How often the page re-reads everything it shows. */
   export const REFRESH_MS = 30000;
+
+  /** What the passive SLA counts, said wherever its figures are. */
+  export const SLA_SCOPE =
+    'Requests the passive SLA counts: a backend that refused, timed out or broke off counts as a failure; requests the proxy refused itself (WAF, ban, rate limit, configured status), WebSocket upgrades and client aborts are left out.';
 </script>
 
 <div class="overview">
@@ -290,11 +334,19 @@
     {/if}
   </div>
 
+  <ThisNodeNote />
+
   {#if error}
     <div class="error-banner">{error}</div>
   {:else if loading}
     <p class="loading">Loading dashboard...</p>
   {:else}
+    {#if failedList.length > 0}
+      <div class="error-banner">
+        Some figures could not be read and show "-":
+        {failedList.map(([what, message]) => `${what} (${message})`).join(', ')}.
+      </div>
+    {/if}
 
     <!-- GETTING STARTED GUIDE -->
     {#if !helperDismissed}
@@ -445,24 +497,27 @@
         </div>
       </div>
       <div class="card-grid">
-        <Card
-          title="WAF Events (1h)"
-          value={wafStats?.total_1h ?? 0}
-          color={wafStats && wafStats.total_1h > 0 ? 'orange' : 'green'}
-          tooltip="WAF events in the last hour, refreshed {refreshedEvery}"
-        />
+        {#if wafStats}
+          <Card
+            title="WAF Events (1h)"
+            value={wafStats.total_1h}
+            color={wafStats.total_1h > 0 ? 'orange' : 'green'}
+            tooltip="WAF events in the last hour, refreshed {refreshedEvery}"
+          />
+        {:else}
+          <Card title="WAF Events (1h)" value="-" tooltip="The WAF statistics could not be read" />
+        {/if}
         {#if wafTopCategory}
-          {@const shortCat = { sql_injection: 'SQLi', xss: 'XSS', path_traversal: 'Path Trav.', command_injection: 'Cmd Inj.', protocol_violation: 'Proto Viol.', SSRF: 'SSRF', log_injection: 'Log4Shell', XXE: 'XXE', ip_blocklist: 'IP Block', SSTI: 'SSTI', prototype_pollution: 'Proto Poll.' }[wafTopCategory.category] ?? wafTopCategory.category}
-          <Card title="Top Category (1h)" value="{shortCat} ({wafTopCategory.count})" tooltip="{wafTopCategory.category}: {wafTopCategory.count} events in the last hour" />
+          <Card title="Top Category (1h)" value="{wafTopCategory.category} ({wafTopCategory.count})" tooltip="{wafTopCategory.category}: {wafTopCategory.count} events in the last hour" />
         {/if}
         <Card
           title="Active Bans"
-          value={bans?.total ?? 0}
+          value={bans ? bans.total : '-'}
           color={bans && bans.total > 0 ? 'red' : 'default'}
         />
         <Card
           title="WAF Rules"
-          value={wafStats?.rule_count ?? 0}
+          value={wafStats ? wafStats.rule_count : '-'}
         />
       </div>
     </div>
@@ -483,32 +538,39 @@
       </div>
       <div class="card-grid">
         <Card
-          title="Requests (1h)"
-          value={totalRequests1h.toLocaleString()}
+          title="SLA Requests (1h)"
+          value={failed('SLA overview') ? '-' : totalRequests1h.toLocaleString()}
+          tooltip={SLA_SCOPE}
         />
         {#if avgSla !== null}
           <Card
-            title="Avg SLA (1h)"
+            title="SLA (1h)"
             value="{avgSla.toFixed(2)}%"
             color={avgSla >= 99.9 ? 'green' : avgSla >= 99 ? 'orange' : 'red'}
+            tooltip="Successful requests over SLA requests, every route together. {SLA_SCOPE}"
           />
         {:else}
-          <Card title="Avg SLA (1h)" value="-" />
+          <Card title="SLA (1h)" value="-" tooltip={SLA_SCOPE} />
         {/if}
         {#if avgLatency !== null}
           <Card
             title="Avg Latency (1h)"
             value="{avgLatency.toFixed(0)} ms"
             color={avgLatency <= 100 ? 'green' : avgLatency <= 500 ? 'orange' : 'red'}
+            tooltip="Mean latency of the SLA requests, every route together. {SLA_SCOPE}"
           />
         {:else}
-          <Card title="Avg Latency (1h)" value="-" />
+          <Card title="Avg Latency (1h)" value="-" tooltip={SLA_SCOPE} />
         {/if}
-        <Card
-          title="SLA Breaches"
-          value={slaBreaches}
-          color={slaBreaches > 0 ? 'red' : 'green'}
-        />
+        {#if failed('SLA overview')}
+          <Card title="SLA Breaches" value="-" tooltip="The SLA overview could not be read" />
+        {:else}
+          <Card
+            title="SLA Breaches"
+            value={slaBreaches}
+            color={slaBreaches > 0 ? 'red' : 'green'}
+          />
+        {/if}
         <Card
           title="Cache Hit Rate"
           value={cacheStats ? `${cacheStats.hit_rate.toFixed(1)}%` : '-'}
@@ -532,9 +594,11 @@
         </div>
       </div>
       <div class="card-grid">
-        <Card title="Active Probes" value={probesEnabled} color={probesEnabled > 0 ? 'green' : 'default'} />
-        <Card title="Total Probes" value={probes.length} />
-        {#if workers.length > 0}
+        <Card title="Active Probes" value={failed('probes') ? '-' : probesEnabled} color={probesEnabled > 0 ? 'green' : 'default'} />
+        <Card title="Total Probes" value={failed('probes') ? '-' : probes.length} />
+        {#if failed('workers')}
+          <Card title="Workers" value="-" tooltip="The worker list could not be read" />
+        {:else if workers.length > 0}
           <Card
             title="Workers"
             value={workers.length}

@@ -189,6 +189,9 @@ pub enum Mode {
         /// dedups: concurrent scrapes within a short window collapse into a
         /// single supervisor fan-out.
         metrics_refresher: Option<MetricsRefresher>,
+        /// Fan-out that asks every worker to flush or drop its telemetry
+        /// before a clear ([`crate::workers::clear_worker_telemetry`]).
+        worker_telemetry_clearer: Option<crate::workers::WorkerTelemetryClearer>,
         /// Channel to the supervisor's hot-upgrade orchestration (Story 8.4).
         /// The `POST /api/v1/system/upgrade` handler sends the staged binary
         /// here after a successful verify+stage to start the zero-downtime
@@ -426,6 +429,20 @@ impl AppState {
         } = &self.mode
         {
             Some(worker_directives)
+        } else {
+            None
+        }
+    }
+
+    /// The supervisor's fan-out of a telemetry clear to its workers.
+    /// `None` outside supervisor mode.
+    pub fn worker_telemetry_clearer(&self) -> Option<&crate::workers::WorkerTelemetryClearer> {
+        if let Mode::Supervisor {
+            worker_telemetry_clearer,
+            ..
+        } = &self.mode
+        {
+            worker_telemetry_clearer.as_ref()
         } else {
             None
         }

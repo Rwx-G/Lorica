@@ -84,9 +84,23 @@ These items are not bugs; they are consequences of running independent
 worker processes that the operator should be aware of when choosing
 `N`.
 
-(Detailed write-ups for these items - rate limits, forward-auth cache,
-circuit breaker amplification, metrics staleness, reload window - will
-be added here as those audit findings are addressed in a future
+- **Process figures.** The System page sums Lorica's memory and CPU
+  over the supervisor and every worker it reports, and says how many
+  processes that is. CPU is summed over cores, so a busy node reads
+  above 100 %.
+- **Clears reach the workers.** A Logs Clear has every worker drain its
+  access-log writer before the rows are deleted, and an SLA Clear has
+  every worker drop the route's or stream's unflushed minutes first, so
+  neither is undone a moment later by a worker's batch. A worker that
+  does not answer within a few seconds is logged and the clear goes on.
+- **SLA percentiles.** Each worker computes its own minute
+  percentiles; a minute's stored p50, p95 and p99 are the highest of
+  the workers', and a window's are the highest of its minutes'. They are
+  an upper bound, not a percentile of the requests.
+
+(Detailed write-ups for the other items - rate limits, forward-auth
+cache, circuit breaker amplification, metrics staleness, reload window -
+will be added here as those audit findings are addressed in a future
 release.)
 
 ---

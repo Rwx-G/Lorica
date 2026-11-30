@@ -1085,7 +1085,10 @@ with a `409` rather than an empty chart. The **targets** are a
 different matter: a stream's SLA target and connect-latency bound
 replicate with the stream, cut per recipient like it, as route SLA
 targets do, so every node that binds a stream judges it against the
-same target.
+same target. An edit of either target on the control plane signals the
+configuration reload replication runs on, so it reaches the followers
+on the next round; before 1.11.0 neither edit signalled it, and a target
+changed on its own waited for the next unrelated change to travel.
 
 ### Log sinks in a fleet
 

@@ -38,6 +38,7 @@ message Command {
     ConfigReloadPrepare config_reload_prepare = 106;
     ConfigReloadCommit config_reload_commit = 107;
     ConfigReloadAbort config_reload_abort = 108;
+    TelemetryClear telemetry_clear = 109;
   }
 }
 
@@ -59,6 +60,7 @@ enum CommandType {
   CONFIG_RELOAD_ABORT = 14;      // Supervisor -> worker drop prepared gen
   UNBAN_IP = 15;                 // Supervisor -> worker drop one ban (ban_ip)
   BLOCKLIST_REFRESH = 16;        // Supervisor -> worker fetch the IP blocklist now
+  TELEMETRY_CLEAR = 17;          // Supervisor -> worker flush or drop telemetry before a clear
 }
 
 // Responses matched to commands by `sequence`.
@@ -125,6 +127,13 @@ message BreakerReport {
 message ConfigReloadPrepare { uint64 generation = 1; }
 message ConfigReloadCommit  { uint64 generation = 1; }
 message ConfigReloadAbort   { uint64 generation = 1; }
+// Before the supervisor clears stored telemetry: flush the access-log
+// writer, drop the unflushed SLA minutes of one route or stream.
+message TelemetryClear {
+  bool access_logs = 1;
+  string sla_route_id = 2;
+  string sla_stream_id = 3;
+}
 
 // Response payloads.
 message VerdictResult {

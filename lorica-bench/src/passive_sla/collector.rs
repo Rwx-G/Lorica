@@ -73,7 +73,25 @@ impl SlaCollector {
         bucket_start: DateTime<Utc>,
     ) {
         let is_success = self.is_success(route_id, status, latency_ms);
+        self.record_outcome_at(route_id, latency_ms, is_success, bucket_start);
+    }
 
+    /// Record a request the backend failed: a connect failure, a
+    /// timeout, a reset or an unreadable response. It is a failure
+    /// whatever status reached the client, including one the route's
+    /// success range would accept, and whatever was already written
+    /// before the backend broke off.
+    pub fn record_upstream_failure(&self, route_id: &str, latency_ms: u64) {
+        self.record_outcome_at(route_id, latency_ms, false, current_bucket_start());
+    }
+
+    fn record_outcome_at(
+        &self,
+        route_id: &str,
+        latency_ms: u64,
+        is_success: bool,
+        bucket_start: DateTime<Utc>,
+    ) {
         let bucket = {
             let mut buckets = match self.buckets.lock() {
                 Ok(b) => b,
