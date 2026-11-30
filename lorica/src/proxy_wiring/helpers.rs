@@ -430,13 +430,15 @@ pub(crate) fn route_upstream_attempts(route: &Route, method: &str) -> Option<usi
 /// from the route's healthy backends, in the order the caller wants
 /// indices to refer to.
 ///
-/// Returns `None` when:
-///   - `client_ip` is `None` or empty (no key to hash on),
-///   - no input parses as `SocketAddr` (e.g. all backends are on
-///     Unix-domain sockets; ketama only handles Inet addresses).
+/// An `ip:port` address is its own point on the ring, as ketama places
+/// it. Any other address (a backend named by hostname) is placed by
+/// [`ring_point_of_name`], so it is hashed by name rather than left off
+/// the ring: such a pool used to fall back to round robin, silently
+/// dropping the stickiness the route asked for.
 ///
-/// The caller must fall back to another strategy (round-robin) in
-/// either case so the request is not stalled.
+/// Returns `None` when `client_ip` is `None` or empty (no key to hash
+/// on), or when there is no backend; the caller falls back to another
+/// strategy (round-robin) so the request is not stalled.
 pub(crate) fn pick_consistent_hash(
     backends: &[(&str, i32)],
     client_ip: Option<&str>,
@@ -449,15 +451,16 @@ pub(crate) fn pick_consistent_hash(
     let mut buckets: Vec<Bucket> = Vec::with_capacity(backends.len());
     let mut addr_to_idx: HashMap<SocketAddr, usize> = HashMap::with_capacity(backends.len());
     for (i, (addr_str, weight)) in backends.iter().enumerate() {
-        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-            let w: u32 = u32::try_from((*weight).max(1)).unwrap_or(1);
-            buckets.push(Bucket::new(addr, w));
-            // The first parse for a given address wins; duplicate
-            // addresses across backends never reach this helper
-            // (the route store enforces uniqueness), but be
-            // defensive about it.
-            addr_to_idx.entry(addr).or_insert(i);
-        }
+        let addr = addr_str
+            .parse::<SocketAddr>()
+            .unwrap_or_else(|_| ring_point_of_name(addr_str));
+        let w: u32 = u32::try_from((*weight).max(1)).unwrap_or(1);
+        buckets.push(Bucket::new(addr, w));
+        // The first parse for a given address wins; duplicate
+        // addresses across backends never reach this helper
+        // (the route store enforces uniqueness), but be
+        // defensive about it.
+        addr_to_idx.entry(addr).or_insert(i);
     }
     if buckets.is_empty() {
         return None;
@@ -466,6 +469,19 @@ pub(crate) fn pick_consistent_hash(
     let ring: Continuum = Continuum::new(&buckets);
     ring.node(key.as_bytes())
         .and_then(|addr| addr_to_idx.get(&addr).copied())
+}
+
+/// The ring point of a backend address that is not an `ip:port`: an
+/// IPv6 address made of the first 16 bytes of the SHA-256 of its text,
+/// port 0. Stable across processes and restarts, so every worker and
+/// every reload places the name at the same point, and distinct names
+/// do not meet in practice.
+fn ring_point_of_name(address: &str) -> std::net::SocketAddr {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(address.as_bytes());
+    let mut octets = [0u8; 16];
+    octets.copy_from_slice(&digest[..16]);
+    std::net::SocketAddr::new(std::net::IpAddr::V6(octets.into()), 0)
 }
 
 /// Evaluate header-based routing rules against a request's headers.

@@ -546,12 +546,36 @@ fn test_pick_consistent_hash_returns_none_without_client_ip() {
     assert!(pick_consistent_hash(&backends, Some("")).is_none());
 }
 
+/// A pool of backends named by hostname used to fall back to round
+/// robin: no address parsed as a socket address, so the ring was empty.
 #[test]
-fn test_pick_consistent_hash_returns_none_for_uds_only_pool() {
-    // UDS addresses do not parse as `SocketAddr`; the helper signals the
-    // caller (via `None`) that it must fall back to weighted round-robin.
-    let backends: [(&str, i32); 2] = [("unix:/run/a.sock", 1), ("unix:/run/b.sock", 1)];
-    assert!(pick_consistent_hash(&backends, Some("203.0.113.5")).is_none());
+fn test_pick_consistent_hash_keys_a_hostname_pool_by_name() {
+    let backends: [(&str, i32); 3] = [
+        ("app-1.internal.example.org:8080", 1),
+        ("app-2.internal.example.org:8080", 1),
+        ("app-3.internal.example.org:8080", 1),
+    ];
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for i in 0..100u32 {
+        let ip: String = format!("203.0.113.{}", i % 254 + 1);
+        let first = pick_consistent_hash(&backends, Some(&ip)).expect("hashed by name");
+        assert_eq!(
+            pick_consistent_hash(&backends, Some(&ip)),
+            Some(first),
+            "the same client sticks to the same backend"
+        );
+        seen.insert(first);
+    }
+    assert!(seen.len() >= 2, "the ring holds every name: {seen:?}");
+
+    // A mixed pool keeps every member on the ring.
+    let mixed: [(&str, i32); 2] = [("10.0.0.1:8080", 1), ("app.internal.example.org:8080", 1)];
+    let mut hit: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for i in 0..100u32 {
+        let ip: String = format!("198.51.100.{}", i % 254 + 1);
+        hit.insert(pick_consistent_hash(&mixed, Some(&ip)).expect("hashed"));
+    }
+    assert_eq!(hit.len(), 2, "both members are reachable: {hit:?}");
 }
 
 #[test]
