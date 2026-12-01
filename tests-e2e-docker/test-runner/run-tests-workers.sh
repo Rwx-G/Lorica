@@ -1181,8 +1181,16 @@ worker_ban_attack() {
 }
 
 worker_ban_attack
-BAN_LIST=$(api_get "/api/v1/bans")
-BANNED_IP=$(echo "$BAN_LIST" | jq -r '[.data.bans[]? | select(.reason == "waf_critical_rule")][0].ip // empty' 2>/dev/null)
+# The supervisor lists the bans the workers report with their metrics,
+# so a ban shows up there on the next report, not at once: wait for it
+# (bounded) rather than read the listing once.
+BANNED_IP=""
+for i in $(seq 1 30); do
+    BAN_LIST=$(api_get "/api/v1/bans")
+    BANNED_IP=$(echo "$BAN_LIST" | jq -r '[.data.bans[]? | select(.reason == "waf_critical_rule")][0].ip // empty' 2>/dev/null)
+    [ -n "$BANNED_IP" ] && break
+    sleep 1
+done
 if [ -n "$BANNED_IP" ]; then
     ok "Worker ban: the WAF auto-ban is listed ($BANNED_IP, waf_critical_rule)"
 else
