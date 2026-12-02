@@ -485,8 +485,9 @@ Four constraints hold for the streams a node binds:
    TCP connection holds two fds (`TCP_FDS_PER_CONNECTION`), a UDP
    session one (`UDP_FDS_PER_SESSION`, its connected upstream socket).
 3. In the **supervisor**, which keeps one socket per TCP port, one per
-   worker per UDP port and one shared-memory region per UDP stream,
-   `TCP ports + UDP ports x workers + UDP streams` stays within `S`.
+   worker per UDP port and one shared-memory region per stream, TCP and
+   UDP alike, `TCP ports + UDP ports x workers + streams` stays within
+   `S`.
 4. Per **source pool**, the UDP sessions leaving from it stay within
    `U`, the usable ephemeral ports of one source address (see below).
    TCP connections do not count here.
