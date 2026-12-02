@@ -426,7 +426,7 @@ jobs:
     # NFR1 HTTP and HTTPS p99 3 arms each), about 29 min, before the
     # image builds and any re-run of an incomplete p99 attempt.
     continue-on-error: true
-    timeout-minutes: 2
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - name: Run the performance phase (advisory)
@@ -434,7 +434,7 @@ jobs:
         # time fails, which continue-on-error absorbs, and the two steps
         # below still publish what the run measured. A job that runs out
         # of time is cancelled instead, and so is the workflow run.
-        timeout-minutes: 170
+        timeout-minutes: 2
         run: |
           cd tests-e2e-docker
           ./run.sh --build --only-perf --perf-advisory
@@ -463,15 +463,24 @@ jobs:
 
   lot-n-probe-always:
     name: Lot N probe, always (throwaway)
-    needs: e2e-perf
+    needs: [e2e-perf, lot-n-job-timeout]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: echo "e2e-perf result ${{ needs.e2e-perf.result }}"
+      - run: echo "e2e-perf result ${{ needs.e2e-perf.result }}; lot-n-job-timeout result ${{ needs.lot-n-job-timeout.result }}"
+
+  lot-n-job-timeout:
+    name: Lot N stand-in, cancelled by its job timeout (throwaway)
+    needs: lint
+    continue-on-error: true
+    timeout-minutes: 1
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 600
 
   lot-n-probe-gate:
     name: Lot N probe, verify-tag's condition (throwaway)
-    needs: [lint, e2e-perf]
+    needs: [lint, e2e-perf, lot-n-job-timeout]
     if: >-
       !cancelled()
       && needs.lint.result == 'success'
