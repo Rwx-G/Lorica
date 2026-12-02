@@ -464,6 +464,31 @@ jobs:
     steps:
       - run: echo "e2e-perf result ${{ needs.e2e-perf.result }}"
 
+  lot-n-probe-gate:
+    name: Lot N probe, verify-tag's condition (throwaway)
+    needs: [lint, e2e-perf]
+    if: >-
+      !cancelled()
+      && needs.lint.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ran; e2e-perf result ${{ needs.e2e-perf.result }}"
+
+  lot-n-probe-next:
+    name: Lot N probe, release's condition (throwaway)
+    needs: lot-n-probe-gate
+    if: ${{ !cancelled() && needs.lot-n-probe-gate.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ran after the gate probe"
+
+  lot-n-probe-next-default:
+    name: Lot N probe, default condition after the gate (throwaway)
+    needs: lot-n-probe-gate
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ran under the default condition after the gate probe"
+
   adcs-harness:
     name: AD CS Kerberos harness
     needs: lint
