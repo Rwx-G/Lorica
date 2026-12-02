@@ -54,6 +54,9 @@ When bumping the version, update ALL of these files:
       "Running Tests"), and the two test badges in `README.md`: recount
       them as "Drift checks" below says
 - [ ] `CHANGELOG.md` - move `[Unreleased]` to `[x.y.z] - YYYY-MM-DD`
+- [ ] `SECURITY.md` - the supported line in "Supported Versions", on a minor or
+      major bump. It said `1.7.x` until 1.11.0 because nothing on this list
+      pointed at it
 - [ ] `COMPARISON.md` - the `Last updated` line (date and version), and any
       table row the cycle moved. It sat at v1.6.0 until v1.8.0 because nothing
       on this list pointed at it: a feature comparison ages silently, no test
