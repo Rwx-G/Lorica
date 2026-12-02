@@ -1720,7 +1720,7 @@ pub fn inc_notifier_events_dropped(reason: &str, count: u64) {
 static LOG_WRITE_DROPPED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     lorica_metrics::register_int_counter_vec(
         "log_write_dropped_total",
-        "Access-log entries and WAF events dropped on log-writer queue overflow (kind=access|waf)",
+        "Access-log entries, WAF events and stream log rows dropped on log-writer queue overflow (kind=access|waf|stream)",
         &["kind"],
     )
 });

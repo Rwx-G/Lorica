@@ -184,7 +184,7 @@ pub fn required_role(method: &http::Method, path: &str) -> Role {
     }
 
     if method == http::Method::GET || method == http::Method::HEAD {
-        // `format=key` / `format=full` return the private key; the
+        // `part=key` / `part=bundle` return the private key; the
         // whole download endpoint is treated as secret material
         // rather than parsing the query string here.
         if path.starts_with("/api/v1/certificates/") && path.ends_with("/download") {

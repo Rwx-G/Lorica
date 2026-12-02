@@ -2655,8 +2655,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "409":
           description: >-
-            A read naming a follower (`?node=`) that holds no session or
-            refused the pull, or a write on a follower in read-only mode.
+            A clear on a follower, which is read-only outside break-glass:
+            the answer names the control plane.
           content:
             application/json:
               schema:
