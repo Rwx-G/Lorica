@@ -744,8 +744,11 @@ Depends on: nothing (artefacts approved, Resolved 1 to 3).
       stop` SIGKILLs a drain after 10 s.
 - [x] Self-test: the self-test scenario passes; a registry row with no
       line fails the phase; a row printed twice fails it.
-- [ ] The full pre-existing suite passes with the toolchain pin (AC #7
+- [x] The full pre-existing suite passes with the toolchain pin (AC #7
       for this Lot).
+      *2026-12-02: every pre-existing profile passes in the Lot O run on
+      `0b324829`, built with the pinned toolchain (1.100.1 by then); see
+      the Lot O entry of the Completion Notes.*
 
 ### Lot B: Story 12.2 scenarios and the fd reserve - Docker e2e
 

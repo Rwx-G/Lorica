@@ -1,7 +1,7 @@
 # Story 12.5: The UDP Stream Engine
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P0
 **Author:** Romain G.
 **Depends on:**
@@ -1120,8 +1120,10 @@ Depends on: G; Story 12.2 Lot F (same files).
 - [x] Types (the bind failure-kind union gains `source_ports`); the
       panel shows the node ceiling, `bound_by`, `over_ceiling`,
       the source pools and each UDP stream's share; Vitest for each.
-- [ ] The stream form and the unbounded-responses badge are Story 12.10's
+- [x] The stream form and the unbounded-responses badge are Story 12.10's
       (D-l); nothing here.
+      *2026-12-02: built in Story 12.10, in Review since the Story 12.12
+      Lot O run.*
 
 ### Lot H: documentation - no cargo
 
@@ -2185,3 +2187,4 @@ Lot A:
 | 2026-11-22 | 0.16 | Phase 1 audit, C1 landed: the UDP engine reports a missing response to the link counter and the SLA only; an unanswered half-open probe is answered as a success (dated note under D-i). | Romain G. |
 | 2026-11-22 | 0.17 | Phase 1 audit, C14: E9 said rotation and the family rule are 12.3's, unchanged, but the engine carried a copy of TCP's selection. The candidate filter, the backup rule, the selector call, the local check with its exclusion transition and the rotation now live in one `lorica-stream/src/selection.rs` both engines call; a UDP twin of TCP's local-destination test pins the shared path. | Romain G. |
 | 2026-11-24 | 0.18 | Phase 1 audit, C20: `close_on_backend_down` keeps its default on UDP until Story 12.14 gives UDP backends active checks, and the dashboard stops offering it there (dated note under D-l). | Romain G. |
+| 2026-12-02 | 0.19 | Story 12.12 Lot O, the release run: `12.5-iv1-reflection-bounded`, `12.5-iv2-dns-above-capacity-all-answered`, `12.5-ac2-byte-bound`, `12.5-ac5-table-isolation`, `12.5-ac6-budget-refuses-second-stream`, `12.5-matrix-udp-idle-timeout`, `12.5-x-reply-source-address` and `12.5-x-worker-death-no-leaked-count` PASS in `streams`. The last open box pointed at Story 12.10, built and in Review. Every Lot done. Status Review. | Romain G. |
