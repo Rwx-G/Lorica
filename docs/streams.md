@@ -40,8 +40,8 @@ reports each stream `server` as not imported, with its line).
 named constant in the code, and the constant is the authority. Where a
 table below quotes a 1.11.0 value next to its constant, it is for
 comparison only. `lorica-api/openapi.yaml` publishes every stream field
-with its range and default, and a contract test holds those to the
-constants, so it is the place to read them.
+with its range and default, and a contract test holds the published
+ranges and defaults to the constants, so it is the place to read them.
 
 ---
 
@@ -82,8 +82,10 @@ constants, so it is the place to read them.
 - **Port conflicts are checked per node.** A write is refused (`409`,
   `stream_port_conflict`) when a port overlaps a reserved listener of a
   node that would bind it (management, HTTP, HTTPS, cluster, enrollment,
-  automation) or another stream of the same protocol there, disabled
-  ones included. Followers report their reserved ports in the heartbeat;
+  automation) or another stream of the same protocol there whose listen
+  address overlaps this one (`::` overlaps every address, `0.0.0.0`
+  every IPv4 address, any other address only itself), disabled ones
+  included. Followers report their reserved ports in the heartbeat;
   a targeted follower that has not reported yet refuses the stream until
   it connects once. The node refuses at bind too.
 
@@ -121,7 +123,7 @@ in `log-forward` sections only).
 | [`random`][n-random] | [`balance random`][h-balance] | `random` |
 | [`least_time connect`][n-least-time] | no equivalent | `peak_ewma` (connect latency) |
 | [`random two`][n-random] | [`balance random(2)`][h-balance] | not in 1.11.0 (weighted P2C is 1.12.0) |
-| [`health_check`][n-hc] (commercial subscription) | [`option tcp-check`][h-tcp-check], [`tcp-check send`][h-tcp-check-send], [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check`, `tcp_template` or `tcp_send_expect` ([health checks](health-checks.md)) |
+| [`health_check`][n-hc] (commercial subscription) | [`option tcp-check`][h-tcp-check], [`tcp-check send`][h-tcp-check-send], [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check` of kind `tcp_template` or `tcp_send_expect` ([health checks](health-checks.md)) |
 | [`proxy_connect_timeout`][n-connect] | [`timeout connect`][h-t-connect] | `connect_timeout_ms` |
 | [`proxy_timeout`][n-timeout] | [`timeout client`][h-t-client] and [`timeout server`][h-t-server] (or [`timeout tunnel`][h-t-tunnel]) | `idle_timeout_s` |
 | none | none | `total_timeout_s` |
@@ -339,7 +341,7 @@ worker process counts on its own.
 | Field | Applies to | Scope | Notes |
 |---|---|---|---|
 | `name` | both | fleet | Unique, the `node_selector` alphabet, up to `STREAM_NAME_MAX_LEN`. Logs, metrics and errors name the stream by it. |
-| `group_name` | both | | Free label, as on a route. |
+| `group_name` | both | | Classification label, under the route rule: ASCII lowercase letters, digits, `-` and `_`, at most 64 bytes. |
 | `protocol` | both | | `tcp` or `udp`. |
 | `enabled` | both | | Disabled: replicated, bound nowhere, ports kept. |
 | `listen_address`, `port_first`, `port_last` | both | per node | See [Concepts](#concepts). |
@@ -397,7 +399,7 @@ ranges are the `DEFAULT_*` and `*_RANGE` constants of `UdpSettings`.
 |---|---|---|---|
 | `tls_mode` | default | | |
 | `match_rules` | refused | at least one | at least one |
-| `no_sni_acknowledged` | refused | with a `no_sni` rule and no source allowlist | same |
+| `no_sni_acknowledged` | refused | required with a `no_sni` rule and no source allowlist, accepted with any `no_sni` rule, refused without one | same |
 | `clienthello_timeout_ms` | refused | optional, `CLIENTHELLO_TIMEOUT_MS_RANGE`, default `DEFAULT_CLIENTHELLO_TIMEOUT_MS` | same |
 | `tls_terminate` | refused | refused | required |
 | `upstream_tls` | optional (origination) | refused | optional (re-encryption) |
@@ -423,18 +425,23 @@ worker. The same holds in single-process mode.
 A range binds all its ports or none: if one fails, the ports already
 bound are closed and the failing port is reported.
 
-**Bind states** (`StreamBindState` in `openapi.yaml`, per stream and per
-node):
+**Bind states** (`StreamBindState` in `openapi.yaml`, `BindStateKind`
+in `lorica-stream/src/state.rs`, per stream and per node):
 
 | State | Meaning |
 |---|---|
 | `pending` | Wanted here, not bound yet. |
 | `bound` | The node holds the sockets; `workers_serving` of `workers` acknowledged them. |
 | `failed` | The last attempt failed, with `kind`, the OS error's text, the port and `since`. |
+| `unknown` | Per-node views on a control plane only: the node has not reported, drifts from the control plane's configuration, or its list was cut. |
+
+`bind` is `null` on a node that does not bind the stream.
 
 The failure kinds are `StreamBindFailureKind` in `openapi.yaml`. A port
 held by another process (`address_in_use`) or an address not on the node
-(`address_not_available`) is retried every 10 s; the others
+(`address_not_available`) is retried every
+`STREAM_BIND_RETRY_INTERVAL` (`lorica/src/startup/stream_plane/mod.rs`,
+10 s in 1.11.0); the others
 (`permission_denied`, `reserved_port`, `fd_budget`, `source_ports`,
 `other`) wait for the next configuration change. A failed bind is a
 configuration error, not a crash: every other listener keeps serving. It
