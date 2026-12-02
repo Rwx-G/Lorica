@@ -12,6 +12,24 @@ The e2e suite's performance phase, which compares streams with nginx
 and the release with the previous one, is described in [Layer-4 parity
 harness](#layer-4-parity-harness) below.
 
+## Headline figures
+
+Measured on a single Linux VM (4 vCPU, 8 GB RAM):
+
+| Metric | Value |
+|--------|-------|
+| Single-process throughput | ~6,500 req/s |
+| Multi-worker throughput (4 workers) | ~25,000 req/s |
+| WAF evaluation latency | < 0.5 ms per request |
+| WAF overhead on throughput | ~6% |
+| Dashboard bundle size | ~59 KB (gzipped) |
+| Config reload | Zero-downtime (arc-swap) |
+| Certificate hot-swap | Zero-downtime (atomic) |
+
+Kernel parameters, file descriptor limits and the production checklist
+that go with them are in [tuning.md](tuning.md); `bench/` holds the
+reproducible throughput measurements.
+
 ## Running
 
 ```bash

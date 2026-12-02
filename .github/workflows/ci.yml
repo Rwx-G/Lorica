@@ -1102,7 +1102,7 @@ jobs:
           # The annotated tag object itself is needed, not just the commit.
           fetch-depth: 0
       - name: Import the published signing key
-        # The same file operators are told to import in the README to verify
+        # The same file operators are told to import in docs/installation.md to verify
         # the .deb and .rpm. If it cannot verify the tag, it is the wrong key
         # or the tag was signed by something else, and both are release blockers.
         run: gpg --import docs/lorica-signing-key.asc

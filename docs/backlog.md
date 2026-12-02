@@ -1,6 +1,6 @@
 # Technical Backlog
 
-Bug fixes, improvements, and maintenance tasks. For new features, see the Roadmap section in [README.md](/README.md).
+Bug fixes, improvements, and maintenance tasks. For new features, see the [roadmap](roadmap.md).
 
 ## Open
 

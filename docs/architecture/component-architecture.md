@@ -19,7 +19,7 @@
 > runtimes, the cluster telemetry store and the ingest policy, between
 > `lorica-cluster` and its two consumers `lorica-api` and `lorica`), and
 > `lorica-stream` (the v1.11.0 stream data plane, described below).
-> See [FORK.md](../../FORK.md) and the README architecture table for the
+> See [FORK.md](../../FORK.md) and [source-tree.md](source-tree.md) for the
 > current crate roster, which is authoritative over the count above.
 
 ## New Components

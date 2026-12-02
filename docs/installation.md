@@ -44,6 +44,12 @@ as below.
 
 ## Install a downloaded package
 
+Download `lorica_<version>_amd64.deb` or `lorica-<version>-1.x86_64.rpm`
+from the [latest release](https://github.com/Rwx-G/Lorica/releases/latest),
+then install it with `apt` or `dnf`.
+[Verify a package signature](#verify-a-package-signature) below checks a
+download's signature.
+
 ```bash
 # Debian / Ubuntu
 sudo apt install ./lorica_<version>_amd64.deb
@@ -134,6 +140,115 @@ it in every Lorica process, the supervisor and each worker, and a
 change saved there applies without a restart. `RUST_LOG`, when set,
 takes precedence over both and is never replaced.
 
+The command-line options and commands are listed in [cli.md](cli.md).
+
+## Verify a package signature
+
+Release packages are signed with the project key, published at
+[docs/lorica-signing-key.asc](lorica-signing-key.asc): the `.deb` by a
+detached signature (`lorica_<version>_amd64.deb.asc`, in the same release),
+the `.rpm` by an embedded one.
+
+```bash
+curl -fsSL https://github.com/Rwx-G/Lorica/raw/main/docs/lorica-signing-key.asc -o lorica-signing-key.asc
+
+# .deb, checked against that key alone
+gpg --dearmor < lorica-signing-key.asc > lorica.gpg
+gpgv --keyring ./lorica.gpg lorica_<version>_amd64.deb.asc lorica_<version>_amd64.deb
+
+# .rpm; the define makes a package with no signature fail instead of
+# passing on its digests alone
+sudo rpm --import lorica-signing-key.asc
+rpmkeys --define '_pkgverify_level signature' --checksig lorica-<version>-1.x86_64.rpm
+```
+
+The `.rpm` of 1.10.1 to 1.10.5 carries a signature only rpm 6 reads (a
+current Fedora, `rpm --version`): on RHEL 9 the command above fails on them,
+and a plain `rpm --checksig` reports their digests alone. Verify those on an
+rpm 6 host. From 1.10.6 on, every `.rpm` carries a signature RHEL 9 reads as
+well.
+
+The package repositories need no manual step: apt checks the signed
+`InRelease` against the key named by `Signed-By` in `lorica.sources`, and dnf
+checks the signed `repomd.xml` and each package's own signature against the
+local key file named by `gpgkey` in `lorica.repo` (`repo_gpgcheck=1`,
+`gpgcheck=1`). A repository signed by any other key is refused.
+
+From v1.7.4 on, the release tag is signed with the same key, so the chain runs
+from the package back to the commit it was built from. Earlier tags are
+unsigned; verify those releases by their package signature.
+
+```bash
+gpg --import lorica-signing-key.asc
+git verify-tag v1.7.4
+```
+
+## Run with Docker
+
+Lorica is Linux-only, and its management API (dashboard) binds to `127.0.0.1`
+**inside** the container. Publishing the port with `-p 9443:9443` therefore
+does **not** expose the dashboard to the host. The simplest fix on Linux is to
+share the host network with the container:
+
+```bash
+docker build -t lorica .
+docker run -d --name lorica --network host \
+  -v lorica-data:/var/lib/lorica lorica
+```
+
+With `--network host` the dashboard is reachable at `https://127.0.0.1:9443`
+(TLS with a self-signed certificate generated on first boot - accept the
+browser warning) and the proxy listeners bind straight onto the host -
+`:8080` (HTTP) and `:8443` (HTTPS) - so no `-p` flags are needed.
+
+Get the first-run admin password (printed to stdout once and persisted to a
+0600 file inside the container):
+
+```bash
+docker exec lorica cat /var/lib/lorica/initial-admin-password
+# Fallback only if the file write failed (password printed to stdout instead):
+docker logs lorica 2>&1 | grep 'Initial admin password:'
+```
+
+Open `https://127.0.0.1:9443` in your browser (accept the self-signed
+certificate) and log in with `admin` + the password. You will be prompted
+to change it on first login.
+
+> **Why not `-p 9443:9443`?** The management server binds `127.0.0.1` only
+> (see `lorica-api/src/server.rs`), so port publishing cannot reach it. Use
+> `--network host` for local dev. For a remote server where host networking
+> is not an option, expose the dashboard via an SSH tunnel or Lorica's own
+> self-proxy - see [docs/self-proxy-dashboard.md](self-proxy-dashboard.md).
+
+## Run directly
+
+```bash
+lorica --data-dir /var/lib/lorica
+```
+
+Open `https://127.0.0.1:9443` in your browser (loopback-only by design,
+self-signed certificate - use an SSH tunnel on remote hosts; see
+[Reaching the dashboard](#reaching-the-dashboard)). On first run, a random
+admin password is written to `<data-dir>/initial-admin-password` (mode 0600).
+
+## Reaching the dashboard
+
+The dashboard and REST API bind to **`127.0.0.1` by design**, not by accident.
+That keeps the management plane off the network so it cannot be exposed to the
+web, even through misconfiguration. Binding to `0.0.0.0` is explicitly out of
+scope - it would weaken this security boundary.
+
+On a production host, reach the dashboard through an **SSH tunnel**:
+
+```bash
+ssh -L 9443:127.0.0.1:9443 user@host
+```
+
+Then open `https://127.0.0.1:9443` locally (accept the self-signed
+certificate). For exposing the dashboard through the proxy itself (not
+recommended for production), see
+[docs/self-proxy-dashboard.md](self-proxy-dashboard.md).
+
 ## Upgrading a .deb from 1.8.0 or earlier
 
 Every .deb up to 1.8.0 recorded the CI build account (`runner`, uid
@@ -221,7 +336,11 @@ The packaged unit is hardened against the sandbox checklist in
 exposure score under 2.0). It runs as the `lorica` user with only
 `CAP_NET_BIND_SERVICE`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=yes`,
 a `@system-service` syscall filter, and a narrow `RestrictAddressFamilies`
-set. The single writable path is `/var/lib/lorica`.
+set, with `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictNamespaces=yes`
+and `RestrictSUIDSGID=yes` among the rest (`dist/lorica.service` has the full
+list, [security.md](security.md#systemd-production-deployment) the summary).
+The single writable path is `/var/lib/lorica`, and the data directory is
+preserved across upgrades.
 
 ## Hot binary upgrade
 
@@ -304,10 +423,11 @@ endpoint returns `400 "no upgrade signing key configured"` and the running
 binary is untouched. The feature is therefore opt-in.
 
 This binary-upgrade key is separate from the GPG key used to sign the
-`.deb` / `.rpm` packages themselves (see "Package Verification" in the
-README); the two serve different trust paths.
+`.deb` / `.rpm` packages themselves (see
+[Verify a package signature](#verify-a-package-signature)); the two serve
+different trust paths.
 
-## Docker
+## Docker and the hot upgrade
 
 The container image honours the same handoff (see
 [docs/hot-upgrade.md](hot-upgrade.md#docker)). The typical Docker workflow
@@ -323,6 +443,8 @@ guide, "The drain on a stop", has the figure.
 
 ## See also
 
+- [docs/dashboard.md](dashboard.md) - a tour of the dashboard
+- [docs/cli.md](cli.md) - command-line options and commands
 - [docs/hot-upgrade.md](hot-upgrade.md) - hot binary upgrade operator guide
 - [docs/worker-mode.md](worker-mode.md) - supervisor / worker operational notes
 - [docs/tuning.md](tuning.md) - kernel, FD limits, production checklist
