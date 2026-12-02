@@ -1,7 +1,7 @@
 # Story 12.11: Upgrades and Reloads Drain Streams Cleanly
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P0
 **Author:** Romain G.
 **Depends on:**
@@ -639,8 +639,15 @@ Depends on: D.
 - [x] Vitest: the dialog text uses the response's delay; an empty
       stream list shows no table; the warning appears with
       `previous_generation`.
-- [ ] Gates of `lorica-frontend.md`; light and dark checked by eye before
+- [x] Gates of `lorica-frontend.md`; light and dark checked by eye before
       the release PR (no browser in the agent environment).
+      *2026-12-02: checked by the owner in both themes on a container
+      of `6e1cf980` with a TCP stream holding two connections and a UDP
+      stream: the confirm dialog loaded the preview, showed the 30 s
+      drain from the response and the TCP stream's row (`drain`, 2
+      established), and a confirm without a verifying key showed the
+      refusal and its hint. The previous-generation warning was not
+      shown, there being no previous generation; Vitest covers it.*
 
 ### Lot F: documentation - no cargo
 
@@ -1284,3 +1291,4 @@ otel` (989), the forked crates (915), the rustls line (592) and
 | 2026-11-18 | 0.10 | Lot F, the `docs/streams.md` and CHANGELOG parts: the upgrade section and the Added, Changed and Fixed entries (no fd-transfer Fixed line, per the Lot A correction); with the other documentation pass's boxes, every box of the Lot is ticked. Status InProgress. | Romain G. |
 | 2026-11-21 | 0.11 | D-d amended for the defect Story 12.12 Lot L found (a hot downgrade to 1.10.7 served a TCP stream's port as an HTTP listener): a table holding a key a 1.10.x receiver would misfile goes chunked at any size, and the chunked header leads with `0xFF` so a 1.10.x receiver refuses it with `EINVAL` instead of asserting. | Romain G. |
 | 2026-12-02 | 0.12 | Story 12.12 Lot O, the release run with the machine alone: `12.11-iv1-stream-ssh-drained-by-upgrade` and the three handover scenarios PASS in `hot-upgrade`, every profile passing; Lot G's last box ticked, the run time noted. Lot E's light and dark eye check stays open, so the Status stays InProgress. | Romain G. |
+| 2026-12-02 | 0.13 | Lot E's eye check done by the owner in light and dark on a container of `6e1cf980` (the confirm dialog's preview, drain delay and stream table, and the refusal without a verifying key). Every Lot done. Status Review. | Romain G. |
