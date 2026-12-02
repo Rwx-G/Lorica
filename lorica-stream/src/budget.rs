@@ -31,8 +31,9 @@
 //!    node, so the worst case puts every connection or session on one
 //!    worker, and that is what is counted;
 //! 3. in the supervisor, which keeps one socket per TCP port, one per
-//!    worker slot per UDP port and the caps memfd of each UDP stream,
-//!    `TCP ports + UDP ports x W + UDP streams` stays within `S`;
+//!    worker slot per UDP port and the caps memfd of each stream, TCP
+//!    and UDP alike, `TCP ports + UDP ports x W + streams` stays within
+//!    `S`;
 //! 4. per source pool (each address of any UDP stream's
 //!    `source_addresses`, and one `default` pool for the UDP streams
 //!    without any), the UDP sessions that leave from it stay within `U`,
@@ -179,16 +180,15 @@ impl StreamDemand {
     }
 
     /// What the stream costs the supervisor with `workers` worker slots:
-    /// one socket per TCP port; one per slot per UDP port, plus the
-    /// stream's caps memfd.
+    /// one socket per TCP port, or one per slot per UDP port, plus the
+    /// stream's caps memfd, which the supervisor holds for every bound
+    /// stream whatever its protocol ([`crate::caps::NodeCapsRegions`]).
     pub fn supervisor_fds(&self, workers: u32) -> u64 {
-        match self.protocol {
+        let sockets = match self.protocol {
             StreamProtocol::Tcp => self.listen_sockets,
-            StreamProtocol::Udp => self
-                .listen_sockets
-                .saturating_mul(u64::from(workers))
-                .saturating_add(1),
-        }
+            StreamProtocol::Udp => self.listen_sockets.saturating_mul(u64::from(workers)),
+        };
+        sockets.saturating_add(1)
     }
 
     /// The UDP sessions the stream may hold on the node, its share of
@@ -311,7 +311,7 @@ pub enum BudgetViolation {
     /// The supervisor would hold more than the stream budget.
     #[error(
         "supervisor fds: {committed} committed (TCP ports + UDP ports x {workers} workers \
-         + one caps memfd per UDP stream) exceed the stream budget of {budget} \
+         + one caps memfd per stream) exceed the stream budget of {budget} \
          (fd limit {fd_limit})"
     )]
     SupervisorFds {
@@ -820,24 +820,24 @@ mod tests {
             demand("tcp", StreamProtocol::Tcp, 100),
             demand("udp", StreamProtocol::Udp, 495),
         ];
-        // 100 + 495 x 64 + 1 memfd = 31,781 > 31,744; one worker holds 595.
+        // 100 + 495 x 64 + 2 memfds = 31,782 > 31,744; one worker holds 595.
         let err = b.check(&streams, 64, DEFAULT_CAP).unwrap_err();
         assert_eq!(
             err,
             BudgetViolation::SupervisorFds {
-                committed: 31_781,
+                committed: 31_782,
                 budget: 31_744,
                 fd_limit: PACKAGED_LIMIT,
                 workers: 64
             }
         );
-        // One port fewer fits: 100 + 494 x 64 + 1 = 31,717.
+        // One port fewer fits: 100 + 494 x 64 + 2 = 31,718.
         let fewer = [
             demand("tcp", StreamProtocol::Tcp, 100),
             demand("udp", StreamProtocol::Udp, 494),
         ];
         let usage = b.check(&fewer, 64, DEFAULT_CAP).expect("fits");
-        assert_eq!(usage.supervisor_fds_committed, 31_717);
+        assert_eq!(usage.supervisor_fds_committed, 31_718);
         assert_eq!(usage.worker_fds_committed, 594);
     }
 
@@ -943,7 +943,7 @@ mod tests {
         let tcp = StreamDemand::of(&tcp);
         assert!(tcp.pool_shares().is_empty());
         assert_eq!(tcp.udp_sessions(), 0);
-        assert_eq!(tcp.supervisor_fds(8), 1);
+        assert_eq!(tcp.supervisor_fds(8), 1 + 1, "the port and the caps memfd");
     }
 
     #[test]
@@ -1200,7 +1200,7 @@ mod tests {
         );
         assert_eq!(view.listen_sockets_used, 3);
         assert_eq!(view.worker_fds_committed, 103);
-        assert_eq!(view.supervisor_fds_committed, 1 + 2 * 8 + 1);
+        assert_eq!(view.supervisor_fds_committed, 1 + 2 * 8 + 2);
         assert_eq!(view.udp_sessions_committed, 100);
         assert!(!view.over_ceiling);
         let json = serde_json::to_value(&view).unwrap();
