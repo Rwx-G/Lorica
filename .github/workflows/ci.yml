@@ -434,7 +434,7 @@ jobs:
         # time fails, which continue-on-error absorbs, and the two steps
         # below still publish what the run measured. A job that runs out
         # of time is cancelled instead, and so is the workflow run.
-        timeout-minutes: 2
+        timeout-minutes: 170
         run: |
           cd tests-e2e-docker
           ./run.sh --build --only-perf --perf-advisory
@@ -453,55 +453,6 @@ jobs:
           name: e2e-perf-results
           path: tests-e2e-docker/results/
           retention-days: 30
-
-  lot-n-probe-default:
-    name: Lot N probe, default condition (throwaway)
-    needs: e2e-perf
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "ran under the default condition; e2e-perf result ${{ needs.e2e-perf.result }}"
-
-  lot-n-probe-always:
-    name: Lot N probe, always (throwaway)
-    needs: [e2e-perf, lot-n-job-timeout]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "e2e-perf result ${{ needs.e2e-perf.result }}; lot-n-job-timeout result ${{ needs.lot-n-job-timeout.result }}"
-
-  lot-n-job-timeout:
-    name: Lot N stand-in, cancelled by its job timeout (throwaway)
-    needs: lint
-    continue-on-error: true
-    timeout-minutes: 1
-    runs-on: ubuntu-latest
-    steps:
-      - run: sleep 600
-
-  lot-n-probe-gate:
-    name: Lot N probe, verify-tag's condition (throwaway)
-    needs: [lint, e2e-perf, lot-n-job-timeout]
-    if: >-
-      !cancelled()
-      && needs.lint.result == 'success'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "ran; e2e-perf result ${{ needs.e2e-perf.result }}"
-
-  lot-n-probe-next:
-    name: Lot N probe, release's condition (throwaway)
-    needs: lot-n-probe-gate
-    if: ${{ !cancelled() && needs.lot-n-probe-gate.result == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "ran after the gate probe"
-
-  lot-n-probe-next-default:
-    name: Lot N probe, default condition after the gate (throwaway)
-    needs: lot-n-probe-gate
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "ran under the default condition after the gate probe"
 
   adcs-harness:
     name: AD CS Kerberos harness
