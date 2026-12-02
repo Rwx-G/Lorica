@@ -1469,11 +1469,12 @@ async fn a_source_at_its_pending_share_is_refused_while_another_is_admitted() {
     let over = h.connect_from(2).await;
     refused_at_accept(&mut h, over, StreamRefusal::SourcePendingCap).await;
     silent.push(h.connect_from(3).await);
+    // Admission takes the region slot before it opens the pending gauge,
+    // so the two meet a moment apart: wait for both.
     wait_until("another source admitted", || {
-        region_pending(&h) == share + 1
+        region_pending(&h) == share + 1 && h.stats().pending == share + 1
     })
     .await;
-    assert_eq!(h.stats().pending, share + 1);
     drop(silent);
     wait_until("every pending slot given back", || {
         region_pending(&h) == 0 && h.stats().pending == 0
