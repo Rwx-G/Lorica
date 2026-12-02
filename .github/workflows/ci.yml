@@ -1105,11 +1105,29 @@ jobs:
     name: Verify tag signature
     timeout-minutes: 10
     # e2e-perf is here so a release waits for its numbers and publishes
-    # them in the run that released; its continue-on-error means it never
-    # holds the release (Story 12.12 AC #5).
+    # them in the run that released, and it never holds the release
+    # (Story 12.12 AC #5). continue-on-error covers a failure, which its
+    # dependents read as success, but not a timeout: a job cancelled by
+    # its timeout-minutes reads as cancelled, and the default condition
+    # skips every job that needs it (Lot N's branch run). So the
+    # condition is written out: every other need succeeded, whatever
+    # e2e-perf's result. !cancelled() still stops it when the run itself
+    # is cancelled.
     needs: [run-on-oldest, test-deb-install, test-rpm-install, test-deb-upgrade, test-rpm-upgrade, test-package-repo, e2e-docker, e2e-l4, e2e-report, e2e-perf, adcs-harness]
     # Only a tag push reaches this. A branch build has no tag to verify.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled()
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.run-on-oldest.result == 'success'
+      && needs.test-deb-install.result == 'success'
+      && needs.test-rpm-install.result == 'success'
+      && needs.test-deb-upgrade.result == 'success'
+      && needs.test-rpm-upgrade.result == 'success'
+      && needs.test-package-repo.result == 'success'
+      && needs.e2e-docker.result == 'success'
+      && needs.e2e-l4.result == 'success'
+      && needs.e2e-report.result == 'success'
+      && needs.adcs-harness.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1142,6 +1160,10 @@ jobs:
     name: Release
     timeout-minutes: 20
     needs: verify-tag
+    # Written out because the default success() weighs every job upstream,
+    # e2e-perf included: its timeout would skip this job after verify-tag
+    # passed (see verify-tag's condition).
+    if: ${{ !cancelled() && needs.verify-tag.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1331,7 +1353,8 @@ jobs:
     name: Deploy package repositories
     timeout-minutes: 10
     needs: release
-    if: needs.release.outputs.publish-site == 'true'
+    # !cancelled() for the same reason as release's condition.
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.publish-site == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
