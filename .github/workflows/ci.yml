@@ -430,6 +430,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run the performance phase (advisory)
+        env:
+          PERF_REPS: "4"
         run: |
           cd tests-e2e-docker
           ./run.sh --build --only-perf --perf-advisory
@@ -448,6 +450,21 @@ jobs:
           name: e2e-perf-results
           path: tests-e2e-docker/results/
           retention-days: 30
+
+  lot-n-probe-default:
+    name: Lot N probe, default condition (throwaway)
+    needs: e2e-perf
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ran under the default condition; e2e-perf result ${{ needs.e2e-perf.result }}"
+
+  lot-n-probe-always:
+    name: Lot N probe, always (throwaway)
+    needs: e2e-perf
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "e2e-perf result ${{ needs.e2e-perf.result }}"
 
   adcs-harness:
     name: AD CS Kerberos harness
