@@ -82,7 +82,7 @@ its live shape is `lorica-api/openapi-automation.yaml`:
 ```
 
 **PUT /api/v1/auth/password**
-- **Purpose:** Change admin password (required on first login)
+- **Purpose:** Change the signed-in user's own password (any role). Required on first login and after an admin reset; since v1.11.0 the server refuses every other call of such a session with `403 password_change_required`
 - **Request:**
 ```json
 {
@@ -129,7 +129,7 @@ its live shape is `lorica-api/openapi-automation.yaml`:
   "path_prefix": "/",
   "backend_ids": ["uuid1"],
   "certificate_id": "uuid",
-  "load_balancing": "round_robin",
+  "load_balancing": "round_robin"
 }
 ```
 - **Response:** Created route object (201)

@@ -1,8 +1,10 @@
 # Bot protection architecture
 
 Author: Romain G.
-Status: Design - implementation lands across v1.4.0 Epic 3
-(stories 3.2 through 3.10).
+Status: Implemented in v1.4.0 (Epic 3, stories 3.2 through 3.10).
+This is the design the epic was built from; where it and the code
+differ, the code (`lorica-challenge`, the route's `bot_protection`
+model in `lorica-config`) is the authority.
 
 This document specifies Lorica's self-hosted bot-protection stack:
 three graded challenge modes (Cookie, JavaScript proof-of-work,
@@ -452,9 +454,11 @@ Each bypass category is a potential vector:
 ## 11. Implementation checklist
 
 The stories below map one-to-one to the ROADMAP entries for
-v1.4.0 Epic 3. This section is the definition-of-done contract -
-an implementation is not complete until every checkbox below is
-ticked.
+v1.4.0 Epic 3. This section was the definition-of-done contract of
+that epic, which shipped in v1.4.0; it is kept as written, unticked,
+as the record of what was asked. The schema change is migration 38
+of `MIGRATIONS` (`lorica-config/src/store/mod.rs`), not the V36
+written below.
 
 - [ ] **3.2** `lorica-challenge` crate: `generate_pow_challenge`,
       `verify_pow`, `generate_captcha_image`, cookie sign / verify

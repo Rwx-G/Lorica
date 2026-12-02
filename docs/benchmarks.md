@@ -55,6 +55,7 @@ HTML reports land under `target/criterion/<bench>/<function>/report/`.
 | ------------- | ----------------- | ---------------------------------------------------- |
 | `lorica`      | `circuit_breaker` | `is_available` (closed/unknown), `record_success`, `record_failure`, 4-thread mixed contention |
 | `lorica`      | `canary_bucket`   | FNV-1a hashing (short / realistic v4 / realistic v6 / 256-IP batch) |
+| `lorica`      | `otel_overhead`   | W3C `traceparent` parse, synthesis and propagation, and the per-request trace context cost (v1.4.0) |
 | `lorica-waf`  | `evaluate`        | Full default CRS ruleset against a clean short request, a noisy realistic request, and a SQLi-matching request |
 
 ## Reference numbers (Linux x86_64, idle host)
@@ -80,8 +81,9 @@ Design `docs/architecture/worker-shared-state.md` § 12 calls for a
 10k+ QPS sustained run against `--workers 4` to validate the cross-
 worker rate-limit bound, shmem hashtable saturation, and the p99
 overhead vs single-process baseline. The built-in `LoadTestEngine`
-(exposed in the dashboard under **Tools -> Load Test** and in the
-API as `POST /api/v1/load-tests/run`) runs this scenario without
+(exposed on the dashboard's **Load Tests** page, and in the API as a
+config under `/api/v1/loadtest/configs` started with
+`POST /api/v1/loadtest/start/{config_id}`) runs this scenario without
 any out-of-process tooling.
 
 **Baseline (single-process)**:
@@ -89,7 +91,7 @@ any out-of-process tooling.
 - Route: `GET /`, 2 healthy backends, token-bucket `rate_limit:
   { capacity: 20, refill_per_sec: 100, scope: per_route }`, WAF on
   (default ruleset), no forward-auth.
-- In the dashboard Load Test tab: `target_qps: 10_000`,
+- On the dashboard's Load Tests page: `requests_per_second: 10000`,
   `duration_s: 120`, `concurrency: 200`. Record p50 / p95 / p99,
   measured QPS, error count.
 
@@ -104,8 +106,9 @@ any out-of-process tooling.
   - The `shmem hashtable saturated at probe limit` warn log
     (emitted from `lorica-shmem`) must not appear during the run.
     If it does, the hashtable size needs a bump in
-    `lorica-shmem::region::SharedRegion` - currently 128 Ki slots
-    per table with a 16-probe chain.
+    `lorica-shmem::region::SharedRegion`: each table holds
+    `WAF_SLOTS` slots (`lorica-shmem/src/region.rs`), probed at most
+    `MAX_PROBE` deep (`lorica-shmem/src/table.rs`).
   - `lorica_supervisor_rpc_outcome_total{kind="config_reload_*",
     outcome="timeout"}` stays at 0 during the run.
 
@@ -136,7 +139,7 @@ the caps that bound it.
 
 ```toml
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "<name>"
