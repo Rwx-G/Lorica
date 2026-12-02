@@ -430,6 +430,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run the performance phase (advisory)
+        # The step's own limit, inside the job's: a step that runs out of
+        # time fails, which continue-on-error absorbs, and the two steps
+        # below still publish what the run measured. A job that runs out
+        # of time is cancelled instead, and so is the workflow run.
+        timeout-minutes: 170
         run: |
           cd tests-e2e-docker
           ./run.sh --build --only-perf --perf-advisory
