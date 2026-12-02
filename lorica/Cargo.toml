@@ -123,7 +123,6 @@ strum = { version = "0.28", features = ["derive"] }
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace", "logs", "internal-logs"] }
 opentelemetry_sdk = { version = "0.33", optional = true, default-features = false, features = ["trace", "logs", "rt-tokio", "internal-logs"] }
 opentelemetry-otlp = { version = "0.33", optional = true, default-features = false, features = ["trace", "logs", "http-proto", "http-json", "grpc-tonic", "reqwest-blocking-client", "tls-ring", "tls-webpki-roots", "internal-logs"] }
-opentelemetry-semantic-conventions = { version = "0.33", optional = true }
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
 
 [dev-dependencies]
@@ -199,7 +198,6 @@ otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
     "dep:opentelemetry-otlp",
-    "dep:opentelemetry-semantic-conventions",
     "dep:tracing-opentelemetry",
     # The OTLP/HTTP exporters are handed a blocking client built on
     # `lorica_tls::http_client` instead of building their own. The

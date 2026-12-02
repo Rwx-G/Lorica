@@ -30,7 +30,7 @@ bstr = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }
 tokio-stream = { workspace = true }
 futures = "0.3"
-arc-swap = "1"
+arc-swap = { version = "1", optional = true }
 async-trait = { workspace = true }
 httparse = { workspace = true }
 bytes = { workspace = true }
@@ -123,7 +123,7 @@ required-features = ["connection_filter"]
 [features]
 default = []
 integration-tests = []
-rustls = ["lorica-tls", "any_tls", "dep:x509-parser", "ouroboros"]
+rustls = ["lorica-tls", "any_tls", "dep:x509-parser", "ouroboros", "dep:arc-swap"]
 any_tls = []
 connection_filter = []
 prometheus = ["dep:prometheus"]

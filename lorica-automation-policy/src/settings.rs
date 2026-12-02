@@ -351,9 +351,7 @@ const fn sorted_setting_names() -> [&'static str; SETTINGS_ALLOWLIST.len()] {
     while sorted < names.len() {
         let mut at = sorted;
         while at > 0 && precedes(names[at], names[at - 1]) {
-            let moved = names[at];
-            names[at] = names[at - 1];
-            names[at - 1] = moved;
+            names.swap(at, at - 1);
             at -= 1;
         }
         sorted += 1;

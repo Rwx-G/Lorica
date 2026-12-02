@@ -309,7 +309,10 @@ lives in.
   calls `Parser::new(..).parse::<List>()` and reads tokens through
   `as_str`). `openssl-probe` left `lorica-core` altogether: its one call
   site was the never-compiled OpenSSL connector, deleted with the other
-  backends (see Removed Components). The `x509-parser`, `strum`, `blake2`,
+  backends (see Removed Components). `arc-swap` is optional in
+  `lorica-core` and turned on by its `rustls` feature, the only
+  connector that uses it, since cargo's `unused_dependencies` lint
+  flags it in the default build and CI denies warnings (1.11.0). The `x509-parser`, `strum`, `blake2`,
   `brotli`, `daggy`, `float-cmp`, `hashbrown`, `i_key_sort`, `rstest` and
   `quick_cache` moves needed none; `lorica-lru` takes `hashbrown` with
   only the `default-hasher` and `inline-more` features. On an upstream

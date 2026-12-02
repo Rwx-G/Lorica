@@ -405,9 +405,9 @@ impl WorkerManager {
                 let c_arg_refs: Vec<&std::ffi::CStr> = c_args.iter().map(AsRef::as_ref).collect();
 
                 let exe_cstr = CString::new(exe_str).expect("CString conversion failed");
-                execv(&exe_cstr, &c_arg_refs).map_err(WorkerError::Exec)?;
-
-                unreachable!()
+                // execv returns only on failure: its Ok type is uninhabited.
+                let Err(errno) = execv(&exe_cstr, &c_arg_refs);
+                Err(WorkerError::Exec(errno))
             }
         }
     }
