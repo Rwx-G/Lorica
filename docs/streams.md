@@ -587,10 +587,12 @@ One task per accepted connection, in five phases
 2. **Pre-forwarding reads**, each bounded in bytes and time and counted
    from accept: a trusted peer's PROXY header, then on a TLS stream the
    ClientHello. Bytes read past what a step needs are kept and replayed
-   to the backend first, unchanged.
-3. **Connect.** A candidate is chosen, checked (local address, source
-   family, circuit breaker), resolved, the source address bound, then
-   connected within `connect_timeout_ms`. Then `TCP_NODELAY` and keepalive
+   to the backend first, unchanged. On a terminating stream this phase
+   ends with the TLS handshake, and the bytes it read go to the TLS
+   layer, not to the backend.
+3. **Connect.** The candidates are resolved, one is chosen, then
+   checked (local address, source family, circuit breaker), the source
+   address bound, then connected within `connect_timeout_ms`. Then `TCP_NODELAY` and keepalive
    are set, the PROXY header is written to the backend, then upstream TLS
    when set, then the replayed bytes.
 4. **Forward** until both directions are closed, a timer fires, or a
@@ -616,7 +618,7 @@ routes:
   node.
 
 A candidate is a linked backend whose health is not `down`, whose
-lifecycle is normal (not draining or closed), whose name resolves, whose
+lifecycle is `normal` (not `closing` or `closed`), whose name resolves, whose
 address is not refused as local, and that this connection has not tried
 yet; `degraded` and not-yet-probed backends are candidates. On a TLS
 stream the choice is made among the matched rule's backends.
@@ -687,9 +689,12 @@ A failed connect moves to another backend at once, up to
 A connection is **never retried once a byte has flowed**: the client's
 first bytes wait in the kernel's receive buffer until a backend is
 connected, which is what makes a retry safe. The connection ends
-`no_healthy_backend` when no attempt could be made, `connect_failed`
-when every attempt failed. A client waits at most `max_connect_attempts
-x connect_timeout_ms` before that.
+`no_healthy_backend` when no attempt could be made, `refused`
+(`backend_cap`) when no attempt could be made and a link's
+`max_active` cap was among the reasons, `connect_failed` when every
+attempt failed. A client waits about `max_connect_attempts x
+connect_timeout_ms` before that, plus the on-demand resolution of a
+name never resolved before.
 
 ### Timeouts and keepalive
 
@@ -724,7 +729,8 @@ then.
 
 Each connection forwards through two fixed buffers of
 `FORWARD_BUFFER_SIZE` (one per direction), allocated once and never
-grown. A direction reads only into an empty buffer, so a slow reader on
+grown; the upload one is as large as the replayed preamble when that is
+larger (up to `CLIENTHELLO_BUFFER` on a passthrough stream). A direction reads only into an empty buffer, so a slow reader on
 one side stops Lorica reading the other: the kernel's receive buffer
 fills and TCP flow control pushes back on the sender. Memory per
 connection is the two buffers, whatever the peers do. `TCP_NODELAY` is
@@ -760,11 +766,14 @@ must not be empty and refuses `/0`:
 - a trusted peer must send a complete header within `MAX_HEADER_LEN`
   bytes and `HEADER_READ_TIMEOUT` of accept
   (`lorica-core/src/protocols/proxy_protocol.rs`), or the connection
-  ends `proxy_header_invalid` before a backend is chosen;
+  ends `proxy_header_invalid` before a backend is chosen (on a TLS
+  stream whose `clienthello_timeout_ms` falls first,
+  `clienthello_timeout`);
 - a peer outside the list is a direct client. It is not made to wait
   for a header, but if its first bytes are a PROXY signature the
-  connection ends `proxy_header_invalid` with nothing forwarded, so a
-  client cannot claim another address;
+  connection ends `proxy_header_invalid` before any of its bytes reach
+  the backend, so a client cannot claim another address (on a stream
+  without TLS the backend connection is already open by then);
 - there is no `optional` mode on streams in 1.11.0: a trusted peer that
   sends no header is refused;
 - the address the header carries is the client for every source control
@@ -826,13 +835,16 @@ Two rules hold, at validation and again at every connect:
 What validation cannot see, and the connect-time check catches: a host
 name is not resolved at validation, and a control plane does not know a
 follower's interface addresses. At connect, a destination the rules
-refuse is never connected; it is skipped and counted
+refuse is never connected. A backend whose addresses are all refused is
+skipped and counted
 (`lorica_stream_candidates_skipped_total{reason="local_destination"}`).
 **A host name that re-resolves to a local address** is excluded from
 that stream only, never marked down in the backend's shared health
-(routes keep using it); every address refused is logged once, with a
-warning, and counted in `lorica_stream_backend_dns_local_excluded_total`.
-A name whose addresses are partly local keeps its other addresses.
+(routes keep using it); the move into that state logs one warning and
+counts once in `lorica_stream_backend_dns_local_excluded_total`, per
+stream and backend, and re-arms once an allowed address appears. A name
+whose addresses are partly local keeps its other addresses, and the
+refused ones are dropped without a count.
 
 Forwarding loops through another node are not detected; they are
 bounded by the caps of each stream.
@@ -844,7 +856,9 @@ A backend given as a host name is resolved by each process, through
 Other NSS sources (LDAP, mDNS, `systemd-resolved`'s own API) are not
 consulted. A name is resolved again at its record's TTL, clamped between
 `DNS_MIN_INTERVAL` and `DNS_MAX_INTERVAL`; a resolution is bounded by
-`DNS_RESOLVE_TIMEOUT`. A failed or empty answer keeps the last good
+`DNS_RESOLVE_TIMEOUT` when scheduled, and by the attempt's remaining
+connect timeout when a connection resolves a name on demand. A failed
+or empty answer keeps the last good
 addresses and retries at the floor; the first failure and the recovery
 each log one warning per backend, and every failure counts in
 `lorica_stream_backend_dns_failures_total`. No notification is raised
@@ -916,7 +930,8 @@ accepted; its clients end `no_healthy_backend`.
 it before matching. A wildcard `*.example.com` covers names at every
 depth (`a.example.com`, `a.b.example.com`), as a route's does. An IP
 address is refused as a server name: an SNI never carries one, and a
-ClientHello whose SNI is an IP literal is read as naming none.
+ClientHello whose SNI is an IPv4 literal is read as naming none; an
+IPv6 literal is not a valid SNI and is refused `invalid_client_hello`.
 
 ### The "no SNI" matcher
 
