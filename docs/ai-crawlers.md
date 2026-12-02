@@ -8,28 +8,13 @@ flows.
 
 ## Built-in registry
 
-Lorica ships 16 curated crawler entries sourced from the
-community-maintained `ai-robots-txt/ai.robots.txt` snapshot
-(2026-05-03), each tagged with a verification mechanism :
-
-| Crawler | Verification | Source |
-|---|---|---|
-| GPTBot | `IpRanges` | https://openai.com/gptbot.json |
-| ChatGPT-User | `IpRanges` | https://openai.com/chatgpt-user.json |
-| OAI-SearchBot | `IpRanges` | https://openai.com/searchbot.json |
-| ClaudeBot | `IpRanges` | https://claude.com/crawling/bots.json |
-| Claude-User | `IpRanges` | (same Anthropic JSON) |
-| Claude-SearchBot | `IpRanges` | (same Anthropic JSON) |
-| anthropic-ai | `IpRanges` | (same Anthropic JSON ; legacy alias) |
-| CCBot | `Rdns` (`.crawl.commoncrawl.org`) | https://commoncrawl.org/ccbot |
-| PerplexityBot | `IpRanges` | https://www.perplexity.ai/perplexitybot.json |
-| Perplexity-User | `IpRanges` | https://www.perplexity.ai/perplexity-user.json |
-| Bytespider | `UaOnly` | (no published verification) |
-| Google-Extended | `UaOnly` | robots.txt-only opt-out token |
-| Applebot / Applebot-Extended | `Rdns` (`.applebot.apple.com`) | https://support.apple.com/en-us/119829 |
-| Amazonbot | `IpRanges` | https://developer.amazon.com/amazonbot |
-| FacebookBot / facebookexternalhit / Meta-ExternalAgent | `IpRanges` | AS32934 (BGP table) |
-| Diffbot | `UaOnly` | (no public verification) |
+The built-in registry is `BUILTIN_CRAWLER_DESCRIPTORS` in
+`lorica-config/src/ai_crawler_registry.rs`: curated entries sourced from
+the community-maintained `ai-robots-txt/ai.robots.txt` snapshot
+(2026-05-03), each with its User-Agent pattern and a verification
+mechanism (below). `GET /api/v1/ai-crawlers/builtin` and the dashboard's
+Settings, AI crawlers, Built-in crawlers list answer it with each entry's
+verification kind, so the list is not repeated here.
 
 Vendor IP-list JSONs ship at `lorica/src/ai_bot/vendor_ips/` paired
 with sibling `.sha256` integrity pins and `.source` provenance
@@ -44,12 +29,13 @@ Three mechanisms drive the per-crawler dispatch :
 - **Rdns** - Forward-confirmed reverse-DNS via `bot_rdns`. The
   cache-only hot path stays sub-millisecond ; cache misses
   fire-and-forget a resolve so the next request from the same IP
-  lands on a hit. Strongest verification (cryptographic), available
-  for ~2 vendors.
+  lands on a hit. Strongest verification, for the vendors that
+  publish a reverse-DNS suffix.
 - **IpRanges** - Vendor-published CIDR list bundled at compile
   time. O(N) linear scan against the bundled `Vec<IpNet>`. Refresh
-  cadence : alongside each Lorica patch release. Available for ~8
-  vendors. The IP MUST be the post-trust-boundary peer IP from
+  cadence : alongside each Lorica patch release. Used for the vendors
+  that publish an IP list; each list's provenance is in its `.source`
+  file. The IP MUST be the post-trust-boundary peer IP from
   `RequestCtx.client_ip` ; reading the raw `X-Forwarded-For` header
   here would let a malicious client claim to be in any vendor's
   CIDR by spoofing XFF.
@@ -101,7 +87,7 @@ Crawlers explicitly.
 ## Custom crawlers (AC #6)
 
 Operators can define their own crawler entries via the API or the
-Settings -> AI crawler registry -> Custom crawlers panel.
+Settings -> AI crawlers -> Custom crawlers panel.
 
 Schema (POST body) :
 
@@ -117,14 +103,16 @@ Schema (POST body) :
 Server-side validation pipeline :
 
 - Regex compiles via `RegexBuilder::size_limit(1<<20).dfa_size_limit(1<<21).case_insensitive(true)`. Bad regex -> HTTP 400.
-- Compiled regex matched against a 20-entry baseline UA corpus
-  (Chrome / Firefox / Safari / Edge / Opera + curl + wget + 7
-  search-bot UAs + facebookexternalhit) ; any baseline match -> HTTP 400.
+- Compiled regex matched against a baseline UA corpus
+  (`BASELINE_UAS` in `lorica-config/src/ai_crawler_registry.rs`: real
+  browsers at several major versions, curl, wget and search-engine
+  bots) ; any baseline match -> HTTP 400.
   This closes the admin `(?i).*` / `Mozilla` privilege-escalation
   path.
-- For `kind=ip_ranges` : each CIDR parses via `ipnet::IpNet::from_str` ; first invalid -> HTTP 400 ; `cidrs.len() <= 64`.
+- For `kind=ip_ranges` : each CIDR parses via `ipnet::IpNet::from_str` ; first invalid -> HTTP 400 ; at most `CUSTOM_CRAWLER_MAX_CIDRS` CIDRs.
 - For `kind=rdns` : `suffixes` non-empty, each entry starts with `.`.
-- POST : total row count < 256.
+- POST : at most `CUSTOM_CRAWLER_MAX_COUNT` custom rows in all
+  (both constants in `lorica-config/src/models/ai_crawler.rs`).
 
 On conflict by `name` (custom matches a built-in), **custom wins**.
 This lets operators override a stale built-in IP list mid-cycle
@@ -226,17 +214,20 @@ vendor publishes :
 
 ```
 # Is request X classified as an AI bot ?
-curl -s -H "Cookie: <session>" \
-  'https://localhost:9443/api/v1/ai-crawlers/test?ua=GPTBot/1.0&route_id=42'
+curl -sk -b "lorica_session=$TOKEN" \
+  'https://127.0.0.1:9443/api/v1/ai-crawlers/test?ua=GPTBot/1.0&route_id=<route-uuid>'
 
 # What does the auto-served /robots.txt look like for route Y ?
-curl -s -H "Cookie: <session>" \
-  'https://localhost:9443/api/v1/ai-crawlers/robots-preview?route_id=42'
+curl -sk -b "lorica_session=$TOKEN" \
+  'https://127.0.0.1:9443/api/v1/ai-crawlers/robots-preview?route_id=<route-uuid>'
 
 # How many AI-bot hits in the last 5 minutes (per-route, per-action) ?
-curl -s -H "Cookie: <session>" \
-  'https://localhost:9443/api/v1/ai-crawlers/stats?route_id=42&window=5m'
+curl -sk -b "lorica_session=$TOKEN" \
+  'https://127.0.0.1:9443/api/v1/ai-crawlers/stats?route_id=<route-uuid>&window=5m'
 ```
+
+`$TOKEN` is a management session, obtained as
+[api.md](api.md#a-first-backend-and-route) shows.
 
 The `/test`, `/robots-preview`, and `/stats` endpoints are
 follow-ups to the v1.6.0 base CRUD release ; for the long-range
@@ -249,7 +240,9 @@ so the endpoint answers 503 and `/metrics` is the source.
 ## Operator tunables
 
 - Globals : `ai_bot_treat_spoofed_as` (default `Deny`),
-  `ai_bot_inject_headers` (default `true`).
+  `ai_bot_inject_headers` (default `true`), both editable on the
+  Settings page, AI crawlers, Global policy, since 1.11.0 (before, only
+  through `PUT /api/v1/settings`).
 - Per-route : `ai_bot_policy` (default `Off`),
   `ai_bot_spoofed_fallback` (default `None` = inherit global),
   `serve_robots_txt` (default `false`).
