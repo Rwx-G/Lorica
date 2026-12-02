@@ -348,6 +348,21 @@ seed_route() {
 seed_route perf-lorica
 seed_route perf-lorica-baseline
 
+# No log retention on either proxy. Retention runs once an hour from each
+# process's start, and both proxies start together on the same cpuset: an
+# hour into the phase, by then holding millions of access rows from the
+# NFR1 runs, both trim at once, and each one's pass slows the other's runs
+# as much as its own. The p99 of whichever repetition sits on that minute
+# then stands for neither version, and its interval swallows the check.
+# What the pass costs a busy node is a property of its own, not of the
+# proxy overhead NFR1 compares.
+for svc in perf-lorica perf-lorica-baseline; do
+    kept=$(api "$svc" PUT /api/v1/settings '{"access_log_retention":0}' --field data.access_log_retention)
+    [ "$kept" = 0 ] || die "access log retention on ${svc} is ${kept}, not 0"
+done
+kept=$(api perf-lorica PUT /api/v1/settings '{"stream_access_log_retention":0}' --field data.stream_access_log_retention)
+[ "$kept" = 0 ] || die "stream access log retention on perf-lorica is ${kept}, not 0"
+
 IPERF_BACKEND=$(api perf-lorica POST /api/v1/backends \
     "{\"name\":\"perf-iperf\",\"address\":\"${BACKEND_IP}:5201\",\"health_check_enabled\":false}" --field data.id)
 CONNECT_BACKEND=$(api perf-lorica POST /api/v1/backends \
