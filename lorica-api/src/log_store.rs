@@ -99,6 +99,25 @@ const AUDIT_CHUNK: i64 = 2_000;
 /// chunk, which WAL with `synchronous=NORMAL` makes cheap.
 pub(crate) const LOG_RETENTION_CHUNK: u64 = 2_000;
 
+/// How long a row-capped retention pass sleeps between two chunks.
+///
+/// Chunked, the pass no longer holds the connection, but run chunk
+/// after chunk it still keeps one core busy for as long as it lasts:
+/// tens of seconds on a node that logged millions of rows in the hour,
+/// on a core the proxy workers may share. Twice a chunk's usual length
+/// keeps the pass to about a third of a core, for a pass about three
+/// times as long, which an hourly job can afford.
+pub(crate) const LOG_RETENTION_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// What a production retention pass does between two chunks: sleep
+/// [`LOG_RETENTION_PAUSE`], then go on unless the process's shutdown
+/// has begun. A pass is a blocking task the runtime waits for on its
+/// way out, and the rows it leaves are the next pass's.
+pub(crate) fn pause_between_retention_chunks() -> bool {
+    std::thread::sleep(LOG_RETENTION_PAUSE);
+    !crate::shutdown::token().is_cancelled()
+}
+
 /// How old an audit row is, for day-based retention: when this store
 /// received it for a fanned-in row, its own timestamp for a local one
 /// (the same clock). `received_at` is empty on rows older than the
@@ -1151,7 +1170,7 @@ impl LogStore {
             max_entries,
             drain_cursor,
             LOG_RETENTION_CHUNK,
-            || {},
+            pause_between_retention_chunks,
         )
     }
 
@@ -1173,7 +1192,9 @@ impl LogStore {
     /// Between chunks the connection is released with a fair unlock, so
     /// a writer or a reader already waiting on it runs before the next
     /// chunk, and `between_chunks` is called with it released (the
-    /// production callers pass a no-op; the tests take the lock there).
+    /// production callers pass [`pause_between_retention_chunks`]; the
+    /// tests take the lock there). The pass ends there, short of its
+    /// target, when `between_chunks` returns `false`.
     ///
     /// `undrained` counts the deleted rows above `drain_cursor`. Each
     /// chunk's share is counted under the same lock as that chunk's
@@ -1190,7 +1211,7 @@ impl LogStore {
         max_entries: u64,
         drain_cursor: Option<u64>,
         chunk_rows: u64,
-        mut between_chunks: impl FnMut(),
+        mut between_chunks: impl FnMut() -> bool,
     ) -> Result<RetentionOutcome, String> {
         let sql_int = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         let (target, last_id) = {
@@ -1242,10 +1263,9 @@ impl LogStore {
             // A plain unlock followed by this loop's next lock can win the
             // connection back before a waiting writer wakes.
             parking_lot::MutexGuard::unlock_fair(conn);
-            if outcome.deleted >= target {
+            if outcome.deleted >= target || !between_chunks() {
                 return Ok(outcome);
             }
-            between_chunks();
         }
     }
 
@@ -1760,7 +1780,7 @@ impl LogStore {
             max_entries,
             drain_cursor,
             LOG_RETENTION_CHUNK,
-            || {},
+            pause_between_retention_chunks,
         )
     }
 
@@ -5512,29 +5532,96 @@ mod retention_loss_tests {
 
     /// Write one row into `table`.
     fn insert_one(store: &LogStore, table: RowCappedTable, n: u64) {
+        insert_rows(store, table, n..n + 1);
+    }
+
+    /// Write one row per number of `numbers` into `table`, in one batch.
+    fn insert_rows(store: &LogStore, table: RowCappedTable, numbers: std::ops::Range<u64>) {
         match table {
-            RowCappedTable::Access => store.insert(&access_entry(n)).expect("access row"),
+            RowCappedTable::Access => store
+                .insert_batch(&numbers.map(access_entry).collect::<Vec<_>>())
+                .expect("access rows"),
             RowCappedTable::Waf => store
-                .insert_waf_event(&lorica_waf::WafEvent {
-                    rule_id: 942100,
-                    description: format!("event {n}"),
-                    category: lorica_waf::RuleCategory::SqlInjection,
-                    severity: 5,
-                    matched_field: "query".into(),
-                    matched_value: "x".into(),
-                    timestamp: "2026-09-09T12:00:00Z".into(),
-                    client_ip: "192.0.2.10".into(),
-                    route_hostname: "example.com".into(),
-                    action: "blocked".into(),
-                })
-                .expect("WAF row"),
+                .insert_waf_events_batch(
+                    &numbers
+                        .map(|n| lorica_waf::WafEvent {
+                            rule_id: 942100,
+                            description: format!("event {n}"),
+                            category: lorica_waf::RuleCategory::SqlInjection,
+                            severity: 5,
+                            matched_field: "query".into(),
+                            matched_value: "x".into(),
+                            timestamp: "2026-09-09T12:00:00Z".into(),
+                            client_ip: "192.0.2.10".into(),
+                            route_hostname: "example.com".into(),
+                            action: "blocked".into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .expect("WAF rows"),
             RowCappedTable::Stream => store
-                .insert_stream_batch(&[crate::stream_logs::StreamLogEntry::from_connection(
-                    &crate::stream_logs::test_support::tcp_connection(
-                        lorica_config::models::StreamEndReason::ClientClose,
-                    ),
-                )])
-                .expect("stream row"),
+                .insert_stream_batch(
+                    &numbers
+                        .map(|_| {
+                            crate::stream_logs::StreamLogEntry::from_connection(
+                                &crate::stream_logs::test_support::tcp_connection(
+                                    lorica_config::models::StreamEndReason::ClientClose,
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .expect("stream rows"),
+        }
+    }
+
+    /// The production pass over `table`: what the hourly loop calls.
+    fn production_pass(store: &LogStore, table: RowCappedTable, keep: u64) -> RetentionOutcome {
+        match table {
+            RowCappedTable::Access => store.enforce_retention(keep, None),
+            RowCappedTable::Waf => store.enforce_waf_retention(keep, None),
+            RowCappedTable::Stream => store.enforce_stream_retention(keep, None),
+        }
+        .expect("retention")
+    }
+
+    #[test]
+    fn the_production_pass_rests_between_its_chunks() {
+        // Run chunk after chunk, a pass over millions of rows kept a core
+        // busy for tens of seconds, a core the proxy workers may share.
+        // Two chunks here, so exactly one rest between them.
+        for table in RowCappedTable::ALL {
+            let (store, _dir) = tmp_store();
+            let rows = LOG_RETENTION_CHUNK + 2;
+            insert_rows(&store, table, 0..rows);
+            let started = std::time::Instant::now();
+            let outcome = production_pass(&store, table, 1);
+            assert!(
+                started.elapsed() >= LOG_RETENTION_PAUSE,
+                "{table:?}: the pass rested between its two chunks"
+            );
+            assert_eq!(outcome.deleted, rows - 1, "{table:?}");
+        }
+    }
+
+    #[test]
+    fn a_pass_told_to_stop_between_chunks_keeps_what_it_has_not_reached() {
+        // A pass is a blocking task the runtime waits for on its way out:
+        // at shutdown it stops after the chunk in hand, and the rows it
+        // leaves are the next pass's.
+        for table in RowCappedTable::ALL {
+            let (store, _dir) = tmp_store();
+            insert_rows(&store, table, 1..21);
+            let mut asked = 0;
+            let outcome = store
+                .trim_oldest_rows(table, 6, None, 4, || {
+                    asked += 1;
+                    false
+                })
+                .expect("retention");
+            assert_eq!(asked, 1, "{table:?}: asked once, after the first chunk");
+            assert_eq!(outcome.deleted, 4, "{table:?}");
+            assert_eq!(ids_of(&store, table).len(), 16, "{table:?}");
         }
     }
 
@@ -5575,6 +5662,7 @@ mod retention_loss_tests {
                     // A writer that gets in between: its row is newer than
                     // the pass's bound and is not part of it.
                     insert_one(&store, table, 100 + handoffs);
+                    true
                 })
                 .expect("retention");
             assert_eq!(outcome.deleted, 14, "{table:?}");
@@ -5618,6 +5706,7 @@ mod retention_loss_tests {
                 .trim_oldest_rows(table, 2, Some(1), 2, || {
                     written += 1;
                     insert_one(&store, table, 100 + written);
+                    true
                 })
                 .expect("retention");
             assert_eq!(outcome.deleted, 4, "{table:?}");

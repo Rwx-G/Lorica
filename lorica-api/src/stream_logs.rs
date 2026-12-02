@@ -47,7 +47,8 @@ use strum::VariantArray as _;
 use crate::db::log_db_blocking;
 use crate::error::{json_data, ApiError};
 use crate::log_store::{
-    like_operand, LogStore, RetentionOutcome, RowCappedTable, LIKE_ESCAPE, LOG_RETENTION_CHUNK,
+    like_operand, pause_between_retention_chunks, LogStore, RetentionOutcome, RowCappedTable,
+    LIKE_ESCAPE, LOG_RETENTION_CHUNK,
 };
 use crate::middleware::auth::Session;
 use crate::server::AppState;
@@ -866,7 +867,7 @@ impl LogStore {
             max_entries,
             drain_cursor,
             LOG_RETENTION_CHUNK,
-            || {},
+            pause_between_retention_chunks,
         )
     }
 }
