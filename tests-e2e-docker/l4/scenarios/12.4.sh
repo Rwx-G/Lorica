@@ -59,6 +59,14 @@ api POST /api/v1/certificates "$body" | jq -r .data.id
 
 # File by file, through results/: `docker cp` of a directory onto one
 # that exists nests it instead of replacing its files.
+#
+# The chmod is what lets the backend, which runs as the runner image's
+# unprivileged user, read its key. openssl writes a key 0600 and `docker
+# cp` keeps the mode, while the owner the copy lands with is the host's
+# (the CI runner's user) or root, never that user: the backend's
+# `load_cert_chain` fails, it closes every connection, and Lorica's
+# upstream handshake ends on that close. Docker Desktop on Windows has no
+# Unix mode to carry and hands every file over 0755, which hid it.
 l4d_pki() {
     local f
     l4_client bash -c "$L4D_PKI_SCRIPT" || return 1
@@ -67,7 +75,10 @@ l4d_pki() {
     for f in backend.crt backend.key client-ca.crt; do
         l4_compose cp "streams-client:/tmp/l4d-tls-backend/${f}" "${L4_RESULTS}-l4d-${f}" >/dev/null 2>&1 || return 1
         l4_compose cp "${L4_RESULTS}-l4d-${f}" "tls-backend:/tmp/pki/${f}" >/dev/null 2>&1 || return 1
+        l4_compose exec -T -u root tls-backend chmod 0644 "/tmp/pki/${f}" || return 1
     done
+    l4_compose exec -T tls-backend sh -c 'cat /tmp/pki/backend.crt /tmp/pki/backend.key /tmp/pki/client-ca.crt >/dev/null' \
+        || return 1
 }
 
 l4d_upload() {
