@@ -47,11 +47,12 @@ When bumping the version, update ALL of these files:
 
 ## Documentation
 - [ ] `README.md` - version badge
-- [ ] `README.md` - the roadmap table: the shipped row moves to `Shipped`, and
-      the next version gets its own row
-- [ ] `README.md` - the test counts and the version that opens their
-      paragraph ("At x.y.z the two product-crate steps run ..."), and the
-      two test badges: recount them as "Drift checks" below says
+- [ ] `docs/roadmap.md` - the roadmap table: the shipped row moves to
+      `Shipped`, and the next version gets its own row
+- [ ] `CONTRIBUTING.md` - the test counts and the version that opens their
+      paragraph ("At x.y.z the two product-crate steps run ...", under
+      "Running Tests"), and the two test badges in `README.md`: recount
+      them as "Drift checks" below says
 - [ ] `CHANGELOG.md` - move `[Unreleased]` to `[x.y.z] - YYYY-MM-DD`
 - [ ] `COMPARISON.md` - the `Last updated` line (date and version), and any
       table row the cycle moved. It sat at v1.6.0 until v1.8.0 because nothing
@@ -163,22 +164,24 @@ worth stating rather than discovering:
 A handful of user-visible numbers live in code AND in marketing-style docs, and the docs have drifted twice in the past. Re-run these greps when editing `lorica-waf/` or bumping the version, and update the docs if the numbers moved :
 
 ```bash
-# Test counts quoted in README.md (the paragraph after "Running tests":
-# product-crate steps, forked-crate step, rustls build, Vitest cases and
-# files). CONTRIBUTING.md deliberately quotes none. They drift every
+# Test counts quoted in CONTRIBUTING.md (the paragraph after the
+# commands under "Running Tests": product-crate steps, forked-crate
+# step, rustls build, Vitest cases and files, and the next paragraph's
+# end-to-end binary count). Nothing else quotes them. They drift every
 # cycle that adds a test and nothing recomputes them. Sum the per-binary
 # results rather than trusting the last edit.
 #
-# README.md carries the product-crate figure TWICE, in that paragraph
-# and in the `Lorica%20Tests-N` shields badge at the top, and the forked
-# figure twice too, in the paragraph and in the `Pingora%20Tests-N` badge. The badges are the ones that get
+# The product-crate figure is written TWICE, in that paragraph and in
+# the `Lorica%20Tests-N` shields badge at the top of README.md, and the
+# forked figure twice too, in the paragraph and in the
+# `Pingora%20Tests-N` badge. The badges are the ones that get
 # missed: the product badge was left behind three separate times during
 # the v1.9.0 cycle, and the forked badge and comment disagreed at its
 # end. Grep for the OLD numbers after editing, not for the new ones,
 # and expect zero hits:
-#   grep -n '<old count>' README.md
+#   grep -n '<old count>' README.md CONTRIBUTING.md
 # The figures are those of the CI `Test` job's own steps, whose crate
-# lists README.md prints rather than copies: the product figure sums the
+# lists CONTRIBUTING.md prints rather than copies: the product figure sums the
 # product-crate step and the binary-crate step, the forked figure is the
 # forked-crate step alone (the rustls build, quoted on its own, reruns
 # most of `lorica-core`'s and `lorica-lb`'s tests). Run each step and sum
@@ -198,6 +201,8 @@ grep -E '^\s+run: cargo test' .github/workflows/ci.yml | sed -E 's/^\s+run: //'
 # `description: "..."` per rule struct (both vecs).
 grep -c 'description: "' lorica-waf/src/rules.rs
 grep -rn 'OWASP-inspired\|OWASP CRS' README.md COMPARISON.md docs/
+# The dashboard tour quotes the count without naming OWASP:
+grep -n '[0-9]\+ WAF rules\|[0-9]\+ rule toggles' docs/dashboard.md
 
 # Crate counts quoted in README.md and CONTRIBUTING.md ("a Rust
 # workspace with N crates: F forked from Cloudflare Pingora and P

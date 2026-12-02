@@ -17,8 +17,9 @@
 > Automation paths never appear in `openapi.yaml`: that document declares
 > one server and one security scheme (the session cookie), which is false
 > of the automation plane. A reader who checks only the first misses the
-> entire automation surface. The README "REST API Reference" is the
-> human-readable summary of the management plane.
+> entire automation surface. [docs/api.md](../api.md) is the
+> human-readable summary of the management plane: authentication,
+> conventions and areas, with the endpoint list left to `openapi.yaml`.
 
 ## API Integration Strategy
 
