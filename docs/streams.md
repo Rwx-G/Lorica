@@ -1271,7 +1271,8 @@ and counted; existing ones are unaffected.
 A stream that reaches its share of the ceiling is counted
 (`lorica_stream_ceiling_reached_total`) and raises one
 `stream_udp_ceiling_reached` notification per node per incident, re-armed
-once its sessions fall below `CEILING_REARM_PERCENT` of the ceiling.
+once its sessions fall below `CEILING_REARM_PERCENT` of that share, its
+`udp.max_sessions`.
 
 ### Datagram size
 
@@ -1472,8 +1473,10 @@ counterpart.
 ### Refusals are counted, and their log rows are rate-limited
 
 Every refusal increments `lorica_stream_refused_total{stream_id,reason}`.
-The access-log rows of refusals are limited per stream and reason to one
-row per worker every `REFUSAL_LOG_WINDOW` (`lorica-stream/src/refusal_log.rs`),
+The access-log rows of refusals, and of the ends before forwarding
+(`clienthello_timeout`, `proxy_header_invalid`), are limited per stream
+and word to one row per process (each worker, or the single process)
+every `REFUSAL_LOG_WINDOW` (`lorica-stream/src/refusal_log.rs`),
 then one `refusals_suppressed` row carrying the count, so an attacker
 cannot choose the write rate of the log sinks. The counters always count
 everything.
@@ -1499,10 +1502,10 @@ axis that could confine a listen address or a port. So:
   CIDRs, local backends, and custom health-check payloads (a token with
   `backends:write` may pick a named template, never write a payload; see
   [health checks](health-checks.md));
-- a token may not change the address of a backend that a stream with
-  `allow_local_backend` forwards to, and may not delete a backend a
-  stream links (`409`, naming the streams only to a token that holds
-  `streams:read`).
+- a token may not change the address of a backend any stream links
+  (`403`), whether or not the stream sets `allow_local_backend`, and may
+  not delete one (`409`); both refusals name the streams only to a token
+  that holds `streams:read`.
 
 Read-tier tokens minted before 1.11.0 do not carry `streams:read`; mint
 a new one to see the stream reads and tools.
@@ -1518,7 +1521,7 @@ reason of its own. The word lists are closed enums, and every surface
 
 | List | Source | Published in `openapi.yaml` |
 |---|---|---|
-| End reasons | `StreamEndKind` (`lorica-config/src/models/stream.rs`) | the `end_reason` filter of `/api/v1/stream-logs` |
+| End reasons | `StreamEndKind` (`lorica-config/src/models/stream.rs`) | not enumerated; an unknown `end_reason` filter of `/api/v1/stream-logs` is a `400` listing the accepted words |
 | Refusal reasons | `StreamRefusal`, same file | `StreamRefusal` |
 | Datagram drop reasons | `DatagramDropReason`, same file | `StreamDatagramDropReason` |
 | Bind failure kinds | `lorica_stream::state` | `StreamBindFailureKind` |
@@ -1550,7 +1553,8 @@ reason; one closed at the drain deadline gets the drain's reason.
 ### The stream access log
 
 Every TCP connection and every UDP session writes **one row when it
-ends**, and so does every refusal (within the limit above). The row
+ends**, and so does every refusal or end before forwarding (within the
+limit above). The row
 (`StreamLogEntry` in `lorica-api/src/stream_logs.rs`) carries the
 stream, the protocol, the local port (which tells the ports of a range
 apart), the client address and port (the one a trusted PROXY header
@@ -1590,7 +1594,8 @@ connections or sessions, accepted, ended by end reason, refused by
 refusal word, datagrams dropped by reason, bytes and datagrams each way,
 connect attempts, retries, breaker denials and skipped candidates; the
 PROXY header, ClientHello and handshake outcomes, the `no_sni`, ECH and
-SNI-mismatch counts and the matches per rule; and per (stream, backend):
+SNI-mismatch counts and the matches per rule, UDP ceiling hits and
+unknown GeoIP lookups; and per (stream, backend):
 active connections, connects, bytes, connect failures by kind, connect
 latency as a histogram, upstream TLS failures; per backend, DNS failures
 and local exclusions. Examples:
@@ -1611,9 +1616,10 @@ stream's series disappear with it.
 Two families sit beside the stream ones:
 `lorica_stream_sla_breach_total{stream_id, threshold_kind}`, and
 `lorica_log_sink_up{sink}` (`syslog`, `otlp`), which is 1 when the sink
-consumer is connected (syslog) or its last export succeeded (OTLP). With
-several workers it reports the **lowest** worker's value, so one worker
-that lost its sink shows as 0. A syslog sink over UDP is "up" when its
+consumer is connected (syslog) or its last export succeeded (OTLP). It
+reports the **lowest** value of any process, the workers and the
+supervisor (which ships the audit rows), so one process that lost its
+sink shows as 0. A syslog sink over UDP is "up" when its
 socket is open, which proves no delivery.
 
 ### SLA per stream
@@ -1634,10 +1640,12 @@ follower's figures.
   bound, and a latency sample either way; one that reached none
   (`connect_failed`, `no_healthy_backend`) is a failure.
 - **UDP, owed responses:** a session answered by its backend is a
-  success; one ended by an ICMP error, or that idled out unanswered, is a
+  success; one ended by an ICMP error, that idled out unanswered, or
+  that reached no backend (`connect_failed`, `no_healthy_backend`) is a
   failure. **UDP availability carries no latency.**
 - **UDP, owed none** (one-way or `unbounded_responses`): a session is
-  judged at its end, a success unless an ICMP error ended it.
+  judged at its end, a success unless it ended `connect_failed` (an ICMP
+  error, or a socket or source-bind failure) or `no_healthy_backend`.
 
 A breach or a recovery raises the existing `sla_breached` /
 `sla_recovered` notifications with `target = stream`.
@@ -1659,8 +1667,11 @@ keeps its last addresses, and the failure shows as a warning and in
 
 ### In a fleet
 
-Followers send their stream rows and stream SLA to the control plane
-with the rest of their telemetry. While the control plane runs a release
+Followers send their stream rows to the control plane with the rest of
+their telemetry. The stream SLA is not sent: on a control plane,
+`?node=<node_id>` on the stream SLA reads pulls it from that follower
+when asked, and a follower that does not report stream SLA answers it
+with a `409` ([cluster.md](cluster.md#sla-one-node-at-a-time)). While the control plane runs a release
 older than its followers' (the mixed-version window of an upgrade), the
 rows **wait** on the follower and are sent once the control plane is
 upgraded; they are lost only if the follower's own retention removes
@@ -1678,9 +1689,9 @@ logs and SLA. Enable and Disable act on `enabled` alone. Deleting a
 stream says how long its connections will drain (`worker_drain_timeout_s`)
 and that they end with `config_removed`.
 
-**The form** is a drawer with up to six tabs, General, Backends, TLS,
-Connection, UDP and Protection, showing only those the stream's protocol
-and TLS mode take (`STREAM_TABS` and `tabsFor` in
+**The form** is a drawer whose tabs follow the stream's protocol and
+TLS mode, showing only those the shape takes (`STREAM_TABS` and
+`tabsFor` in
 `lorica-dashboard/frontend/src/lib/stream-form.ts`). The form copies no
 range: the server validates, and an error is shown on the tab holding
 the field, or on General when the stream's shape does not show that
@@ -1693,11 +1704,12 @@ read-only.
 **Badges** mark a setting that widens what a stream exposes, or a state
 that needs attention. They are defined, with their tooltips, in
 `STREAM_BADGES` (`lorica-dashboard/frontend/src/lib/streams.ts`), and
-each corresponds to a setting described on this page: a failed bind (the
-tooltip names each failing node, its kind, port and OS error), unbounded
-UDP responses, a `no_sni` rule (suffixed "allowlisted" or
-"acknowledged"), a local backend, upstream TLS that verifies nothing, and
-"drains on upgrade". 1.11.0 has no silent-client or transparent-mode
+each corresponds to a setting or a state described on this page (a
+failed bind's tooltip names each failing node, its kind, port, OS error
+and since when; the unbounded-responses and `no_sni` badges say
+"allowlisted" when the stream has a source allowlist, and the `no_sni`
+one "acknowledged" otherwise when `no_sni_acknowledged` is set). 1.11.0
+has no silent-client or transparent-mode
 badge, since neither feature is in this release.
 
 **Live counters are this node's.** The page polls `GET
