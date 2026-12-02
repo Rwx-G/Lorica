@@ -2753,6 +2753,17 @@ pulled images.
     differs from `9eb7214b` by the two fixes alone. actionlint clean at
     every step. The PR's run on that commit is the first full
     performance phase on a hosted runner.
+  - **That run's L4 phase** (46966787189, on `bc7f3b62`) failed
+    `12.5-ac2-byte-bound`, which had passed on the PR's first run: the
+    victim received 3 of the backend's 4,000-byte answers. The node was
+    right. The allowance is per session (Story 12.5 D-b,
+    `rb + len <= ratio x qb`), and at the default 64 requests per
+    session the spoofer's random ports landed three accepted 60-byte
+    requests on one session before its answer was back, 5,760 bytes
+    earned. The scenario's stream now sets `requests_per_session` to 1
+    (retired at offer time, so every session earns exactly 1,920
+    bytes), IV1 keeps the defaults, and the failure messages carry the
+    counters. Lot E passed locally on the change.
 
 ## File List
 
@@ -2974,6 +2985,8 @@ Lot N's branch run (2026-12-02, PR #70):
   unhandled failure)
 - `tests-e2e-docker/docker-compose.perf.yml` (`perf-client`'s `user`)
 - `tests-e2e-docker/l4/scenarios/12.4.sh` (the backend's key readable)
+- `tests-e2e-docker/l4/scenarios/12.5.sh` (one request per session in
+  the byte-bound scenario)
 
 ## Change Log
 
@@ -3006,3 +3019,4 @@ Lot N's branch run (2026-12-02, PR #70):
 | 2026-11-25 | 0.25 | D-k amended again (maintainer decision): NFR1's baseline is the latest release, 1.10.10, not 1.10.7 (the rollback scenarios keep 1.10.7), and a p99 series is 20 runs per arm; D-g, D-l and the dependency list noted. `docker-compose.perf.yml`, `analyse.py` (`P99_RUNS`, `NFR1_BASELINE`), `run-perf.sh`, a compose check in `test_analyse.py`, `e2e-perf` timeout 180 min, docs and CHANGELOG. | Romain G. |
 | 2026-12-02 | 0.26 | Lot O, the release run (IV1): every pre-existing profile and the L4 phase pass (55 PASS, 4 PARTIAL as planned, 3 NOT-E2E); NFR1 HTTP p99 L0 INCONCLUSIVE twice, traced to the hourly log retention under two owner decisions, then every gated perf check PASS on `6e1cf980`; the AC #7 review of `git diff v1.10.7` (nine commits change pre-existing assertions, none loosens one); N1 recorded, no worker-local breaker cache. Lot O ticked, Lot N's documentation ticked with the results tables in `docs/benchmarks.md` and `docs/streams.md`; Lot N's forced CI run waits for the release PR. | Romain G. |
 | 2026-12-02 | 0.27 | Lot N's branch run on PR #70: a forced failure of `e2e-perf` leaves the run green; a forced job timeout cancelled the run and skipped every default-condition job after it, `verify-tag` included, so the run step got its own limit and `verify-tag`, `release` and `deploy-pages` written-out conditions, proven on a third run; the PR's first run's Linux-only harness failures fixed (TLS backend key, perf client user, exit 2). Lot N ticked, Status Review. | Romain G. |
+| 2026-12-02 | 0.28 | PR #70's run on `bc7f3b62`: `12.5-ac2-byte-bound` saw three 4,000-byte answers reach the victim, earned by sessions that took three requests each under the per-session allowance; the scenario's stream now takes one request per session. | Romain G. |

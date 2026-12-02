@@ -179,12 +179,18 @@ scenario_12_5_iv1_reflection_bounded() {
 # The same flood against a backend answering one datagram of 4,000
 # bytes: every response is past the 1,920 bytes a 60-byte request earns,
 # so the victim receives nothing and the drops are response_byte_bound.
+# The allowance is per session (Story 12.5 D-b, `ratio x qb`), and at the
+# default of 64 requests per session the spoofer's random ports can land
+# three accepted requests on one session before its answer is back, which
+# earns 5,760 bytes and lets one through, as a loaded CI runner showed.
+# One request per session makes "a 60-byte request earns 1,920 bytes"
+# exact; IV1 keeps the defaults.
 scenario_12_5_ac2_byte_bound() {
-    local amp id c vgrams byte_drops forwarded
+    local amp id c vgrams byte_drops forwarded diag
     trap 'l4s_cleanup_streams l4e-bb-' EXIT
     l4s_cleanup_streams l4e-bb-
     amp=$(l4s_backend "$(l4s_ip udp-amplifier):9201" nocheck) || fail "backend: ${amp}"
-    id=$(l4e_create_udp_stream "{\"name\":\"l4e-bb-bytes\",\"protocol\":\"udp\",\"listen_address\":\"$(l4s_ip l4-node)\",\"port_first\":7701,\"backend_ids\":[\"${amp}\"]}") \
+    id=$(l4e_create_udp_stream "{\"name\":\"l4e-bb-bytes\",\"protocol\":\"udp\",\"listen_address\":\"$(l4s_ip l4-node)\",\"port_first\":7701,\"backend_ids\":[\"${amp}\"],\"udp\":{\"requests_per_session\":1}}") \
         || fail "stream create refused: ${id}"
     l4s_wait_bind "$id" bound 5 >/dev/null || fail "the UDP stream did not bind"
 
@@ -193,8 +199,9 @@ scenario_12_5_ac2_byte_bound() {
     vgrams=$(l4s_jq "$L4E_VICTIM" -r .datagrams)
     byte_drops=$(l4e_count "$c" datagrams_dropped response_byte_bound)
     forwarded=$(l4s_jq "$c" -r '.bytes_download_total // 0')
-    [ "$vgrams" -eq 0 ] || fail "the victim received ${vgrams} datagrams of 4,000-byte answers"
-    [ "$forwarded" -eq 0 ] || fail "the stream forwarded ${forwarded} response bytes"
+    diag="counters ${c}; victim ${L4E_VICTIM}"
+    [ "$vgrams" -eq 0 ] || fail "the victim received ${vgrams} datagrams of 4,000-byte answers; ${diag}"
+    [ "$forwarded" -eq 0 ] || fail "the stream forwarded ${forwarded} response bytes; ${diag}"
     [ "$byte_drops" -gt 0 ] || fail "no response_byte_bound drop: $(l4e_reasons "$c" datagrams_dropped)"
     pass "spoofer $(l4s_jq "$L4E_SPOOF" -r .sent) datagrams; victim received nothing, 0 response bytes forwarded; drops $(l4e_reasons "$c" datagrams_dropped); ends $(l4e_reasons "$c" ended)"
 }
