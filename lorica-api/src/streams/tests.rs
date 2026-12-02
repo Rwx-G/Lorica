@@ -1196,8 +1196,8 @@ async fn the_budget_view_answers_this_node_to_operators_and_above() {
         view["worker_fds_committed"],
         3 + pg_held.total() + dns_sessions * lorica_stream::budget::UDP_FDS_PER_SESSION
     );
-    // The TCP port, the UDP ports per worker, the UDP caps memfd.
-    assert_eq!(view["supervisor_fds_committed"], 1 + 2 * 4 + 1);
+    // The TCP port, the UDP ports per worker, a caps memfd per stream.
+    assert_eq!(view["supervisor_fds_committed"], 1 + 2 * 4 + 2);
     // The UDP session ceiling: the default range's ports bind it, the
     // fds left after the other streams being more.
     assert_eq!(view["usable_source_ports"], DEFAULT_RANGE_USABLE_PORTS);
@@ -1349,7 +1349,7 @@ async fn an_import_and_its_preview_refuse_a_stream_the_budget_cannot_hold() {
     // The import and its preview share one write budget, so each case
     // runs on a node of its own. 4,096 fds leave a stream budget of
     // 1,024; the supervisor holds a socket per worker per UDP port and
-    // a caps memfd per UDP stream, so 1,000 ports on two workers need
+    // a caps memfd per stream, so 1,000 ports on two workers need
     // 2,001.
     let fresh_node = || async {
         let mut node = Node::standalone().await;

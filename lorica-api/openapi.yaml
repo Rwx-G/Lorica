@@ -1528,7 +1528,7 @@ paths:
         worker holds its listening sockets plus what each stream's engine
         declares at its ceiling within `S`; the supervisor, which keeps
         one socket per TCP port, one per worker per UDP port and one caps
-        memfd per UDP stream, holds its share within `S` too; the node's
+        memfd per stream, holds its share within `S` too; the node's
         listening sockets stay within `stream_listen_socket_cap`; and the
         UDP sessions leaving from each source pool stay within the node's
         usable ephemeral ports (Story 12.5), which with the fds sets the
@@ -2655,8 +2655,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "409":
           description: >-
-            A read naming a follower (`?node=`) that holds no session or
-            refused the pull, or a write on a follower in read-only mode.
+            A clear on a follower, which is read-only outside break-glass:
+            the answer names the control plane.
           content:
             application/json:
               schema:
@@ -11753,7 +11753,7 @@ components:
           format: int64
           description: >-
             TCP ports plus UDP ports times `worker_count`, plus one caps
-            memfd per UDP stream, against `stream_budget`.
+            memfd per stream, against `stream_budget`.
         worker_drain_timeout_s:
           type: integer
           description: The `worker_drain_timeout_s` setting.

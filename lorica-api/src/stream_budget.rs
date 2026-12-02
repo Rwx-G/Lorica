@@ -963,8 +963,8 @@ mod tests {
         assert_eq!(view.listen_socket_cap, settings.stream_listen_socket_cap);
         assert_eq!(view.worker_drain_timeout_s, settings.worker_drain_timeout_s);
         assert_eq!(view.listen_sockets_used, 3);
-        // The TCP port, the UDP ports per worker, the UDP caps memfd.
-        assert_eq!(view.supervisor_fds_committed, 1 + 2 * 2 + 1);
+        // The TCP port, the UDP ports per worker, a caps memfd per stream.
+        assert_eq!(view.supervisor_fds_committed, 1 + 2 * 2 + 2);
         let shares: Vec<(&str, BindStateKind)> = view
             .streams
             .iter()
@@ -1023,7 +1023,7 @@ mod tests {
             report.worker_fds_committed,
             3 + held(&streams[0]) + held(&streams[1])
         );
-        assert_eq!(report.supervisor_fds_committed, 1 + 2 * 2 + 1);
+        assert_eq!(report.supervisor_fds_committed, 1 + 2 * 2 + 2);
         assert_eq!(report.bound_count, 1);
         assert!(!report.truncated);
         let listed: Vec<(&str, StreamBindingState)> = report
