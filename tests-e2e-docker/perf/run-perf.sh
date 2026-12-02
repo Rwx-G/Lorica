@@ -91,6 +91,10 @@ OHA_FIXED_RATE_S=20s
 
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p results
+# The client writes results/ through a bind mount: as the host user, the
+# files are the user's own and a Linux host's 755 directory takes them.
+PERF_CLIENT_USER="$(id -u):$(id -g)"
+export PERF_CLIENT_USER
 RUNS="/results/perf-${TS}.runs.jsonl"
 PHASE_START=$(date +%s)
 

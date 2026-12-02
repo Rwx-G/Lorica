@@ -117,9 +117,14 @@ services:
 
   # The load generator: iperf3, oha, the Python tools, and the driver's
   # API client and analysis (perf/analyse.py), which write results/.
-  # udp_hold.py is the L4 phase's, mounted unchanged (Lot B).
+  # udp_hold.py is the L4 phase's, mounted unchanged (Lot B). It runs as
+  # the host user (PERF_CLIENT_USER, which run-perf.sh sets to `id -u`:`id
+  # -g`, as run.sh does for the L4 report): on a Linux host the bind-mounted
+  # results/ is the host user's, mode 755, and the image's `perf` user
+  # (10001) cannot write there.
   perf-client:
     <<: *perf-tools
+    user: "${PERF_CLIENT_USER:-perf}"
     cpuset: "${PERF_CPUS_LOAD:-4-5}"
     entrypoint: ["sleep", "infinity"]
     volumes:
