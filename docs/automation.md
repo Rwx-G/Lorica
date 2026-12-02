@@ -747,11 +747,11 @@ The reaper runs on a standalone node or a control plane and never on a
 follower, for the reason the listener does not: a follower's
 configuration is replaced by replication, a delete performed locally
 would be undone on the next round, and the control plane's sweep
-removes the rows for the whole fleet. The gate is checked twice, at
-spawn on the role the process started with and at every tick on the
-stored identity, so a node that joins a fleet after boot stops sweeping
-without a restart. A tick that cannot read the identity skips the
-sweep rather than guessing.
+removes the rows for the whole fleet. The reaper runs on every node and
+checks the stored identity at every tick, so a node that joins a fleet
+after boot stops sweeping without a restart, and since 1.11.0 a
+follower that leaves its fleet starts sweeping without one. A tick that
+cannot read the identity skips the sweep rather than guessing.
 
 **Set `ttl_seconds` strictly greater than GitLab's `auto_stop_in`.**
 GitLab stops a review environment by running the `on_stop` job, which
@@ -897,7 +897,7 @@ actually has.
 
 **The access log pages by keyset.** An `offset` has the store read
 and discard every row above the window, so a deep one costs the whole
-prefix on every call. `/logs` therefore answers a `page.next_cursor`
+prefix on every call. `/logs` and `/stream-logs` therefore answer a `page.next_cursor`
 beside `has_more`: the id of the last row returned, or `null` on the
 last window. Send it back as `?before_id=` with the same filters and
 the next window is read directly, however deep it lies; `offset` is
@@ -906,7 +906,8 @@ below `before_id`. `offset` still works as before for a caller that
 wants a few windows and no cursor, with the refusal below. The cursor
 also survives a log that is still growing, where an offset shifts by
 every row recorded between two calls; `after_id` bounds the other end,
-for a caller tailing new rows. `next_cursor` appears on `/logs` alone.
+for a caller tailing new rows. `next_cursor` appears on those two
+reads alone (`/stream-logs` since 1.11.0).
 
 **The WAF counters are not recomputed on every call.** `/waf/stats` counts
 the whole retained table (aggregate passes under the log store's
