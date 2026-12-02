@@ -1963,3 +1963,77 @@ method, the statistics that decide a verdict and how to run it are in
 [Layer-4 parity harness](benchmarks.md#layer-4-parity-harness); in CI
 the phase is advisory, and the local release run on the release machine
 is the gate.
+
+### 1.11.0 results (2026-12-02)
+
+The release run on a 24-CPU Docker Desktop machine (WSL2, 46.7 GiB),
+the machine alone. The scenario matrix comes from the full run on
+commit `0b324829`: every pre-existing profile passed, and the L4 report
+under `--strict` read 55 PASS, 4 PARTIAL, 3 NOT-E2E. The L4 phase passed
+again on `aeb764f3`, which adds an fd budget fix, and the performance
+phase of record ran on `6e1cf980`.
+
+| P1 capability | Result |
+|---|---|
+| TCP proxying | PASS |
+| UDP proxying with idle timeout | PASS |
+| UDP request/response bounds | PASS |
+| TLS passthrough, SNI routing | PASS |
+| ALPN routing | PASS |
+| TLS termination at L4 | PASS |
+| Upstream TLS / mTLS | PASS |
+| PROXY protocol v1/v2 send | PASS |
+| PROXY protocol v1/v2 accept on streams | PASS |
+| PROXY protocol accept on the HTTP listeners | PASS |
+| Round robin, least conn | PASS |
+| Hash / consistent hash on source | PASS |
+| Random / power of two | PASS |
+| Latency-aware selection | NOT-E2E, covered by the engine's tests |
+| Backup backends | PASS |
+| Passive failure detection | PASS |
+| Active health: TCP connect | PASS |
+| Active health: send/expect | PASS |
+| Connection limit per source IP | PASS |
+| Connection limit per listener / backend | PASS |
+| New-connection rate limit | PASS |
+| Bandwidth limit | PASS |
+| IP allow/deny | PASS |
+| GeoIP | PASS |
+| Chosen source address (`proxy_bind`) | PASS |
+| Backend TCP keepalive | NOT-E2E, covered by the engine's tests |
+| Port ranges | PASS |
+| Dynamic reconfiguration | PASS |
+| Connection draining | PASS |
+| Hot binary upgrade | PASS |
+| L4 access log | PARTIAL: rows asserted in the API and in syslog; the dashboard's rendering of them needs a browser |
+| L4 metrics | PASS |
+| Timeouts connect / idle / total | PASS |
+| Upstream DNS re-resolution | PASS |
+| IPv6 | PASS |
+| Session persistence | PASS |
+| Import from an nginx config | NOT-E2E, covered by the dashboard's unit tests |
+
+The other three PARTIALs are outside the matrix and planned so: binding
+port 853 with the capability the systemd unit grants (the unit is not
+booted in e2e), the pre-existing suite unchanged with PROXY accept off
+(the review of the test diff since 1.10.7), and the dashboard's stream
+form (its request body, not a click).
+
+Against nginx `stream`, on the larger layout (proxy on 2 CPUs with 2
+workers):
+
+| Measurement | Lorica / nginx | Threshold |
+|---|---|---|
+| TCP upload throughput | 0.973 | >= 0.9 |
+| TCP upload proxy CPU per GiB | 1.03 | <= 1.15 |
+| TCP download throughput | 0.985 | >= 0.9 |
+| TCP download proxy CPU per GiB | 1.02 | <= 1.15 |
+| Accept to backend connect p99 | 1.07 [0.925, 1.220] | <= 1.5 |
+| UDP hold, 21,766 sessions | every run held, no loss, no eviction | every run holds |
+| PSS per 1,000 UDP sessions, first fill | 3,493 KiB against 10,070 KiB | reported |
+
+HTTP against 1.10.10 (NFR1), with no stream and with an idle one:
+requests per second 1.32 and 1.33 (at least 0.95), p99 at a fixed rate
+0.854 [0.797, 0.920] and 0.850 [0.792, 0.912] (at most 1.05). Every
+gated check passed. The values behind the ratios are in [Layer-4 parity
+harness](benchmarks.md#1110-results-2026-12-02).

@@ -342,3 +342,49 @@ requests to `main` and on pushes of `main` and of tags:
   failure or a timeout of the job does not hold the release.
 
 The gate on performance is the local release run.
+
+### 1.11.0 results (2026-12-02)
+
+The release run's performance phase on commit `6e1cf980`, against
+nginx `stream` for L4 and against 1.10.10 for NFR1. Machine: Docker
+Desktop 29.10.1 on WSL2 (kernel 6.18.33.2), 24 CPUs, 46.7 GiB, the
+machine alone. Larger layout: proxy on CPUs 2-3 with 2 workers, load on
+4-5, backends on 6-7. Ratios are Lorica / nginx, or 1.11.0 / 1.10.10;
+p99 ratios carry their bootstrap 95 % interval. NFR1's fixed rate was
+7,949 requests a second (HTTPS 7,860). The phase took 5,728 s, image
+builds included. Results:
+`tests-e2e-docker/results/perf-20261202T135628Z.json`, not committed.
+
+| Check | Lorica or 1.11.0 | nginx or 1.10.10 | Ratio | Threshold | Verdict |
+|---|---|---|---|---|---|
+| TCP upload throughput | 51.48 Gbit/s (0.7 %) | 52.92 Gbit/s (0.8 %) | 0.973 | >= 0.9 | PASS |
+| TCP upload proxy CPU per GiB | 0.3328 s | 0.3231 s | 1.03 | <= 1.15 | PASS |
+| TCP download throughput | 50.55 Gbit/s (1.2 %) | 51.33 Gbit/s (0.4 %) | 0.985 | >= 0.9 | PASS |
+| TCP download proxy CPU per GiB | 0.3388 s | 0.3328 s | 1.02 | <= 1.15 | PASS |
+| Accept to backend connect p99 | 341.5 us | 318.5 us | 1.07 [0.925, 1.220] | <= 1.5 | PASS |
+| UDP hold, 21,766 sessions (80 % of 27,208, bound by source ports) | 5 of 5 runs held | 5 of 5 runs held | - | every run holds | PASS |
+| PSS per 1,000 UDP sessions, first fill | 3,493 KiB | 10,070 KiB | - | - | reported |
+| NFR1 HTTP requests/s, no stream (L0) | 21,020 | 15,900 | 1.32 | >= 0.95 | PASS |
+| NFR1 HTTP requests/s, idle stream (L1) | 21,140 | 15,900 | 1.33 | >= 0.95 | PASS |
+| NFR1 HTTP p99, L0 | 1.492 ms | 1.748 ms | 0.854 [0.797, 0.920] | <= 1.05 | PASS |
+| NFR1 HTTP p99, L1 | 1.486 ms | 1.748 ms | 0.850 [0.792, 0.912] | <= 1.05 | PASS |
+| NFR1 HTTPS requests/s, L0 / L1 | - | - | 1.30 / 1.32 | - | reported |
+| NFR1 HTTPS p99, L0 / L1 | - | - | 0.879 [0.826, 0.933] / 0.868 [0.812, 0.924] | - | reported |
+
+Throughput values are medians with their spread. The TCP series were
+decided on their second attempt: in the first, one nginx run of five
+had a single worker carry all the proxy's CPU, which measures the
+accept spread and is excluded. No other measurement was re-run. The
+memory row is the first fill of the attempt; later refills of the same
+process cost close to nothing for Lorica (median 11.67 KiB per 1,000
+sessions, spread 811 %), since the allocator keeps what the first fill
+took.
+
+Two earlier runs that day on the commits before it had every gated
+check passing except NFR1 HTTP p99 L0, inconclusive at 1.00 [0.575,
+1.976] and 0.909 [0.558, 1.564]. Both came from one repetition an hour
+into the phase, when the hourly access-log retention of both proxies
+trimmed the rows NFR1 had written. The retention now rests between its
+chunks, and the phase runs both proxies with retention off. Story
+12.12's Lot O notes record the runs, the decisions and the functional
+results.

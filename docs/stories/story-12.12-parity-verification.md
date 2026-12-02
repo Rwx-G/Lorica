@@ -960,20 +960,28 @@ the numbers after O.
       *2026-11-24: the jobs are written and lint clean (Lot N
       Completion Notes); the branch run happens on the release PR, the
       first push that runs this workflow, forced as the notes say.*
-- [ ] Documentation and changelog.
+      *2026-12-02: still open; the release run (Lot O) is local, and the
+      branch run happens on the release PR.*
+- [x] Documentation and changelog.
       *2026-11-24: written except the 1.11.0 numbers, which Lot O adds
       as a dated results table at the end of `docs/benchmarks.md`'s
       "Layer-4 parity harness" and of `docs/streams.md`'s "Parity
       verification".*
+      *2026-12-02: the "1.11.0 results (2026-12-02)" tables added to
+      both, from the Lot O run.*
 
 ### Lot O: the release run - IV1
 
 Allowlist: this story's Dev Agent Record and Change Log only.
 Depends on: every Lot above; every Phase 1 story in Review.
 
-- [ ] The procedure of D-n; results recorded; owner decision recorded
+- [x] The procedure of D-n; results recorded; owner decision recorded
       for any `INCONCLUSIVE`.
-- [ ] The breaker RPC load under a UDP flood (added 2026-11-21, Phase 1
+      *2026-12-02: functional profiles and L4 phase on `0b324829`, L4
+      again on `aeb764f3`, perf of record on `6e1cf980`; NFR1 HTTP p99
+      L0 INCONCLUSIVE twice, two owner decisions, the retention fixes,
+      then PASS. Recorded in the Lot O Completion Notes.*
+- [x] The breaker RPC load under a UDP flood (added 2026-11-21, Phase 1
       audit item N1, maintainer decision). Worker mode, a DNS flood with
       a fresh source port per query at about 30,000 queries a second
       through one UDP stream while HTTP is measured, taken after the
@@ -985,6 +993,12 @@ Depends on: every Lot above; every Phase 1 story in Review.
       NFR1; it is not built otherwise, because it would let a circuit
       stay closed on a worker for the cache's lifetime after the
       supervisor opened it, which changes 12.3 D-g's coordination.
+      *2026-12-02: measured 2026-11-25 after C9, not again on the final
+      head; HTTP p99 moves past NFR1 under a 30,000 q/s flood because
+      the flood saturates the proxy's two cores, not because of the
+      RPC; the RPC rate is derived, not counted (owner decision
+      2026-11-29); no worker-local cache, the published-state fast path
+      `1bc3a4c1` serves its purpose. Lot O Completion Notes, "N1".*
 
 ## Dev Notes
 
@@ -2338,6 +2352,336 @@ pulled images.
     they are: the rollback scenarios and their docs, the `git diff
     v1.10.7` review of 12.8 IV3, and history.
 
+- **Lot O, 2026-12-02, the release run (IV1)**. D-n's procedure, the
+  machine alone (no cargo, no other suite, no other Docker project; the
+  perf phase's guard recorded no foreign container in any attempt of
+  the three runs below). Raw logs and the JSON results are under
+  `tests-e2e-docker/results/` (git-ignored); the perf run of record is
+  `tests-e2e-docker/results/perf-20261202T135628Z.json` with its
+  `perf-summary.md`.
+  - **Commits: the run of record is a composition.** The full run went
+    on the Phase 1 head of the morning; two commits that change code
+    landed after it, so the L4 and performance phases ran again on the
+    later heads and the functional profiles did not.
+
+    | Run | Command | Head | Start (UTC) | Outcome |
+    |---|---|---|---|---|
+    | final7 | `./run.sh --build` | `0b324829` | 08:44:11 | every pre-existing profile and the L4 phase pass; `nfr1-http-p99-l0` INCONCLUSIVE; exit 1, "release blocked pending owner decision" |
+    | final8 L4 | `./run.sh --build --only-l4` | `aeb764f3` | 11:51:27 | L4 report passes on the profiles it runs (below); exit 0 |
+    | final8 perf | `./run.sh --only-perf` | `aeb764f3` | 12:11:02 | `nfr1-http-p99-l0` INCONCLUSIVE again |
+    | final9 perf | `./run.sh --only-perf --build` | `6e1cf980` | 13:56:27 | PERF PHASE PASSED, "ALL E2E TESTS PASSED", exit 0 |
+
+    Code after `0b324829`: `6f90ef5b` (merged as `3f3cc047`) counts a
+    TCP stream's caps memfd in the supervisor's fd budget
+    (`lorica-stream/src/budget.rs`, `lorica-api/src/stream_budget.rs`
+    and its tests), found by the documentation pass, no release
+    affected; final8 L4 ran on it. `8bc1ede4` rests the hourly
+    retention pass between chunks (`lorica-api/src/log_store.rs`,
+    `stream_logs.rs`) and `6e1cf980` touches only
+    `tests-e2e-docker/perf/run-perf.sh`; final9 ran on both. The rest
+    is text: a metric's help string, a code comment and
+    `openapi.yaml` (`ed530c63`). The pre-existing profiles did not run
+    on `aeb764f3` or `6e1cf980`.
+  - **Environment, measured on the day** (`docker info`, `docker
+    version`): Docker Desktop 29.10.1, client and server; 24 CPUs;
+    50,182,352,896 bytes of memory (46.7 GiB); kernel
+    6.18.33.2-microsoft-standard-WSL2; cgroup v2; overlayfs; no
+    container running before the runs. **Recorded by the perf phase** in
+    the JSON's `environment`: the same Docker, kernel and CPU count;
+    layout `large`, 2 workers per proxy, cpusets proxy 2-3, load 4-5,
+    backends 6-7; `lorica 1.11.0` against `lorica 1.10.10`;
+    `lorica_tree_changes` 1, the untracked `.claude/` directory only.
+    Images of final9: `perf-lorica`
+    `sha256:f80304e8ceaba1d2319d958b9cbd463bee436f1ba70211209f734090126fd967`,
+    baseline 1.10.10
+    `sha256:3e3fc1d22aedcdc4d938b649b22c00cc9174b937910bd8dea58d59b3b5619b5a`,
+    `perf-tools`
+    `sha256:4974efcb2c874211b3a83862f9fe2c8763002e077929f31e1b1da1f8f33250ca`,
+    nginx
+    `sha256:8a7280c664b1a205092ffea6443299e6d307fe65b6f946b02028fa311c29fd01`,
+    equal to Lot A's pin. Toolchain 1.100.1: each of the three build
+    logs shows rustup syncing `1.100.1-x86_64-unknown-linux-gnu` before
+    cargo (the Lot A row of the pin table records 1.99.1, the pin of
+    that day; the table is left as recorded). D-n step 3:
+    `git ls-files --eol` reports all 65 `.sh` files under
+    `tests-e2e-docker/` as `w/lf`.
+  - **Phase durations, measured** (replacing D-o's estimates for this
+    machine; `run.sh` prints no time per phase, so the first three rows
+    are read from the log's section order and timestamps and are
+    approximate):
+
+    | Part | Measured | D-o estimate |
+    |---|---|---|
+    | Build, pre-existing profiles and their stream sections (final7, 08:44 to the L4 phase at about 09:24) | about 40 min | 43 + 12 min |
+    | L4 phase, `streams` and `streams-single` (final7, about 09:24 to 09:42) | about 18 min | about 35 min |
+    | L4 phase with its build, `--only-l4` (final8) | about 20 min | - |
+    | Perf phase, no re-run beyond the TCP series' second attempt | 5,606 s, 5,616 s and 5,728 s (final7, final8, final9 with its build), about 93 to 95 min | about 30 min |
+    | Local release run, sequential (final7) | about 2 h 31 min | about 2 h |
+
+    The perf estimate predates 20 runs per p99 arm; the 2026-11-25
+    entry above predicted about 94 min for the larger layout, which is
+    what was measured. 12.11's section in `hot-upgrade` is not timed
+    separately; Lot K measured about 155 s for it.
+  - **Pre-existing profiles (final7)**, every one with 0 failures:
+    single-process 420/420, workers 101, geoip 16, cert-export 39,
+    ai-bot 52, ai-bot-workers 48, rbac 37, rbac-workers 37, audit 17,
+    hot-upgrade 52, log-sinks 23, log-sinks-workers 21, acme 18,
+    capture 163, capture-workers 50, mcp 71, adcs 78; cluster: smoke
+    71, restart 6 and 9, automation 104, cluster MCP 13 and 13. This is
+    the evidence Lot A's open box waits for: the full pre-existing
+    suite passes with the toolchain pin.
+  - **Scenario table (final7, strict report)**: 55 PASS, 4 PARTIAL,
+    3 NOT-E2E, "L4 REPORT PASSED". Per story, profile in brackets where
+    the scenario did not run in `streams` alone:
+
+    | Story | Scenarios |
+    |---|---|
+    | 12.0 | `12.0-matrix-nginx-import-fix` NOT-E2E (12.0's Vitest) |
+    | 12.1 | `12.1-iv1-targeted-stream-binds-on-one-node`, `12.1-iv2-follower-https-port-refused` (cluster); `12.1-ac3-rollback-cold-1.10.7` (streams-single, `schema_migrations` 81 before and after); `12.1-ac3-rollback-hot-1.10.7` (hot-upgrade: 1.10.7 refused the handoff, 1,588 requests, 0 failed) |
+    | 12.2 | `12.2-iv1-bind-and-release-within-5s`, `12.2-iv2-port-in-use-fails-cleanly`, `12.2-ac7-stop-drains-then-exits` (streams and streams-single); `12.2-ac1-udp-group-survives-worker-respawn`, `12.2-ac1-dual-stack-conflict`, `12.2-ac5-budget-refuses-range`; `12.2-ac3-privileged-port-853` PARTIAL |
+    | 12.3 | IV1 to IV4, `backup-backends`, `bandwidth`, `timeouts`, `proxy-bind`, `port-range`; `12.3-matrix-latency-aware-selection` NOT-E2E (12.3 Lot D1's tests), `12.3-matrix-backend-keepalive` NOT-E2E (12.3 Lot C's test) |
+    | 12.4 | `12.4-iv1-sni-passthrough-two-names`, `12.4-iv2-acme-renewal-on-terminating-stream` (acme), `12.4-ac5-two-cas-two-streams`, `12.4-ac4-upstream-mtls`, `12.4-x-key-replication-targeted` (cluster), `12.4-x-edit-changes-shape` |
+    | 12.5 | `12.5-iv1-reflection-bounded`, `12.5-ac2-byte-bound`, `12.5-ac5-table-isolation`, `12.5-iv2-dns-above-capacity-all-answered`, `12.5-x-reply-source-address`, `12.5-x-worker-death-no-leaked-count`, `12.5-ac6-budget-refuses-second-stream`, `12.5-matrix-udp-idle-timeout` |
+    | 12.6 | `12.6-iv1-source-rate-refused-other-served`, `12.6-iv2-geo-deny-tcp-and-udp`, `12.6-iv3-10k-silent-pending-cap`, `12.6-matrix-concurrency-caps` |
+    | 12.7 | `12.7-iv1-redis-paused-marked-down`, `12.7-x-smtp-banner-template`, `12.7-iv2-template-yes-payload-no` (mcp) |
+    | 12.8 | `12.8-iv1-proxy-v2-https-real-client` (geoip), `12.8-iv2-untrusted-and-forged-xff` (geoip and workers); `12.8-iv3-proxy-off-suite-unchanged` PARTIAL (suite) |
+    | 12.9 | `12.9-x-metrics-and-sink-up`, `12.9-x-stream-sla`; `12.9-iv1-end-reasons-in-api-and-syslog` PARTIAL |
+    | 12.10 | `12.10-iv1-dashboard-stream-visible-read-only` PARTIAL (mcp) |
+    | 12.11 | `12.11-iv1-stream-ssh-drained-by-upgrade`, `12.11-x-stream-new-connection-after-upgrade`, `12.11-x-udp-across-upgrade`, `12.11-x-fd-transfer-past-32` (hot-upgrade) |
+    | 12.12 | `12.12-x-harness-self-test` (streams and streams-single), `12.12-fd-reserve-http-unaffected` |
+
+    Every scenario without a profile ran in `streams` and passed. The
+    four PARTIALs, each as D-d planned, with the note the run printed:
+    - `12.2-ac3-privileged-port-853`: bound on 853 as uid 999 with
+      `CAP_NET_BIND_SERVICE` ambient, an unprivileged process refused;
+      not automated: the packaged systemd unit is not booted in e2e,
+      `setpriv` sets the capability as `AmbientCapabilities=` would.
+    - `12.8-iv3-proxy-off-suite-unchanged`: every pre-existing profile
+      passed with PROXY accept off; not automated: that no pre-existing
+      assertion changed is the review of `git diff v1.10.7 --
+      tests-e2e-docker/`, below.
+    - `12.9-iv1-end-reasons-in-api-and-syslog`: the `source_denied`,
+      `refusals_suppressed`, `idle_timeout` and `config_removed` rows,
+      each also a syslog frame with MSGID `stream`; not automated: the
+      dashboard's rendering of those rows (no browser in the suite),
+      asserted in `GET /api/v1/stream-logs`, which the dashboard reads.
+    - `12.10-iv1-dashboard-stream-visible-read-only`: the create is the
+      body the dashboard's stream form sends (12.10 Lot D2's fixture),
+      not a browser click; the stream bound, read on the automation
+      plane and through MCP, writes refused with their audit rows, the
+      backend delete refused naming the stream, the chain verified.
+
+    **final8 L4 on `aeb764f3`**: 42 PASS, 2 PARTIAL (`12.2-ac3` and
+    `12.9-iv1`, same notes), 3 NOT-E2E, 15 NOT-RUN (the scenarios of
+    the `cluster`, `hot-upgrade`, `acme`, `mcp`, `geoip`, `workers` and
+    `suite` profiles, which `--only-l4` does not start, `12.8-iv3` and
+    `12.10-iv1` among them); exit 0. The fd budget fix changes no
+    stream verdict.
+  - **Parity matrix (final7)**, the 37 P1 rows as the report prints
+    them:
+
+    | Capability | Scenarios |
+    |---|---|
+    | TCP proxying | `12.2-iv1-bind-and-release-within-5s` PASS; `12.3-iv1-pg-balance-and-failover` PASS |
+    | UDP proxying with idle timeout | `12.5-iv2-dns-above-capacity-all-answered` PASS; `12.5-matrix-udp-idle-timeout` PASS |
+    | UDP request/response bounds | `12.5-ac2-byte-bound` PASS; `12.5-iv1-reflection-bounded` PASS |
+    | TLS passthrough, SNI routing | `12.4-iv1-sni-passthrough-two-names` PASS |
+    | ALPN routing | `12.4-iv1-sni-passthrough-two-names` PASS |
+    | TLS termination at L4 | `12.4-ac5-two-cas-two-streams` PASS; `12.4-iv2-acme-renewal-on-terminating-stream` PASS |
+    | Upstream TLS / mTLS | `12.4-ac4-upstream-mtls` PASS |
+    | PROXY protocol v1/v2 send | `12.3-iv3-proxy-v2-send-and-accept` PASS |
+    | PROXY protocol v1/v2 accept on streams | `12.3-iv3-proxy-v2-send-and-accept` PASS |
+    | PROXY protocol accept on the HTTP listeners | `12.8-iv1-proxy-v2-https-real-client` PASS; `12.8-iv2-untrusted-and-forged-xff` PASS |
+    | Round robin, least conn | `12.3-iv1-pg-balance-and-failover` PASS |
+    | Hash / consistent hash on source | `12.3-iv1-pg-balance-and-failover` PASS |
+    | Random / power of two | `12.3-iv1-pg-balance-and-failover` PASS |
+    | Latency-aware selection | `12.3-matrix-latency-aware-selection` NOT-E2E |
+    | Backup backends | `12.3-matrix-backup-backends` PASS |
+    | Passive failure detection | `12.3-iv1-pg-balance-and-failover` PASS |
+    | Active health: TCP connect | `12.3-iv2-shared-backend-down-both-planes` PASS |
+    | Active health: send/expect | `12.7-iv1-redis-paused-marked-down` PASS; `12.7-x-smtp-banner-template` PASS |
+    | Connection limit per source IP | `12.6-matrix-concurrency-caps` PASS |
+    | Connection limit per listener / backend | `12.6-matrix-concurrency-caps` PASS |
+    | New-connection rate limit | `12.6-iv1-source-rate-refused-other-served` PASS |
+    | Bandwidth limit | `12.3-matrix-bandwidth` PASS |
+    | IP allow/deny | `12.6-iv2-geo-deny-tcp-and-udp` PASS |
+    | GeoIP | `12.6-iv2-geo-deny-tcp-and-udp` PASS |
+    | Chosen source address (`proxy_bind`) | `12.3-matrix-proxy-bind` PASS |
+    | Backend TCP keepalive | `12.3-matrix-backend-keepalive` NOT-E2E |
+    | Port ranges | `12.2-ac5-budget-refuses-range` PASS; `12.3-matrix-port-range` PASS |
+    | Dynamic reconfiguration | `12.1-iv1-targeted-stream-binds-on-one-node` PASS; `12.2-iv1-bind-and-release-within-5s` PASS |
+    | Connection draining | `12.11-iv1-stream-ssh-drained-by-upgrade` PASS; `12.2-ac7-stop-drains-then-exits` PASS |
+    | Hot binary upgrade | `12.11-iv1-stream-ssh-drained-by-upgrade` PASS; `12.11-x-stream-new-connection-after-upgrade` PASS; `12.11-x-udp-across-upgrade` PASS |
+    | L4 access log | `12.9-iv1-end-reasons-in-api-and-syslog` PARTIAL |
+    | L4 metrics | `12.9-x-metrics-and-sink-up` PASS |
+    | Timeouts connect / idle / total | `12.3-matrix-timeouts` PASS; `12.5-matrix-udp-idle-timeout` PASS |
+    | Upstream DNS re-resolution | `12.3-iv4-local-backend-refused-and-rebind-excluded` PASS |
+    | IPv6 | `12.2-ac1-dual-stack-conflict` PASS |
+    | Session persistence | `12.3-iv1-pg-balance-and-failover` PASS |
+    | Import from an nginx config | `12.0-matrix-nginx-import-fix` NOT-E2E |
+
+  - **Performance, the run of record: final9 on `6e1cf980`**, larger
+    layout, NFR1 fixed rate 7,949 req/s (HTTPS 7,860). Values are
+    Lorica / nginx, or arm / B; spread is IQR over median; p99 ratios
+    carry their bootstrap 95 % interval.
+
+    | Check | Values | Ratio | Attempts | Verdict |
+    |---|---|---|---|---|
+    | TCP upload throughput | 51.48 (0.7 %) / 52.92 (0.8 %) Gbit/s | 0.973 | 2 | PASS |
+    | TCP upload CPU per GiB | 0.3328 / 0.3231 s | 1.03 | 2 | PASS |
+    | TCP download throughput | 50.55 (1.2 %) / 51.33 (0.4 %) Gbit/s | 0.985 | 2 | PASS |
+    | TCP download CPU per GiB | 0.3388 / 0.3328 s | 1.02 | 2 | PASS |
+    | Connection setup p99 | 341.5 / 318.5 us, pooled | 1.07 [0.925, 1.220] | 1 | PASS |
+    | UDP hold, 21,766 sessions (80 % of a ceiling of 27,208, bound by `source_ports`) | 5/5 held each, 0 lost | - | 1 | PASS |
+    | PSS per 1,000 UDP sessions | first fill 3,493 / 10,070 KiB; refills, median 11.67 (spread 811 %) / 10,073 KiB | - | 1 | REPORTED |
+    | NFR1 HTTP rps, L0 | 21,020 / 15,900 req/s | 1.32 | 1 | PASS |
+    | NFR1 HTTP rps, L1 | 21,140 / 15,900 req/s | 1.33 | 1 | PASS |
+    | NFR1 HTTP p99, L0 | 1.492 / 1.748 ms | 0.854 [0.797, 0.920] | 1 | PASS |
+    | NFR1 HTTP p99, L1 | 1.486 / 1.748 ms | 0.850 [0.792, 0.912] | 1 | PASS |
+    | NFR1 HTTPS rps, L0 / L1 | - | 1.30 / 1.32 | 1 | REPORTED |
+    | NFR1 HTTPS p99, L0 / L1 | - | 0.879 [0.826, 0.933] / 0.868 [0.812, 0.924] | 1 | REPORTED |
+
+    The TCP series' first attempt was not conclusive in any of the
+    three runs: one nginx run of five had one worker carry all the
+    proxy's CPU (the accept spread, D-j's exclusion), so the second
+    attempt decided. No other measurement was re-run. The refill PSS
+    is noise around zero, as the allocator keeps what the first fill
+    took; the first fill is the figure to read.
+
+    History, same layout and method:
+
+    | Check | final7 (`0b324829`) | final8 (`aeb764f3`) |
+    |---|---|---|
+    | TCP upload throughput / CPU per GiB | 0.981 / 1.02 | 0.975 / 1.03 |
+    | TCP download throughput / CPU per GiB | 0.993 / 1.01 | 0.992 / 1.01 |
+    | Connection setup p99 | 1.01 [0.940, 1.117] | 0.973 [0.883, 1.067] |
+    | NFR1 HTTP rps L0 / L1 | 1.31 / 1.33 | 1.29 / 1.30 |
+    | NFR1 HTTP p99 L0 | 1.00 [0.575, 1.976] INCONCLUSIVE | 0.909 [0.558, 1.564] INCONCLUSIVE |
+    | NFR1 HTTP p99 L1 | 0.767 [0.551, 1.016] PASS | 0.78 [0.543, 0.964] PASS |
+    | NFR1 fixed rate, HTTP / HTTPS | 8,269 / 7,912 req/s | 8,148 / 7,693 req/s |
+
+    final7 also held UDP 5/5 and reported HTTPS rps 1.31 / 1.32 and
+    HTTPS p99 0.913 [0.830, 1.138] / 0.852 [0.786, 0.935].
+  - **NFR1 history and the owner's decisions.** The INCONCLUSIVE of
+    final7 and final8 comes from one repetition: repetition 16 of
+    `nfr1-http-p99`, which fell about 3,610 to 3,769 s after the perf
+    phase started in each run, carried one arm's p99 far above the
+    others (ms, B / L0 / L1): final7 5.57 / 31.83 / 4.82, final8
+    5.74 / 5.02 / 2.67, and the 2026-11-29 run on `680f4527` 8.38 /
+    1.93 / 17.48; final9 2.28 / 1.51 / 1.64, no spike. L0's p99 sat
+    below B's in 15, 19 and 18 of 20 repetitions (final7, final8,
+    final9), L1's in 18, 17 and 19.
+    - **Decision 1, after final7**: run the L4 and performance phases
+      again on the final head, the machine alone (final8).
+    - **Decision 2, after final8**: investigate before deciding. The
+      investigation found both proxies' hourly retention, whose second
+      tick lands an hour after start on the same cpuset, trimming the
+      millions of rows NFR1 had written: 1.10.10 deletes in one
+      statement on its runtime, 1.11.0 in 2,000-row chunks back to back
+      (`4a828c28`), one contiguous disturbance of about 35 s in
+      per-second windows. Fixes: `8bc1ede4` rests 10 ms between chunks
+      and stops at shutdown; `6e1cf980` sets `access_log_retention` 0
+      on both proxies of the perf phase and `stream_access_log_retention`
+      0 on 1.11.0 (0 is unlimited), so neither arm measures a
+      housekeeping pass. final9 then passed with no re-run.
+    - Earlier in the cycle, 2026-11-29, `4a828c28` had moved the hourly
+      retention DELETE off the supervisor's runtime, where it delayed
+      the breaker RPCs HTTP then awaited, and `cef4d646` (backlog #99)
+      stopped awaiting the HTTP breaker report the same day. Neither
+      was recorded here at the time.
+  - **AC #7, the review behind `12.8-iv3-proxy-off-suite-unchanged`**:
+    `git diff v1.10.7 -- tests-e2e-docker/`, 59 files, 43 of them new
+    (the L4 and perf harnesses). Pre-existing files changed:
+    `Dockerfile` (the toolchain `COPY`), `docker-compose.yml` (the
+    dnsmasq digest, services for the new profiles), `run.sh`
+    (orchestration of the new phases), `test-runner/Dockerfile`
+    (packages and scripts copied), `seed-automation-allowlist.sh`,
+    `test-runner/run-tests.sh`, `test-runner/run-tests-workers.sh`,
+    `test-runner/run-ai-bot-smoke.sh`. Pre-existing assertions modified,
+    by commit:
+
+    | Commit | Assertions changed | Reason |
+    |---|---|---|
+    | `4089a3ca` (1.10.8, released, #59) | `run-tests.sh` section 31: the compression check on route 1 that passed either way became a dedicated `compress.test` route asserting the gzip decode, `Vary`, a cache HIT and a plain body without `Accept-Encoding` | the route compression fix of 1.10.8, merged from `main` |
+    | `bc6ac3cb` | `/echo?compress=1` now fails without gzip instead of accepting either; the rewrite plus compression check inverted, the rewritten body is compressed for a gzip client | compression order (backlog #98) |
+    | `26512306` | section 28: two lenient CORS `ok`s became `fail`s; `Access-Control-Allow-Origin` must equal the request's origin, `Vary: Origin` is required, an unlisted origin gets none | the CORS fix in the same commit |
+    | `6c2cd3c7` | a 400 "engine not initialized" on the WAF blocklist is no longer accepted; the WAF toggle and custom-rule lenient `ok`s asserted; the custom rule's category from xss to ssrf to check the canonical "SSRF"; workers: the unban status codes asserted, and section 18 rebuilt: the route no longer sets `auto_ban_threshold` and `auto_ban_duration_s` (a route's own auto-ban needs a rate limit, so it banned nothing and the lenient `ok`s hid it), the bans now come from the WAF auto-ban and every check can fail | checks that could not fail |
+    | `6219d8bf` | the credentialed Basic auth request is 200 or `fail` | a check that could not fail |
+    | `e099d311` | the probe delete through `assert_status`, plus a 404 after it; the lenient load-test status check replaced by `active` and `config_id` asserted on the long run, whose target moved from `$BACKEND1` (refused by the API, so the block was skipped) to `127.0.0.1:8080` with `error_threshold_pct` 100; the 409 conflict and the abort asserted; the load-test WebSocket upgrade's lenient `ok` became `fail`, the request sent with `-sk --http1.1` | checks that could not fail or were skipped |
+    | `e56fdcd3` | the Host header from `app1.local` (no such route, so every check got a 404 and passed leniently) to `test.local` on the EWMA, slow and timeout, force-HTTPS, `X-Forwarded-Proto` spoof, security headers, body limit, CORS and WebSocket checks; the timeout, slow-ok and force-HTTPS lenient `ok`s became `fail`s; the CORS PUT asserted | checks aimed at a route that did not exist |
+    | `484302e7` | workers: the lenient version check replaced by `/system`'s `proxy.version` equal to the cluster's `build_version` | a check that could not fail |
+    | `372680b3` | `run-ai-bot-smoke.sh` in worker mode: the stats endpoint must answer 503 naming `lorica_ai_bot_total from /metrics`; the 200 and 400 window checks run in single-process mode only | the supervisor holds no 5-minute window under `--workers` and says so, by design |
+
+    Nine commits, one of them released in 1.10.8, change pre-existing
+    assertions. Eight make a check that passed whatever happened able
+    to fail, or follow a product fix of the same commit or cycle; one,
+    `372680b3`, follows a deliberate API change and drops the 400
+    window check in worker mode only. None loosens a check that could
+    fail before, and none touches PROXY protocol, so 12.8's IV3 claim
+    holds: with PROXY accept off the pre-existing suite asserts what it
+    did, or more. Setup, not assertions: `5f9bb5a2` makes
+    `seed-automation-allowlist.sh` and `entrypoint-cluster-follower.sh`
+    rotate the bootstrap password first, the forced password change
+    being enforced; `e6ddb099` (1.10.10) only adds the
+    `X-Forwarded-Proto` checks. `42fd7161` and `5c2e8c36` change
+    assertions added in this cycle, not pre-existing ones. The review of
+    2026-11-24 found none changed against `main`; the commits above
+    landed between 11-29 and 12-01.
+  - **N1, the breaker RPC load under a UDP flood: what exists.**
+    Measured 2026-11-25, after C9 (success reports unawaited, landed
+    2026-11-24) and before `cef4d646` (HTTP report unawaited,
+    2026-11-29); not measured again on the final head. The harness was
+    kept outside the repository and is not committed: the perf compose
+    with CoreDNS and a Python flood of fresh source ports, proxy on 2-3
+    with 2 workers, CoreDNS on 8-11, the flood on 12-15, HTTP at 8,021
+    req/s, 10 repetitions per arm, pooled p99 with and without the
+    flood.
+
+    | Build | Flood | p99 no flood | p99 flood | Ratio |
+    |---|---|---|---|---|
+    | before `c30f72d4` | 30,000 q/s (29,976 sessions/s created and answered) | 1.737 ms | 290.152 ms | 167 |
+    | after `c30f72d4`, two runs | 30,000 q/s | 1.787 / 1.658 ms | 1,313.6 / 972.2 ms | 735 / 586 |
+    | before `c30f72d4` | 10,000 q/s | - | 660.9 ms | 357 |
+    | after `c30f72d4` | 10,000 q/s | - | 120.3 ms | 55 |
+    | after `e92c70aa`, `787e35a5`, `5f6ca541` (the UDP per-session fixes) | 10,000 q/s | 1.564 ms | 4.047 ms | 2.59 |
+    | same, two runs | 30,000 q/s | 2.132 / 2.449 ms | 1,405 / 3,364 ms | 659 / 1,374 |
+
+    - **The breaker RPC rate was never counted**: no metric exists. It
+      is derived from the code and its tests, as the owner decided on
+      2026-11-29: since `1bc3a4c1` an admission reads the state the
+      supervisor publishes in shared memory, so a Closed circuit costs
+      no admission RPC; since `c30f72d4` a worker sends at most one
+      non-probe success report per circuit per 100 ms
+      (`STREAM_SUCCESS_REPORT_WINDOW`), about 20 a second for 2 workers
+      on one stream, against about 30,000 before (one per answered
+      session). `1759bc4c` drops a held success once the circuit has
+      opened; `e0e05627` shares the reporter with HTTP.
+    - **Where the time goes**: the workers' CPU under the 30,000 q/s
+      flood is 37.9 to 39.1 cpu-s per 20 s run, about 1.9 of the 2
+      cores of the proxy's cpuset, in every build; the supervisor's is
+      2.3 to 2.4 cpu-s per run with the flood after the UDP fixes,
+      against 3.1 to 3.2 without it (before coalescing, 3.47 with and
+      2.84 without). HTTP p99 moves past NFR1 under a 30,000 q/s flood
+      because the flood saturates the cores HTTP shares, not because of
+      the RPC. At 10,000 q/s, below saturation, the ratio is 2.59.
+    - **Decision**: the worker-local cache of closed circuits is not
+      built. What would build it is HTTP p99 past NFR1 because of the
+      breaker RPC, and the evidence points at CPU saturation, which
+      such a cache would not change; its purpose, admitting through a
+      Closed circuit without a round trip, is served by the
+      published-state fast path of `1bc3a4c1`, which superseded triage
+      decision 9 and which the owner validated on 2026-11-25. Unlike a
+      cache, the published state does not keep a circuit closed on a
+      worker after the supervisor opened it.
+    - One more run of that day, five repetitions on an experimental
+      image with a ratio of 27, cannot be tied to a commit and is left
+      out.
+  - **IV1.** No `FAIL` in any run. The one `INCONCLUSIVE`, NFR1 HTTP
+    p99 L0, was investigated by the owner's decision and passed on
+    final9 after the retention fixes. The release PR and the bump
+    follow, outside this story; Lot N's forced branch run of CI happens
+    on that PR.
+
 ## File List
 
 Lot A:
@@ -2542,6 +2886,14 @@ NFR1 baseline and p99 runs (2026-11-25, D-k's second amendment):
 - `.github/workflows/ci.yml` (`e2e-perf` comment and timeout)
 - `docs/benchmarks.md`, `docs/streams.md`, `CHANGELOG.md`
 
+Lot O (2026-12-02, the release run):
+
+- `docs/benchmarks.md` ("1.11.0 results (2026-12-02)")
+- `docs/streams.md` ("1.11.0 results (2026-12-02)")
+- `docs/stories/story-12.2-*.md` to `story-12.11-*.md` (Status, the
+  boxes that waited on the run, Change Log)
+- `docs/backlog.md` (row 52)
+
 ## Change Log
 
 | Date | Version | Description | Author |
@@ -2571,3 +2923,4 @@ NFR1 baseline and p99 runs (2026-11-25, D-k's second amendment):
 | 2026-11-24 | 0.23 | Lot N, all but the Lot O numbers and the forced branch run: the e2e suite split into E2E (Docker), E2E (L4) and E2E (performance, advisory, `continue-on-error`), plus an E2E scenario report job that holds the two gating jobs' logs together to `--strict` (deviation from D-m's three jobs: neither job alone is strict); `verify-tag` waits for all four; actionlint clean. `docs/benchmarks.md` "Layer-4 parity harness", `docs/streams.md` "Parity verification", changelog entries. | Romain G. |
 | 2026-11-24 | 0.24 | Lot M's post-audit run on `67573484`, both layouts with D-k's amended method: TCP download 0.989 (the pre-fix FAIL at 0.881 cleared) and every other TCP series passing; larger layout with connect p99 1.44 [1.285, 1.642] and NFR1 HTTP p99 L0 1.02 [0.940, 1.151] inconclusive, small layout passing every gated check; the dry-run task ticked. | Romain G. |
 | 2026-11-25 | 0.25 | D-k amended again (maintainer decision): NFR1's baseline is the latest release, 1.10.10, not 1.10.7 (the rollback scenarios keep 1.10.7), and a p99 series is 20 runs per arm; D-g, D-l and the dependency list noted. `docker-compose.perf.yml`, `analyse.py` (`P99_RUNS`, `NFR1_BASELINE`), `run-perf.sh`, a compose check in `test_analyse.py`, `e2e-perf` timeout 180 min, docs and CHANGELOG. | Romain G. |
+| 2026-12-02 | 0.26 | Lot O, the release run (IV1): every pre-existing profile and the L4 phase pass (55 PASS, 4 PARTIAL as planned, 3 NOT-E2E); NFR1 HTTP p99 L0 INCONCLUSIVE twice, traced to the hourly log retention under two owner decisions, then every gated perf check PASS on `6e1cf980`; the AC #7 review of `git diff v1.10.7` (nine commits change pre-existing assertions, none loosens one); N1 recorded, no worker-local breaker cache. Lot O ticked, Lot N's documentation ticked with the results tables in `docs/benchmarks.md` and `docs/streams.md`; Lot N's forced CI run waits for the release PR. | Romain G. |
