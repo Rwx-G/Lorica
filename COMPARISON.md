@@ -1,12 +1,15 @@
 # Lorica - Competitive Feature Comparison
 
-> Last updated: 2026-11-25 | Lorica v1.11.0
+> Last updated: 2026-12-02 | Lorica v1.11.0
 >
 > **Legend:** Y = Yes | N = No | P = Partial | Paid = Paid/Enterprise only | Plug = Plugin, third-party module or external agent (not built-in) | ? = not verified | - = not applicable
 >
 > **Competitors:** Pingora (framework), Sozu, Nginx OSS, Traefik OSS v3, BunkerWeb, Caddy v2, HAProxy CE
 >
-> **Versions checked (2026-11-04):** Pingora 0.9.1, Sozu 2.3.4, Nginx OSS 1.30.6 (stable branch), Traefik OSS 3.7.17, BunkerWeb 1.6.17, Caddy 2.11.8, HAProxy CE 3.4.7 with Data Plane API 3.4.6.
+> **Versions checked (2026-12-02):** Pingora 0.9.1, Sozu 2.3.7, Nginx OSS 1.30.8 (stable branch), Traefik OSS 3.8.0, BunkerWeb 1.6.18, Caddy 2.11.9, HAProxy CE 3.4.9 with Data Plane API 3.4.8.
+> The layer-4 rows, the rows that held `?` and the cells changed in this pass were
+> checked against these versions' documentation; a cell the check could not
+> settle keeps its value from the 2026-11-04 pass, or `?`.
 >
 > Every cell describes the FREE edition as documented by its own project. The
 > Pingora column is a framework, not a shipped proxy: an `N` there usually
@@ -33,7 +36,7 @@
 | Path rewriting (regex) | Y | N | Y | Y | Y | P | Y | Y |
 | WebSocket proxying | Y | Y | Y | Y | Y | Y | Y | Y |
 | gRPC proxying | Y | Y | Y | Y | Y | Y | Y | Y |
-| gRPC-Web to gRPC bridge | Y | Y | ? | ? | ? | ? | ? | ? |
+| gRPC-Web to gRPC bridge | Y | Y | N | N | Y | ? | Plug | N |
 | HTTP/2 upstream (h2c) | Y | Y | Y | Y | Y | Y | Y | Y |
 | HTTP/3 (QUIC) | N | N | N | P | Y | Y | Y | Y |
 | TLS termination | Y | Y | Y | Y | Y | Y | Y | Y |
@@ -42,21 +45,26 @@
 | Catch-all fallback host | Y | P | Y | Y | Y | P | Y | Y |
 | Domain redirects (301) | Y | N | Y | Y | Y | Y | Y | Y |
 | Direct status responses | Y | P | Y | Y | Plug | Y | Y | Y |
-| Custom error pages and maintenance mode per route | Y | ? | ? | ? | ? | ? | ? | ? |
-| Response compression (gzip, brotli, zstd) | Y | ? | ? | ? | ? | ? | ? | ? |
+| Custom error pages and maintenance mode per route | Y | P | P | Y | P | P | Y | Y |
+| Response compression (gzip, brotli, zstd) | Y | Y | N | P | Y | Y | P | P |
 | Connection pooling | Y | Y | Y | Y | Y | Y | Y | Y |
 | Sticky sessions (cookie) | Y | P | Y | Y | Y | Paid | Y | Y |
 | Forward auth | Y | N | N | Y | Y | Y | Y | P |
 | Header-based routing | Y | P | Y | Y | Y | N | Y | Y |
 | Canary / traffic split (weighted) | Y | N | N | Y | Y | N | P | Y |
 | Response body rewriting | Y | N | N | Y | Plug | P | Plug | N |
-| TCP/L4 proxying | Y | Y | Y | Y | Y | Y | Plug | Y |
+| TCP/L4 proxying | Y | P | Y | Y | Y | Y | Plug | Y |
 | UDP proxying | Y | N | Y | Y | Y | Y | Plug | Paid |
+| TLS passthrough routed by SNI (layer 4) | Y | P | Y | Y | Y | ? | Plug | Y |
+| TLS termination on a TCP listener | Y | P | N | Y | Y | Y | Plug | Y |
+| PROXY protocol accepted, from trusted sources only | Y | P | P | Y | Y | Y | Y | Y |
+| PROXY protocol sent to backends | Y | N | P | P | Y | ? | Y | Y |
 
 ### Lorica Notes
 
 - **TLS termination** - Lorica terminates TLS with rustls only; no OpenSSL, BoringSSL or s2n is linked. The competitors terminate TLS with their own stacks (Go `crypto/tls` for Traefik, OpenSSL-family libraries for HAProxy).
 - **Host matching** - case-insensitive, and a trailing dot or an IPv6 literal with a port resolves to the same route (canonical hostnames, fixed in v1.10.2); since v1.10.5 an IPv6 literal however it is written, and an IPv4 address only in dotted decimal, as browsers send it.
+- **Layer-4 rows** (v1.11.0) - Lorica sends a PROXY header from TCP streams (v1 or v2) and UDP streams (v2, per datagram), never from HTTP routes; Caddy's row is the reverse, sent from its HTTP transport. Nginx 1.30 sends v1 only, v2 being in the 1.31 mainline, and Sozu accepts and sends v2 only, hence `P`. Pingora's `P` cells are building blocks (`ServerApp`, the L4 connectors, `PreTlsProcess`) with no proxy app on top. HAProxy CE has no general UDP proxying; HAProxy Enterprise does.
 - **Clients dialing an IP** (v1.10.5) - a client that sends no SNI gets the certificate whose IP SAN is the address it connected to, so a route named by an IP is served over HTTPS without a DNS name. Every competitor treats this as table stakes, so it carries no row.
 
 ### Gaps for Lorica
@@ -72,7 +80,7 @@
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | Round Robin (weighted) | Y | Y | Y | Y | Y | Paid | Y | Y |
 | Least Connections | Y | N | Y | Y | Y | N | Y | Y |
-| Peak EWMA | P | N | N | N | N | N | N | N |
+| Peak EWMA | P | N | N | N | P | N | N | N |
 | Consistent Hash | Y | Y | Y | Y | Y | N | Y | Y |
 | Random | Y | Y | Y | Y | N | N | Y | Y |
 | IP Hash | Y | Y | Y | Y | Y | Paid | Y | Y |
@@ -83,7 +91,7 @@
 
 - **IP Hash** - Lorica has no algorithm under that name, and does not need one: `consistent_hash` is a ketama ring keyed on the client IP, X-Forwarded-For aware when the immediate peer is in `trusted_proxies`. The operator-visible property is the one Nginx's `ip_hash` delivers, a client that keeps reaching the same backend. What differs is the remap when the backend set changes: the ring moves roughly 1/N of the clients, a modulo over N backends moves nearly all of them. A separate modulo variant would be strictly worse and is not planned.
 - **Consistent Hash** - the ring is keyed on the client IP only. Nginx, HAProxy and Caddy can also hash an arbitrary key (URI, header, cookie); Lorica cannot.
-- **Peak EWMA** - the `PeakEwma` strategy is a plain latency EWMA: each response latency feeds a moving average, the backend with the lowest score wins, and a bounded share of calls explores backends that have no score yet. The score does not rise toward a latency peak or with in-flight load, which is what a peak EWMA does, hence `P`. Pingora ships no EWMA selector; the tracker is Lorica's own code (`lorica/src/proxy_wiring/lb.rs`).
+- **Peak EWMA** - the `PeakEwma` strategy is a plain latency EWMA: each response latency feeds a moving average, the backend with the lowest score wins, and a bounded share of calls explores backends that have no score yet. The score does not rise toward a latency peak or with in-flight load, which is what a peak EWMA does, hence `P`. Pingora ships no EWMA selector; the tracker is Lorica's own code (`lorica/src/proxy_wiring/lb.rs`). Traefik's `leasttime` strategy scores a server by its average response time weighted by its active connections, also short of a peak EWMA, hence `P` too. Nginx's `least_time` is free only in the 1.31 mainline, not in the 1.30 stable branch.
 
 ### Lorica Strengths
 
@@ -99,14 +107,14 @@
 
 | Feature | Lorica | Pingora | Sozu | Nginx | Traefik | BunkerWeb | Caddy | HAProxy |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| WAF engine (OWASP rules) | Y (49) | N | N | Plug | Plug | Y | Plug | Plug |
+| WAF engine (OWASP rules) | Y | N | N | Plug | Plug | Y | Plug | Plug |
 | Custom WAF rules | Y | N | N | Plug | Plug | Y | Plug | Plug |
 | IP blocklist (auto-fetched) | Y | N | N | Plug | Plug | Y | Plug | Plug |
 | Rate limiting per route | Y | P | P | Y | Y | Y | Plug | Y |
 | Auto-ban (repeat offenders) | Y | N | N | Plug | Plug | Y | Plug | P |
 | Trusted proxies (XFF) | Y | N | P | Y | Y | Y | Y | P |
 | DDoS protection (flood) | Y | N | P | P | N | P | N | P |
-| Slowloris detection | Y | N | P | P | N | N | P | P |
+| Slowloris detection | Y | N | P | P | P | N | P | P |
 | Security header presets | Y | N | N | N | Y | Y | N | N |
 | IP allowlist/denylist | Y | N | N | Y | Y | Y | Y | Y |
 | CORS per route | Y | N | N | P | Y | Y | P | P |
@@ -115,21 +123,23 @@
 | Country blocking (GeoIP) | Y | N | N | P | Plug | Y | Plug | P |
 | ASN-based bypass / filter | P | N | N | N | N | Y | Plug | N |
 | Request body scanning | Y | N | N | Plug | Plug | Y | Plug | Plug |
-| Request body size limit and connection cap per route | Y | ? | ? | ? | ? | ? | ? | ? |
+| Request body size limit and connection cap per route | Y | P | P | Y | Y | Y | P | Y |
+| Layer-4 connection caps and new-connection rate limits | Y | P | P | P | P | P | N | Y |
 | mTLS client verification | Y | Y | Y | Y | Y | Y | Y | Y |
 | Connection pre-filter (pre-TLS CIDR) | Y | P | P | P | N | P | Plug | Y |
 | AI / LLM crawler deny-list (verified) | Y | N | N | N | Plug | P | Plug | Paid |
 
 ### Lorica Notes
 
+- **Layer-4 caps** (v1.11.0) - per stream and per source connection or session caps, a cap on connections still reading a PROXY header or a ClientHello, and new-connection rates per stream and per source. Nginx `stream` caps connections (`limit_conn`) with no new-connection rate, Traefik caps connections per source (`InFlightConn`), BunkerWeb caps stream connections, and Sozu caps concurrent connections and UDP flows; HAProxy limits both with `rate-limit sessions` and stick-table connection rates.
 - **ASN** - an ASN only exempts a client from the bot challenge, as one category of the bypass matrix. There is no ASN block or allow filter, and it needs an ASN database configured, which is off by default. BunkerWeb's free core blacklists, whitelists and greylists by ASN.
 
 ### Lorica Strengths
 
-- **Built-in WAF** with 49 OWASP CRS-inspired rules (Lorica's own regexes, numbered after the CRS; it does not run the CRS itself) - only BunkerWeb, which runs ModSecurity with the OWASP CRS, matches this out of the box. Nginx, Traefik and Caddy need a plugin, HAProxy the experimental Coraza SPOA agent.
+- **Built-in WAF** with OWASP CRS-inspired rules (Lorica's own regexes, numbered after the CRS, held in `lorica-waf/src/rules.rs`; it does not run the CRS itself) - only BunkerWeb, which runs ModSecurity with the OWASP CRS, matches this out of the box. Nginx, Traefik and Caddy need a plugin, HAProxy the experimental Coraza SPOA agent.
 - **Auto-ban** - Only BunkerWeb ships it turnkey (Bad Behavior plugin). HAProxy builds it from stick tables; Nginx, Traefik and Caddy need fail2ban or a CrowdSec agent and bouncer.
 - **IP blocklist auto-fetch** - Only BunkerWeb has it built in (Blacklist plugin + BunkerNet). Nginx, Traefik, Caddy and HAProxy consume CrowdSec blocklists through a bouncer and an external agent.
-- **Slowloris detection** - a per-route threshold on how long the request headers take to arrive, on top of the global header timeout. Nginx, Sozu, Caddy and HAProxy mitigate the same attack with header and body timeouts.
+- **Slowloris detection** - a per-route threshold on how long the request headers take to arrive, on top of the global header timeout. Nginx, Sozu, Traefik, Caddy and HAProxy mitigate the same attack with header and body timeouts.
 - **Connection pre-filter at TCP accept** - CIDR allow/deny evaluated before the TLS handshake, hot-reloaded without rebuilding listeners.
 - **AI / LLM crawler deny-list** (v1.6.0) - the only built-in curated list with per-vendor verification outside HAProxy's Enterprise Bot Management Module. BunkerWeb's free `robotstxt` plugin ships community AI-crawler lists but only ADVERTISES them in `robots.txt`; Lorica serves the same advisory file AND enforces the policy per route, with forward-confirmed rDNS or bundled published IP ranges where the vendor offers one, a counted User-Agent-only match where it does not, and an explicit stance on a spoofed User-Agent.
 
@@ -147,13 +157,13 @@
 | Feature | Lorica | Pingora | Sozu | Nginx | Traefik | BunkerWeb | Caddy | HAProxy |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | HTTP response cache | Y | P | N | Y | Plug | Y | Plug | Y |
-| Cache lock (thundering-herd protection) | Y | Y | N | ? | ? | Paid | ? | ? |
+| Cache lock (thundering-herd protection) | Y | Y | N | Y | Plug | Paid | Plug | ? |
 | LRU eviction | Y | Y | N | Y | ? | Y | Plug | Y |
-| Per-route toggle | Y | P | N | Y | ? | Y | Plug | Y |
-| Cache-Control respect | Y | P | N | Y | ? | Y | Plug | Y |
-| Cache purge API | Y | P | N | Plug | ? | N | Plug | N |
-| X-Cache-Status header | Y | N | N | P | ? | Y | Plug | P |
-| Vary header partitioning | Y | P | N | Y | ? | Y | Plug | P |
+| Per-route toggle | Y | P | N | Y | Plug | Y | Plug | Y |
+| Cache-Control respect | Y | P | N | Y | Plug | Y | Plug | Y |
+| Cache purge API | Y | P | N | Plug | Plug | N | Plug | N |
+| X-Cache-Status header | Y | N | N | P | Plug | Paid | Plug | P |
+| Vary header partitioning | Y | P | N | Y | Plug | Y | Plug | P |
 | Stale-while-revalidate (background refresh) | Y | P | N | Y | ? | Paid | Plug | N |
 | Cache predictor (learn-uncacheable) | Y | Y | N | N | ? | N | N | N |
 
@@ -185,7 +195,7 @@
 | CRL support | P | P | Y | Y | Plug | Y | Plug | Y |
 | OCSP stapling | Y | N | N | Y | Y | Paid | Y | Y |
 | mTLS client certs | Y | Y | Y | Y | Y | Y | Y | Y |
-| Certificate export to the filesystem | Y | ? | ? | ? | ? | ? | ? | ? |
+| Certificate export to the filesystem | Y | N | N | Y | P | ? | P | Y |
 
 ### Lorica Strengths
 
@@ -209,8 +219,8 @@
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | Passive SLA monitoring | Y | N | N | N | N | N | N | N |
 | Active SLA probes | Y | P | N | Paid | Y | Paid | Y | Y |
-| Prometheus metrics | Y | P | P | Plug | Y | Paid | Y | Y |
-| Grafana dashboard shipped with the project | Y | ? | ? | ? | ? | ? | ? | ? |
+| Prometheus metrics | Y | P | Plug | Plug | Y | Paid | Y | Y |
+| Grafana dashboard shipped with the project | Y | N | N | Plug | Y | ? | N | ? |
 | Real-time access logs (WS) | Y | N | N | N | N | N | N | N |
 | Built-in load testing | Y | N | N | N | N | N | N | N |
 | SLA breach alerts | Y | N | N | N | N | N | N | N |
@@ -219,21 +229,24 @@
 | Syslog export (RFC 5424, TCP + TLS) | Y | N | N | N | N | P | N | Y |
 | OTLP log export (logs signal) | Y | N | N | N | Y | N | Plug | Plug |
 | Conditional request + response capture | Y | N | N | P | P | P | P | P |
+| Per-connection layer-4 access log | Y | N | P | Y | N | ? | N | Y |
 
 ### Lorica Notes
 
 - **OpenTelemetry tracing and OTLP log export** - both need a binary built with `--features otel`; the `.deb`, the `.rpm` and the Dockerfile build without it. W3C `traceparent` propagation is always on.
+- **Prometheus, Sozu** - Sozu exports StatsD; Prometheus needs an external `statsd_exporter`, hence `Plug`.
+- **Layer-4 access log** (v1.11.0) - one row per TCP connection, UDP session and refusal, with one end reason from a closed set. Sozu logs TCP sessions but not UDP, hence `P`. Traefik's access log covers HTTP only in 3.8.0; a TCP access log ([PR #11998](https://github.com/traefik/traefik/pull/11998)) was approved for its next minor release.
 
 ### Lorica Strengths
 
-- **Passive SLA monitoring** - Unique feature. No competitor offers built-in SLA tracking from real traffic.
+- **Passive SLA monitoring** - Unique feature. No competitor offers built-in SLA tracking from real traffic. Since v1.11.0 it counts a request the backend failed (connect refused or timed out, read timeout, reset) as a failure, and covers layer-4 streams too (availability, and connect latency on TCP).
 - **Active SLA probes** - Combined with passive SLA, provides comprehensive uptime monitoring.
 - **Built-in load testing** - Unique. No competitor includes this.
 - **Real-time WebSocket log streaming** - Unique dashboard feature.
 - **SLA breach alerts** - Unique: an alert on an SLA threshold, not only on a server state change (HAProxy's `email-alert`).
 - **Syslog in RFC 5424 over TCP and TLS** (v1.7.0) - HAProxy is the only competitor that frames RFC 5424 and can wrap a log ring in TLS. Nginx's `syslog:` emits an RFC 3164 header over UDP or a unix datagram socket with no TLS path at all, BunkerWeb inherits exactly that, and Traefik and Caddy ship no syslog sink (Caddy's `net` writer is raw bytes with no framing).
 - **OTLP LOG records** (v1.7.0, `--features otel`) - Traefik v3.3+ is the only other first-party logs exporter, and it is still behind `experimental.otlpLogs`. HAProxy's is an out-of-tree addon that requires rebuilding HAProxy; Caddy's is a third-party module. Everyone else exports traces or metrics and stops there.
-- **Conditional capture of the whole exchange** (v1.8.0) - Nginx decides at log time (`access_log ... if=`, so on the status) but records headers and the request body only. Caddy's `log_append` can record the response body, in a mode its own documentation labels debug-only. BunkerWeb's ModSecurity audit log (`RelevantOnly`) keeps request and response bodies on WAF matches and relevant statuses, in ModSecurity's native multipart format. None of them combines request-side buffering predicates, credential redaction and one structured record. Lorica decides buffering on request-side predicates, emission on the status, latency or upstream error, redacts credentials, and emits one structured record that joins the access-log row on `request_id`.
+- **Conditional capture of the whole exchange** (v1.8.0) - Nginx decides at log time (`access_log ... if=`, so on the status) but records headers and the request body only. Caddy's `log_append` can record the response body, in a mode its own documentation labels debug-only. BunkerWeb's ModSecurity audit log (`RelevantOnly`) keeps request and response bodies on WAF matches and relevant statuses, in ModSecurity's native multipart format. Traefik 3.8's `tap` middleware sends the request and the response, bodies included, as JSON records to a service, with no predicate and no redaction. None of them combines request-side buffering predicates, credential redaction and one structured record. Lorica decides buffering on request-side predicates, emission on the status, latency or upstream error, redacts credentials, and emits one structured record that joins the access-log row on `request_id`.
 
 ### Gaps for Lorica
 
@@ -253,35 +266,36 @@
 | Nginx config import | Y | N | N | - | N | N | Plug | N |
 | Notification channels | Y | N | N | N | N | Plug | N | P |
 | SMTP/Slack/Webhook alerts | Y | N | N | N | N | Plug | N | P |
-| CLI management | P | N | Y | Y | Y | Y | Y | Y |
+| CLI management | P | N | Y | Y | N | Y | Y | Y |
 | Multi-user RBAC (management plane) | Y | N | N | N | Paid | P | P | P |
 | Tamper-evident audit log (hash chain) | Y | N | P | N | N | N | N | P |
 | Multi-node control plane (built-in) | Y | N | N | N | Paid | Y | P | Paid |
 | Scoped API tokens (management plane) | Y | N | N | N | N | Y | P | N |
 | OIDC / workload identity for CI | Y | N | N | N | N | N | N | N |
-| Management MCP server (read / config / admin tiers) | Y | ? | ? | ? | ? | P | ? | ? |
-| Ephemeral CI environments (route, backends and certificate in one call, with a TTL) | Y | ? | ? | ? | ? | ? | ? | ? |
-| Automation writes cannot weaken a route's access controls | Y | ? | ? | ? | ? | ? | ? | ? |
+| Management MCP server (read / config / admin tiers) | Y | N | N | ? | Paid | P | N | Plug |
+| Ephemeral CI environments (route, backends and certificate in one call, with a TTL) | Y | N | N | N | N | ? | N | N |
+| Automation writes cannot weaken a route's access controls | Y | N | N | N | N | ? | N | ? |
 | **Docker label discovery** | **N** | N | N | N | Y | Y | Plug | N |
 | **Kubernetes Ingress** | **N** | N | N | Y | Y | Y | P | Y |
 | **Config providers (etcd/Consul)** | **N** | N | N | N | Y | N | N | P |
 
 ### Lorica Notes
 
+- **Nginx automation cells** - Nginx OSS has no write API (the REST API is Plus), so it has no automation surface to bound.
 - **CLI management** - the `lorica` CLI covers key rotation, unban, hot upgrade, the cluster lifecycle and break-glass, and minting automation and MCP tokens. Route, backend and certificate CRUD goes through the dashboard or the API, hence `P`.
 
 ### Lorica Strengths
 
 - **Full CRUD dashboard** - Only BunkerWeb matches this, with a separate web UI service on its own database where Lorica's is embedded in the binary. Traefik's dashboard is read-only. HAProxy's stats page is read-only by default; `stats admin` adds enabling and disabling servers.
 - **Nginx config import** - a dashboard wizard. Caddy's official-org `nginx-adapter` plugin converts an nginx.conf to Caddy JSON but is incomplete by its own README and has no wizard; no other competitor offers migration tooling.
-- **Notification channels** (SMTP, Slack, Webhook) - built in. BunkerWeb sends attack alerts through free official Slack, Discord, Matrix and WebHook plugins (its built-in SMTP and webhook reporting are PRO), and HAProxy CE mails server state changes through `mailers` and `email-alert`, SMTP only. The others have none.
+- **Notification channels** (SMTP, Slack, Webhook) - built in. BunkerWeb sends attack alerts through free official Slack, Discord, Matrix and WebHook plugins (its built-in SMTP and webhook reporting are PRO), and HAProxy CE mails server state changes through `mailers` and `email-alert`, SMTP only, through the Lua script the project ships (mandatory since 3.3). The others have none.
 - **Config export/import with diff preview** - Unique. Sozu, BunkerWeb, Caddy and HAProxy (Data Plane API) export and import configuration; Lorica previews the diff before applying it.
 - **Multi-user RBAC** (v1.6.0) - three roles on the product's own management plane. Traefik's OSS dashboard has no accounts at all (RBAC is Hub). BunkerWeb's free web UI has a single admin (UI accounts and roles need the PRO User Manager), while its free API takes extra users with per-resource scopes from a bootstrap file. HAProxy's Data Plane API authenticates several users who are all full admins; its runtime API only has the coarse `level user | operator | admin` of the stats socket. Caddy scopes remote admin per client certificate, which is an ACL, not an account model.
 - **Tamper-evident audit log** (v1.6.0) - Sozu records every command-socket mutation and HAProxy's Data Plane API versions each configuration with an MD5 and keeps backups, but neither CHAINS its entries nor ships a verification command. Lorica's chain is verifiable end to end and localises the earliest broken row; in a fleet each node's trail is its own chain, verified separately.
 - **Multi-node control plane** (v1.7.0) - BunkerWeb is the only free competitor with a built-in equivalent: its scheduler pushes rendered configuration to instances listed in `BUNKERWEB_INSTANCES`, authenticated by an IP allowlist and an optional shared bearer token mirrored on every node. Lorica enrolls each follower under the fleet's own CA, so every node holds a distinct identity and the plane is mutually authenticated, and since v1.8.0 the control plane cuts the payload per recipient: a follower receives only the routes, backends, certificates and rules it serves, and never the rest of the fleet's topology. Bans apply fleet-wide, and a follower carries a break-glass command. Caddy coordinates ACME through shared storage and can push a configuration to one known address, but enumerates no roster; Traefik's clustered control plane is Traefik Enterprise and HAProxy's configuration push is Fusion, both paid. `peers` synchronises stick tables, not configuration.
 - **Scoped API tokens** (v1.8.0) - BunkerWeb's free API is the one real peer, issuing Biscuit tokens with a TTL and per-resource permissions, on an API service separate from its web UI. Caddy's remote admin scopes paths and methods but the credential is a client certificate, and its local endpoint is unauthenticated; HAProxy's Data Plane API declares basic auth or mTLS with no scopes. Lorica's token also carries the hostname patterns and the backend CIDRs it may reach, which BunkerWeb's does not, and answers on an automation listener separate from the management plane, where BunkerWeb's scoped tokens and admin credentials share one API.
 - **OIDC workload identity for CI** (v1.8.0) - unique. Every competitor's OIDC or JWT support authenticates PROXIED application traffic; none of them lets a CI job authenticate to the management plane with its own short-lived ID token. Lorica accepts a GitLab ID token under RS256 with a pinned issuer, audience and bound claims on project, ref and environment, which removes the shared secret from the CI variables entirely.
-- **Management MCP server** (v1.9.0) - three tiers (read, config, admin) that are scope sets on the automation tokens, one tier per token (fixed for the process over stdio, checked on every request over Streamable HTTP), every call in the audit chain. BunkerWeb ships an official free MCP server as a separate image, with a single global read-only switch, no per-client roles, no per-call audit, and, by its own documentation, no built-in authentication on its `/mcp` endpoint.
+- **Management MCP server** (v1.9.0) - three tiers (read, config, admin) that are scope sets on the automation tokens, one tier per token (fixed for the process over stdio, checked on every request over Streamable HTTP), every call in the audit chain. BunkerWeb ships an official free MCP server as a separate image, with a single global read-only switch, no per-client roles and no documented per-call audit; a single bearer token guards it, and its `/mcp/` endpoint stays open in read-only mode when no token is set. Traefik Labs' MCP server (October 2026) is read-only and needs a Traefik Hub licence. HAProxy has only third-party servers on its Runtime API.
 - **Automation guard rails** (v1.8.0, v1.10.2) - one idempotent `environment` call binds a hostname, backends and a certificate for a review app, with a TTL and a reaper; since v1.10.2 an automation write cannot weaken a route's access controls, in place or through a delete, a rename or an alias drop (route protection records).
 
 ### Out of Scope by Design
@@ -297,21 +311,23 @@
 | Worker process isolation | Y | N | Y | Y | N | Y | N | N |
 | Zero-downtime reload | Y | Y | Y | Y | Y | Y | Y | Y |
 | Health checks (TCP/HTTP) | Y | Y | Y | Paid | Y | Paid | Y | Y |
+| Active TCP health checks that speak the protocol (send / expect) | Y | P | N | Paid | Y | N | N | Y |
 | Circuit breaker | Y | N | P | P | Y | N | P | P |
 | Graceful drain | Y | Y | Y | Y | Y | Y | Y | Y |
 | Encrypted storage (AES) | Y | N | N | N | N | N | N | N |
-| Retry with backoff | P | P | Y | P | Y | N | Y | P |
+| Retry with backoff | P | P | Y | P | Y | N | P | P |
 | Hot binary upgrade | Y | Y | Y | Y | N | Y | N | Y |
 
 ### Lorica Strengths
 
 - **Worker process isolation** with protobuf command channel - only Nginx, the NGINX-based BunkerWeb and Sozu have comparable models.
 - **Circuit breaker** - failure tracking per (route, backend) with a half-open probe, so two routes sharing an upstream trip independently.
+- **Protocol-aware TCP health checks** (v1.11.0) - shipped templates and the operator's own send/expect probes, on the backends of routes and TCP streams, in plaintext TCP (UDP backends have no active check yet). HAProxy (`tcp-check`, `redis-check`, `mysql-check`) and Traefik (TCP `healthCheck` with `send` and `expect`) match it; Nginx keeps `match` in its commercial subscription, and Pingora's `TcpHealthCheck` only connects but its `HealthCheck` trait accepts a custom check.
 - **Encrypted storage** - No competitor encrypts its configuration store at rest built in. Nginx loads passphrase-protected private keys (`ssl_password_file`), BunkerWeb encrypts only its 2FA seeds, and Caddy needs the third-party `caddy-encrypted-storage` module for its certificate storage.
 
 ### Gaps for Lorica
 
-- **Retry backoff** - Retries shipped in v1.2.0 (`retry_attempts`, `retry_on_methods`, through the fork's `max_request_retries` hook) as immediate re-attempts on errors the framework marks retryable; there is no delay or backoff between attempts. Sozu backs off exponentially per backend.
+- **Retry backoff** - Retries shipped in v1.2.0 (`retry_attempts`, `retry_on_methods`, through the fork's `max_request_retries` hook) as immediate re-attempts on errors the framework marks retryable, and since v1.11.0 on a failed connection to the backend (`fail_to_connect`); there is no delay or backoff between attempts. Sozu backs off exponentially per backend; Caddy waits a fixed `lb_try_interval` between attempts, with no backoff, hence its `P`.
 - ~~Hot binary upgrade~~ - Implemented in v1.6.0 (SuperAdmin-only, Ed25519-signature-verified; the old supervisor execs the new binary and hands over its listening sockets with `SCM_RIGHTS` over a Unix socket. Opt-in: every upload is refused until a public key is configured. Worker mode only: with `--workers 0` the binary is only staged. See `docs/hot-upgrade.md`).
 
 ---
@@ -322,16 +338,17 @@
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | .deb package | Y | N | N | Y | N | Y | Y | Y |
 | .rpm package | Y | N | N | Y | N | Y | Y | Y |
-| Signed apt / dnf repository | Y | N | N | Y | N | ? | Y | ? |
+| Signed apt / dnf repository | Y | N | N | Y | N | Y | Y | P |
 | Docker image | P | N | Y | Y | Y | Y | Y | Y |
 | Systemd hardened unit | Y | N | P | N | N | N | Y | P |
 | Single binary | Y | N | Y | Y | Y | N | Y | Y |
-| GPG-signed releases | Y | N | N | Y | N | N | Y | N |
+| GPG-signed releases | Y | N | N | Y | N | N | N | P |
 | **Helm chart** | **N** | N | N | Y | Y | Y | P | Y |
 
 ### Lorica Notes
 
 - **Single binary** - `lorica` holds the proxy, the API and the dashboard; the packages also ship the optional `lorica-mcp` binary.
+- **Release signatures** - Caddy signs its release artifacts with Sigstore (cosign) rather than GPG, hence `N` on a GPG row. HAProxy signs its Git release tags with maintainer GPG keys but publishes tarballs with checksums only, and its apt repository is run by the Debian packaging team with no dnf counterpart, hence `P` twice.
 - **Package repositories** (v1.10.6) - each release is also published as a signed apt repository and a signed dnf repository on GitHub Pages, holding the latest release only; both clients trust a local copy of the project key, never one fetched again from the site.
 
 ### Gaps for Lorica
@@ -361,10 +378,10 @@ These features are either unique to Lorica or extremely rare among competitors:
 | Connection pre-filter at TCP accept (hot-reloaded CIDR) | Lorica, HAProxy |
 | Tamper-evident, verifiable admin audit chain | Lorica only |
 | Multi-node control plane with per-recipient configuration cuts | Lorica only (BunkerWeb pushes one fleet-wide configuration) |
-| Predicate-driven request AND response capture as structured, redacted records | Lorica only (BunkerWeb's ModSecurity audit log keeps both bodies on WAF matches, in its native format) |
+| Predicate-driven request AND response capture as structured, redacted records | Lorica only (BunkerWeb's ModSecurity audit log keeps both bodies on WAF matches, in its native format; Traefik's `tap` middleware sends both bodies with no predicate or redaction) |
 | Scoped automation tokens bounded by hostname patterns and backend CIDRs | Lorica only (BunkerWeb's scoped tokens and admin credentials share one API, with no host or CIDR constraints) |
 | OIDC workload identity for the management plane | Lorica only |
-| Built-in MCP server in three tiers (read, config, admin), one tier per token, each call audited | Lorica (BunkerWeb's MCP server has one read-only switch and no per-call audit) |
+| Built-in MCP server in three tiers (read, config, admin), one tier per token, each call audited | Lorica (BunkerWeb's MCP server has one read-only switch and no per-call audit; Traefik's is read-only and paid) |
 | Syslog RFC 5424 over TCP/TLS and OTLP log records | Lorica built in; HAProxy only with its out-of-tree OpenTelemetry addon (Traefik: OTLP only, experimental) |
 | AI / LLM crawler deny-list with per-vendor verification | Lorica, HAProxy Enterprise |
 
@@ -382,6 +399,7 @@ All table-stakes features (forward auth, basic auth, mTLS, retries, custom error
 | Config providers (etcd, Consul) | Out of scope by design. Same rationale as service discovery |
 | ACME TLS-ALPN-01 | Low priority. HTTP-01 and DNS-01 cover all real-world scenarios |
 | Helm chart | Low priority. Out of the primary positioning; may ship on community demand |
+| Single sign-on (OIDC) for the dashboard | Planned for v1.13.0 ([Epic 14](docs/prd/epic-14-sso.md)): login through an OpenID Connect provider, the role derived from group membership, a local SuperAdmin kept as break-glass |
 
 ---
 
@@ -405,6 +423,8 @@ The `ProxyHttp` trait in `lorica-proxy/src/proxy_trait.rs` defines the hooks the
 | `cache_vary_filter()` | Cache Vary partitioning | v1.3.0 |
 | Root span in `request_filter()` + `#[tracing::instrument]` on `upstream_request_filter()`, `response_filter()`, `fail_to_proxy()` and `logging()` + W3C traceparent | OpenTelemetry tracing (OTLP) | v1.4.0 |
 | `suppress_error_log()` | No error line for downstream HTTP-status refusals | v1.9.0 |
+| `upstream_response_filter()` | An upgraded (`101`) WebSocket tunnel takes the route's read and send timeouts on the client side | v1.10.7 |
+| `fail_to_connect()` | A failed connection to the backend is retried when the route asks for retries and the method may be retried | v1.11.0 |
 
 Two shipped features use no Lorica hook. HTTP Range requests (v1.2.0) come from the default `range_header_filter()`. Forward auth (v1.3.0) is a `reqwest` call through the shared outbound TLS policy (`lorica/src/proxy_wiring/forward_auth.rs`), not a subrequest: `allow_spawning_subrequest()` keeps its default.
 
@@ -412,8 +432,7 @@ Two shipped features use no Lorica hook. HTTP Range requests (v1.2.0) come from 
 
 | Hook | Feature It Unlocks | Effort |
 |---|---|---|
-| `upstream_response_filter()` | **Header injection/removal** on upstream responses before caching | Low |
-| `fail_to_connect()` | **Smarter retry decisions** - mark errors as retryable or not | Low |
+| `upstream_response_filter()` | **Header injection/removal** on upstream responses before caching (the hook carries only the WebSocket timeouts today) | Low |
 | `error_while_proxy()` | **Error context enrichment** for better diagnostics | Low |
 
 ### Load Balancing (lorica-lb)
@@ -448,11 +467,10 @@ All the cache capabilities are now wired:
 
 ### Error Handling
 
-`fail_to_proxy()`, `should_serve_stale()` and `suppress_error_log()` carry Lorica code (see Tapped above). The two error hooks that still use their defaults would enable:
+`fail_to_proxy()`, `should_serve_stale()`, `suppress_error_log()` and, since v1.11.0, `fail_to_connect()` carry Lorica code (see Tapped above). The error hook that still uses its default would enable:
 
 | Hook | Feature | Effort |
 |---|---|---|
-| `fail_to_connect()` | Smarter retry decisions (mark errors as retryable or not) | Low |
 | `error_while_proxy()` | Error context enrichment for better diagnostics | Low |
 
 ### Priority Matrix: Pingora Quick Wins (consolidated ledger)
@@ -480,7 +498,7 @@ Baseline audit of Pingora-coded-but-unused capabilities, updated as each one shi
 | ~~Canary / traffic split~~ | Medium | High | v1.3.0 |
 | ~~Header-based routing~~ | Low-Medium | High | v1.3.0 |
 | ~~Streaming cache miss~~ | Medium | Medium | Active by default (`MemCache`), not yet tested |
-| Upstream response header filter | Low | Low | Untapped |
+| Upstream response header filter | Low | Low | Hook tapped in v1.10.7 for WebSocket timeouts; header changes before caching still untapped |
 | Custom protocol connectors | High | Low | Untapped |
 
 ---
