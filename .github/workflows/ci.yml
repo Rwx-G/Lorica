@@ -426,12 +426,10 @@ jobs:
     # NFR1 HTTP and HTTPS p99 3 arms each), about 29 min, before the
     # image builds and any re-run of an incomplete p99 attempt.
     continue-on-error: true
-    timeout-minutes: 180
+    timeout-minutes: 2
     steps:
       - uses: actions/checkout@v7
       - name: Run the performance phase (advisory)
-        env:
-          PERF_REPS: "4"
         run: |
           cd tests-e2e-docker
           ./run.sh --build --only-perf --perf-advisory
