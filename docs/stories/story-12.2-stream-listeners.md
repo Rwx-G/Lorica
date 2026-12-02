@@ -1,7 +1,7 @@
 # Story 12.2: Stream Listeners on a Running Process
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P0
 **Author:** Romain G.
 **Depends on:**
@@ -1756,3 +1756,4 @@ the budget view stays Operator and SuperAdmin.
 | 2026-11-18 | 0.14 | Lot G closed: `lorica-stream` in the crate lists, `5104a3e0` and `4a9d66d8` ruled out in `FORK.md` and dropped from backlog #81; a dated note under D-f on `stop_grace_period`. | Romain G. |
 | 2026-11-21 | 0.15 | Phase 1 audit, finding C7: maintainer decision recorded under D-b, a dead stream loop or thread makes the worker exit non-zero and respawn (single-process: the process exits for systemd); the code ships with the audit's code lot. | Romain G. |
 | 2026-11-24 | 0.16 | Phase 1 audit lot C, finding C7 built: loops and the control thread report their death through `StreamRuntimeHandle::died`, the worker and single-process mode exit with status 70; the "as built" note under D-b. | Romain G. |
+| 2026-12-02 | 0.17 | Story 12.12 Lot O, the release run: `12.2-iv1-bind-and-release-within-5s`, `12.2-iv2-port-in-use-fails-cleanly` and `12.2-ac7-stop-drains-then-exits` PASS in `streams` and `streams-single`, `12.2-ac1-udp-group-survives-worker-respawn`, `12.2-ac1-dual-stack-conflict` and `12.2-ac5-budget-refuses-range` PASS, `12.2-ac3-privileged-port-853` PARTIAL as Story 12.12 D-d plans (the systemd unit is not booted in e2e). Every Lot done. Status Review. | Romain G. |

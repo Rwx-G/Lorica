@@ -714,8 +714,14 @@ upgrade of the same binary, so those assertions stay as they are.
 - [x] **`fd-transfer-past-32`.** A TCP stream on a 64-port range and a
       UDP stream exist during the upgrade; the upgrade completes and
       every port answers afterwards.
-- [ ] The full suite passes with the machine to itself; the run time
+- [x] The full suite passes with the machine to itself; the run time
       added (about three minutes) is noted in the Completion Notes.
+      *2026-12-02: Story 12.12 Lot O's release run, the machine alone:
+      `hot-upgrade` 52 of 52 with `12.11-iv1-stream-ssh-drained-by-upgrade`,
+      `12.11-x-stream-new-connection-after-upgrade`,
+      `12.11-x-udp-across-upgrade` and `12.11-x-fd-transfer-past-32`
+      PASS, every other profile passing; run time in the Completion
+      Notes.*
 
 ## Dev Notes
 
@@ -1211,6 +1217,15 @@ otel` (989), the forked crates (915), the rustls line (592) and
 
 - **Lot F, the parts in `docs/streams.md` and `CHANGELOG.md` (2026-11-18).** `docs/streams.md` (new), "Configuration changes, stops and upgrades": every stream drains in 1.11.0, the per-stream policy table read from `Stream::upgrade_policy` (`drain`, `relay_in_flight`, `close`) and why UDP is handed over rather than drained like TCP (D-e as amended in Lot B1), the overlap, the preview (API, CLI, dashboard), the drain counter, and the end-reason table. `CHANGELOG.md` `[Unreleased]`: Added (the preview and `lorica_hot_upgrade_stream_connections_total`), Changed (the drain from the setting, the `drain_timeout` meaning, the histogram buckets, the old binary stopping its APIs at the handoff, and the chunked transfer table with its no-downgrade consequence) and Fixed (the drain metrics lost with the old process). Per the correction in the Debug Log (Lot A, "Which releases could reach it"), "fd transfer past 32 sockets" is not a Fixed entry: it never shipped, and the format appears under Changed. `hot-upgrade.md` and `installation.md` the other documentation pass of this cycle covered (commit `11b46697` and those it names); with this, every box of Lot F is ticked. `docs/worker-mode.md`'s drain paragraph was outside this pass.
 
+- **Lot G, the full suite, 2026-12-02.** Story 12.12 Lot O's release run
+  on `0b324829`, the machine alone: every pre-existing profile passed,
+  `hot-upgrade` 52 of 52, and this story's four scenarios PASS there.
+  Run time: `run.sh` does not time a profile, so the section's cost is
+  the one Story 12.12 Lot K measured, about 155 s added to the
+  `hot-upgrade` phase (173 s for the whole phase in that run), most of
+  it the 120 s drain IV1 waits out. Lot E's eye check of the light and
+  dark themes is still open.
+
 ## File List
 
 - `lorica/src/startup/fd_transfer.rs` (new, Lot A)
@@ -1268,3 +1283,4 @@ otel` (989), the forked crates (915), the rustls line (592) and
 | 2026-11-18 | 0.9 | Lot F, all but `docs/streams.md` and `CHANGELOG.md`: the upgrade drain, the preview, the drain report and its metric, chained upgrades, the stop path and the rollback in `docs/hot-upgrade.md`; `TimeoutStopSec` and the drain in `docs/installation.md`. | Romain G. |
 | 2026-11-18 | 0.10 | Lot F, the `docs/streams.md` and CHANGELOG parts: the upgrade section and the Added, Changed and Fixed entries (no fd-transfer Fixed line, per the Lot A correction); with the other documentation pass's boxes, every box of the Lot is ticked. Status InProgress. | Romain G. |
 | 2026-11-21 | 0.11 | D-d amended for the defect Story 12.12 Lot L found (a hot downgrade to 1.10.7 served a TCP stream's port as an HTTP listener): a table holding a key a 1.10.x receiver would misfile goes chunked at any size, and the chunked header leads with `0xFF` so a 1.10.x receiver refuses it with `EINVAL` instead of asserting. | Romain G. |
+| 2026-12-02 | 0.12 | Story 12.12 Lot O, the release run with the machine alone: `12.11-iv1-stream-ssh-drained-by-upgrade` and the three handover scenarios PASS in `hot-upgrade`, every profile passing; Lot G's last box ticked, the run time noted. Lot E's light and dark eye check stays open, so the Status stays InProgress. | Romain G. |

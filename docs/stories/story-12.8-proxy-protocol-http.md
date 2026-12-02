@@ -1,7 +1,7 @@
 # Story 12.8: PROXY Protocol on the HTTP Listeners
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P1
 **Author:** Romain G.
 **Depends on:** nothing from the stream plane. This story touches the
@@ -830,7 +830,12 @@ Depends on: D.
       (IV2, first half).
 - [x] In the workers profile, the accepted and untrusted cases once
       more, since settings reach workers through the reload RPC.
-- [ ] IV3: the full suite with PROXY off, untouched profiles.
+- [x] IV3: the full suite with PROXY off, untouched profiles.
+      *2026-12-02: Story 12.12 Lot O, `12.8-iv3-proxy-off-suite-unchanged`
+      PARTIAL as planned: every pre-existing profile passed with PROXY
+      accept off, and the review of `git diff v1.10.7 --
+      tests-e2e-docker/` found no pre-existing assertion loosened and
+      none touching PROXY protocol (12.12's Lot O Completion Notes).*
 
 ## Dev Notes
 
@@ -1320,3 +1325,4 @@ machine. NFR1 (mode off costs nothing measurable) is measured by Story
 | 2026-11-18 | 0.10 | Lot F, all but `README.md` and `CHANGELOG.md`: the PROXY header section of `docs/security.md`, PROXY-header spoofing and loopback trust in the threat model, the node-local family in `docs/cluster.md`. | Romain G. |
 | 2026-11-18 | 0.11 | Lot F, the CHANGELOG part: Added and Security entries for PROXY accept on the HTTP listeners; with the other documentation pass's boxes, every box of the Lot is ticked. Status InProgress. | Romain G. |
 | 2026-11-24 | 0.12 | Phase 1 audit lot E, finding C19: a direct client's signature sniff is bounded by `HEADER_READ_TIMEOUT` and serves the client on expiry (dated note under D-c). | Romain G. |
+| 2026-12-02 | 0.13 | Story 12.12 Lot O, the release run: `12.8-iv1-proxy-v2-https-real-client` PASS in `geoip`, `12.8-iv2-untrusted-and-forged-xff` PASS in `geoip` and `workers`, `12.8-iv3-proxy-off-suite-unchanged` PARTIAL as planned with 12.12's review of `git diff v1.10.7` (no pre-existing assertion loosened, none touching PROXY protocol); Lot G's IV3 box ticked. Every Lot done. Status Review. | Romain G. |

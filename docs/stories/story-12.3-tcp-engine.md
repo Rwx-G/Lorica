@@ -1,7 +1,7 @@
 # Story 12.3: The TCP Stream Engine
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P0
 **Author:** Romain G.
 **Depends on:**
@@ -2088,3 +2088,4 @@ Lot B:
 | 2026-11-24 | 0.16 | Phase 1 audit, model and token boundary lot: C4 landed, a token's address change on a backend any stream links is a 403, flag or not (dated note under D-m); C5, the cloud instance metadata addresses outside link-local need `allow_local_backend` under rule A, at validation and at connect, while rule B leaves them alone (dated note under D-m). | Romain G. |
 | 2026-11-24 | 0.17 | Phase 1 audit, shared PROXY accept vectors: a trusted peer that sends no header counts `refused_missing`, aligned with the HTTP listeners' `missing` (dated note under D-k). | Romain G. |
 | 2026-11-24 | 0.18 | D-g amended after Story 12.12 Lot M's post-audit run: in worker mode a stream admission reads the circuit state the supervisor publishes in the shared region, and asks only to have a probe arbitrated (supersedes triage decision 9 pending the maintainer's review). | Romain G. |
+| 2026-12-02 | 0.19 | Story 12.12 Lot O, the release run: IV1 to IV4 and the `backup-backends`, `bandwidth`, `timeouts`, `proxy-bind` and `port-range` matrix scenarios PASS in `streams`; `latency-aware-selection` and `backend-keepalive` NOT-E2E, covered by Lots D1 and C's tests. Every Lot done. Status Review. | Romain G. |

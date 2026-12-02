@@ -1,7 +1,7 @@
 # Story 12.9: Stream Observability
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P0
 **Author:** Romain G.
 **Depends on:**
@@ -1870,3 +1870,4 @@ edited here.
 | 2026-11-18 | 0.17 | Lot I, cluster and threat-model part: stream row fan-in, `?node=` on stream logs and stream SLA, replicated SLA targets and the mixed-version window in `docs/cluster.md`; log amplification in the threat model. The rest of the Lot stays open. | Romain G. |
 | 2026-11-18 | 0.18 | Lot I, the `docs/streams.md`, README and CHANGELOG parts: stream observability documented; the cluster, threat-model, log-export, metrics and backlog parts stay open, so the box does. Status InProgress. | Romain G. |
 | 2026-11-18 | 0.19 | Lot I closed: stream logs and `lorica_log_sink_up` on the log-export entries of the README, stream families and the sink gauge on the metrics docs (README, `docs/tuning.md`), backlog #53 removed. | Romain G. |
+| 2026-12-02 | 0.20 | Story 12.12 Lot O, the release run: `12.9-x-metrics-and-sink-up` and `12.9-x-stream-sla` PASS in `streams`, `12.9-iv1-end-reasons-in-api-and-syslog` PARTIAL as Story 12.12 D-d plans (the dashboard's rendering of the rows, no browser in the suite). Every Lot done. Status Review. | Romain G. |

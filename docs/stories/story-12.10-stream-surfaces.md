@@ -1,7 +1,7 @@
 # Story 12.10: Streams on Every Surface
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P0
 **Author:** Romain G.
 **Depends on:**
@@ -711,7 +711,11 @@ before the run (a tool-written `.sh` keeps CRLF).
       `/automation/v1/streams`; `lorica_backend_delete` on the stream's
       backend is refused naming the stream; the audit holds
       `stream.create` with the session's actor and the chain verifies.
-- [ ] Run alone on the machine, orphan containers torn down first.
+- [x] Run alone on the machine, orphan containers torn down first.
+      *2026-12-02: Story 12.12 Lot O's release run, the machine alone:
+      `12.10-iv1-dashboard-stream-visible-read-only` PARTIAL as planned
+      (the form's body, not a click) and `12.7-iv2-template-yes-payload-no`
+      PASS, both in `mcp`, which passed 71 of 71.*
 
 ## Dev Notes
 
@@ -1244,3 +1248,4 @@ each one as "Resolved N".
 | 2026-11-18 | 0.12 | Lot G, automation and MCP part: `streams:read`, its paths and the two backend refusals in `docs/automation.md`; the stream read tools and re-minting in `docs/mcp.md`. The rest of the Lot stays open. | Romain G. |
 | 2026-11-18 | 0.13 | Lot G, the `docs/streams.md`, README and CHANGELOG parts: managing streams and the management-plane-only rule documented; automation, MCP and architecture docs stay open, so the box does. Status InProgress. | Romain G. |
 | 2026-11-18 | 0.14 | Lot G closed: `streams:read` in `docs/architecture/api-design-and-integration.md`. | Romain G. |
+| 2026-12-02 | 0.15 | Story 12.12 Lot O, the release run with the machine alone: `12.10-iv1-dashboard-stream-visible-read-only` PARTIAL as planned (the form's body, not a click) and `12.7-iv2-template-yes-payload-no` PASS in `mcp`; Lot H's last box ticked. Every Lot done. Status Review. | Romain G. |

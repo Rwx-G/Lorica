@@ -1,7 +1,7 @@
 # Story 12.4: TLS at Layer 4
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P0
 **Author:** Romain G.
 **Depends on:**
@@ -1958,3 +1958,4 @@ Lot A:
 | 2026-11-18 | 0.10 | Lot G, the `docs/streams.md` and CHANGELOG parts: survey values verified with a URL each (Envoy's ClientHello size now documented), TLS at layer 4 documented; with the other documentation pass's boxes, every box of the Lot is ticked. Status InProgress. | Romain G. |
 | 2026-11-18 | 0.11 | Dated note under D-d: a source allowlist, not only the acknowledgement, admits a `no_sni` rule since Story 12.6. | Romain G. |
 | 2026-11-22 | 0.12 | Phase 1 audit, finding C3: dated amendment under D-i, a handshake refused on a name the client chose (`server_name = client`) is no longer a breaker failure. | Romain G. |
+| 2026-12-02 | 0.13 | Story 12.12 Lot O, the release run: `12.4-iv1-sni-passthrough-two-names`, `12.4-ac5-two-cas-two-streams`, `12.4-ac4-upstream-mtls` and `12.4-x-edit-changes-shape` PASS in `streams`, `12.4-iv2-acme-renewal-on-terminating-stream` in `acme`, `12.4-x-key-replication-targeted` in `cluster`. Every Lot done. Status Review. | Romain G. |
