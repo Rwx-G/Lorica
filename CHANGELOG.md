@@ -78,7 +78,7 @@ Schema migrations 71 to 81: upgrade followers first and the control plane immedi
 - **Load-test schedules accept steps** (`*/5`, `8-18/2`); a schedule that can never fire is refused, a scheduled run past the safe limits is skipped, and the probe list says whether this node runs each probe (`running`).
 - **Smaller API changes**: `/ai-crawlers/test` no longer needs `route_id` and `/ai-crawlers/stats` answers `503` under `--workers`; `DELETE /api/v1/cache/routes/{id}` answers `503` under `--workers`, where it cleared nothing; a follower may lift its own bans; the Audit tab is hidden below Operator; the cluster reads use the read rate-limit bucket; a wrong current password on a password change is a `400`; a revoke whose revocation-list refresh fails answers `200` with `revocation_list_refreshed: false` and the certificates to re-issue.
 - **Upstream Pingora is synced to `4aa2e5ab`** (`FORK.md`).
-- **Dependencies**: nix 0.32, rusqlite 0.43, jsonwebtoken 12, rstest 0.29 (tests), hyper 1.13, h2 0.4.21, hickory 0.26.4, zstd 1.6.0, sha2 0.11.3 in place of the yanked 0.11.2, and the semver-compatible updates; dashboard dev dependencies (svelte 5.59.2, vite 8.4.0, vitest 5.1.2, eslint 10.16.0, typescript-eslint 8.74.0), the `minimatch` override dropped now that the tree resolves minimatch 11 on its own; GitHub Actions bumped.
+- **Dependencies**: nix 0.32, rusqlite 0.43, jsonwebtoken 12, rstest 0.29 (tests), hyper 1.13, h2 0.4.21, hickory 0.26.4, zstd 1.6.0, sha2 0.11.3 in place of the yanked 0.11.2, and the semver-compatible updates; dashboard dev dependencies (svelte 5.59.2, vite 8.4.1, vitest 5.1.2, eslint 10.16.0, typescript-eslint 8.74.0, svelte-check 4.7.9), the `minimatch` override dropped now that the tree resolves minimatch 11 on its own; GitHub Actions bumped; the Rust toolchain pinned to 1.100.1.
 
 ### Fixed
 
@@ -124,6 +124,7 @@ Schema migrations 71 to 81: upgrade followers first and the control plane immedi
 - **A request a route refuses is not mirrored.** The mirror was set up before the security stages, so a request the WAF, an IP list, Basic auth or bot protection refused still reached the shadow backend. It is now set up after them.
 - **A route's Basic auth and IP lists fail closed.** A username without a password was stored and shown as protected but not enforced, and a mistyped IP list entry was dropped, admitting that client; both are now refused on write.
 - **`curve25519-dalek` 5.1.0** for RUSTSEC-2026-0620, a wrong scalar multiplication on the AVX-512 backend, which the shipped packages never select.
+- **`cross-spawn` 7.1.2** for GHSA-ghv9-86vm-4v8m, argument injection through `cmd.exe` on Windows. It reaches the dashboard build only through `eslint`, a dev dependency that runs on Linux in every build and CI job and is not shipped.
 
 ## [1.10.10] - 2026-11-23
 
