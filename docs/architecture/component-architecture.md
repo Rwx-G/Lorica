@@ -2,7 +2,7 @@
 
 > **Baseline note.** This is the v1.0 planning decomposition (the
 > "Phase 2 / Phase 3" markers are the original roadmap phasing). The
-> workspace has since grown to 35 members; components added after this
+> workspace has grown well past it since; components added after this
 > blueprint and not described below include `lorica-acme` (pure ACME
 > core: DNS challengers + instant-acme driver), `lorica-metrics` (shared
 > Prometheus registry + cross-worker counter aggregation),
@@ -20,7 +20,8 @@
 > `lorica-cluster` and its two consumers `lorica-api` and `lorica`), and
 > `lorica-stream` (the v1.11.0 stream data plane, described below).
 > See [FORK.md](../../FORK.md) and [source-tree.md](source-tree.md) for the
-> current crate roster, which is authoritative over the count above.
+> current crate roster; the workspace `Cargo.toml` members list is the
+> authority.
 
 ## New Components
 
@@ -35,7 +36,7 @@
 - Cluster plane (v1.7.0, opt-in): `--cluster-listen`, `--cluster-listen-any`, `--cluster-enrollment-listen`, `--cluster-advertise`, `--cluster-auto-activate`
 - Automation plane (v1.8.0, opt-in): `--automation-listen`, `--automation-listen-any`
 - Every opt-in listener bind goes through one shared validator: an explicit `host:port`, a non-zero port, a wildcard host only under that family's `-any` flag, and no port another listener in the process already holds
-- Subcommands: `worker` (internal, launched by the supervisor), `rotate-key`, `unban`, `upgrade`, `cluster {init, join, leave, status, break-glass, token}`, `automation token create`, `mcp token create --tier`
+- Subcommands: `worker` (internal, launched by the supervisor), `rotate-key`, `unban`, `upgrade` (with `--preview` since v1.11.0), `cluster {init, join, leave, status, break-glass, token}`, `automation token create`, `mcp token create --tier`
 - Signal handlers: SIGTERM (graceful shutdown), SIGQUIT (graceful upgrade), SIGINT (fast shutdown)
 
 **Dependencies:**

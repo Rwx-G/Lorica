@@ -151,4 +151,4 @@ verdict cache, the circuit breaker, metrics, config reload) is in
 
 ## Reference
 
-- Architecture overview: [docs/architecture.md](architecture.md).
+- Architecture overview: [docs/architecture/](architecture/index.md).
