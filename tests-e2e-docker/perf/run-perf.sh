@@ -37,7 +37,11 @@
 # results/perf-<ts>.json and results/perf-summary.md (perf/analyse.py).
 # Exit 0 when every gated check passes, 1 otherwise, 2 on a harness error.
 
-set -euo pipefail
+set -eEuo pipefail
+# A command that fails unhandled is a harness error, whatever status it
+# failed with: without this, a crash of analyse.py exits 1, which reads
+# as a failed gate, and `finish` skips the proxies' logs.
+trap 'exit 2' ERR
 cd "$(dirname "$0")/.."
 export MSYS_NO_PATHCONV=1
 
