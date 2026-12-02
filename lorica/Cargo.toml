@@ -149,6 +149,12 @@ criterion = { version = "0.8", features = ["html_reports"] }
 # dev-dependency of lorica-api, lorica-config and lorica-geoip, so it
 # adds nothing to the lock file; it replaces a hand-rolled TempDir.
 tempfile = "3"
+# The process tests drive the real binary's management API with a
+# blocking client from `lorica_tls::http_client`. Turned on here so a
+# plain `cargo test -p lorica` (and coverage, which runs without
+# features) compiles them, not only `--features otel`.
+reqwest = { workspace = true, features = ["blocking"] }
+lorica-tls = { version = "0.1.0", path = "../lorica-tls", features = ["blocking"] }
 
 [[bench]]
 name = "circuit_breaker"

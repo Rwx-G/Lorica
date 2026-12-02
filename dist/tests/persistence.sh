@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # Persistence checks shared by deb-upgrade.sh and rpm-upgrade.sh, sourced
 # by both. They need `fail` from the sourcing script, openssl and the
-# node's first-run admin password; nothing else is installed for them.
+# node's first-run admin password file; nothing else is installed for
+# them.
 #
 # Every release from 1.7.0 to 1.9.1 failed to open an access-log.db a
 # 1.6.0 node had written, logged one warning and ran on with no access
@@ -22,6 +23,18 @@
 # CLI's pin is tested elsewhere in these scripts. The password is read
 # with a shell redirection and handed to openssl on stdin, never on a
 # command line.
+#
+# The first-run account owes a password change, and since 1.11.0 the
+# node refuses such a session everything but the change and `me`. So
+# the first login makes the change an operator makes on first sign-in,
+# on whichever version answers it, and the new password replaces the
+# bootstrap one in the password file. The file sits beside the database
+# that holds the account, so every later login, across upgrades and
+# reinstalls, reads the password that database expects. The new
+# password is the old one with a fixed suffix carrying the four
+# character classes, so it meets the default policy whatever the
+# generator drew; the generator's alphabet holds no quote and no
+# backslash, so both go into the JSON bodies verbatim.
 
 MANAGEMENT_ADDRESS=127.0.0.1:9443
 ADMIN_PASSWORD_FILE=/var/lib/lorica/initial-admin-password
@@ -38,16 +51,34 @@ management_request() {
     printf "$@" | timeout 20 openssl s_client -quiet -connect "$MANAGEMENT_ADDRESS" 2> /dev/null
 }
 
+# Print the session cookie the response on stdin sets, if any.
+session_cookie_set() {
+    tr -d '\r' | sed -n 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]: *\(lorica_session=[^;]*\).*/\1/p' | head -1
+}
+
 # Log in as the first-run admin, which the node audits as `auth.login`,
-# and print the session cookie.
+# and print the session cookie. A login that owes the password change
+# makes it, audited as `auth.password_change`, and prints the full
+# session the change answers with.
 management_login() {
-    local password body response cookie
+    local password body response cookie rotated
     password=$(< "$ADMIN_PASSWORD_FILE")
     body=$(printf '{"username":"admin","password":"%s"}' "$password")
     response=$(management_request 'POST /api/v1/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "$body")
-    cookie=$(printf '%s\n' "$response" | tr -d '\r' \
-        | sed -n 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]: *\(lorica_session=[^;]*\).*/\1/p' | head -1)
+    cookie=$(printf '%s\n' "$response" | session_cookie_set)
     [ -n "$cookie" ] || { printf '%s\n' "$response" | head -1; return 1; }
+    if printf '%s' "$response" | grep -q '"must_change_password":true'; then
+        rotated="${password}Rr7!"
+        body=$(printf '{"current_password":"%s","new_password":"%s"}' "$password" "$rotated")
+        response=$(management_request 'PUT /api/v1/auth/password HTTP/1.1\r\nHost: localhost\r\nCookie: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "$cookie" "${#body}" "$body")
+        case "$(printf '%s\n' "$response" | head -1)" in
+            "HTTP/1.1 200"*) ;;
+            *) printf 'the first sign-in password change: %s\n' "$(printf '%s\n' "$response" | head -1)"; return 1 ;;
+        esac
+        printf '%s\n' "$rotated" > "$ADMIN_PASSWORD_FILE"
+        cookie=$(printf '%s\n' "$response" | session_cookie_set)
+        [ -n "$cookie" ] || { echo "the password change set no session cookie"; return 1; }
+    fi
     printf '%s' "$cookie"
 }
 
@@ -63,9 +94,10 @@ management_get() {
 }
 
 # Wait for the audit log to hold more than `floor` rows, and print how
-# many it holds. The row the login that opened the session `cookie`
-# wrote is queued, not written inline, hence the wait. A node whose log
-# store did not open answers with an empty log.
+# many it holds. The rows the login that opened the session `cookie`
+# wrote (and the password change, on a first sign-in) are queued, not
+# written inline, hence the wait. A node whose log store did not open
+# answers with an empty log.
 audit_rows_above() {
     local cookie="$1" floor="$2" body total=0
     for _ in $(seq 1 20); do
