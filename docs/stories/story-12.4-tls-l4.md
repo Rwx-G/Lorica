@@ -1869,6 +1869,10 @@ The decisions above cite each one as "Resolved N".
 
 ## File List
 
+*2026-12-02: `lorica/src/startup/stream_plane.rs`, named below, became
+the directory `lorica/src/startup/stream_plane/` in `74edd31f`
+(2026-11-24).*
+
 Lot F:
 
 - `lorica-api/src/streams.rs`, `lorica-api/src/streams/tests.rs`
@@ -1950,8 +1954,8 @@ Lot A:
 | 2026-11-14 | 0.2 | Maintainer answers folded in as Resolved 1 to 8, all as recommended; `certificate_ids` entitlement extended to replication with store tests (Lot C) and a cluster-profile check (Lot H); `clienthello_timeout_ms` bounds documented with their NFR2 reason. Status Draft. | Romain G. |
 | 2026-11-15 | 0.3 | Lot A landed: `lookup_keys` as the one statement of which certificate serves a name, `serves_server_name` on the resolver trait, `accept_any_server` behind `unverified`. Status InProgress. | Romain G. |
 | 2026-11-15 | 0.4 | Lot B landed: the bounded ClientHello reader `tls::client_hello::parse`, refusing at the first byte that rules a hello out, a record past the hello refused, and its fuzz target in the weekly matrix. | Romain G. |
-| 2026-11-15 | 0.6 | Lot D landed: the forwarding loop over any stream pair (I2), the matcher, passthrough, termination on the shared resolver with per-stream client verification, upstream TLS inside the attempt, the TLS counters and the record's `tls`. | Romain G. |
 | 2026-11-15 | 0.5 | Lot C landed: the TLS fields, rules and link rules of D-k, migration 77, the mode table and rule validation, `drains_on_upgrade`, `organizations_admitted`, canonical digest, diff and import, and certificate key entitlement by streams. Decisions amended after Stories 12.3 and 12.5 landed. | Romain G. |
+| 2026-11-15 | 0.6 | Lot D landed: the forwarding loop over any stream pair (I2), the matcher, passthrough, termination on the shared resolver with per-stream client verification, upstream TLS inside the attempt, the TLS counters and the record's `tls`. | Romain G. |
 | 2026-11-15 | 0.7 | Lot E landed: the TCP engine built with the process's certificate resolver and public roots in both process modes (the worker's resolver now filled before its stream runtime starts), client identities in the stream table, round-robin per (stream, rule), `evaluate_mtls` over `organizations_admitted`, and the resolver reload keeping the certificates terminating streams name. | Romain G. |
 | 2026-11-15 | 0.8 | Lot F landed: the TLS fields and `drains_on_upgrade` on the stream API with links per rule, the bundle and certificate checks of `tls_checks.rs` on create, update and import (422, coverage by the handshake's lookup, IP SAN for `no_sni`, trust and wildcard-depth warnings), the certificate delete guard for streams, and `openapi.yaml`. A rule with no backend is accepted. | Romain G. |
 | 2026-11-18 | 0.9 | Lot G, threat model, cluster and upgrade part: the TLS rows of T12, the certificate entitlement of a terminating stream in `docs/cluster.md`, `drains_on_upgrade` in `docs/hot-upgrade.md`. The survey check, `docs/streams.md` and `CHANGELOG.md` stay open. | Romain G. |

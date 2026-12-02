@@ -11,8 +11,9 @@ runner additions yet.
 **Depends on:**
 - Stories 12.1 to 12.11, each for the scenarios its Integration
   Verifications name. Each scenario Lot below names the Lots of the
-  story it waits for. 12.0, 12.1 and 12.7 are in Review; the others are
-  InProgress.
+  story it waits for. 12.0, 12.1 and 12.7 were in Review when this was
+  drafted, the others InProgress; every one is in Review since
+  2026-12-02.
 - The released 1.10.7 package (PR #57, `main`), as the NFR1 baseline
   and the rollback target. *Since 2026-11-25 the NFR1 baseline is
   1.10.10, the latest release (D-k, second amendment); 1.10.7 stays the
@@ -984,6 +985,15 @@ Depends on: every Lot above; every Phase 1 story in Review.
       again on `aeb764f3`, perf of record on `6e1cf980`; NFR1 HTTP p99
       L0 INCONCLUSIVE twice, two owner decisions, the retention fixes,
       then PASS. Recorded in the Lot O Completion Notes.*
+      *2026-12-02, after the run: two code commits landed after
+      `0b324829`, the head the pre-existing profiles ran on: `6f90ef5b`
+      (the stream fd budget), which the L4 phase ran on `aeb764f3`, and
+      `8bc1ede4` (log retention rests between chunks), which only the
+      performance phase ran on. The release PR's E2E (Docker) and E2E
+      (L4) jobs, which gate the merge, run every profile on the final
+      head and are this box's evidence for both. The precondition
+      "every Phase 1 story in Review" was met by this run itself: the
+      stories moved to Review on its evidence the same day.*
 - [x] The breaker RPC load under a UDP flood (added 2026-11-21, Phase 1
       audit item N1, maintainer decision). Worker mode, a DNS flood with
       a fresh source port per query at about 30,000 queries a second
@@ -2429,7 +2439,7 @@ pulled images.
     single-process 420/420, workers 101, geoip 16, cert-export 39,
     ai-bot 52, ai-bot-workers 48, rbac 37, rbac-workers 37, audit 17,
     hot-upgrade 52, log-sinks 23, log-sinks-workers 21, acme 18,
-    capture 163, capture-workers 50, mcp 71, adcs 78; cluster: smoke
+    capture 163, capture-workers 160 and 50, mcp 71, adcs 78; cluster: smoke
     71, restart 6 and 9, automation 104, cluster MCP 13 and 13. This is
     the evidence Lot A's open box waits for: the full pre-existing
     suite passes with the toolchain pin.
@@ -2600,8 +2610,12 @@ pulled images.
     (orchestration of the new phases), `test-runner/Dockerfile`
     (packages and scripts copied), `seed-automation-allowlist.sh`,
     `test-runner/run-tests.sh`, `test-runner/run-tests-workers.sh`,
-    `test-runner/run-ai-bot-smoke.sh`. Pre-existing assertions modified,
-    by commit:
+    `test-runner/run-ai-bot-smoke.sh`; plus eight with additions only (0
+    lines removed): `backend/server.py`, `entrypoint-cluster-follower.sh`
+    and, in `test-runner/`, `run-acme-smoke.sh`,
+    `run-cluster-revocation-smoke.sh`, `run-cluster-smoke.sh`,
+    `run-geoip-smoke.sh`, `run-hot-upgrade-smoke.sh` and
+    `run-mcp-smoke.sh`. Pre-existing assertions modified, by commit:
 
     | Commit | Assertions changed | Reason |
     |---|---|---|

@@ -1231,9 +1231,13 @@ otel` (989), the forked crates (915), the rustls line (592) and
   the one Story 12.12 Lot K measured, about 155 s added to the
   `hot-upgrade` phase (173 s for the whole phase in that run), most of
   it the 120 s drain IV1 waits out. Lot E's eye check of the light and
-  dark themes is still open.
+  dark themes was still open then; the owner did it on 2026-12-02 (Lot E).
 
 ## File List
+
+*2026-12-02: `lorica/src/startup/stream_plane.rs`, named below, became
+the directory `lorica/src/startup/stream_plane/` in `74edd31f`
+(2026-11-24).*
 
 - `lorica/src/startup/fd_transfer.rs` (new, Lot A)
 - `lorica/src/startup/mod.rs` (module line, Lot A)

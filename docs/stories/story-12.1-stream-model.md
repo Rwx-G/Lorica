@@ -1126,6 +1126,11 @@ the database and serves HTTP, then re-upgrade after a path edit made
 under 1.10.6 and check the D-2 matrix holds. Lot 1's unit tests remain
 the per-commit guard. Story 12.12's file must list this scenario by name.
 
+*2026-12-02: the Epic 12 PRD's amendment of 2026-11-16 moved the
+rollback baseline from 1.10.6 to 1.10.7, the release Story 12.12 pulls
+and runs (`12.1-ac3-rollback-*`); AC #3 and this section keep the
+version they were written with.*
+
 ### Resolved (2026-11-14, maintainer and coordinator)
 
 - **OQ-1, control plane binding.** First answered "as routes do"

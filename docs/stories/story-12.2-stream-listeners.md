@@ -1691,6 +1691,10 @@ the budget view stays Operator and SuperAdmin.
 
 ## File List
 
+*2026-12-02: `lorica/src/startup/stream_plane.rs`, named below, became
+the directory `lorica/src/startup/stream_plane/` in `74edd31f`
+(2026-11-24).*
+
 - `lorica-worker/Cargo.toml` (nix `resource` feature)
 - `lorica-worker/src/fd_passing.rs`
 - `lorica-worker/src/lib.rs`

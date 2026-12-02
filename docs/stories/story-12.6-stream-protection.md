@@ -1233,6 +1233,10 @@ lint` and `vitest run` clean.
 
 ## File List
 
+*2026-12-02: `lorica/src/startup/stream_plane.rs`, named below, became
+the directory `lorica/src/startup/stream_plane/` in `74edd31f`
+(2026-11-24).*
+
 Lot A:
 
 - `lorica-shmem/src/stream_caps.rs` (modified)

@@ -1984,6 +1984,10 @@ performance phase.
 
 ## File List
 
+*2026-12-02: `lorica/src/startup/stream_plane.rs`, named below, became
+the directory `lorica/src/startup/stream_plane/` in `74edd31f`
+(2026-11-24).*
+
 Lot E:
 
 - `lorica-api/src/streams.rs`, `lorica-api/src/streams/tests.rs`
@@ -2075,9 +2079,9 @@ Lot B:
 | 2026-11-14 | 0.3 | Lot B landed: the D-q fields, migration 75, validation, rule A and the backup and source-family rules, `local_backend_conflicts`, store, canonical digest, diff, export and import. D-s corrected: the PROXY header is written in plaintext right after connect and before any upstream TLS handshake. Status InProgress. | Romain G. |
 | 2026-11-14 | 0.4 | Lot A landed: the PROXY v1 and v2 encoder beside the parser, with `encode_v2_dgram` for Story 12.5, round-trip tests and fuzz arm, FORK.md entry. | Romain G. |
 | 2026-11-14 | 0.5 | Lot D1 landed: HTTP's selection block extracted into `lb::select_index`, behaviour unchanged, `ring_addresses` refined to an `Option`. | Romain G. |
+| 2026-11-15 | 0.6 | Lot C landed: the TCP engine in `lorica_stream::tcp`, the protocol-neutral seams, local check, resolver cache and counters at the crate root (Story 12.5 E2, E3), `StreamTable::with_backends`, `table_changed` and the `backend_down` drain, the connection record and its observer. | Romain G. |
 | 2026-11-15 | 0.7 | Lot D2 landed: the selector, breaker gate and hickory resolver in `lorica::stream_engine`, the engine installed in worker and single-process modes, the stream table carrying backends, `held_fds` in the budget, health flips refreshing every stream table, `--reserved-ports` for workers; the real binary forwards a TCP stream in both modes. | Romain G. |
 | 2026-11-15 | 0.8 | Lot E landed: the engine settings and `backup_backend_ids` on the stream API and in `openapi.yaml`, rule B (`stream_local_backend`, 409) on stream writes both ways, backend updates and imports, the D9 automation guard reached by the MCP backend tool, and one budget demand function for the API and the node. | Romain G. |
-| 2026-11-15 | 0.6 | Lot C landed: the TCP engine in `lorica_stream::tcp`, the protocol-neutral seams, local check, resolver cache and counters at the crate root (Story 12.5 E2, E3), `StreamTable::with_backends`, `table_changed` and the `backend_down` drain, the connection record and its observer. | Romain G. |
 | 2026-11-18 | 0.9 | D9 amended: the local-backend refusal of a token's address change names the stream only to a token holding `streams:read` and its id otherwise, through `streams_as_seen_by`, the helper Story 12.10's backend delete refusal uses; reason: 12.10 D-j keeps stream names from a config-tier token and the refusal must not undo it. Tests both ways on REST, the stdio-shaped request and both MCP tools, apply and preview. Gates: the CI chain green, `cargo audit` clean. | Romain G. |
 | 2026-11-18 | 0.10 | Lot F, threat-model part: local services, forwarding loops, DNS rebinding and PROXY-header spoofing on streams in T12; source addresses in the hardening guide. The survey check, `docs/streams.md` and `CHANGELOG.md` stay open. | Romain G. |
 | 2026-11-18 | 0.11 | Lot F, the `docs/streams.md` and CHANGELOG parts: survey values verified with a URL each (two D-d values not documented by HAProxy 3.4, recorded in the Completion Notes), the TCP engine documented; with the other documentation pass's boxes, every box of the Lot is ticked. Status InProgress. | Romain G. |
