@@ -1,7 +1,7 @@
 # Story 12.12: Parity Verification
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** InProgress
+**Status:** Review
 **Priority:** P0
 **Author:** Romain G.
 **Verified on:** `feat/v1.11.0` at `6e460a61` (2026-11-18). No stream
@@ -958,7 +958,7 @@ the L4 phase).
 Depends on: A, M; the documentation part after every scenario Lot and
 the numbers after O.
 
-- [ ] CI per D-m; a branch run proves `e2e-perf` failing or timing out
+- [x] CI per D-m; a branch run proves `e2e-perf` failing or timing out
       does not fail the workflow (Completion Notes say how it was
       forced).
       *2026-11-24: the jobs are written and lint clean (Lot N
@@ -966,6 +966,12 @@ the numbers after O.
       first push that runs this workflow, forced as the notes say.*
       *2026-12-02: still open; the release run (Lot O) is local, and the
       branch run happens on the release PR.*
+      *2026-12-02, on PR #70: forced as planned, a failure passed and a
+      timeout did not: it cancelled the job, the run, and every job under
+      the default condition after it, `verify-tag` included. Fixed by a
+      step-level limit (`1eea0749`) and written-out conditions on
+      `verify-tag`, `release` and `deploy-pages` (`0defa885`), then
+      proven on a third run. Lot N's branch-run Completion Notes.*
 - [x] Documentation and changelog.
       *2026-11-24: written except the 1.11.0 numbers, which Lot O adds
       as a dated results table at the end of `docs/benchmarks.md`'s
@@ -2699,6 +2705,55 @@ pulled images.
     follow, outside this story; Lot N's forced branch run of CI happens
     on that PR.
 
+- **Lot N's branch run, 2026-12-02, on the release PR (#70).** The
+  plan above, run as throwaway commits on `feat/v1.11.0`, all removed by
+  one commit before the merge.
+  - **The PR's first run** (46926666841, on `9eb7214b`) came before
+    any forcing and failed on what the local runs, on Docker Desktop,
+    could not show: the L4 TLS backend could not read its 0600 key
+    (`c5b47b06`), the perf client (uid 10001) could not write the
+    runner's `results/` (`3e58af89`), and outside this story the
+    coverage build and the package upgrade tests (`c343a5d5`). The perf
+    crash exited 1, not D-m's 2 for a harness error (`d6d6805a`). E2E
+    (Docker) passed on that head: the functional evidence Lot O's note
+    expected for `6f90ef5b` and `8bc1ede4`.
+  - **Failure** (`a35572ef`, run 46939378533): `PERF_REPS: "4"` in the
+    run step's `env`; `run-perf.sh` refused it, exit 2. Two stand-ins
+    needing `e2e-perf`, one under the default condition and one under
+    `always()`, both ran and read `needs.e2e-perf.result` as `success`;
+    every other job passed and the run concluded `success`.
+  - **Job timeout** (`215f52a7`, run 46952806461): `timeout-minutes: 2`
+    on the job. The job ended `cancelled`, the `always()` stand-in read
+    `cancelled`, the default-condition stand-in was skipped, and the run
+    concluded `cancelled`: D-m's "fairly sure" was wrong, as the plan
+    allowed for. On a tag, `verify-tag`, then `release` and
+    `deploy-pages`, would have been skipped by an advisory job. (The
+    same run's Coverage failed on a race in a `lorica-stream` test,
+    fixed in `7a297b47`.)
+  - **The fixes.** `1eea0749`: the run step has its own
+    `timeout-minutes: 170` inside the job's 180, so a slow phase fails
+    its step, which `continue-on-error` absorbs, and the summary and
+    artifact steps still run. `0defa885`: `verify-tag` runs under
+    `!cancelled()` when each of its other needs is `success`, whatever
+    `e2e-perf`'s result; `release` and `deploy-pages` write out
+    `!cancelled()` and their own need's result too, since the default
+    `success()` weighs every job upstream, not only the direct needs.
+  - **Step timeout and the conditions** (`9b8146a0`, run 46964914221,
+    with `3e65c5ab`'s stand-ins): the run step at 2 minutes ended "has
+    timed out after 2 minutes", the job `failure`, its dependents read
+    `success`, and the artifact was uploaded. A stand-in cancelled by its
+    own 1-minute job limit fed a probe under `verify-tag`'s condition,
+    which ran, and a probe under `release`'s after it, which ran; a probe
+    under the default condition after that one was skipped, which is the
+    upstream weighing the fix for `release` answers. That run concluded
+    `cancelled` because of the stand-in, by design; the failure run
+    shows a failed step ends in a green run.
+  - **Removed before the merge**: the stand-ins, the `PERF_REPS`
+    override and both 2-minute limits, in one commit; `ci.yml` then
+    differs from `9eb7214b` by the two fixes alone. actionlint clean at
+    every step. The PR's run on that commit is the first full
+    performance phase on a hosted runner.
+
 ## File List
 
 Lot A:
@@ -2911,6 +2966,15 @@ Lot O (2026-12-02, the release run):
   boxes that waited on the run, Change Log)
 - `docs/backlog.md` (row 52)
 
+Lot N's branch run (2026-12-02, PR #70):
+
+- `.github/workflows/ci.yml` (the run step's limit, the conditions of
+  `verify-tag`, `release` and `deploy-pages`)
+- `tests-e2e-docker/perf/run-perf.sh` (the client's user, exit 2 on any
+  unhandled failure)
+- `tests-e2e-docker/docker-compose.perf.yml` (`perf-client`'s `user`)
+- `tests-e2e-docker/l4/scenarios/12.4.sh` (the backend's key readable)
+
 ## Change Log
 
 | Date | Version | Description | Author |
@@ -2941,3 +3005,4 @@ Lot O (2026-12-02, the release run):
 | 2026-11-24 | 0.24 | Lot M's post-audit run on `67573484`, both layouts with D-k's amended method: TCP download 0.989 (the pre-fix FAIL at 0.881 cleared) and every other TCP series passing; larger layout with connect p99 1.44 [1.285, 1.642] and NFR1 HTTP p99 L0 1.02 [0.940, 1.151] inconclusive, small layout passing every gated check; the dry-run task ticked. | Romain G. |
 | 2026-11-25 | 0.25 | D-k amended again (maintainer decision): NFR1's baseline is the latest release, 1.10.10, not 1.10.7 (the rollback scenarios keep 1.10.7), and a p99 series is 20 runs per arm; D-g, D-l and the dependency list noted. `docker-compose.perf.yml`, `analyse.py` (`P99_RUNS`, `NFR1_BASELINE`), `run-perf.sh`, a compose check in `test_analyse.py`, `e2e-perf` timeout 180 min, docs and CHANGELOG. | Romain G. |
 | 2026-12-02 | 0.26 | Lot O, the release run (IV1): every pre-existing profile and the L4 phase pass (55 PASS, 4 PARTIAL as planned, 3 NOT-E2E); NFR1 HTTP p99 L0 INCONCLUSIVE twice, traced to the hourly log retention under two owner decisions, then every gated perf check PASS on `6e1cf980`; the AC #7 review of `git diff v1.10.7` (nine commits change pre-existing assertions, none loosens one); N1 recorded, no worker-local breaker cache. Lot O ticked, Lot N's documentation ticked with the results tables in `docs/benchmarks.md` and `docs/streams.md`; Lot N's forced CI run waits for the release PR. | Romain G. |
+| 2026-12-02 | 0.27 | Lot N's branch run on PR #70: a forced failure of `e2e-perf` leaves the run green; a forced job timeout cancelled the run and skipped every default-condition job after it, `verify-tag` included, so the run step got its own limit and `verify-tag`, `release` and `deploy-pages` written-out conditions, proven on a third run; the PR's first run's Linux-only harness failures fixed (TLS backend key, perf client user, exit 2). Lot N ticked, Status Review. | Romain G. |
