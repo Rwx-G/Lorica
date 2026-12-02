@@ -503,7 +503,9 @@ The ring is per process. Under `--workers` every capture is emitted in a
 worker, into that worker's ring, and the management API runs in the
 supervisor, whose ring stays empty for the life of the process. Rather
 than show an empty ring on a node that is capturing normally,
-`GET /api/v1/capture/recent` answers `503` on a `--workers` node, with a
+`GET /api/v1/capture/recent` and the single-record download
+`GET /api/v1/capture/recent/{request_id}` answer `503` on a `--workers`
+node, with a
 message naming the outputs that do carry the records: the `lorica::capture`
 log target, the syslog or OTLP lane, and the rule's `output.dir`. The
 rule list and its counters are unaffected: they are read from the store,
