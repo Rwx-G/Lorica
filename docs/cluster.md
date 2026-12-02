@@ -705,8 +705,11 @@ answers `409 Conflict` naming the control plane. What stays reachable
 is what is follower-local by design: every read, authentication,
 operator accounts, the audit log, the cluster commands the node owns
 (leave, status, break-glass), the validation and connectivity test
-endpoints, configuration export and import preview, and load-test start
-and abort.
+endpoints, configuration export and import preview, load-test start
+and abort, and, since 1.11.0, lifting one of the node's own bans
+(`DELETE /api/v1/bans/{ip}`): a ban is the node's in-memory state,
+never replicated, so the follower's own dashboard is the only place to
+lift one it holds.
 
 `lorica cluster break-glass --duration <seconds>` (max 24 hours)
 re-enables local mutations on a follower. It exists because an attacker
@@ -1183,14 +1186,17 @@ changed on its own waited for the next unrelated change to travel.
 ### Log sinks in a fleet
 
 The syslog and OTLP log sinks are **node-local**: each node ships its
-own access logs, WAF events and audit entries to the collector it is
-configured with, stamped with its `node_id` and `node_name` in the
-syslog structured-data element and the OTLP resource attributes. The
-sink settings replicate like every other fleet-policy setting, so one
-control-plane edit points the whole fleet at the SIEM, but the
-delivery itself never crosses the cluster plane: a node's sink
-connection is its own, backs off on its own, and sheds on its own
-(`lorica_log_sink_dropped_total{sink,kind}` per node).
+own access logs, WAF events, stream log rows (since 1.11.0) and audit
+entries to the collector it is configured with, stamped with its
+`node_id` and `node_name` in the syslog structured-data element and the
+OTLP resource attributes. The sink settings themselves are node-local
+and do not replicate (every `syslog_*` and `otlp_*` field; the
+canonical settings type has no field for them): collectors and their
+credentials are per-node infrastructure, so each node is pointed at its
+SIEM on its own. The delivery never crosses the cluster plane either: a
+node's sink connection is its own, backs off on its own, and sheds on
+its own (`lorica_log_sink_dropped_total{sink,kind}` per node, and
+`lorica_log_sink_up{sink}` since 1.11.0 for whether it is connected).
 
 This is the division of labour the fan-in ceiling above implies. Fan
 in what the fleet view needs to correlate an incident (WAF events,

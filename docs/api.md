@@ -51,6 +51,14 @@ Until it does, the session may only change the password
 (`PUT /api/v1/auth/password`), read `GET /api/v1/auth/me` and log out; every
 other call answers `403 password_change_required`.
 
+**Changing a password.** Every role may change its own password with
+`PUT /api/v1/auth/password` (the dashboard offers it from the sidebar). The
+new password must meet the configured policy (`password_min_length`,
+`password_require_complexity`, returned by `GET /api/v1/auth/me`). A wrong
+current password answers `400`, not `401`, so the session survives a typo.
+A successful change ends every session of the account and answers with a
+fresh cookie.
+
 **No CSRF token.** The management plane uses no CSRF token: the session
 cookie is `SameSite=Strict`, so a browser does not attach it to a request
 another site starts.
@@ -66,9 +74,10 @@ credentials exist elsewhere, and neither opens it:
   `/api/v1/automation/tokens` or with `lorica automation token create`
   ([cli.md](cli.md)).
 
-**Roles.** Three roles: `super_admin` (users, settings, config import,
-upgrades, fleet mutations), `operator` (full CRUD on routes, backends,
-certificates, WAF, SLA, probes, load tests, cache, bans; fleet reads) and
+**Roles.** Three roles: `super_admin` (users, settings, DNS providers,
+notification channels, config import, upgrades, fleet mutations),
+`operator` (full CRUD on routes, streams, backends, certificates, WAF, SLA,
+probes, load tests, cache, bans; fleet reads) and
 `viewer` (read-only, secrets masked, fleet views hidden). Any role change,
 disable or password reset ends the target's sessions at once. The full
 model, including the fail-closed default that makes any state-mutating
@@ -93,8 +102,15 @@ method Operator minimum, is in
   logs) walk back with a keyset cursor on the row id (`before_id`, and
   `next_cursor` where the answer carries one). Each operation in
   `openapi.yaml` documents its own.
-- **Node filter.** On a control plane, the SLA reads, the audit log and the
-  fleet views take `?node=` to read one follower's figures.
+- **503 under `--workers`.** A few reads and actions whose data lives in
+  each worker rather than in the supervisor that serves this API (the
+  response cache purge, the recent-captures ring, the AI-crawler 5-minute
+  statistics) answer `503` in worker mode, naming where to read the data
+  instead, rather than an empty answer. The operation's entry in
+  `openapi.yaml` says when it does.
+- **Node filter.** On a control plane, the SLA reads, the audit log, the
+  stream access log and the fleet views take `?node=` to read one
+  follower's figures.
 - **WebSockets.** The access-log stream (`/api/v1/logs/ws`) and the load-test
   progress (`/api/v1/loadtest/ws`) are WebSocket upgrades.
 
@@ -124,7 +140,10 @@ own:
 |------|-----|
 | Audit log | Operator+ to list; on a control plane the fleet's trail needs SuperAdmin unless `?node=` names this node's own chain. Verifying the hash chains, one verdict per node, is SuperAdmin |
 | AD CS authority | Configuring it is SuperAdmin, using it Operator; see [adcs.md](adcs.md#who-may-do-what) |
-| Cluster (v1.7.0) | Fleet reads Operator+, fleet mutations SuperAdmin; every one of them answers `409` on a node that is not a control plane. `GET /api/v1/cluster/status` is Viewer+. See [cluster.md](cluster.md) |
+| Certificates | Downloading one is Operator+, since a download can carry the private key |
+| Cluster (v1.7.0) | Fleet reads Operator+, fleet mutations SuperAdmin; both answer `409` on a node that is not a control plane. `GET /api/v1/cluster/status` is Viewer+. Leaving the fleet and break-glass are SuperAdmin, on the follower. See [cluster.md](cluster.md) |
+| Streams (v1.11.0) | Reads Viewer+, writes Operator, as for routes; the fd budget view (`/api/v1/streams/budget`) is Operator+. A named node on the stream access log (`?node=`) needs Operator+. See [streams.md](streams.md) |
+| System upgrade | Uploading a binary and its preview (`/api/v1/system/upgrade/preview`, v1.11.0) are SuperAdmin |
 | Capture (v1.8.0) | Arming, editing, reading back and deleting a rule is SuperAdmin (the stored rule spells out what a node records); listing rules, stopping one and reading recent records is Operator+. See [capture.md](capture.md) |
 | Automation administration (v1.8.0, v1.9.0) | Tokens and OIDC issuers: SuperAdmin, audited. Route protection records (v1.10.2): Operator. The automation listener serves none of it, so a token can never mint a token |
 
@@ -170,8 +189,7 @@ curl -sk https://127.0.0.1:9443/api/v1/routes \
     "certificate_id": "<certificate-uuid>",
     "waf_enabled": true,
     "waf_mode": "blocking",
-    "rate_limit_rps": 100,
-    "rate_limit_burst": 50,
+    "rate_limit": {"capacity": 50, "refill_per_sec": 100},
     "cache_enabled": true,
     "cache_ttl_s": 300,
     "force_https": true,

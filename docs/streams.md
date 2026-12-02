@@ -40,8 +40,8 @@ reports each stream `server` as not imported, with its line).
 named constant in the code, and the constant is the authority. Where a
 table below quotes a 1.11.0 value next to its constant, it is for
 comparison only. `lorica-api/openapi.yaml` publishes every stream field
-with its range and default, and a contract test holds those to the
-constants, so it is the place to read them.
+with its range and default, and a contract test holds the published
+ranges and defaults to the constants, so it is the place to read them.
 
 ---
 
@@ -82,8 +82,10 @@ constants, so it is the place to read them.
 - **Port conflicts are checked per node.** A write is refused (`409`,
   `stream_port_conflict`) when a port overlaps a reserved listener of a
   node that would bind it (management, HTTP, HTTPS, cluster, enrollment,
-  automation) or another stream of the same protocol there, disabled
-  ones included. Followers report their reserved ports in the heartbeat;
+  automation) or another stream of the same protocol there whose listen
+  address overlaps this one (`::` overlaps every address, `0.0.0.0`
+  every IPv4 address, any other address only itself), disabled ones
+  included. Followers report their reserved ports in the heartbeat;
   a targeted follower that has not reported yet refuses the stream until
   it connects once. The node refuses at bind too.
 
@@ -121,7 +123,7 @@ in `log-forward` sections only).
 | [`random`][n-random] | [`balance random`][h-balance] | `random` |
 | [`least_time connect`][n-least-time] | no equivalent | `peak_ewma` (connect latency) |
 | [`random two`][n-random] | [`balance random(2)`][h-balance] | not in 1.11.0 (weighted P2C is 1.12.0) |
-| [`health_check`][n-hc] (commercial subscription) | [`option tcp-check`][h-tcp-check], [`tcp-check send`][h-tcp-check-send], [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check`, `tcp_template` or `tcp_send_expect` ([health checks](health-checks.md)) |
+| [`health_check`][n-hc] (commercial subscription) | [`option tcp-check`][h-tcp-check], [`tcp-check send`][h-tcp-check-send], [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check` of kind `tcp_template` or `tcp_send_expect` ([health checks](health-checks.md)) |
 | [`proxy_connect_timeout`][n-connect] | [`timeout connect`][h-t-connect] | `connect_timeout_ms` |
 | [`proxy_timeout`][n-timeout] | [`timeout client`][h-t-client] and [`timeout server`][h-t-server] (or [`timeout tunnel`][h-t-tunnel]) | `idle_timeout_s` |
 | none | none | `total_timeout_s` |
@@ -339,7 +341,7 @@ worker process counts on its own.
 | Field | Applies to | Scope | Notes |
 |---|---|---|---|
 | `name` | both | fleet | Unique, the `node_selector` alphabet, up to `STREAM_NAME_MAX_LEN`. Logs, metrics and errors name the stream by it. |
-| `group_name` | both | | Free label, as on a route. |
+| `group_name` | both | | Classification label, under the route rule: ASCII lowercase letters, digits, `-` and `_`, at most 64 bytes. |
 | `protocol` | both | | `tcp` or `udp`. |
 | `enabled` | both | | Disabled: replicated, bound nowhere, ports kept. |
 | `listen_address`, `port_first`, `port_last` | both | per node | See [Concepts](#concepts). |
@@ -397,7 +399,7 @@ ranges are the `DEFAULT_*` and `*_RANGE` constants of `UdpSettings`.
 |---|---|---|---|
 | `tls_mode` | default | | |
 | `match_rules` | refused | at least one | at least one |
-| `no_sni_acknowledged` | refused | with a `no_sni` rule and no source allowlist | same |
+| `no_sni_acknowledged` | refused | required with a `no_sni` rule and no source allowlist, accepted with any `no_sni` rule, refused without one | same |
 | `clienthello_timeout_ms` | refused | optional, `CLIENTHELLO_TIMEOUT_MS_RANGE`, default `DEFAULT_CLIENTHELLO_TIMEOUT_MS` | same |
 | `tls_terminate` | refused | refused | required |
 | `upstream_tls` | optional (origination) | refused | optional (re-encryption) |
@@ -423,18 +425,23 @@ worker. The same holds in single-process mode.
 A range binds all its ports or none: if one fails, the ports already
 bound are closed and the failing port is reported.
 
-**Bind states** (`StreamBindState` in `openapi.yaml`, per stream and per
-node):
+**Bind states** (`StreamBindState` in `openapi.yaml`, `BindStateKind`
+in `lorica-stream/src/state.rs`, per stream and per node):
 
 | State | Meaning |
 |---|---|
 | `pending` | Wanted here, not bound yet. |
 | `bound` | The node holds the sockets; `workers_serving` of `workers` acknowledged them. |
 | `failed` | The last attempt failed, with `kind`, the OS error's text, the port and `since`. |
+| `unknown` | Per-node views on a control plane only: the node has not reported, drifts from the control plane's configuration, or its list was cut. |
+
+`bind` is `null` on a node that does not bind the stream.
 
 The failure kinds are `StreamBindFailureKind` in `openapi.yaml`. A port
 held by another process (`address_in_use`) or an address not on the node
-(`address_not_available`) is retried every 10 s; the others
+(`address_not_available`) is retried every
+`STREAM_BIND_RETRY_INTERVAL` (`lorica/src/startup/stream_plane/mod.rs`,
+10 s in 1.11.0); the others
 (`permission_denied`, `reserved_port`, `fd_budget`, `source_ports`,
 `other`) wait for the next configuration change. A failed bind is a
 configuration error, not a crash: every other listener keeps serving. It
@@ -580,10 +587,12 @@ One task per accepted connection, in five phases
 2. **Pre-forwarding reads**, each bounded in bytes and time and counted
    from accept: a trusted peer's PROXY header, then on a TLS stream the
    ClientHello. Bytes read past what a step needs are kept and replayed
-   to the backend first, unchanged.
-3. **Connect.** A candidate is chosen, checked (local address, source
-   family, circuit breaker), resolved, the source address bound, then
-   connected within `connect_timeout_ms`. Then `TCP_NODELAY` and keepalive
+   to the backend first, unchanged. On a terminating stream this phase
+   ends with the TLS handshake, and the bytes it read go to the TLS
+   layer, not to the backend.
+3. **Connect.** The candidates are resolved, one is chosen, then
+   checked (local address, source family, circuit breaker), the source
+   address bound, then connected within `connect_timeout_ms`. Then `TCP_NODELAY` and keepalive
    are set, the PROXY header is written to the backend, then upstream TLS
    when set, then the replayed bytes.
 4. **Forward** until both directions are closed, a timer fires, or a
@@ -609,7 +618,7 @@ routes:
   node.
 
 A candidate is a linked backend whose health is not `down`, whose
-lifecycle is normal (not draining or closed), whose name resolves, whose
+lifecycle is `normal` (not `closing` or `closed`), whose name resolves, whose
 address is not refused as local, and that this connection has not tried
 yet; `degraded` and not-yet-probed backends are candidates. On a TLS
 stream the choice is made among the matched rule's backends.
@@ -680,9 +689,12 @@ A failed connect moves to another backend at once, up to
 A connection is **never retried once a byte has flowed**: the client's
 first bytes wait in the kernel's receive buffer until a backend is
 connected, which is what makes a retry safe. The connection ends
-`no_healthy_backend` when no attempt could be made, `connect_failed`
-when every attempt failed. A client waits at most `max_connect_attempts
-x connect_timeout_ms` before that.
+`no_healthy_backend` when no attempt could be made, `refused`
+(`backend_cap`) when no attempt could be made and a link's
+`max_active` cap was among the reasons, `connect_failed` when every
+attempt failed. A client waits about `max_connect_attempts x
+connect_timeout_ms` before that, plus the on-demand resolution of a
+name never resolved before.
 
 ### Timeouts and keepalive
 
@@ -717,7 +729,8 @@ then.
 
 Each connection forwards through two fixed buffers of
 `FORWARD_BUFFER_SIZE` (one per direction), allocated once and never
-grown. A direction reads only into an empty buffer, so a slow reader on
+grown; the upload one is as large as the replayed preamble when that is
+larger (up to `CLIENTHELLO_BUFFER` on a passthrough stream). A direction reads only into an empty buffer, so a slow reader on
 one side stops Lorica reading the other: the kernel's receive buffer
 fills and TCP flow control pushes back on the sender. Memory per
 connection is the two buffers, whatever the peers do. `TCP_NODELAY` is
@@ -753,11 +766,14 @@ must not be empty and refuses `/0`:
 - a trusted peer must send a complete header within `MAX_HEADER_LEN`
   bytes and `HEADER_READ_TIMEOUT` of accept
   (`lorica-core/src/protocols/proxy_protocol.rs`), or the connection
-  ends `proxy_header_invalid` before a backend is chosen;
+  ends `proxy_header_invalid` before a backend is chosen (on a TLS
+  stream whose `clienthello_timeout_ms` falls first,
+  `clienthello_timeout`);
 - a peer outside the list is a direct client. It is not made to wait
   for a header, but if its first bytes are a PROXY signature the
-  connection ends `proxy_header_invalid` with nothing forwarded, so a
-  client cannot claim another address;
+  connection ends `proxy_header_invalid` before any of its bytes reach
+  the backend, so a client cannot claim another address (on a stream
+  without TLS the backend connection is already open by then);
 - there is no `optional` mode on streams in 1.11.0: a trusted peer that
   sends no header is refused;
 - the address the header carries is the client for every source control
@@ -819,13 +835,16 @@ Two rules hold, at validation and again at every connect:
 What validation cannot see, and the connect-time check catches: a host
 name is not resolved at validation, and a control plane does not know a
 follower's interface addresses. At connect, a destination the rules
-refuse is never connected; it is skipped and counted
+refuse is never connected. A backend whose addresses are all refused is
+skipped and counted
 (`lorica_stream_candidates_skipped_total{reason="local_destination"}`).
 **A host name that re-resolves to a local address** is excluded from
 that stream only, never marked down in the backend's shared health
-(routes keep using it); every address refused is logged once, with a
-warning, and counted in `lorica_stream_backend_dns_local_excluded_total`.
-A name whose addresses are partly local keeps its other addresses.
+(routes keep using it); the move into that state logs one warning and
+counts once in `lorica_stream_backend_dns_local_excluded_total`, per
+stream and backend, and re-arms once an allowed address appears. A name
+whose addresses are partly local keeps its other addresses, and the
+refused ones are dropped without a count.
 
 Forwarding loops through another node are not detected; they are
 bounded by the caps of each stream.
@@ -837,7 +856,9 @@ A backend given as a host name is resolved by each process, through
 Other NSS sources (LDAP, mDNS, `systemd-resolved`'s own API) are not
 consulted. A name is resolved again at its record's TTL, clamped between
 `DNS_MIN_INTERVAL` and `DNS_MAX_INTERVAL`; a resolution is bounded by
-`DNS_RESOLVE_TIMEOUT`. A failed or empty answer keeps the last good
+`DNS_RESOLVE_TIMEOUT` when scheduled, and by the attempt's remaining
+connect timeout when a connection resolves a name on demand. A failed
+or empty answer keeps the last good
 addresses and retries at the floor; the first failure and the recovery
 each log one warning per backend, and every failure counts in
 `lorica_stream_backend_dns_failures_total`. No notification is raised
@@ -909,7 +930,8 @@ accepted; its clients end `no_healthy_backend`.
 it before matching. A wildcard `*.example.com` covers names at every
 depth (`a.example.com`, `a.b.example.com`), as a route's does. An IP
 address is refused as a server name: an SNI never carries one, and a
-ClientHello whose SNI is an IP literal is read as naming none.
+ClientHello whose SNI is an IPv4 literal is read as naming none; an
+IPv6 literal is not a valid SNI and is refused `invalid_client_hello`.
 
 ### The "no SNI" matcher
 
@@ -1249,7 +1271,8 @@ and counted; existing ones are unaffected.
 A stream that reaches its share of the ceiling is counted
 (`lorica_stream_ceiling_reached_total`) and raises one
 `stream_udp_ceiling_reached` notification per node per incident, re-armed
-once its sessions fall below `CEILING_REARM_PERCENT` of the ceiling.
+once its sessions fall below `CEILING_REARM_PERCENT` of that share, its
+`udp.max_sessions`.
 
 ### Datagram size
 
@@ -1450,8 +1473,10 @@ counterpart.
 ### Refusals are counted, and their log rows are rate-limited
 
 Every refusal increments `lorica_stream_refused_total{stream_id,reason}`.
-The access-log rows of refusals are limited per stream and reason to one
-row per worker every `REFUSAL_LOG_WINDOW` (`lorica-stream/src/refusal_log.rs`),
+The access-log rows of refusals, and of the ends before forwarding
+(`clienthello_timeout`, `proxy_header_invalid`), are limited per stream
+and word to one row per process (each worker, or the single process)
+every `REFUSAL_LOG_WINDOW` (`lorica-stream/src/refusal_log.rs`),
 then one `refusals_suppressed` row carrying the count, so an attacker
 cannot choose the write rate of the log sinks. The counters always count
 everything.
@@ -1477,10 +1502,10 @@ axis that could confine a listen address or a port. So:
   CIDRs, local backends, and custom health-check payloads (a token with
   `backends:write` may pick a named template, never write a payload; see
   [health checks](health-checks.md));
-- a token may not change the address of a backend that a stream with
-  `allow_local_backend` forwards to, and may not delete a backend a
-  stream links (`409`, naming the streams only to a token that holds
-  `streams:read`).
+- a token may not change the address of a backend any stream links
+  (`403`), whether or not the stream sets `allow_local_backend`, and may
+  not delete one (`409`); both refusals name the streams only to a token
+  that holds `streams:read`.
 
 Read-tier tokens minted before 1.11.0 do not carry `streams:read`; mint
 a new one to see the stream reads and tools.
@@ -1496,7 +1521,7 @@ reason of its own. The word lists are closed enums, and every surface
 
 | List | Source | Published in `openapi.yaml` |
 |---|---|---|
-| End reasons | `StreamEndKind` (`lorica-config/src/models/stream.rs`) | the `end_reason` filter of `/api/v1/stream-logs` |
+| End reasons | `StreamEndKind` (`lorica-config/src/models/stream.rs`) | not enumerated; an unknown `end_reason` filter of `/api/v1/stream-logs` is a `400` listing the accepted words |
 | Refusal reasons | `StreamRefusal`, same file | `StreamRefusal` |
 | Datagram drop reasons | `DatagramDropReason`, same file | `StreamDatagramDropReason` |
 | Bind failure kinds | `lorica_stream::state` | `StreamBindFailureKind` |
@@ -1528,7 +1553,8 @@ reason; one closed at the drain deadline gets the drain's reason.
 ### The stream access log
 
 Every TCP connection and every UDP session writes **one row when it
-ends**, and so does every refusal (within the limit above). The row
+ends**, and so does every refusal or end before forwarding (within the
+limit above). The row
 (`StreamLogEntry` in `lorica-api/src/stream_logs.rs`) carries the
 stream, the protocol, the local port (which tells the ports of a range
 apart), the client address and port (the one a trusted PROXY header
@@ -1568,7 +1594,8 @@ connections or sessions, accepted, ended by end reason, refused by
 refusal word, datagrams dropped by reason, bytes and datagrams each way,
 connect attempts, retries, breaker denials and skipped candidates; the
 PROXY header, ClientHello and handshake outcomes, the `no_sni`, ECH and
-SNI-mismatch counts and the matches per rule; and per (stream, backend):
+SNI-mismatch counts and the matches per rule, UDP ceiling hits and
+unknown GeoIP lookups; and per (stream, backend):
 active connections, connects, bytes, connect failures by kind, connect
 latency as a histogram, upstream TLS failures; per backend, DNS failures
 and local exclusions. Examples:
@@ -1589,9 +1616,10 @@ stream's series disappear with it.
 Two families sit beside the stream ones:
 `lorica_stream_sla_breach_total{stream_id, threshold_kind}`, and
 `lorica_log_sink_up{sink}` (`syslog`, `otlp`), which is 1 when the sink
-consumer is connected (syslog) or its last export succeeded (OTLP). With
-several workers it reports the **lowest** worker's value, so one worker
-that lost its sink shows as 0. A syslog sink over UDP is "up" when its
+consumer is connected (syslog) or its last export succeeded (OTLP). It
+reports the **lowest** value of any process, the workers and the
+supervisor (which ships the audit rows), so one process that lost its
+sink shows as 0. A syslog sink over UDP is "up" when its
 socket is open, which proves no delivery.
 
 ### SLA per stream
@@ -1612,10 +1640,12 @@ follower's figures.
   bound, and a latency sample either way; one that reached none
   (`connect_failed`, `no_healthy_backend`) is a failure.
 - **UDP, owed responses:** a session answered by its backend is a
-  success; one ended by an ICMP error, or that idled out unanswered, is a
+  success; one ended by an ICMP error, that idled out unanswered, or
+  that reached no backend (`connect_failed`, `no_healthy_backend`) is a
   failure. **UDP availability carries no latency.**
 - **UDP, owed none** (one-way or `unbounded_responses`): a session is
-  judged at its end, a success unless an ICMP error ended it.
+  judged at its end, a success unless it ended `connect_failed` (an ICMP
+  error, or a socket or source-bind failure) or `no_healthy_backend`.
 
 A breach or a recovery raises the existing `sla_breached` /
 `sla_recovered` notifications with `target = stream`.
@@ -1637,8 +1667,11 @@ keeps its last addresses, and the failure shows as a warning and in
 
 ### In a fleet
 
-Followers send their stream rows and stream SLA to the control plane
-with the rest of their telemetry. While the control plane runs a release
+Followers send their stream rows to the control plane with the rest of
+their telemetry. The stream SLA is not sent: on a control plane,
+`?node=<node_id>` on the stream SLA reads pulls it from that follower
+when asked, and a follower that does not report stream SLA answers it
+with a `409` ([cluster.md](cluster.md#sla-one-node-at-a-time)). While the control plane runs a release
 older than its followers' (the mixed-version window of an upgrade), the
 rows **wait** on the follower and are sent once the control plane is
 upgraded; they are lost only if the follower's own retention removes
@@ -1656,9 +1689,9 @@ logs and SLA. Enable and Disable act on `enabled` alone. Deleting a
 stream says how long its connections will drain (`worker_drain_timeout_s`)
 and that they end with `config_removed`.
 
-**The form** is a drawer with up to six tabs, General, Backends, TLS,
-Connection, UDP and Protection, showing only those the stream's protocol
-and TLS mode take (`STREAM_TABS` and `tabsFor` in
+**The form** is a drawer whose tabs follow the stream's protocol and
+TLS mode, showing only those the shape takes (`STREAM_TABS` and
+`tabsFor` in
 `lorica-dashboard/frontend/src/lib/stream-form.ts`). The form copies no
 range: the server validates, and an error is shown on the tab holding
 the field, or on General when the stream's shape does not show that
@@ -1671,11 +1704,12 @@ read-only.
 **Badges** mark a setting that widens what a stream exposes, or a state
 that needs attention. They are defined, with their tooltips, in
 `STREAM_BADGES` (`lorica-dashboard/frontend/src/lib/streams.ts`), and
-each corresponds to a setting described on this page: a failed bind (the
-tooltip names each failing node, its kind, port and OS error), unbounded
-UDP responses, a `no_sni` rule (suffixed "allowlisted" or
-"acknowledged"), a local backend, upstream TLS that verifies nothing, and
-"drains on upgrade". 1.11.0 has no silent-client or transparent-mode
+each corresponds to a setting or a state described on this page (a
+failed bind's tooltip names each failing node, its kind, port, OS error
+and since when; the unbounded-responses and `no_sni` badges say
+"allowlisted" when the stream has a source allowlist, and the `no_sni`
+one "acknowledged" otherwise when `no_sni_acknowledged` is set). 1.11.0
+has no silent-client or transparent-mode
 badge, since neither feature is in this release.
 
 **Live counters are this node's.** The page polls `GET

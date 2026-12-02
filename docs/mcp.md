@@ -208,7 +208,8 @@ blast radius. Pass a shorter one when the task is shorter: a read-tier
 token for as long as the client is meant to exist, a config-tier token
 for the change, an admin-tier token for the task. **A token carrying
 `settings:write` has a ceiling the node enforces**,
-`AUTOMATION_SETTINGS_WRITE_MAX_LIFETIME_DAYS` in `lorica-config`:
+`AUTOMATION_SETTINGS_WRITE_MAX_LIFETIME_DAYS` in
+`lorica-automation-policy/src/scope.rs`:
 `AutomationToken::validate` refuses a longer one with a `422` naming it,
 whichever surface mints it (this command, `lorica automation token
 create`, the dashboard or the management API), and a test holds the
@@ -222,7 +223,7 @@ A token's hostname and backend grants (`allowed_hostnames`,
 `allowed_backend_cidrs`) bound what a write may claim and reach. Only
 the grant-bounded scopes consult them, and which scopes those are is
 decided in one place, `AutomationScope::is_grant_bounded` in
-`lorica-config`: the config tier's write scopes, which a test pins
+`lorica-automation-policy/src/scope.rs`: the config tier's write scopes, which a test pins
 against the tier table. The rule is typed absence
 ([automation.md](automation.md#static-tokens)):
 
@@ -284,7 +285,8 @@ pipeline calls the automation paths themselves.
 
 The read tier is one tool per read the automation plane serves: the
 access log with the filters the dashboard offers, WAF events and their
-aggregate counts, the SLA summary, one route's and one stream's SLA windows, this
+aggregate counts, the SLA summaries of routes and of streams, one
+route's and one stream's SLA windows, this
 node's cluster status, and the route, backend and certificate listings.
 Each tool sits behind the read scope of its family. The catalogue is
 `READS` in `lorica-mcp/src/tools.rs`; `lorica mcp token create --tier
@@ -295,8 +297,9 @@ registers `lorica_streams` (every stream with its listen endpoint,
 backends, settings and this node's bind state, the flags an operator
 must notice named as such: unbounded UDP responses, a rule serving
 clients without SNI, `allow_local_backend`, `drains_on_upgrade`) and
-`lorica_stream_status` (the bind state on every node a control plane
-targets, named, and this node's live counters), both paginated and
+`lorica_stream_status` (on a control plane the bind state on every
+active node that binds the stream, named, and this node's live
+counters), both paginated and
 capped like the other reads, filtered by group, protocol and name, and
 `lorica_stream_logs`, the stream log rows, which the plane answers only
 to a token that also holds `logs:read` (a token minted with `--tier
@@ -961,7 +964,11 @@ run there.
 where it is used, by the reload or by the loop that uses it on its
 next run: the retention loop on its next hourly pass, the certificate
 expiry check on its next run, the WAF auto-ban on the next ban, the
-health loop on its next cycle.
+health loop on its next cycle. `default_health_check_interval_s` is
+the exception in kind rather than in timing: since 1.11.0 it is the
+interval a backend created without one stores, read at that create, and
+it changes no stored backend's interval (each backend is probed at its
+own).
 
 **Every setting on the list is undone from the dashboard.** Each is an
 editable field of the dashboard's settings form, written through the
