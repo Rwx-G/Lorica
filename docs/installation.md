@@ -91,6 +91,13 @@ until `automation_allowed_cidrs` names the sources allowed to reach it.
 See `docs/cluster.md` and `docs/automation.md`; both surfaces are
 covered by `docs/security/hardening-guide.md`.
 
+Since 1.11.0 a TCP or UDP stream (`docs/streams.md`) opens the ports it
+names when it is created or enabled, on the running process and without
+a restart, and closes them when it is disabled or deleted. A fresh
+install has no stream, so nothing else listens until you create one.
+Ports below 1024 work under the packaged unit, which keeps
+`CAP_NET_BIND_SERVICE`.
+
 The management plane on 9443 is served over TLS. On first boot Lorica
 generates a self-signed certificate (SANs `localhost`, the machine
 hostname, `127.0.0.1`, `::1`) under `/var/lib/lorica/management/` and
@@ -280,7 +287,8 @@ service as stopped, and an upgrade from 1.9.0 keeps that state.
 
 `/var/lib/lorica/lorica.db` holds the configuration and Lorica does not
 start without it. `/var/lib/lorica/access-log.db` holds the audit trail,
-the access logs, the WAF events and the notification history, and a
+the access logs, the WAF events, the notification history and, since
+1.11.0, the stream access log, and a
 failure to open it is not fatal: the proxy keeps serving, because losing
 the forensics trail is better than losing the traffic. What it does
 instead, since 1.9.3, whatever the cause (a corrupt file, a full disk,
@@ -432,8 +440,8 @@ different trust paths.
 The container image honours the same handoff (see
 [docs/hot-upgrade.md](hot-upgrade.md#docker)). The typical Docker workflow
 stays "rebuild the image and `docker compose up -d`", but an in-place
-`docker exec lorica upgrade --binary ...` swap works when the container
-runs the supervisor.
+`docker exec lorica lorica upgrade --binary ...` swap works when the
+container runs the supervisor.
 
 A container has no systemd notify socket, so nothing extends a stop:
 `docker stop` sends `SIGKILL` 10 s after `SIGTERM` by default, which

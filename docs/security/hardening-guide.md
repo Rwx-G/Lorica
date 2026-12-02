@@ -57,7 +57,8 @@ A stream opens a TCP or UDP port on every node it targets, from the moment it is
 - **Restrict sources.** Give every stream that does not serve the whole Internet a `source_allow_cidrs`, and use `source_deny_cidrs` or the global connection filter for addresses you want off it. The WAF auto-ban list does not apply to streams.
 - **UDP on an exposed address needs a reason.** A UDP stream on anything other than loopback, RFC 1918 or ULA is refused without a source allowlist or an explicit `udp.source_session_cap` at or below the documented maximum. Keep the response bounds on; `udp.unbounded_responses` is for stateful protocols (games, VoIP signalling) only, and lower `udp.response_bytes_ratio` for protocols that never need large answers (RADIUS, NTP).
 - **Leave `allow_local_backend` off.** A stream that forwards to the node itself can expose the management API, the cluster plane or a loopback-only database. The flag is badged in the dashboard; audit every stream that carries it.
-- **PROXY accept on a stream** trusts exactly the CIDRs you list; list the balancer and nothing else.
+- **PROXY accept on a stream** trusts exactly the CIDRs you list; list the balancer and nothing else. A `/0` is refused in every trust list, and a peer outside the list that sends a PROXY header is disconnected before anything is forwarded.
+- **A TLS stream has no default backend.** A ClientHello that matches no rule is closed. Serve clients that send no server name only through an explicit `no_sni` rule, which needs a source allowlist or `no_sni_acknowledged`; the rule is badged in the dashboard, so audit every stream that carries one.
 - **Set open rates on public streams.** `open_rate` and `source_open_rate` are off by default because the right value depends on the protocol; on a stream reachable from the Internet, set them from the traffic you expect.
 - **Cap connections per source on exposed TCP streams.** `source_max_connections` is off by default, so one source can hold a TCP stream's whole `max_connections` on a node. It is off because one application host's connection pool to a database or a broker stream is the common case and no default fits every pool size; nginx (`limit_conn`) and HAProxy (`src_conn_cur`) leave it to the operator too. On a stream reachable from sources you do not run, set it above the largest pool a legitimate client opens.
 - **A country allowlist is not an access control.** A stream's `geoip` allowlist admits every client on a node with no GeoIP database loaded, as a route's does. Watch `lorica_stream_geoip_unknown_total` on every node such a stream binds, and keep the addresses that must stay out in `source_allow_cidrs` or `source_deny_cidrs`.
@@ -338,7 +339,8 @@ Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 
 ### Admin Password
 
-- Lorica generates a random password on first run - **change it immediately**
+- Lorica generates a random password on first run - **change it immediately**. Since 1.11.0 the server holds a session to that change: until it is made, every call but the change itself (`PUT /api/v1/auth/password`), `/auth/me` and logout answers `403 password_change_required`. The same applies after an admin reset
+- Every role changes its own password from the dashboard's sidebar (since 1.11.0)
 - Minimum password length: 14 characters, with complexity classes enforced by default (`password_min_length` / `password_require_complexity`)
 - The password is hashed with **Argon2** (memory-hard, resistant to GPU attacks)
 - Failed login attempts are rate-limited (429 after threshold)
@@ -348,6 +350,7 @@ Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 - Sessions use **HTTP-only** cookies (not accessible via JavaScript)
 - Sessions are stored in-memory (cleared on restart)
 - No session persistence across restarts by design (forces re-authentication)
+- Sessions end after 30 minutes without activity. Since 1.11.0 the dashboard's background polling does not count as activity (it marks those requests `X-Lorica-Background: 1`), so a tab left open signs out
 
 ## 4. WAF Configuration
 
@@ -374,9 +377,9 @@ Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 
 ### Worker Mode
 
-For production deployments, use worker mode:
+For production deployments, use worker mode. The packaged unit runs `--workers auto` (one worker per CPU core); the binary's own default is single-process:
 ```bash
-lorica --workers 4  # one per CPU core
+lorica --workers auto  # or a fixed count, e.g. --workers 4
 ```
 
 This provides:
@@ -500,7 +503,7 @@ To raise it:
 - Key metrics to alert on:
   - `lorica_http_requests_total` with high error rates
   - `lorica_backend_health` transitions to unhealthy
-  - `lorica_cert_expiry_days` below threshold
+  - `lorica_certificate_expiry_days` below threshold
 
 ### Load Testing
 
@@ -553,8 +556,8 @@ Use the dashboard Settings > Export to create a TOML backup of all configuration
 ### Recovery
 
 1. Install Lorica on new host
-2. Copy database file to `/var/lib/lorica/lorica.db`
-3. Or: use Settings > Import with the TOML backup
+2. Copy the database file to `/var/lib/lorica/lorica.db` **together with** `/var/lib/lorica/encryption.key`: the stored private keys and secrets are encrypted under that key, and a database without it cannot decrypt them
+3. Or: use Settings > Import with the TOML backup, then re-issue or re-upload the certificates, whose private keys the export leaves out
 
 ## 8. Audit Checklist
 

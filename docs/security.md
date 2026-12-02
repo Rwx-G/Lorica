@@ -14,7 +14,7 @@ section stopped being true two releases before anyone noticed.
 
 ### Known Limitations
 
-- **WAF body scan is bounded.** The WAF engine inspects the URI path, query string, selected headers AND the first 1 MiB of the request body (path-traversal and protocol-violation rules are excluded from body scanning to limit false positives - see v1.1.0 changelog). Bodies exceeding the 1 MiB scan window are handled per the route's `waf_mode` (v1.5.2 audit H-2) : Blocking mode returns `413 Payload Too Large` ; Detection mode emits a `BodyTruncated` WAF event, increments `lorica_waf_events_total{category="protocol_violation",action="detected"}`, and lets the request through with a partial scan on the first 1 MiB. The 1 MiB cap is currently hard-coded ; an operator-tunable knob remains on the backlog. Backend applications remain responsible for input validation on bodies > 1 MiB.
+- **WAF body scan is bounded.** The WAF engine inspects the URI path, query string, selected headers AND the first `waf_body_scan_max_bytes` of an inspectable request body (per route since v1.8.0, 1 MiB when unset; path-traversal and protocol-violation rules are excluded from body scanning to limit false positives - see v1.1.0 changelog). Bodies exceeding the scan window are handled per the route's `waf_mode` (v1.5.2 audit H-2) : Blocking mode returns `413 Payload Too Large` ; Detection mode emits a `BodyTruncated` WAF event, increments `lorica_waf_events_total{category="protocol_violation",action="detected"}`, and lets the request through with a partial scan of the window. Backend applications remain responsible for input validation past the window. See [WAF body inspection](#waf-body-inspection-v172-v180).
 - **HTTP-01 ACME challenge** requires port 80 reachable from Internet. Not suitable for NAT/internal deployments: use DNS-01 there (automated through a configured DNS provider, or manual).
 - **HTTPS listener** requires the operator to bind port 443 at boot ; the listener itself is up before any cert is loaded. Certificate add / update / delete + ACME issuance (HTTP-01 / DNS-01 / DNS-01 manual) + ACME auto-renewal hot-reload into the running process across both single-process and multi-worker modes (v1.5.2 fix). A new cert becomes serveable as soon as at least one route's `certificate_id` references it - the resolver filters by route-reference to avoid loading orphan certs. Same window exists for cert removal. Port-level changes (`http_port` / `https_port`) still require a restart - those re-bind the TCP listener.
 
@@ -70,6 +70,20 @@ dashboard (Story 8.3):
 - Login rejects disabled accounts with the same generic message and
   post-verification timing as a wrong password (no account
   enumeration oracle).
+- **The forced password change is enforced by the server (since
+  1.11.0).** After the first run or an admin reset, a session that
+  owes a password change reaches the password change
+  (`PUT /api/v1/auth/password`), `/auth/me` and logout, and nothing
+  else: every other call answers `403` with `error.code`
+  `password_change_required`, whatever client holds the session.
+  Before 1.11.0 only the dashboard's change screen stood in the way,
+  and reloading the page walked past it. Every role can change its own
+  password from the dashboard's sidebar; a wrong current password is a
+  `400` and does not end the session.
+- **Background polling does not renew a session (since 1.11.0).** A
+  request the dashboard makes more than 10 s after the operator's last
+  click or key press carries `X-Lorica-Background: 1` and leaves the
+  30-minute idle timeout running, so an unattended tab signs out.
 - Password policy on set/change: minimum 14 characters plus
   upper/lower/digit/symbol classes by default; Argon2id (19 MiB, t=2)
   for storage. A SuperAdmin tunes it with `password_min_length` and
@@ -145,6 +159,23 @@ Story 8.9 hardening knobs, all live-reloadable via settings:
   included, so a shadow backend never sees a request the primary was
   protected from. Before v1.11.0 it was set up right after backend
   selection, ahead of the IP lists, Basic auth and the WAF.
+
+### Route access controls refuse what they cannot enforce (v1.11.0)
+
+A route's access controls are refused on write when they would be
+stored but not enforced, rather than read leniently:
+
+- **Basic auth.** A `basic_auth_username` without a password is refused
+  (`400`, "basic_auth_password is required when basic_auth_username is
+  set"). Before 1.11.0 such a route was stored and shown as protected
+  while the proxy enforced nothing. Clear the username to turn Basic
+  auth off. A route stored that way before 1.11.0 is not rewritten, and
+  an edit that does not touch Basic auth still passes on it, so it
+  still enforces nothing: give it a password or clear its username.
+- **IP lists.** Every entry of `ip_allowlist` and `ip_denylist` must
+  parse as an address or a CIDR, or the write is refused (`400`, naming
+  the list). Before 1.11.0 a mistyped entry was dropped, which on a
+  deny list admitted the very client it named.
 
 ### Client address from a PROXY header (v1.11.0)
 
@@ -651,7 +682,7 @@ body, and only one of them moved:
 | Cap | Scope | Applies to | Over the cap |
 |-----|-------|-----------|--------------|
 | `max_request_body_bytes` | per route, operator-set | every body | `413`, always |
-| WAF scan window (1 MiB, compiled in) | per route, fixed | inspectable bodies only | `413` in Blocking, `BodyTruncated` event plus a partial scan in Detection |
+| WAF scan window (`waf_body_scan_max_bytes`, 1 MiB when unset) | per route, operator-set since v1.8.0 | inspectable bodies only | `413` in Blocking, `BodyTruncated` event plus a partial scan in Detection |
 
 So an inspectable body is bounded by both, and a non-inspectable body
 by `max_request_body_bytes` alone. Set it: with the WAF no longer

@@ -5,6 +5,20 @@
 **Status:** Draft
 **Version:** 1.0
 
+> **Status: the v1.0 planning blueprint, kept as written and not
+> maintained.** It predates every release: the crate list, the data
+> models, the endpoints and the source tree below are the v1.0 design,
+> and the planes, crates and listeners added since (the cluster plane,
+> the automation plane and its MCP server, AD CS, the fleet runtime,
+> the layer-4 stream plane) are absent from it. The maintained
+> architecture is the sharded set under
+> [docs/architecture/](architecture/index.md): start with
+> [source-tree.md](architecture/source-tree.md) for the crates,
+> [component-architecture.md](architecture/component-architecture.md)
+> for how they connect, and
+> [data-models-and-schema-changes.md](architecture/data-models-and-schema-changes.md)
+> for where the schema actually lives.
+
 ---
 
 ## 1. Introduction

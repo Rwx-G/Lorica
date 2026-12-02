@@ -28,7 +28,12 @@ This is useful when:
 - Lorica running and accessible on `localhost:9443`
 - A DNS record pointing to your server (e.g. `lorica.example.com`)
 - A TLS certificate for that hostname (Let's Encrypt or manual upload)
-- Admin password for the Lorica dashboard
+- Admin password for the Lorica dashboard, already changed from the
+  initial one: since 1.11.0 a session that still has to change its
+  password is refused every call but the password change, `/auth/me`
+  and logout (`403 password_change_required`). Change it once in the
+  dashboard, or with `PUT /api/v1/auth/password` after Step 1 below
+  (`{"current_password": "...", "new_password": "..."}`)
 
 ## Security Checklist
 
@@ -49,7 +54,7 @@ Before proceeding, make sure you will:
 | Corporate LAN | `10.0.0.0/8` | Large private networks |
 | Docker bridge | `172.16.0.0/12` | Docker default bridge networks |
 | Single IP | `203.0.113.50/32` | Restrict to one specific IP |
-| Multiple CIDRs | `192.168.1.0/24,10.0.0.0/8` | Comma-separated in Lorica |
+| Multiple CIDRs | `["192.168.1.0/24", "10.0.0.0/8"]` | One list entry per CIDR (a JSON array in the API) |
 
 ## Setup via API (curl)
 
@@ -114,10 +119,13 @@ curl -sk -b "$COOKIE" "$LORICA/api/v1/certificates" \
   }'
 ```
 
-Save the certificate ID from the response:
+Option B answers the new certificate with its `id`. Option A answers
+`"status": "provisioned"` without one, so read the ID from the
+certificate list:
 
 ```bash
-CERT_ID="<id-from-response>"
+CERT_ID=$(curl -sk -b "$COOKIE" "$LORICA/api/v1/certificates" | \
+  jq -r --arg h "lorica.example.com" '.data.certificates[] | select(.domain == $h) | .id' | head -1)
 ```
 
 ### Step 4 - Create the route
@@ -133,18 +141,22 @@ curl -sk -b "$COOKIE" "$LORICA/api/v1/routes" \
   -d '{
     "hostname": "'"$HOSTNAME"'",
     "path_prefix": "/",
-    "backends": ["'"$BACKEND_ID"'"],
+    "backend_ids": ["'"$BACKEND_ID"'"],
     "certificate_id": "'"$CERT_ID"'",
-    "enabled": true,
     "force_https": true,
     "waf_enabled": true,
     "waf_mode": "blocking",
     "rate_limit_rps": 20,
     "rate_limit_burst": 60,
-    "ip_allowlist": "'"$ALLOWED_CIDR"'",
+    "ip_allowlist": ["'"$ALLOWED_CIDR"'"],
     "access_log_enabled": true
   }'
 ```
+
+`ip_allowlist` is a list, one CIDR per entry; an entry that is not an
+address or a CIDR is refused (since 1.11.0 it is no longer dropped,
+which admitted the client it was meant to describe). A new route is
+enabled.
 
 The rate limit is per client IP: 20 requests per second sustained, with a
 burst of 60. The burst must cover the dashboard's first page load, which
@@ -166,10 +178,10 @@ Save as `setup-dashboard-proxy.sh`:
 set -euo pipefail
 
 # ---- Configuration ----
-LORICA="https://127.0.0.1:9443"
 HOSTNAME="${1:?Usage: $0 <hostname> <allowed-cidr> [management-port]}"
 ALLOWED_CIDR="${2:?Usage: $0 <hostname> <allowed-cidr> [management-port]}"
 MGMT_PORT="${3:-9443}"
+LORICA="https://127.0.0.1:$MGMT_PORT"
 COOKIE=$(mktemp)
 trap "rm -f $COOKIE" EXIT
 
@@ -233,7 +245,11 @@ else
       contact_email: $e,
       staging: false
     }')")
-  CERT_ID=$(echo "$ACME" | jq -r '.data.id // empty')
+  # The answer carries no certificate id: read it from the list.
+  if [ "$(echo "$ACME" | jq -r '.data.status // empty')" = "provisioned" ]; then
+    CERT_ID=$(curl -sk -b "$COOKIE" "$LORICA/api/v1/certificates" | \
+      jq -r --arg h "$HOSTNAME" '.data.certificates[] | select(.domain == $h) | .id' | head -1)
+  fi
   if [ -z "$CERT_ID" ]; then
     echo "  WARNING: ACME provisioning failed. Create a certificate manually"
     echo "  and re-run, or set CERT_ID and create the route manually."
@@ -253,14 +269,13 @@ ROUTE_BODY=$(jq -n \
   --arg cidr "$ALLOWED_CIDR" '{
     hostname: $h,
     path_prefix: "/",
-    backends: [$bid],
-    enabled: true,
+    backend_ids: [$bid],
     force_https: true,
     waf_enabled: true,
     waf_mode: "blocking",
     rate_limit_rps: 20,
     rate_limit_burst: 60,
-    ip_allowlist: $cidr,
+    ip_allowlist: [$cidr],
     access_log_enabled: true
   } + (if $cid != "" then {certificate_id: $cid} else {} end)')
 

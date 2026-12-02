@@ -69,11 +69,13 @@ Internet  -->  [ Stream listeners (TCP, UDP), opened per stream ]  -->  Stream b
 
 | Threat | Mitigation | Status |
 |--------|-----------|--------|
-| SQL injection via proxy | WAF engine with 49 OWASP-inspired rules | Implemented |
+| SQL injection via proxy | WAF engine with OWASP-inspired rules (`lorica-waf/src/rules.rs`) | Implemented |
 | XSS via proxy | WAF detection/blocking with configurable rules | Implemented |
 | Path traversal | WAF rules + URL decoding before inspection | Implemented |
 | Command injection | WAF rules covering common injection patterns | Implemented |
 | A request body reaching a backend before the WAF verdict | Blocking mode reads an inspectable body in full before the upstream is dialled (bounded by the route's scan window and the node-wide scan budget) and forwards it only once the scan passed; a refused body, including its mirror copy, reaches no backend. Detection mode and non-inspectable bodies stream. Residual: over the scan budget the body is forwarded unscanned (fail-open, counted as `skipped_budget`) | Implemented |
+| A refused request reaching a shadow backend | Since 1.11.0 a route's mirror copy is set up only after every stage that can refuse the request on security grounds (IP lists, Basic auth, bot protection, the WAF), so a request the primary was protected from never reaches the mirror. Before 1.11.0 it was set up right after backend selection | Implemented |
+| A route access control stored but not enforced | Since 1.11.0 a Basic auth username without a password and an IP list entry that is not an address or a CIDR are refused on write (`400`); before, the first was shown as protected and enforced nothing, and the second was dropped, admitting the client a deny list named. A pre-1.11.0 row with a username and no password is not rewritten (`docs/security.md`, "Route access controls refuse what they cannot enforce") | Implemented |
 | Request smuggling | HTTP parsing via httparse (strict mode) | Implemented |
 | IP-based attacks | IPv4 blocklist with ~80k known malicious IPs (Data-Shield) | Implemented |
 
@@ -85,7 +87,8 @@ Internet  -->  [ Stream listeners (TCP, UDP), opened per stream ]  -->  Stream b
 | Brute force login | Rate limiter on /auth/login endpoint | Implemented |
 | Session hijacking | Localhost-only binding (127.0.0.1); the management API accepts no remote access (fleet traffic uses the separate cluster plane) | Implemented |
 | CSRF | Same-origin cookie policy, JSON-only API | Implemented |
-| Weak passwords | 14-character minimum + complexity classes, forced change on first login | Implemented |
+| Weak passwords | 14-character minimum + complexity classes by default (`password_min_length`, `password_require_complexity`), forced change on first login and after an admin reset. Since 1.11.0 the server enforces the change: until it is made, every call but the change itself, `/auth/me` and logout answers `403 password_change_required`; before, only the dashboard's screen stood in the way and a page reload walked past it | Implemented |
+| A session kept alive by an unattended tab | Since 1.11.0 a request the dashboard makes more than 10 s after the last user input is marked `X-Lorica-Background: 1` and does not renew the session, so the 30-minute idle timeout runs | Implemented |
 | API abuse | All mutations require authenticated session | Implemented |
 
 ### T4: Data at Rest
@@ -95,7 +98,7 @@ Internet  -->  [ Stream listeners (TCP, UDP), opened per stream ]  -->  Stream b
 | Certificate key theft | AES-256-GCM encryption for private keys in SQLite | Implemented |
 | Database tampering | WAL mode, file permissions (0600 on key files) | Implemented |
 | Config exfiltration | Export requires auth, TOML export sanitizes keys | Implemented |
-| Log data leakage | In-memory ring buffer (10k entries), no disk persistence | Implemented |
+| Log data leakage | Access logs, WAF events, stream rows and the audit trail are persisted in `access-log.db` under the data directory (the unit's `UMask=0077`), each bounded by its retention setting, and read through the management API by role; the audit trail stores payload hashes, never payloads. The log sinks send the same rows off the node by an operator's choice (`docs/security/hardening-guide.md`, "Log Export and Capture Sinks") | Implemented |
 
 ### T5: Supply Chain
 

@@ -29,6 +29,7 @@ Commands:
   rotate-key                        Re-encrypt every stored secret under a new master key
   unban <IP>                        Lift a ban through the local management API
   upgrade --binary <PATH>           Hot binary upgrade (signature-verified, zero downtime)
+  upgrade --preview                 Print what an upgrade would do on this node, upload nothing
   cluster init                      Generate the fleet CA on this control plane
   cluster token --node-name <NAME>  Mint a join token (SuperAdmin), printed once
   cluster join --control-plane <H:P> --token-file <PATH>
@@ -48,4 +49,8 @@ stdin or `LORICA_JOIN_TOKEN`. `automation token create` writes the token
 alone on standard output (the `public_id` and expiry go to stderr), so
 `> /run/secret` or a pipe into a secret store captures exactly the
 credential; it has no `--token` flag, the secret is only ever an output.
+`upgrade` prints the node's upgrade preview on standard error before it
+uploads (since 1.11.0): the drain delay `worker_drain_timeout_s` sets, whether
+an earlier generation still drains, and per stream the connections open now
+and what the upgrade does to them (`docs/hot-upgrade.md`).
 The global `--data-dir` goes before the subcommand.
