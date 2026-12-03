@@ -8,15 +8,21 @@
 
 //! Load-balancing primitives (backlog #7 step 3).
 //!
-//! Peak-EWMA latency tracker (bounded explore/exploit selection),
-//! the per-(route, backend) circuit breaker state machine, and the
-//! `BackendConnections` re-export.
+//! The one backend selection function HTTP routes and streams share
+//! ([`select_index`], Story 12.3 D-e), the Peak-EWMA latency tracker
+//! (bounded explore/exploit selection), the per-(route, backend) circuit
+//! breaker state machine, and the `BackendConnections` re-export.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lorica_config::models::Backend;
+use lorica_config::models::{Backend, LoadBalancing};
+
+use super::config::SmoothWrrState;
+use super::pick_consistent_hash;
 
 /// Per-backend active connection counter.
 ///
@@ -141,6 +147,96 @@ impl EwmaTracker {
     }
 }
 
+/// The per-process state the selection algorithms read and advance,
+/// owned by whoever selects: a route's [`SmoothWrrState`], and the
+/// process's EWMA scores and connection counts. A stream selector holds
+/// its own instances, so a backend shared by a route and a stream is
+/// balanced for each by its own traffic (Story 12.3 D-e).
+pub struct SelectionState<'a> {
+    /// Smooth weighted round-robin state, advanced by `round_robin` and
+    /// by the `consistent_hash` fallback.
+    pub wrr: &'a SmoothWrrState,
+    /// Latency scores read by `peak_ewma`.
+    pub ewma: &'a EwmaTracker,
+    /// Open connections per backend address, read by `least_conn`.
+    pub connections: &'a BackendConnections,
+}
+
+/// The seed of the `random` algorithm for a selection made at `at`:
+/// the instant hashed, as HTTP has always seeded it.
+pub fn random_seed(at: &Instant) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    at.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Pick one of `candidates` by `algorithm`; returns its index. HTTP's
+/// `upstream_peer` and the stream engine's selector both call it, so an
+/// algorithm exists once (Story 12.3 D-e).
+///
+/// - `round_robin`: smooth weighted round robin over the backend
+///   addresses, weights `max(1)`.
+/// - `consistent_hash`: a ketama ring over `ring_addresses`, or the
+///   backends' configured addresses when `None`, weighted, keyed on
+///   `client_ip`, an address named by hostname hashed by its name;
+///   smooth weighted round robin when there is no client IP.
+/// - `random`: `random_seed` modulo the candidate count, weights
+///   ignored.
+/// - `least_conn`: the fewest open connections in `state.connections`,
+///   the first on a tie.
+/// - `peak_ewma`: [`EwmaTracker::select_best`].
+///
+/// `ring_addresses` is an `Option` rather than the slice Story 12.3
+/// sketched: HTTP passes `None` and allocates nothing, where a slice of
+/// the configured addresses would cost it a vector per request; a stream
+/// passes each candidate's resolved `ip:port`, index for index.
+///
+/// Returns 0 for no candidate; callers only select among at least one.
+pub fn select_index(
+    algorithm: &LoadBalancing,
+    candidates: &[&Backend],
+    ring_addresses: Option<&[&str]>,
+    client_ip: Option<&str>,
+    random_seed: u64,
+    state: SelectionState<'_>,
+) -> usize {
+    if candidates.is_empty() {
+        return 0;
+    }
+    let smooth_wrr = || {
+        let weighted: Vec<(&str, i64)> = candidates
+            .iter()
+            .map(|b| (b.address.as_str(), i64::from(b.weight.max(1))))
+            .collect();
+        state.wrr.next(&weighted)
+    };
+    match algorithm {
+        LoadBalancing::PeakEwma => state.ewma.select_best(candidates),
+        LoadBalancing::Random => (random_seed as usize) % candidates.len(),
+        LoadBalancing::LeastConn => candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| state.connections.get(&b.address))
+            .map(|(i, _)| i)
+            .unwrap_or(0),
+        LoadBalancing::ConsistentHash => {
+            let pairs: Vec<(&str, i32)> = match ring_addresses {
+                Some(ring) => ring
+                    .iter()
+                    .zip(candidates)
+                    .map(|(address, b)| (*address, b.weight))
+                    .collect(),
+                None => candidates
+                    .iter()
+                    .map(|b| (b.address.as_str(), b.weight))
+                    .collect(),
+            };
+            pick_consistent_hash(&pairs, client_ip).unwrap_or_else(smooth_wrr)
+        }
+        LoadBalancing::RoundRobin => smooth_wrr(),
+    }
+}
+
 /// Per-(route, backend) circuit breaker.
 ///
 /// Tracks consecutive failures per (route, backend) pair rather than per
@@ -244,24 +340,32 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record a failure. Increments the counter and opens the circuit if threshold is reached.
-    pub fn record_failure(&self, route_id: &str, addr: &str) {
+    /// The consecutive failures that open a circuit.
+    pub fn threshold(&self) -> u32 {
+        self.threshold
+    }
+
+    /// Record a failure. Increments the counter and opens the circuit if
+    /// threshold is reached. Returns whether this failure opened a closed
+    /// circuit: the start of an incident, which a stream reports as
+    /// `stream_backend_down` (Story 12.9 D-h). A failed half-open probe
+    /// re-opens the circuit within the same incident and returns `false`;
+    /// HTTP callers ignore the value.
+    pub fn record_failure(&self, route_id: &str, addr: &str) -> bool {
         // Fast path: known (route, backend) pair, `&str` lookups only.
         // The `get_mut` guard must not outlive the early return: an
         // `entry()` insert on the same inner map while its shard ref
         // is alive would deadlock, hence the staged shape below.
         if let Some(route_states) = self.states.get(route_id) {
             if let Some(mut entry) = route_states.get_mut(addr) {
-                self.bump_failure(&mut entry, route_id, addr);
-                return;
+                return self.bump_failure(&mut entry, route_id, addr);
             }
             // Known route, first-seen backend: the inner guard from the
             // miss above is dropped, only the outer shard ref is held.
             let mut entry = route_states
                 .entry(addr.to_string())
                 .or_insert_with(CircuitBreakerState::closed);
-            self.bump_failure(&mut entry, route_id, addr);
-            return;
+            return self.bump_failure(&mut entry, route_id, addr);
         }
         // First-seen route: the outer `get` miss guard is dropped at the
         // end of the `if let` above, so the upsert cannot self-deadlock.
@@ -269,14 +373,16 @@ impl CircuitBreaker {
         let mut entry = route_states
             .entry(addr.to_string())
             .or_insert_with(CircuitBreakerState::closed);
-        self.bump_failure(&mut entry, route_id, addr);
+        self.bump_failure(&mut entry, route_id, addr)
     }
 
     /// Shared tail of [`Self::record_failure`]: bump the consecutive
-    /// counter and open the circuit at the threshold.
-    fn bump_failure(&self, entry: &mut CircuitBreakerState, route_id: &str, addr: &str) {
+    /// counter and open the circuit at the threshold. Returns whether it
+    /// opened a closed circuit.
+    fn bump_failure(&self, entry: &mut CircuitBreakerState, route_id: &str, addr: &str) -> bool {
         entry.failures += 1;
         if entry.failures >= self.threshold && entry.state != CircuitStatus::Open {
+            let was_closed = entry.state == CircuitStatus::Closed;
             entry.state = CircuitStatus::Open;
             entry.changed_at = Instant::now();
             tracing::warn!(
@@ -286,6 +392,35 @@ impl CircuitBreaker {
                 cooldown_s = self.cooldown_s,
                 "circuit breaker opened - backend removed from rotation for this route"
             );
+            return was_closed;
         }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_failure_reports_only_the_closed_to_open_edge() {
+        let breaker = CircuitBreaker::new(2, 0);
+        let (route, backend) = ("stream:s1", "192.0.2.10:53");
+        assert!(!breaker.record_failure(route, backend));
+        assert!(
+            breaker.record_failure(route, backend),
+            "the threshold opens it"
+        );
+        assert!(!breaker.record_failure(route, backend), "already open");
+        // A zero cooldown lets the next check probe: half-open.
+        assert!(breaker.is_available(route, backend));
+        assert!(
+            !breaker.record_failure(route, backend),
+            "a failed probe is the same incident"
+        );
+        breaker.record_success(route, backend);
+        assert!(!breaker.record_failure(route, backend));
+        assert!(breaker.record_failure(route, backend), "a new incident");
+        assert_eq!(breaker.threshold(), 2);
     }
 }

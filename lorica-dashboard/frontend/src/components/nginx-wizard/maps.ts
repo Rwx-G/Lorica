@@ -27,6 +27,10 @@ export const FIELD_LABELS: Record<string, string> = {
   rate_limit_burst: 'Rate limit burst',
   cache_enabled: 'Cache enabled',
   cache_ttl_s: 'Cache TTL (s)',
+  compression_enabled: 'Compression',
+  compression_encodings: 'Compression encodings',
+  compression_gzip_level: 'gzip level',
+  compression_brotli_level: 'Brotli level',
   path_rules: 'Path rules',
   return_status: 'Return status',
 };
@@ -56,6 +60,10 @@ export const NGINX_DIRECTIVE_MAP: Record<string, string> = {
   rate_limit_burst: 'limit_req burst=',
   cache_enabled: 'proxy_cache',
   cache_ttl_s: 'proxy_cache_valid',
+  compression_enabled: 'gzip / brotli',
+  compression_encodings: 'gzip / brotli',
+  compression_gzip_level: 'gzip_comp_level',
+  compression_brotli_level: 'brotli_comp_level',
   path_rules: 'location (sub-paths)',
   return_status: 'return (status)',
 };
@@ -73,30 +81,14 @@ export const LORICA_ANNOTATION: Record<string, string> = {
   proxy_connect_timeout: 'connect_timeout_s',
   client_max_body_size: 'max_body_mb',
   proxy_cache_valid: 'cache_ttl_s',
-  limit_req: 'rate_limit_rps',
+  limit_req: 'rate_limit (token bucket)',
   rewrite: 'path_rewrite',
   return: 'force_https / redirect_to',
   location: 'path_prefix',
-};
-
-// Builtin security header presets for comparison.
-export const BUILTIN_PRESETS: Record<string, Record<string, string>> = {
-  strict: {
-    'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
-    'X-Frame-Options': 'DENY',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'self'",
-    'Permissions-Policy': 'geolocation=(), camera=(), microphone=()',
-    'X-XSS-Protection': '1; mode=block',
-  },
-  moderate: {
-    'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'SAMEORIGIN',
-    'X-XSS-Protection': '1; mode=block',
-    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-  },
+  gzip: 'compression_enabled, compression_encodings',
+  gzip_comp_level: 'compression_gzip_level',
+  brotli: 'compression_enabled, compression_encodings',
+  brotli_comp_level: 'compression_brotli_level',
 };
 
 export const WIZARD_STEP_LABELS = ['Paste', 'Analysis', 'Preview', 'Apply'];

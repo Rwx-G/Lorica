@@ -34,7 +34,7 @@ use tower::ServiceExt;
 
 use lorica_config::models::Role;
 
-use crate::auth::{ensure_admin_user, hash_password};
+use crate::auth::hash_password;
 use crate::automation::oidc::test_support::{
     gitlab_claims, sign_hs256, MockIssuer, TestKey, AUDIENCE, ISSUER_URL,
 };
@@ -60,6 +60,14 @@ async fn test_state(issuer: Arc<MockIssuer>) -> (AppState, SessionStore, RateLim
         data_dir: std::path::PathBuf::from("/var/lib/lorica"),
         http_port: 8080,
         https_port: 8443,
+        reserved_ports: lorica_config::listen_ports::ReservedPorts {
+            management: 9443,
+            http: 8080,
+            https: 8443,
+            cluster: None,
+            enrollment: None,
+            automation: None,
+        },
         config_reload_tx: None,
         mode: Mode::Test,
         waf_event_buffer: None,
@@ -68,6 +76,7 @@ async fn test_state(issuer: Arc<MockIssuer>) -> (AppState, SessionStore, RateLim
         acme_challenge_store: None,
         pending_dns_challenges: Arc::new(dashmap::DashMap::new()),
         sla_collector: None,
+        stream_sla_collector: None,
         load_test_engine: None,
         notification_history: None,
         log_store: None,
@@ -79,6 +88,7 @@ async fn test_state(issuer: Arc<MockIssuer>) -> (AppState, SessionStore, RateLim
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
         adcs: crate::adcs::AdcsRuntime::new(None),
+        stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
     let session_store = SessionStore::new(store).await;
     (state, session_store, RateLimiter::new())
@@ -125,9 +135,7 @@ async fn super_admin(
 ) -> String {
     let password = {
         let store = state.store.lock().await;
-        ensure_admin_user(&store)
-            .expect("test setup: admin bootstrap")
-            .expect("test setup: admin password returned")
+        crate::tests::bootstrap_admin(&store)
     };
     login(state, session_store, rate_limiter, "admin", &password).await
 }

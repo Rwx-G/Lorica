@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Read and configure SLA windows, raw buckets, and CSV/JSON exports per route.
+//! Read and configure SLA windows, raw buckets, and CSV/JSON exports per
+//! route and per stream.
 //!
 //! On a control plane the three reads (overview, per-route windows,
 //! raw buckets) and the active-probe windows in `probes.rs` accept
@@ -20,15 +21,20 @@
 //! then ONE follower's own, computed on that follower over its cluster
 //! session and served here unchanged. Nothing fans in for SLA, and
 //! nothing is aggregated: a fleet percentile is not a function of
-//! per-node percentiles, so the page shows one node at a time.
+//! per-node percentiles, so the page shows one node at a time. The
+//! three stream reads (overview, per-stream windows, raw buckets) take
+//! it the same way since Story 12.9 Lot G, the pull marked as a stream
+//! pull.
 
 use axum::extract::{Path, Query};
 use axum::response::IntoResponse;
 use axum::Extension;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
-use lorica_cluster::messages::{SlaBucketRow, SlaPull, SlaPullAck, SlaSummaryRow};
-use lorica_config::models::{Role, SlaBucket, SlaSummary};
+use lorica_cluster::messages::{
+    SlaBucketRow, SlaPull, SlaPullAck, SlaSummaryRow, StreamSlaBucketRow, StreamSlaSummaryRow,
+};
+use lorica_config::models::{Role, SlaBucket, SlaSummary, StreamSlaBucket, StreamSlaSummary};
 use serde::Deserialize;
 
 use crate::db::db_blocking;
@@ -86,6 +92,9 @@ pub fn answer_sla_pull(
     store: &lorica_config::ConfigStore,
     pull: &SlaPull,
 ) -> Result<SlaPullAck, String> {
+    if pull.streams {
+        return answer_stream_sla_pull(store, pull);
+    }
     let now = Utc::now();
     if pull.route_id.is_empty() {
         let routes = store.list_routes().map_err(|e| e.to_string())?;
@@ -102,7 +111,7 @@ pub fn answer_sla_pull(
         }
         return Ok(SlaPullAck {
             summaries,
-            buckets: Vec::new(),
+            ..SlaPullAck::default()
         });
     }
     store
@@ -116,15 +125,240 @@ pub fn answer_sla_pull(
             .query_sla_buckets(&pull.route_id, &from, &to, &pull.source)
             .map_err(|e| e.to_string())?;
         return Ok(SlaPullAck {
-            summaries: Vec::new(),
             buckets: buckets.iter().map(bucket_to_wire).collect(),
+            ..SlaPullAck::default()
         });
     }
     let summaries = lorica_bench::results::compute_all_windows(store, &pull.route_id, &pull.source)
         .map_err(|e| e.to_string())?;
     Ok(SlaPullAck {
         summaries: summaries.iter().map(summary_to_wire).collect(),
-        buckets: Vec::new(),
+        ..SlaPullAck::default()
+    })
+}
+
+/// The stream half of [`answer_sla_pull`] (Story 12.9 D-g): the same
+/// reads the local stream handlers make, the answer marked as a stream
+/// answer so the control plane can tell it from an old follower's.
+fn answer_stream_sla_pull(
+    store: &lorica_config::ConfigStore,
+    pull: &SlaPull,
+) -> Result<SlaPullAck, String> {
+    let answer = |stream_summaries: Vec<StreamSlaSummaryRow>,
+                  stream_buckets: Vec<StreamSlaBucketRow>| SlaPullAck {
+        stream_summaries,
+        stream_buckets,
+        streams: true,
+        ..SlaPullAck::default()
+    };
+    if pull.stream_id.is_empty() {
+        let overview = stream_sla_overview_rows(store, 0, usize::MAX).map_err(|e| e.to_string())?;
+        return Ok(answer(
+            overview.iter().map(stream_summary_to_wire).collect(),
+            Vec::new(),
+        ));
+    }
+    store
+        .get_stream(&pull.stream_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("stream {} not found on this node", pull.stream_id))?;
+    if pull.buckets {
+        let now = Utc::now();
+        let from = parse_rfc3339(&pull.from).unwrap_or_else(|| now - Duration::hours(24));
+        let to = parse_rfc3339(&pull.to).unwrap_or(now);
+        let buckets = store
+            .query_stream_sla_buckets(&pull.stream_id, &from, &to, &pull.source)
+            .map_err(|e| e.to_string())?;
+        return Ok(answer(
+            Vec::new(),
+            buckets.iter().map(stream_bucket_to_wire).collect(),
+        ));
+    }
+    let summaries =
+        lorica_bench::results::compute_all_stream_windows(store, &pull.stream_id, &pull.source)
+            .map_err(|e| e.to_string())?;
+    Ok(answer(
+        summaries.iter().map(stream_summary_to_wire).collect(),
+        Vec::new(),
+    ))
+}
+
+/// Read one follower's stream SLA over the cluster plane (Story 12.9
+/// D-g): [`pull_from_node`] with the pull marked as a stream pull, and
+/// the answer refused unless the follower answered it as one. A
+/// follower before 1.11.0 reads the pull as its route overview and
+/// answers that; serving it would show an empty stream chart for a node
+/// that was never asked, so the answer is a 409 naming the cause.
+async fn pull_streams_from_node(
+    state: &AppState,
+    session: &Session,
+    node: &str,
+    pull: SlaPull,
+) -> Result<SlaPullAck, ApiError> {
+    let pull = SlaPull {
+        streams: true,
+        ..pull
+    };
+    stream_answer_of(node, pull_from_node(state, session, node, pull).await?)
+}
+
+/// `ack` when the follower answered a stream pull as one.
+fn stream_answer_of(node: &str, ack: SlaPullAck) -> Result<SlaPullAck, ApiError> {
+    if ack.streams {
+        Ok(ack)
+    } else {
+        Err(ApiError::Conflict(format!(
+            "node {node} runs a release that reports no stream SLA"
+        )))
+    }
+}
+
+/// The API stream summary, field for field, onto the wire.
+pub fn stream_summary_to_wire(s: &StreamSlaSummary) -> StreamSlaSummaryRow {
+    let StreamSlaSummary {
+        stream_id,
+        window,
+        judged_count,
+        success_count,
+        failure_count,
+        sla_pct,
+        avg_connect_latency_ms,
+        p50_connect_latency_ms,
+        p95_connect_latency_ms,
+        p99_connect_latency_ms,
+        target_pct,
+        meets_target,
+    } = s.clone();
+    StreamSlaSummaryRow {
+        stream_id,
+        window,
+        judged_count,
+        success_count,
+        failure_count,
+        sla_pct,
+        avg_connect_latency_ms,
+        p50_connect_latency_ms,
+        p95_connect_latency_ms,
+        p99_connect_latency_ms,
+        target_pct,
+        meets_target,
+    }
+}
+
+/// The wire stream summary back into the API struct.
+pub fn stream_summary_from_wire(r: StreamSlaSummaryRow) -> StreamSlaSummary {
+    let StreamSlaSummaryRow {
+        stream_id,
+        window,
+        judged_count,
+        success_count,
+        failure_count,
+        sla_pct,
+        avg_connect_latency_ms,
+        p50_connect_latency_ms,
+        p95_connect_latency_ms,
+        p99_connect_latency_ms,
+        target_pct,
+        meets_target,
+    } = r;
+    StreamSlaSummary {
+        stream_id,
+        window,
+        judged_count,
+        success_count,
+        failure_count,
+        sla_pct,
+        avg_connect_latency_ms,
+        p50_connect_latency_ms,
+        p95_connect_latency_ms,
+        p99_connect_latency_ms,
+        target_pct,
+        meets_target,
+    }
+}
+
+/// The API stream bucket, field for field, onto the wire. The row id
+/// is this node's and travels nowhere.
+pub fn stream_bucket_to_wire(b: &StreamSlaBucket) -> StreamSlaBucketRow {
+    let StreamSlaBucket {
+        id: _,
+        stream_id,
+        bucket_start,
+        source,
+        judged_count,
+        success_count,
+        failure_count,
+        connected_count,
+        connect_latency_sum_ms,
+        connect_latency_min_ms,
+        connect_latency_max_ms,
+        connect_latency_p50_ms,
+        connect_latency_p95_ms,
+        connect_latency_p99_ms,
+        cfg_target_pct,
+        cfg_max_connect_latency_ms,
+    } = b.clone();
+    StreamSlaBucketRow {
+        stream_id,
+        bucket_start: bucket_start.to_rfc3339(),
+        source,
+        judged_count,
+        success_count,
+        failure_count,
+        connected_count,
+        connect_latency_sum_ms,
+        connect_latency_min_ms,
+        connect_latency_max_ms,
+        connect_latency_p50_ms,
+        connect_latency_p95_ms,
+        connect_latency_p99_ms,
+        cfg_target_pct,
+        cfg_max_connect_latency_ms,
+    }
+}
+
+/// The wire stream bucket back into the API struct.
+///
+/// # Errors
+///
+/// A `bucket_start` that is not RFC 3339, as [`bucket_from_wire`].
+pub fn stream_bucket_from_wire(r: StreamSlaBucketRow) -> Result<StreamSlaBucket, String> {
+    let StreamSlaBucketRow {
+        stream_id,
+        bucket_start,
+        source,
+        judged_count,
+        success_count,
+        failure_count,
+        connected_count,
+        connect_latency_sum_ms,
+        connect_latency_min_ms,
+        connect_latency_max_ms,
+        connect_latency_p50_ms,
+        connect_latency_p95_ms,
+        connect_latency_p99_ms,
+        cfg_target_pct,
+        cfg_max_connect_latency_ms,
+    } = r;
+    let bucket_start = parse_rfc3339(&bucket_start)
+        .ok_or_else(|| format!("bucket_start {bucket_start:?} is not RFC 3339"))?;
+    Ok(StreamSlaBucket {
+        id: None,
+        stream_id,
+        bucket_start,
+        source,
+        judged_count,
+        success_count,
+        failure_count,
+        connected_count,
+        connect_latency_sum_ms,
+        connect_latency_min_ms,
+        connect_latency_max_ms,
+        connect_latency_p50_ms,
+        connect_latency_p95_ms,
+        connect_latency_p99_ms,
+        cfg_target_pct,
+        cfg_max_connect_latency_ms,
     })
 }
 
@@ -300,6 +534,7 @@ pub async fn get_route_sla_buckets(
             from: query.from.clone().unwrap_or_default(),
             to: query.to.clone().unwrap_or_default(),
             buckets: true,
+            ..SlaPull::default()
         };
         let ack = pull_from_node(&state, &session, node, pull).await?;
         let buckets = ack
@@ -371,7 +606,31 @@ pub struct UpdateSlaConfig {
     pub success_status_max: Option<i32>,
 }
 
-/// PUT /api/v1/sla/routes/:id/config - patch SLA targets and refresh the live collector cache.
+/// The HTTP status codes a success range may name.
+const HTTP_STATUS_RANGE: std::ops::RangeInclusive<i32> = 100..=599;
+
+/// `BadRequest` unless both bounds are HTTP status codes and the range
+/// is not empty: a range outside it, or inverted, judges every request
+/// a failure while reading as a target.
+fn validate_success_status_range(min: i32, max: i32) -> Result<(), ApiError> {
+    if !HTTP_STATUS_RANGE.contains(&min) || !HTTP_STATUS_RANGE.contains(&max) {
+        return Err(ApiError::BadRequest(format!(
+            "success_status_min and success_status_max must be between {} and {}",
+            HTTP_STATUS_RANGE.start(),
+            HTTP_STATUS_RANGE.end()
+        )));
+    }
+    if min > max {
+        return Err(ApiError::BadRequest(
+            "success_status_min must not exceed success_status_max".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// PUT /api/v1/sla/routes/:id/config - patch SLA targets, refresh this
+/// process's collector, and signal the reload that carries the change
+/// to the workers and the followers.
 pub async fn update_sla_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -413,6 +672,7 @@ pub async fn update_sla_config(
         if let Some(max) = body.success_status_max {
             config.success_status_max = max;
         }
+        validate_success_status_range(config.success_status_min, config.success_status_max)?;
         config.updated_at = Utc::now();
 
         store
@@ -423,10 +683,12 @@ pub async fn update_sla_config(
     })
     .await?;
 
-    // Update the in-memory collector cache
+    // This process's collector at once; the workers and the followers
+    // on the reload the signal drives.
     if let Some(ref collector) = state.sla_collector {
         collector.set_sla_config(&route_id, config.clone());
     }
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     let before = serde_json::to_value(&before_config).ok();
@@ -562,11 +824,24 @@ pub async fn clear_route_sla(
     Path(route_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_route_id = route_id.clone();
-    let deleted = db_blocking(&state.store, move |store| {
+    db_blocking(&state.store, move |store| {
         store
             .get_route(&db_route_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("route {db_route_id}")))?;
-
+            .ok_or_else(|| ApiError::NotFound(format!("route {db_route_id}")))
+    })
+    .await?;
+    // The workers' unflushed minutes go before the stored ones, or the
+    // next flush would merge them back into the emptied table.
+    crate::workers::clear_worker_telemetry(
+        &state,
+        crate::workers::WorkerTelemetryClear {
+            sla_route_id: Some(route_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let db_route_id = route_id.clone();
+    let deleted = db_blocking(&state.store, move |store| {
         store
             .delete_sla_buckets_for_route(&db_route_id)
             .map_err(|e| ApiError::Internal(e.to_string()))
@@ -689,3 +964,460 @@ pub async fn get_sla_overview(
     }
     Ok(json_data(local_sla_overview(&state, None).await?))
 }
+
+// ---- Stream SLA (Story 12.9) ----
+//
+// The stream routes mirror the route ones and their role floors, and
+// the three reads take `?node=` as the route reads do (Lot G), through
+// `pull_streams_from_node`.
+
+/// `NotFound` unless this node holds the stream `stream_id`.
+fn ensure_stream_held(store: &lorica_config::ConfigStore, stream_id: &str) -> Result<(), ApiError> {
+    store
+        .get_stream(stream_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("stream {stream_id}")))?;
+    Ok(())
+}
+
+/// This node's own passive SLA summaries for one stream, every standard
+/// window (1h, 24h, 7d, 30d).
+///
+/// Shared by [`get_stream_sla`] and the automation plane's read, for the
+/// reason [`local_route_sla`] gives.
+///
+/// # Errors
+///
+/// `NotFound` when this node holds no such stream, or the store's error.
+pub(crate) async fn local_stream_sla(
+    state: &AppState,
+    stream_id: String,
+) -> Result<Vec<StreamSlaSummary>, ApiError> {
+    db_blocking(&state.store, move |store| {
+        ensure_stream_held(store, &stream_id)?;
+        lorica_bench::results::compute_all_stream_windows(store, &stream_id, "passive")
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    })
+    .await
+}
+
+/// GET /api/v1/sla/streams/:id - return passive SLA summaries for all standard windows.
+/// With `?node=`, the same for one follower (Lot G).
+pub async fn get_stream_sla(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
+    Path(stream_id): Path<String>,
+    Query(node): Query<NodeQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(node) = foreign_node(&node.node) {
+        let pull = SlaPull {
+            stream_id,
+            source: "passive".to_string(),
+            ..SlaPull::default()
+        };
+        let ack = pull_streams_from_node(&state, &session, node, pull).await?;
+        let summaries: Vec<StreamSlaSummary> = ack
+            .stream_summaries
+            .into_iter()
+            .map(stream_summary_from_wire)
+            .collect();
+        return Ok(json_data(summaries));
+    }
+    Ok(json_data(local_stream_sla(&state, stream_id).await?))
+}
+
+/// The windows of the stream SLA overview, shortest first: the two the
+/// route overview answers per route.
+const STREAM_OVERVIEW_WINDOWS: [lorica_bench::results::SlaWindow; 2] = [
+    lorica_bench::results::SlaWindow::OneHour,
+    lorica_bench::results::SlaWindow::TwentyFourHours,
+];
+
+/// This node's passive summaries over [`STREAM_OVERVIEW_WINDOWS`] for
+/// every stream it holds that has a stored target or recorded buckets,
+/// one row per window, streams in the store's order; or only the rows
+/// of `window`.
+///
+/// The stream sibling of [`local_sla_overview`], and a read of its own
+/// rather than a `streams` key in that one: the route overview answers
+/// a bare array of route rows (and the automation one a page of them),
+/// which has no object to put such a key in (Story 12.9 Lot C3, the
+/// maintainer's decision). A stream with neither a target nor a bucket
+/// is left out, since its rows would read 0 % judged on nothing; a
+/// bucket of a stream this node no longer holds is left out too, as
+/// [`local_stream_sla`] answers 404 for it. `window` skips the rows
+/// before it uncomputed, for the reason [`local_sla_overview`] gives.
+///
+/// # Errors
+///
+/// The store's error text.
+pub(crate) async fn local_stream_sla_overview(
+    state: &AppState,
+    window: Option<SlaWindow>,
+) -> Result<Vec<StreamSlaSummary>, ApiError> {
+    let SlaWindow { skip, take } = window.unwrap_or(SlaWindow {
+        skip: 0,
+        take: usize::MAX,
+    });
+    db_blocking(&state.store, move |store| {
+        stream_sla_overview_rows(store, skip, take)
+    })
+    .await
+}
+
+/// The rows `skip..skip + take` of this node's stream overview, the
+/// computation [`local_stream_sla_overview`] runs and a follower runs
+/// for the control plane's stream overview pull.
+fn stream_sla_overview_rows(
+    store: &lorica_config::ConfigStore,
+    skip: usize,
+    take: usize,
+) -> Result<Vec<StreamSlaSummary>, ApiError> {
+    let targeted: std::collections::BTreeSet<String> = store
+        .list_stream_sla_configs()?
+        .into_iter()
+        .map(|config| config.stream_id)
+        .collect();
+    let recorded = store.list_stream_ids_with_sla_buckets("passive")?;
+    let streams = store.list_streams()?;
+    let now = Utc::now();
+    streams
+        .iter()
+        .filter(|stream| targeted.contains(&stream.id) || recorded.contains(&stream.id))
+        .flat_map(|stream| {
+            STREAM_OVERVIEW_WINDOWS
+                .iter()
+                .map(move |period| (stream, period))
+        })
+        .skip(skip)
+        .take(take)
+        .map(|(stream, period)| {
+            store
+                .compute_stream_sla_summary(
+                    &stream.id,
+                    &(now - period.duration()),
+                    &now,
+                    period.label(),
+                    "passive",
+                )
+                .map_err(|e| ApiError::Internal(e.to_string()))
+        })
+        .collect()
+}
+
+/// GET /api/v1/sla/streams - the passive 1h and 24h summaries of every
+/// stream this node holds with a target or data, two rows per stream.
+/// With `?node=`, one follower's (Lot G).
+pub async fn get_stream_sla_overview(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
+    Query(node): Query<NodeQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(node) = foreign_node(&node.node) {
+        let pull = SlaPull {
+            source: "passive".to_string(),
+            ..SlaPull::default()
+        };
+        let ack = pull_streams_from_node(&state, &session, node, pull).await?;
+        let summaries: Vec<StreamSlaSummary> = ack
+            .stream_summaries
+            .into_iter()
+            .map(stream_summary_from_wire)
+            .collect();
+        return Ok(json_data(summaries));
+    }
+    Ok(json_data(local_stream_sla_overview(&state, None).await?))
+}
+
+/// Query parameters for stream bucket queries: `?from=&to=&source=&node=`.
+#[derive(Deserialize)]
+pub struct StreamBucketQuery {
+    /// Start of the window (RFC 3339); default now - 24 h.
+    pub from: Option<String>,
+    /// End of the window (RFC 3339); default now.
+    pub to: Option<String>,
+    /// Bucket source; default `"passive"`, the only one a stream records.
+    pub source: Option<String>,
+    /// A follower's node id, on a control plane (Lot G).
+    pub node: Option<String>,
+}
+
+/// GET /api/v1/sla/streams/:id/buckets - return raw stream SLA buckets within the requested time range.
+/// With `?node=`, one follower's (Lot G).
+pub async fn get_stream_sla_buckets(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
+    Path(stream_id): Path<String>,
+    Query(query): Query<StreamBucketQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(node) = foreign_node(&query.node) {
+        let pull = SlaPull {
+            stream_id,
+            source: query
+                .source
+                .clone()
+                .unwrap_or_else(|| "passive".to_string()),
+            from: query.from.clone().unwrap_or_default(),
+            to: query.to.clone().unwrap_or_default(),
+            buckets: true,
+            ..SlaPull::default()
+        };
+        let ack = pull_streams_from_node(&state, &session, node, pull).await?;
+        let buckets = ack
+            .stream_buckets
+            .into_iter()
+            .map(stream_bucket_from_wire)
+            .collect::<Result<Vec<StreamSlaBucket>, String>>()
+            .map_err(ApiError::Internal)?;
+        return Ok(json_data(buckets));
+    }
+    let now = Utc::now();
+    let from = query
+        .from
+        .as_deref()
+        .and_then(parse_rfc3339)
+        .unwrap_or_else(|| now - Duration::hours(24));
+    let to = query.to.as_deref().and_then(parse_rfc3339).unwrap_or(now);
+    let source = query.source.unwrap_or_else(|| "passive".to_string());
+    let buckets = db_blocking(&state.store, move |store| {
+        ensure_stream_held(store, &stream_id)?;
+        store
+            .query_stream_sla_buckets(&stream_id, &from, &to, &source)
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    })
+    .await?;
+    Ok(json_data(buckets))
+}
+
+/// GET /api/v1/sla/streams/:id/config - return the stream's SLA target and connect latency bound.
+pub async fn get_stream_sla_config(
+    Extension(state): Extension<AppState>,
+    Path(stream_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let config = db_blocking(&state.store, move |store| {
+        ensure_stream_held(store, &stream_id)?;
+        store
+            .get_stream_sla_config(&stream_id)
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    })
+    .await?;
+    Ok(json_data(config))
+}
+
+/// JSON body for `PUT /api/v1/sla/streams/:id/config`. Only supplied
+/// fields are mutated. Unknown fields are refused: a route's status
+/// range sent to a stream would otherwise read as accepted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateStreamSlaConfig {
+    /// New SLA target percentage (0..=100).
+    pub target_pct: Option<f64>,
+    /// New connect latency bound (ms), positive. A UDP stream never
+    /// reads it.
+    pub max_connect_latency_ms: Option<i64>,
+}
+
+/// PUT /api/v1/sla/streams/:id/config - patch the stream's SLA target,
+/// refresh this process's collector, and signal the reload that carries
+/// the change to the workers and the followers.
+pub async fn update_stream_sla_config(
+    connect_info: crate::audit::ClientConnectInfo,
+    headers: http::HeaderMap,
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
+    Path(stream_id): Path<String>,
+    Json(body): Json<UpdateStreamSlaConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db_stream_id = stream_id.clone();
+    let (before_config, config) = db_blocking(&state.store, move |store| {
+        ensure_stream_held(store, &db_stream_id)?;
+        let mut config = store
+            .get_stream_sla_config(&db_stream_id)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let before_config = config.clone();
+        if let Some(target) = body.target_pct {
+            if !(0.0..=100.0).contains(&target) {
+                return Err(ApiError::BadRequest(
+                    "target_pct must be between 0 and 100".into(),
+                ));
+            }
+            config.target_pct = target;
+        }
+        if let Some(latency) = body.max_connect_latency_ms {
+            if latency <= 0 {
+                return Err(ApiError::BadRequest(
+                    "max_connect_latency_ms must be positive".into(),
+                ));
+            }
+            config.max_connect_latency_ms = latency;
+        }
+        config.updated_at = Utc::now();
+        store
+            .upsert_stream_sla_config(&config)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        Ok((before_config, config))
+    })
+    .await?;
+
+    if let Some(ref collector) = state.stream_sla_collector {
+        collector.set_sla_config(config.clone());
+    }
+    state.notify_config_changed();
+
+    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let before = serde_json::to_value(&before_config).ok();
+    let after = serde_json::to_value(&config).ok();
+    crate::audit::record(
+        &state,
+        &audit_ctx,
+        "sla.config_update",
+        ("stream", &stream_id),
+        before.as_ref(),
+        after.as_ref(),
+    )
+    .await;
+
+    Ok(json_data(config))
+}
+
+/// GET /api/v1/sla/streams/:id/export - download passive stream SLA buckets as JSON or CSV.
+pub async fn export_stream_sla_data(
+    Extension(state): Extension<AppState>,
+    Path(stream_id): Path<String>,
+    Query(query): Query<ExportQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    let (from, to) = parse_export_range(&query);
+    let is_csv = query
+        .format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("csv"));
+
+    let db_stream_id = stream_id.clone();
+    let export = db_blocking(&state.store, move |store| {
+        ensure_stream_held(store, &db_stream_id)?;
+        let export = if is_csv {
+            StreamExport::Csv(
+                store
+                    .query_stream_sla_buckets(&db_stream_id, &from, &to, "passive")
+                    .map_err(|e| ApiError::Internal(e.to_string()))?,
+            )
+        } else {
+            StreamExport::Json(
+                store
+                    .export_stream_sla_data(&db_stream_id, &from, &to)
+                    .map_err(|e| ApiError::Internal(e.to_string()))?,
+            )
+        };
+        Ok::<_, ApiError>(export)
+    })
+    .await?;
+
+    match export {
+        StreamExport::Json(export) => {
+            Ok(Json(serde_json::json!({ "data": export })).into_response())
+        }
+        StreamExport::Csv(buckets) => Ok(axum::response::Response::builder()
+            .header("Content-Type", "text/csv")
+            .header(
+                "Content-Disposition",
+                format!("attachment; filename=\"sla-stream-{stream_id}.csv\""),
+            )
+            .body(axum::body::Body::from(stream_buckets_csv(&buckets)))
+            .expect("CSV response builder")),
+    }
+}
+
+/// What one stream export read from the store.
+enum StreamExport {
+    /// The JSON document, config embedded.
+    Json(serde_json::Value),
+    /// The buckets the CSV is written from.
+    Csv(Vec<StreamSlaBucket>),
+}
+
+/// The CSV of a stream export: one line per bucket. A latency column
+/// with no sample (nothing connected, every UDP bucket) is empty, never
+/// 0, which would read as an instant connect.
+fn stream_buckets_csv(buckets: &[StreamSlaBucket]) -> String {
+    fn cell(value: Option<i64>) -> String {
+        value.map(|v| v.to_string()).unwrap_or_default()
+    }
+    let mut csv = String::from(
+        "bucket_start,judged_count,success_count,failure_count,connected_count,\
+         connect_latency_sum_ms,connect_latency_min_ms,connect_latency_max_ms,\
+         connect_latency_p50_ms,connect_latency_p95_ms,connect_latency_p99_ms\n",
+    );
+    for b in buckets {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            b.bucket_start.to_rfc3339(),
+            b.judged_count,
+            b.success_count,
+            b.failure_count,
+            b.connected_count,
+            cell(b.connect_latency_sum_ms),
+            cell(b.connect_latency_min_ms),
+            cell(b.connect_latency_max_ms),
+            cell(b.connect_latency_p50_ms),
+            cell(b.connect_latency_p95_ms),
+            cell(b.connect_latency_p99_ms),
+        ));
+    }
+    csv
+}
+
+/// DELETE /api/v1/sla/streams/:id/data - delete every persisted stream SLA bucket and the collector's unflushed minutes.
+pub async fn clear_stream_sla(
+    connect_info: crate::audit::ClientConnectInfo,
+    headers: http::HeaderMap,
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
+    Path(stream_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db_stream_id = stream_id.clone();
+    db_blocking(&state.store, move |store| {
+        ensure_stream_held(store, &db_stream_id)
+    })
+    .await?;
+    // The workers' unflushed minutes go before the stored ones, as for
+    // a route.
+    crate::workers::clear_worker_telemetry(
+        &state,
+        crate::workers::WorkerTelemetryClear {
+            sla_stream_id: Some(stream_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let db_stream_id = stream_id.clone();
+    let deleted = db_blocking(&state.store, move |store| {
+        store
+            .delete_stream_sla_buckets(&db_stream_id)
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    })
+    .await?;
+
+    if let Some(ref collector) = state.stream_sla_collector {
+        collector.clear_stream(&stream_id);
+    }
+
+    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    crate::audit::record(
+        &state,
+        &audit_ctx,
+        "sla.data_clear",
+        ("stream", &stream_id),
+        None,
+        None,
+    )
+    .await;
+
+    Ok(json_data(serde_json::json!({
+        "stream_id": stream_id,
+        "deleted_buckets": deleted,
+    })))
+}
+
+#[cfg(test)]
+mod config_tests;
+#[cfg(test)]
+mod stream_tests;

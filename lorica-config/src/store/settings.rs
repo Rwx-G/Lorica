@@ -118,6 +118,48 @@ impl ConfigStore {
                         ))
                     })?;
                 }
+                "worker_drain_timeout_s" => {
+                    settings.worker_drain_timeout_s = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored worker_drain_timeout_s {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
+                "stream_listen_socket_cap" => {
+                    settings.stream_listen_socket_cap = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored stream_listen_socket_cap {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
+                "max_active_probes" => {
+                    settings.max_active_probes = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored max_active_probes {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
+                "loadtest_max_concurrency" => {
+                    settings.loadtest_max_concurrency = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored loadtest_max_concurrency {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
+                "loadtest_max_duration_s" => {
+                    settings.loadtest_max_duration_s = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored loadtest_max_duration_s {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
+                "loadtest_max_rps" => {
+                    settings.loadtest_max_rps = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored loadtest_max_rps {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
                 "waf_ban_threshold" => {
                     settings.waf_ban_threshold = value.parse().map_err(|e| {
                         ConfigError::Corrupt(format!(
@@ -147,6 +189,13 @@ impl ConfigStore {
                         ))
                     })?;
                 }
+                "stream_access_log_retention" => {
+                    settings.stream_access_log_retention = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored stream_access_log_retention {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
                 "waf_event_retention" => {
                     settings.waf_event_retention = value.parse().map_err(|e| {
                         ConfigError::Corrupt(format!(
@@ -171,6 +220,27 @@ impl ConfigStore {
                     settings.trusted_proxies = serde_json::from_str(&value).map_err(|e| {
                         ConfigError::Corrupt(format!("invalid trusted_proxies JSON: {e}"))
                     })?;
+                }
+                // Story 12.8. A mode nobody wrote is refused rather than
+                // read as off: guessing would silently change which client
+                // address every control of that listener sees.
+                "proxy_protocol_http" | "proxy_protocol_https" => {
+                    let mode: ProxyProtocolMode = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!("stored {key} {value:?} is not a mode: {e}"))
+                    })?;
+                    if key == "proxy_protocol_http" {
+                        settings.proxy_protocol_http = mode;
+                    } else {
+                        settings.proxy_protocol_https = mode;
+                    }
+                }
+                "proxy_protocol_trusted_cidrs" => {
+                    settings.proxy_protocol_trusted_cidrs =
+                        serde_json::from_str(&value).map_err(|e| {
+                            ConfigError::Corrupt(format!(
+                                "invalid proxy_protocol_trusted_cidrs JSON: {e}"
+                            ))
+                        })?;
                 }
                 "waf_whitelist_ips" => {
                     settings.waf_whitelist_ips = serde_json::from_str(&value).map_err(|e| {
@@ -347,6 +417,9 @@ impl ConfigStore {
                 "syslog_capture_enabled" => {
                     settings.syslog_capture_enabled = value == "true" || value == "1";
                 }
+                "syslog_stream_enabled" => {
+                    settings.syslog_stream_enabled = value == "true" || value == "1";
+                }
                 "syslog_tls_ca_pem" => {
                     settings.syslog_tls_ca_pem = if value.is_empty() { None } else { Some(value) };
                 }
@@ -392,6 +465,9 @@ impl ConfigStore {
                 }
                 "otlp_logs_capture_enabled" => {
                     settings.otlp_logs_capture_enabled = value == "true" || value == "1";
+                }
+                "otlp_logs_stream_enabled" => {
+                    settings.otlp_logs_stream_enabled = value == "true" || value == "1";
                 }
                 "waf_body_scan_max_inflight_bytes" => {
                     // A stored value that no longer parses (hand-edited
@@ -459,6 +535,28 @@ impl ConfigStore {
             params![settings.downstream_idle_timeout_s.to_string()],
         )?;
         self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('worker_drain_timeout_s', ?1)",
+            params![settings.worker_drain_timeout_s.to_string()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('stream_listen_socket_cap', ?1)",
+            params![settings.stream_listen_socket_cap.to_string()],
+        )?;
+        for (key, value) in [
+            ("max_active_probes", settings.max_active_probes),
+            (
+                "loadtest_max_concurrency",
+                settings.loadtest_max_concurrency,
+            ),
+            ("loadtest_max_duration_s", settings.loadtest_max_duration_s),
+            ("loadtest_max_rps", settings.loadtest_max_rps),
+        ] {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO global_settings (key, value) VALUES (?1, ?2)",
+                params![key, value.to_string()],
+            )?;
+        }
+        self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('waf_ban_threshold', ?1)",
             params![settings.waf_ban_threshold.to_string()],
         )?;
@@ -477,6 +575,10 @@ impl ConfigStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('access_log_retention', ?1)",
             params![settings.access_log_retention.to_string()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('stream_access_log_retention', ?1)",
+            params![settings.stream_access_log_retention.to_string()],
         )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('waf_event_retention', ?1)",
@@ -501,6 +603,24 @@ impl ConfigStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('trusted_proxies', ?1)",
             params![trusted_proxies_json],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('proxy_protocol_http', ?1)",
+            params![settings.proxy_protocol_http.as_str()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('proxy_protocol_https', ?1)",
+            params![settings.proxy_protocol_https.as_str()],
+        )?;
+        let proxy_protocol_trusted_json =
+            serde_json::to_string(&settings.proxy_protocol_trusted_cidrs).map_err(|e| {
+                ConfigError::Validation(format!(
+                    "failed to serialize proxy_protocol_trusted_cidrs: {e}"
+                ))
+            })?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('proxy_protocol_trusted_cidrs', ?1)",
+            params![proxy_protocol_trusted_json],
         )?;
         let waf_whitelist_json =
             serde_json::to_string(&settings.waf_whitelist_ips).map_err(|e| {
@@ -728,6 +848,10 @@ impl ConfigStore {
             params![settings.syslog_capture_enabled.to_string()],
         )?;
         self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('syslog_stream_enabled', ?1)",
+            params![settings.syslog_stream_enabled.to_string()],
+        )?;
+        self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('syslog_tls_ca_pem', ?1)",
             params![settings.syslog_tls_ca_pem.as_deref().unwrap_or("")],
         )?;
@@ -777,6 +901,10 @@ impl ConfigStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('otlp_logs_capture_enabled', ?1)",
             params![settings.otlp_logs_capture_enabled.to_string()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('otlp_logs_stream_enabled', ?1)",
+            params![settings.otlp_logs_stream_enabled.to_string()],
         )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('waf_body_scan_max_inflight_bytes', ?1)",
@@ -852,5 +980,134 @@ mod read_only_tests {
         let link = dir.path().join("link.db");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         ConfigStore::read_global_settings_read_only(&link).expect_err("a link is refused");
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    /// The probe cap and the load-test safe limits were accepted by the
+    /// settings API, answered back, and never stored: every read gave
+    /// the defaults again.
+    #[test]
+    fn the_probe_cap_and_the_load_test_limits_round_trip() {
+        let store = ConfigStore::open_in_memory().expect("in-memory store");
+        let mut settings = store.get_global_settings().expect("settings");
+        settings.max_active_probes = 7;
+        settings.loadtest_max_concurrency = 11;
+        settings.loadtest_max_duration_s = 13;
+        settings.loadtest_max_rps = 17;
+        store.update_global_settings(&settings).expect("write");
+        let fetched = store.get_global_settings().expect("settings");
+        assert_eq!(fetched.max_active_probes, 7);
+        assert_eq!(fetched.loadtest_max_concurrency, 11);
+        assert_eq!(fetched.loadtest_max_duration_s, 13);
+        assert_eq!(fetched.loadtest_max_rps, 17);
+    }
+
+    /// Every field `GlobalSettings` serialises is named by this store,
+    /// so a field added without a column reads red here rather than
+    /// reverting to its default on every read.
+    #[test]
+    fn every_global_setting_is_named_by_the_store() {
+        let source = include_str!("settings.rs");
+        let fields = serde_json::to_value(GlobalSettings::default()).expect("serialises");
+        let unnamed: Vec<&String> = fields
+            .as_object()
+            .expect("an object")
+            .keys()
+            .filter(|field| {
+                !source.contains(&format!("\"{field}\"")) && !source.contains(&format!("'{field}'"))
+            })
+            .collect();
+        assert!(unnamed.is_empty(), "never stored: {unnamed:?}");
+    }
+}
+
+#[cfg(test)]
+mod stream_settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_stream_settings_read_as_their_defaults_until_written_then_round_trip() {
+        let store = ConfigStore::open_in_memory().expect("in-memory store");
+        let settings = store.get_global_settings().expect("settings");
+        assert_eq!(
+            settings.worker_drain_timeout_s,
+            GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S
+        );
+        assert_eq!(
+            settings.stream_listen_socket_cap,
+            GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
+        );
+
+        let mut updated = settings;
+        updated.worker_drain_timeout_s = GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S;
+        updated.stream_listen_socket_cap = GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX;
+        store.update_global_settings(&updated).expect("write");
+
+        let fetched = store.get_global_settings().expect("settings");
+        assert_eq!(
+            fetched.worker_drain_timeout_s,
+            GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S
+        );
+        assert_eq!(
+            fetched.stream_listen_socket_cap,
+            GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX
+        );
+    }
+
+    #[test]
+    fn the_stream_observability_settings_read_as_their_defaults_until_written_then_round_trip() {
+        let store = ConfigStore::open_in_memory().expect("in-memory store");
+        let settings = store.get_global_settings().expect("settings");
+        assert_eq!(
+            settings.stream_access_log_retention,
+            GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
+        );
+        assert!(settings.syslog_stream_enabled);
+        assert!(settings.otlp_logs_stream_enabled);
+
+        let mut updated = settings;
+        updated.stream_access_log_retention = 0;
+        updated.syslog_stream_enabled = false;
+        updated.otlp_logs_stream_enabled = false;
+        store.update_global_settings(&updated).expect("write");
+
+        let fetched = store.get_global_settings().expect("settings");
+        assert_eq!(fetched.stream_access_log_retention, 0, "0 is unlimited");
+        assert!(!fetched.syslog_stream_enabled);
+        assert!(!fetched.otlp_logs_stream_enabled);
+        // The HTTP kinds and the HTTP retention are separate settings.
+        assert!(fetched.syslog_access_enabled);
+        assert!(fetched.otlp_logs_access_enabled);
+        assert_eq!(
+            fetched.access_log_retention,
+            GlobalSettings::default().access_log_retention
+        );
+    }
+
+    #[test]
+    fn a_stored_stream_setting_that_is_not_a_number_is_reported_as_corrupt() {
+        for key in [
+            "worker_drain_timeout_s",
+            "stream_listen_socket_cap",
+            "stream_access_log_retention",
+        ] {
+            let store = ConfigStore::open_in_memory().expect("in-memory store");
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO global_settings (key, value) VALUES (?1, 'soon')",
+                    params![key],
+                )
+                .expect("row");
+            let err = store.get_global_settings().expect_err(key);
+            assert!(
+                matches!(&err, ConfigError::Corrupt(message) if message.contains(key)),
+                "{key}: {err}"
+            );
+        }
     }
 }

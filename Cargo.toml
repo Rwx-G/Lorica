@@ -35,9 +35,11 @@ members = [
     "lorica-mcp",
     "lorica-automation-policy",
     "lorica-adcs",
+    "lorica-fleet",
+    "lorica-stream",
 ]
 
-exclude = ["fuzz"]
+exclude = ["fuzz", "spikes"]
 
 [workspace.dependencies]
 bstr = "1.12.0"

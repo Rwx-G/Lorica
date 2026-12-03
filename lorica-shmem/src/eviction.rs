@@ -19,9 +19,10 @@
 //! `last_update_ns` is older than 5 minutes; eviction CAS's the `key`
 //! from `h` to `0` to release the slot. `value` and `last_update_ns`
 //! are *not* reset at eviction time: the next `increment` that claims
-//! the slot subtracts the value it found there and stamps
-//! `last_update_ns`, which is safe because the claim CAS serialises
-//! reuse (§ 5.3).
+//! the slot holds it as `CLAIMING` while it sets the count and stamps
+//! `last_update_ns`, so no other writer touches it in between. A slot
+//! left `CLAIMING` by a claimer that died is evicted like any other once
+//! its stamp, written before the claim, is stale.
 //!
 //! A writer that raced with eviction (read `cur_key == h`, then
 //! eviction CAS'd to 0, then a new key claimed the slot) may pollute
@@ -44,18 +45,18 @@ pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_secs(60);
 /// Statistics returned by a single eviction pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EvictionStats {
-    pub waf_flood_scanned: usize,
-    pub waf_flood_evicted: usize,
+    pub rate_counters_scanned: usize,
+    pub rate_counters_evicted: usize,
     pub waf_auto_ban_scanned: usize,
     pub waf_auto_ban_evicted: usize,
 }
 
 impl EvictionStats {
     pub fn total_evicted(&self) -> usize {
-        self.waf_flood_evicted + self.waf_auto_ban_evicted
+        self.rate_counters_evicted + self.waf_auto_ban_evicted
     }
     pub fn total_scanned(&self) -> usize {
-        self.waf_flood_scanned + self.waf_auto_ban_scanned
+        self.rate_counters_scanned + self.waf_auto_ban_scanned
     }
 }
 
@@ -64,11 +65,11 @@ impl EvictionStats {
 /// `now_ns` is the current monotonic timestamp; slots whose
 /// `last_update_ns` is more than `stale_after_ns` behind are evicted.
 pub fn evict_once(region: &SharedRegion, now_ns: u64, stale_after_ns: u64) -> EvictionStats {
-    let (ws, we) = evict_table(&region.waf_flood, now_ns, stale_after_ns);
+    let (ws, we) = evict_table(&region.rate_counters, now_ns, stale_after_ns);
     let (bs, be) = evict_table(&region.waf_auto_ban, now_ns, stale_after_ns);
     EvictionStats {
-        waf_flood_scanned: ws,
-        waf_flood_evicted: we,
+        rate_counters_scanned: ws,
+        rate_counters_evicted: we,
         waf_auto_ban_scanned: bs,
         waf_auto_ban_evicted: be,
     }
@@ -101,10 +102,8 @@ fn evict_table<const N: usize>(
             .is_ok()
         {
             evicted += 1;
-            // Intentionally do not reset `value` or `last_update_ns`.
-            // The next increment() that claims this slot via CAS from
-            // 0 to a new tagged hash starts the counter at `by` and
-            // stamps last_update_ns. See design § 5.3.
+            // Intentionally do not reset `value` or `last_update_ns`:
+            // the next increment() that claims this slot sets both.
         }
     });
     (scanned, evicted)
@@ -115,8 +114,8 @@ fn evict_table<const N: usize>(
 pub fn log_pass(stats: EvictionStats) {
     if stats.total_evicted() > 0 {
         tracing::info!(
-            flood_scanned = stats.waf_flood_scanned,
-            flood_evicted = stats.waf_flood_evicted,
+            rate_counters_scanned = stats.rate_counters_scanned,
+            rate_counters_evicted = stats.rate_counters_evicted,
             ban_scanned = stats.waf_auto_ban_scanned,
             ban_evicted = stats.waf_auto_ban_evicted,
             "shmem eviction pass complete",
@@ -143,8 +142,8 @@ mod tests {
         // Populate two entries at different ages.
         let h_fresh = region.tagged(1);
         let h_stale = region.tagged(2);
-        region.waf_flood.increment(h_fresh, 5, 1_000_000_000);
-        region.waf_flood.increment(h_stale, 7, 100_000_000);
+        region.rate_counters.increment(h_fresh, 5, 1_000_000_000);
+        region.rate_counters.increment(h_stale, 7, 100_000_000);
 
         // now_ns = 10s, stale_after = 5s.
         // h_fresh age = 10s - 1s = 9s -> stale (wait, 9 > 5, so evicted)
@@ -161,17 +160,17 @@ mod tests {
         let h_stale = region.tagged(2);
         // Fresh: last_update 999s -> age 1s -> not stale.
         region
-            .waf_flood
+            .rate_counters
             .increment(h_fresh, 5, now_ns - 1_000_000_000);
         // Stale: last_update 900s -> age 100s -> stale.
         region
-            .waf_flood
+            .rate_counters
             .increment(h_stale, 7, now_ns - 100_000_000_000);
 
         let stats = evict_once(region, now_ns, stale_after_ns);
-        assert_eq!(stats.waf_flood_evicted, 1);
-        assert!(region.waf_flood.read(h_fresh).is_some());
-        assert!(region.waf_flood.read(h_stale).is_none());
+        assert_eq!(stats.rate_counters_evicted, 1);
+        assert!(region.rate_counters.read(h_fresh).is_some());
+        assert!(region.rate_counters.read(h_stale).is_none());
     }
 
     #[test]
@@ -180,8 +179,8 @@ mod tests {
         let stats = evict_once(region, 1_000_000_000_000, 5_000_000_000);
         assert_eq!(stats.total_evicted(), 0);
         assert_eq!(
-            stats.waf_flood_scanned + stats.waf_auto_ban_scanned,
-            2 * region.waf_flood.capacity()
+            stats.rate_counters_scanned + stats.waf_auto_ban_scanned,
+            2 * region.rate_counters.capacity()
         );
     }
 
@@ -195,16 +194,100 @@ mod tests {
         let now_ns: u64 = 1_000_000_000_000;
         let stale_after_ns: u64 = 5_000_000_000;
         let h = region.tagged(42);
-        region.waf_flood.increment(h, 1, now_ns - 100_000_000_000); // very stale
+        region
+            .rate_counters
+            .increment(h, 1, now_ns - 100_000_000_000); // very stale
 
         // Simulate a writer touching the slot *just before* evict_once
         // by stamping a fresh last_update_ns.
-        region.waf_flood.increment(h, 1, now_ns);
+        region.rate_counters.increment(h, 1, now_ns);
 
         // Now evictor scans: last_update is fresh, slot survives.
         let stats = evict_once(region, now_ns, stale_after_ns);
-        assert_eq!(stats.waf_flood_evicted, 0);
-        assert_eq!(region.waf_flood.read(h), Some(2));
+        assert_eq!(stats.rate_counters_evicted, 0);
+        assert_eq!(region.rate_counters.read(h), Some(2));
+    }
+
+    #[test]
+    fn an_eviction_pass_never_releases_a_slot_claimed_now() {
+        // A claimed slot used to carry its previous occupant's timestamp
+        // (or 0 on a never-used slot) until the claimer stamped it after
+        // the claim, and an eviction pass landing in between released
+        // the fresh claim. Here the evictor runs without pause over a
+        // small table while a writer claims one slot again and again,
+        // its stamp aged as a long-idle slot's would be; any claim the
+        // pass releases is caught by the read right after it.
+        const NOW: u64 = 1_000_000_000_000;
+        const CLAIMS: u64 = 200_000;
+        const SLOT: u64 = 5;
+        let table: std::sync::Arc<AtomicHashTable<1024>> =
+            std::sync::Arc::from(AtomicHashTable::new_zeroed());
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let evictor = {
+            let table = table.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    evict_table(&*table, NOW, 1);
+                }
+            })
+        };
+        let mut lost = 0u64;
+        for generation in 1..=CLAIMS {
+            let h = (generation << 10) | SLOT | 1;
+            table.increment(h, 1, NOW);
+            if table.read(h) != Some(1) {
+                lost += 1;
+            }
+            table.reset(h);
+            table.slots[SLOT as usize]
+                .last_update_ns
+                .store(0, Ordering::Release);
+        }
+        done.store(true, Ordering::Relaxed);
+        evictor.join().expect("evictor thread");
+        assert_eq!(lost, 0, "{lost} of {CLAIMS} fresh claims were evicted");
+    }
+
+    #[test]
+    fn evicting_an_idle_key_keeps_the_count_of_the_active_key_behind_it() {
+        const NOW: u64 = 1_000_000_000_000;
+        const STALE_AFTER: u64 = 5_000_000_000;
+        let table: Box<AtomicHashTable<1024>> = AtomicHashTable::new_zeroed();
+        // Same start slot: `active` is placed behind `idle`.
+        let idle = crate::table::tagged_hash(0x0000_0000_0000_0401);
+        let active = crate::table::tagged_hash(0x8000_0000_0000_0401);
+        table.increment(idle, 1, NOW - 100 * STALE_AFTER);
+        for _ in 0..5 {
+            table.increment(active, 1, NOW);
+        }
+        assert_eq!(evict_table(&*table, NOW, STALE_AFTER).1, 1);
+        assert_eq!(table.read(idle), None);
+        assert_eq!(table.read(active), Some(5));
+        assert_eq!(table.increment(active, 1, NOW), 6);
+    }
+
+    #[test]
+    fn a_claim_its_claimer_never_published_is_skipped_then_evicted() {
+        // A claimer that died between its claim and its publish left the
+        // slot CLAIMING, stamped long ago. A writer waits for it a bounded
+        // while, then counts in the next slot; the eviction pass then
+        // frees the stuck slot.
+        const NOW: u64 = 1_000_000_000_000;
+        const STALE_AFTER: u64 = 5_000_000_000;
+        let table: Box<AtomicHashTable<1024>> = AtomicHashTable::new_zeroed();
+        let h = crate::table::tagged_hash(0x0000_0000_0000_0401);
+        let stuck = &table.slots[(h as usize) & 1023];
+        stuck
+            .last_update_ns
+            .store(NOW - 100 * STALE_AFTER, Ordering::Release);
+        stuck.key.store(crate::table::CLAIMING, Ordering::Release);
+
+        assert_eq!(table.increment(h, 1, NOW), 1);
+        assert_eq!(table.read(h), Some(1));
+        assert_eq!(evict_table(&*table, NOW, STALE_AFTER).1, 1);
+        assert_eq!(stuck.key.load(Ordering::Acquire), 0);
+        assert_eq!(table.increment(h, 1, NOW), 2);
     }
 
     #[test]
@@ -214,11 +297,11 @@ mod tests {
         let stale_after_ns: u64 = 5_000_000_000;
         let old = now_ns - 100_000_000_000;
         for i in 0..5 {
-            region.waf_flood.increment(region.tagged(i), 1, old);
+            region.rate_counters.increment(region.tagged(i), 1, old);
             region.waf_auto_ban.increment(region.tagged(i), 1, old);
         }
         let stats = evict_once(region, now_ns, stale_after_ns);
-        assert_eq!(stats.waf_flood_evicted, 5);
+        assert_eq!(stats.rate_counters_evicted, 5);
         assert_eq!(stats.waf_auto_ban_evicted, 5);
     }
 }

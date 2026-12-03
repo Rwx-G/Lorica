@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import {
     api,
     type SlaSummary,
@@ -7,17 +7,36 @@
     type SlaConfigResponse,
     type SlaBucket,
   } from '../lib/api';
-  import { canWrite } from '../lib/auth';
+  import { canReadFleet, canWrite } from '../lib/auth';
   import NodeFilter from '../components/NodeFilter.svelte';
+  import StreamSlaSection from '../components/StreamSlaSection.svelte';
+  import { get } from 'svelte/store';
+  import { downloadFrom } from '../lib/download';
+  import { currentQuery } from '../lib/router';
+  import { streamOf } from '../lib/stream-links';
+  import { showToast } from '../lib/toast';
+  import { visibleInterval } from '../lib/visible-interval';
+
+  /** How often the figures on screen are re-read. */
+  const REFRESH_MS = 30_000;
+  /** How many of the newest minute buckets the detail table lists. */
+  const RECENT_BUCKETS_SHOWN = 30;
+
+  /** The stream a link from the Streams page opened the page on. */
+  const linkedStream = streamOf(get(currentQuery));
 
   // Story 9.7 AC #5: on a control plane the page shows ONE node at a
   // time. `''` is this node; a follower's id asks the control plane to
   // read that follower's own figures over its session. There is no
   // "all nodes": a fleet percentile is not a function of per-node
-  // percentiles, and nothing SLA fans in. The filter shows itself only
-  // where `canReadFleet` holds, so `selectedNode` stays `''` elsewhere.
+  // percentiles, and nothing SLA fans in. These reads are pulls from the
+  // follower, not fan-in reads, so `nodeScope` does not apply; the gate
+  // is the same `canReadFleet`, read here as well as by the filter, so a
+  // session that loses it falls back to this node rather than keep
+  // asking for a follower it can no longer read.
   let selectedNode = $state('');
-  const nodeParam = $derived(selectedNode || undefined);
+  /** The follower the reads ask for, `undefined` for this node. */
+  const nodeParam = $derived($canReadFleet && selectedNode ? selectedNode : undefined);
 
   let routes: RouteResponse[] = $state([]);
   let overview: SlaSummary[] = $state([]);
@@ -30,6 +49,7 @@
   let slaConfig: SlaConfigResponse | null = $state(null);
   let buckets: SlaBucket[] = $state([]);
   let detailLoading = $state(false);
+  let detailError = $state('');
 
   let showConfigModal = $state(false);
   let cfgTargetPct = $state(99.9);
@@ -37,8 +57,8 @@
   let cfgStatusMin = $state(200);
   let cfgStatusMax = $state(399);
   let cfgSaving = $state(false);
+  let cfgError = $state('');
 
-  let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let lastRefresh: Date | null = $state(null);
 
   /**
@@ -48,40 +68,56 @@
    */
   let latestOverviewLoad = 0;
 
-  async function loadData() {
+  /**
+   * Read the routes and the overview. `fresh` is the first load and a
+   * node switch, which show the loading state; the periodic refresh
+   * does not, because the loading state takes the whole page body off
+   * screen and the stream section and its open dialog with it.
+   *
+   * A failed overview read empties the overview rather than leave the
+   * previous node's figures under the node now read.
+   */
+  async function loadData(fresh: boolean) {
     const load = ++latestOverviewLoad;
-    loading = true;
-    error = '';
+    if (fresh) loading = true;
     const [routesRes, overviewRes] = await Promise.all([
       api.listRoutes(),
       api.getSlaOverview(nodeParam),
     ]);
     if (load !== latestOverviewLoad) return;
     if (routesRes.data) routes = routesRes.data.routes;
-    if (overviewRes.data) overview = overviewRes.data;
-    if (routesRes.error) error = routesRes.error.message;
+    overview = overviewRes.data ?? [];
+    error = overviewRes.error?.message ?? routesRes.error?.message ?? '';
     loading = false;
     lastRefresh = new Date();
   }
 
-  async function refreshAll() {
-    await loadData();
+  async function refreshAll(fresh: boolean) {
+    await loadData(fresh);
     if (selectedRouteId) {
-      await selectRoute(selectedRouteId);
+      await selectRoute(selectedRouteId, fresh);
     }
   }
 
-  onMount(() => {
-    refreshAll();
-    refreshTimer = setInterval(refreshAll, 30000);
-    return () => {
-      if (refreshTimer) clearInterval(refreshTimer);
-    };
+  // The first run is the first load; a later one is the node read
+  // moving, by the picker or by `canReadFleet` dropping, and re-reads
+  // every figure on screen for the node now read.
+  $effect(() => {
+    void nodeParam;
+    untrack(() => void refreshAll(true));
   });
 
-  async function selectRoute(routeId: string) {
+  onMount(() => visibleInterval(() => void refreshAll(false), REFRESH_MS));
+
+  /**
+   * Read one route's figures. `fresh` (a click, a node switch) shows the
+   * loading state; the periodic refresh replaces the figures in place.
+   * A read that fails empties what it would have filled and says so,
+   * rather than leave another route's or another node's figures there.
+   */
+  async function selectRoute(routeId: string, fresh = true) {
     selectedRouteId = routeId;
-    detailLoading = true;
+    if (fresh) detailLoading = true;
     // v1.5.1 audit M-11 : capture the requested routeId before
     // the concurrent fetches start. If the user clicks another
     // route (or the 30 s refreshTimer fires with a different
@@ -93,19 +129,27 @@
     // node switch re-reads the same route, and the previous node's
     // answer must not land last.
     const captured = routeId;
-    const capturedNode = selectedNode;
+    const capturedNode = nodeParam;
     const [passiveRes, activeRes, configRes, bucketsRes] = await Promise.all([
       api.getRouteSla(routeId, nodeParam),
       api.getRouteSlaActive(routeId, nodeParam),
       api.getSlaConfig(routeId),
       api.getRouteSlaBuckets(routeId, { source: 'passive', node: nodeParam }),
     ]);
-    if (selectedRouteId !== captured || selectedNode !== capturedNode) return;
-    if (passiveRes.data) passiveSla = passiveRes.data;
-    if (activeRes.data) activeSla = activeRes.data;
-    if (configRes.data) slaConfig = configRes.data;
-    if (bucketsRes.data) buckets = bucketsRes.data;
+    if (selectedRouteId !== captured || nodeParam !== capturedNode) return;
+    passiveSla = passiveRes.data ?? [];
+    activeSla = activeRes.data ?? [];
+    slaConfig = configRes.data ?? null;
+    buckets = bucketsRes.data ?? [];
+    detailError = [passiveRes, activeRes, configRes, bucketsRes]
+      .map((res) => res.error?.message)
+      .find((message) => message !== undefined) ?? '';
     detailLoading = false;
+  }
+
+  /** Whether any window holds a request: the windows always come back, empty or not. */
+  function hasData(windows: SlaSummary[]): boolean {
+    return windows.some((s) => s.total_requests > 0);
   }
 
   function openConfigModal() {
@@ -114,11 +158,13 @@
     cfgMaxLatency = slaConfig.max_latency_ms;
     cfgStatusMin = slaConfig.success_status_min;
     cfgStatusMax = slaConfig.success_status_max;
+    cfgError = '';
     showConfigModal = true;
   }
 
   async function saveConfig() {
     cfgSaving = true;
+    cfgError = '';
     const res = await api.updateSlaConfig(selectedRouteId, {
       target_pct: cfgTargetPct,
       max_latency_ms: cfgMaxLatency,
@@ -126,21 +172,20 @@
       success_status_max: cfgStatusMax,
     });
     cfgSaving = false;
+    if (res.error) {
+      cfgError = res.error.message;
+      return;
+    }
     if (res.data) {
       slaConfig = res.data;
       showConfigModal = false;
+      showToast('SLA configuration saved', 'success');
     }
   }
 
   async function handleExport(format: 'json' | 'csv') {
-    const res = await api.exportSla(selectedRouteId, format);
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `sla-${selectedRouteId}.${format}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const outcome = await downloadFrom(api.slaExportUrl(selectedRouteId, format), `sla-${selectedRouteId}.${format}`);
+    if (!outcome.ok) showToast(`Export failed: ${outcome.message}`, 'error');
   }
 
   let showClearModal = $state(false);
@@ -151,14 +196,12 @@
     const res = await api.clearRouteSla(selectedRouteId);
     clearing = false;
     if (res.error) {
-      error = res.error.message;
       showClearModal = false;
+      showToast(`Clear failed: ${res.error.message}`, 'error');
     } else if (res.data) {
       showClearModal = false;
-      passiveSla = [];
-      activeSla = [];
-      buckets = [];
-      await loadData();
+      showToast(`Cleared ${res.data.deleted_buckets} SLA buckets`, 'success');
+      await refreshAll(false);
     }
   }
 
@@ -178,10 +221,7 @@
     <h1>SLA Monitoring</h1>
     <NodeFilter
       value={selectedNode}
-      onchange={(id) => {
-        selectedNode = id;
-        void refreshAll();
-      }}
+      onchange={(id) => (selectedNode = id)}
     />
     {#if lastRefresh}
       <span class="refresh-indicator" title="Auto-refresh every 30s">
@@ -194,12 +234,19 @@
   {#if error}
     <div class="error-banner">{error}</div>
   {/if}
-  {#if selectedNode}
+  {#if nodeParam}
     <p class="text-muted">
       Showing that node's own figures, computed on the node. Export and
       clear act on this node's store, so they are hidden here.
     </p>
   {/if}
+  <p class="text-muted sla-scope">
+    The passive SLA counts every request a route answered, a backend that
+    refused the connection, timed out or broke off counting as a failure.
+    Requests the proxy refused itself (WAF, ban, rate limit, a configured
+    status), WebSocket upgrades and requests the client abandoned are left
+    out, from the SLA and from the request counts alike.
+  </p>
 
   {#if loading}
     <p class="loading">Loading SLA data...</p>
@@ -237,12 +284,15 @@
         {#if detailLoading}
           <p class="loading">Loading route SLA...</p>
         {:else}
+          {#if detailError}
+            <div class="error-banner">{detailError}</div>
+          {/if}
           <div class="detail-header">
             <h2>{getRouteHostname(selectedRouteId)}</h2>
             <div class="detail-actions">
               <!-- The export and the clear take no ?node=: they act on
                    this node's store, never on a picked follower's. -->
-              {#if !selectedNode}
+              {#if !nodeParam}
                 {#if $canWrite}
                   <button class="btn btn-small" onclick={openConfigModal}>Configure</button>
                 {/if}
@@ -259,14 +309,14 @@
           <div class="sla-comparison">
             <div class="sla-column">
               <h3>Passive SLA (Real Traffic)</h3>
-              {#if passiveSla.length > 0}
+              {#if hasData(passiveSla)}
                 <table>
                   <thead><tr><th>Window</th><th>SLA %</th><th>Requests</th><th>p50</th><th>p95</th><th>p99</th></tr></thead>
                   <tbody>
                     {#each passiveSla as s (s.window)}
                       <tr>
                         <td>{s.window}</td>
-                        <td style="color: {slaColor(s.sla_pct, s.target_pct)}; font-weight: 600;">
+                        <td style={s.total_requests > 0 ? `color: ${slaColor(s.sla_pct, s.target_pct)}; font-weight: 600;` : ''}>
                           {s.total_requests > 0 ? s.sla_pct.toFixed(2) + '%' : '-'}
                         </td>
                         <td>{s.total_requests.toLocaleString()}</td>
@@ -277,6 +327,9 @@
                     {/each}
                   </tbody>
                 </table>
+                <p class="text-muted percentile-note">
+                  A window's p50, p95 and p99 are the highest of its minutes' own, an upper bound rather than a percentile of the window's requests.
+                </p>
               {:else}
                 <p class="text-muted">No passive SLA data.</p>
               {/if}
@@ -284,14 +337,14 @@
 
             <div class="sla-column">
               <h3>Active SLA (Probes)</h3>
-              {#if activeSla.length > 0}
+              {#if hasData(activeSla)}
                 <table>
                   <thead><tr><th>Window</th><th>SLA %</th><th>Probes</th><th>p50</th><th>p95</th><th>p99</th></tr></thead>
                   <tbody>
                     {#each activeSla as s (s.window)}
                       <tr>
                         <td>{s.window}</td>
-                        <td style="color: {slaColor(s.sla_pct, s.target_pct)}; font-weight: 600;">
+                        <td style={s.total_requests > 0 ? `color: ${slaColor(s.sla_pct, s.target_pct)}; font-weight: 600;` : ''}>
                           {s.total_requests > 0 ? s.sla_pct.toFixed(2) + '%' : '-'}
                         </td>
                         <td>{s.total_requests.toLocaleString()}</td>
@@ -303,7 +356,7 @@
                   </tbody>
                 </table>
               {:else}
-                <p class="text-muted">No active probes configured.</p>
+                <p class="text-muted">No probe results yet. Probes are configured on the Probes page.</p>
               {/if}
             </div>
           </div>
@@ -319,7 +372,7 @@
 
           <!-- Recent buckets -->
           {#if buckets.length > 0}
-            <h3>Recent Buckets (last 24h)</h3>
+            <h3>Latest minutes ({Math.min(buckets.length, RECENT_BUCKETS_SHOWN)} of the {buckets.length} recorded in the last 24h)</h3>
             <div class="table-wrapper">
               <table>
                 <thead>
@@ -333,7 +386,7 @@
                   </tr>
                 </thead>
                 <tbody>
-                  {#each [...buckets].reverse().slice(0, 30) as b (b.bucket_start)}
+                  {#each [...buckets].reverse().slice(0, RECENT_BUCKETS_SHOWN) as b (b.bucket_start)}
                     <tr>
                       <td class="mono">{new Date(b.bucket_start).toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</td>
                       <td>{b.request_count}</td>
@@ -350,6 +403,8 @@
         {/if}
       </div>
     {/if}
+
+    <StreamSlaSection initialStreamId={linkedStream} node={nodeParam} />
   {/if}
 
   <!-- Config modal -->
@@ -357,6 +412,9 @@
     <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showConfigModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showConfigModal = false; }}>
       <div class="modal">
         <h2>SLA Configuration</h2>
+        {#if cfgError}
+          <div class="error-banner">{cfgError}</div>
+        {/if}
         <div class="form-group">
           <label for="sla-target-pct">Target SLA (%)</label>
           <input id="sla-target-pct" type="number" bind:value={cfgTargetPct} step="0.1" min="0" max="100" />
@@ -431,6 +489,9 @@
   .sla-comparison { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-6); margin-bottom: var(--space-6); }
   .sla-column { background: var(--color-bg-card); border: 1px solid var(--color-border); border-radius: var(--radius-xl); padding: var(--space-4); box-shadow: var(--shadow-sm); }
   .sla-column h3 { margin: 0 0 var(--space-3); font-size: var(--text-md); }
+
+  .sla-scope { margin: 0 0 var(--space-4); font-size: var(--text-sm); }
+  .percentile-note { margin: var(--space-2) 0 0; font-size: var(--text-xs); }
 
   .config-info { display: flex; gap: var(--space-6); padding: var(--space-3) var(--space-4); background: var(--color-bg-card); border: 1px solid var(--color-border); border-radius: var(--radius-lg); font-size: var(--text-base); color: var(--color-text-muted); margin-bottom: var(--space-6); }
 

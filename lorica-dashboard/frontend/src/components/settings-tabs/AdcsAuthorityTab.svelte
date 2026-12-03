@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { formatDateTime } from '../../lib/format';
   import {
     api,
     type AdcsAuthority,
@@ -284,7 +285,7 @@
   }
 
   function when(value: string): string {
-    return new Date(value).toLocaleString();
+    return formatDateTime(value, '-');
   }
 </script>
 
@@ -356,7 +357,7 @@
               An AD CS authority is configured. Its connection details are shown
               to Operators and SuperAdmins only.
             </p>
-            <h3>Allowed DNS suffixes</h3>
+            <h3 class="settings-subheading">Allowed DNS suffixes</h3>
             <ul class="suffix-list">
               {#each summary?.allowed_suffixes ?? [] as suffix (suffix)}
                 <li><code>{suffix}</code></li>
@@ -367,7 +368,7 @@
           <fieldset class="adcs-form" disabled={!canEdit}>
             <legend class="sr-only">AD CS authority settings</legend>
 
-            <h3>Connection</h3>
+            <h3 class="settings-subheading">Connection</h3>
 
             <div class="settings-form-row">
               <label for="adcs-endpoint">CES endpoint <span class="settings-required">*</span></label>
@@ -475,7 +476,7 @@
               </span>
             </div>
 
-            <h3>Issuance defaults</h3>
+            <h3 class="settings-subheading">Issuance defaults</h3>
 
             <div class="settings-form-row">
               <label for="adcs-issuing-ca">Issuing CA certificate (PEM)</label>
@@ -608,7 +609,7 @@
             </div>
 
             <div class="settings-form-row">
-              <label class="toggle-label" for="adcs-auto-renew">
+              <label class="settings-toggle" for="adcs-auto-renew">
                 <input id="adcs-auto-renew" type="checkbox" bind:checked={autoRenewDefault} />
                 Auto-renew new certificates by default
               </label>
@@ -637,7 +638,7 @@
         {/if}
 
         {#if canTest}
-          <h3>Connection test</h3>
+          <h3 class="settings-subheading">Connection test</h3>
           <p class="settings-hint">
             Acquires a ticket for the service account and authenticates to the
             endpoint with the TLS channel binding and mutual authentication. No
@@ -645,7 +646,7 @@
             the failed state after one attempt.
           </p>
           <div class="settings-dialog-actions test-actions">
-            <button class="btn btn-cancel" onclick={runTest} disabled={testing}>
+            <button class="btn btn-secondary" onclick={runTest} disabled={testing}>
               {testing ? 'Testing...' : 'Test connection'}
             </button>
           </div>
@@ -722,13 +723,6 @@
 {/if}
 
 <style>
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
   .adcs-form {
     border: none;
     padding: 0;
@@ -768,11 +762,11 @@
   }
   .identity-warning {
     display: block;
-    color: var(--color-orange);
+    color: var(--color-orange-text);
     font-size: var(--text-xs);
     margin-top: 0.25rem;
   }
-  .summary-view h3 {
+  .summary-view :global(.settings-subheading) {
     border-top: none;
     padding-top: 0;
   }
@@ -818,29 +812,16 @@
     display: flex;
     gap: var(--space-2);
   }
-  .field-error {
-    display: block;
-    color: var(--color-red);
-    font-size: var(--text-xs);
-    margin-top: 0.25rem;
-  }
   .subject-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
     gap: 0 var(--space-4);
   }
-  .toggle-label {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-sm);
-    color: var(--color-text-muted);
-  }
   .test-actions {
     justify-content: flex-start;
   }
   .test-ok {
-    color: var(--color-green);
+    color: var(--color-green-text);
     font-size: 0.875rem;
   }
   .test-failed {

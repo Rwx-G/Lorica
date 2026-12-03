@@ -10,7 +10,7 @@ pub mod scheduler;
 
 pub use active_probes::ProbeScheduler;
 pub use load_test::LoadTestEngine;
-pub use passive_sla::SlaCollector;
+pub use passive_sla::{SlaCollector, StreamSlaCollector, StreamSlaOutcome};
 
 /// `route_id` as an operator names the route
 /// ([`lorica_config::models::Route::display_name`]), or the id itself when

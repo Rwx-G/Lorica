@@ -28,8 +28,8 @@ use super::{
     bot_handlers, build_mirror_forward_headers, canary_bucket, downstream_ssl_digest, extract_host,
     forwarded_client, forwarded_proto, host_without_port, mirror_sample_hit, mtls_refusal_status,
     render_error_body, request_has_body, route_client_cert, run_forward_auth_keyed, spawn_mirrors,
-    ForwardAuthOutcome, HandshakeName, LoricaProxy, MirrorBodyState, MirrorPending, ProxyConfig,
-    RequestCtx, RouteEntry, VerdictCacheEngine, WAF_BODY_SCAN_DEFAULT,
+    ForwardAuthOutcome, ForwardedClient, HandshakeName, LoricaProxy, MirrorBodyState,
+    MirrorPending, ProxyConfig, RequestCtx, RouteEntry, VerdictCacheEngine, WAF_BODY_SCAN_DEFAULT,
 };
 use crate::ai_bot::build_robots_txt_from_names;
 
@@ -60,6 +60,78 @@ pub fn ip_to_shmem_key(ip: &str) -> u64 {
             }
             h
         }
+    }
+}
+
+/// The window the rate-limit auto-ban weighs violations over: the
+/// threshold is compared to the violations per second of the latest
+/// completed window, in single-process mode (`rate_violations`) and in
+/// worker mode ([`RATE_LIMIT_VIOLATIONS`]) alike.
+pub const RATE_LIMIT_VIOLATION_WINDOW: Duration = Duration::from_secs(60);
+
+/// Every worker's rate-limit violations, per client and window, in the
+/// shared region: a client spreading its requests over the workers is
+/// weighed on all of them.
+pub const RATE_LIMIT_VIOLATIONS: lorica_shmem::WindowedCount = lorica_shmem::WindowedCount::new(
+    lorica_shmem::CountKind::RateLimitViolations,
+    RATE_LIMIT_VIOLATION_WINDOW,
+);
+
+/// The window the flood defence's proxy-wide rate is read over: the
+/// latest completed second, in single-process mode (`global_rate`) and
+/// worker mode ([`PROXY_REQUESTS`]) alike.
+pub const FLOOD_RATE_WINDOW: Duration = Duration::from_secs(1);
+
+/// Every worker's requests per second, in the shared region. Counted
+/// on one key, [`PROXY_WIDE`]: the flood threshold is a rate for the
+/// whole proxy, not per worker.
+pub const PROXY_REQUESTS: lorica_shmem::WindowedCount =
+    lorica_shmem::WindowedCount::new(lorica_shmem::CountKind::Requests, FLOOD_RATE_WINDOW);
+
+/// The one subject [`PROXY_REQUESTS`] counts: the proxy as a whole.
+pub const PROXY_WIDE: u64 = 0;
+
+/// A rate-limit auto-ban a worker decided, on its way to the
+/// supervisor, which applies it on every worker and raises its alert
+/// (`waf.sock`, see `startup::waf_forward`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RateLimitBan {
+    /// The banned client.
+    pub client_ip: String,
+    /// The route's `auto_ban_duration_s`.
+    pub duration_s: u64,
+    /// The violations per second that crossed the route's threshold.
+    pub violations_per_s: f64,
+}
+
+/// The rate-limit bans a worker decided since its WAF forwarder last
+/// drained them; the forwarder sends them to the supervisor every
+/// forwarding interval.
+#[derive(Debug, Default)]
+pub struct RateLimitBanQueue {
+    bans: parking_lot::Mutex<Vec<RateLimitBan>>,
+}
+
+impl RateLimitBanQueue {
+    /// Bans held between two drains at most. A client is banned at most
+    /// once per window, so this bounds the distinct clients banned
+    /// within one forwarding interval, not a request rate.
+    pub const CAPACITY: usize = 1024;
+
+    /// Queue `ban`. Returns `false` when the queue is full and the ban
+    /// was dropped; the deciding worker has applied it all the same.
+    pub fn push(&self, ban: RateLimitBan) -> bool {
+        let mut bans = self.bans.lock();
+        if bans.len() >= Self::CAPACITY {
+            return false;
+        }
+        bans.push(ban);
+        true
+    }
+
+    /// Every queued ban, oldest first, leaving the queue empty.
+    pub fn take(&self) -> Vec<RateLimitBan> {
+        std::mem::take(&mut *self.bans.lock())
     }
 }
 
@@ -95,6 +167,43 @@ pub(crate) fn parse_cidrs_skipping(entries: &[String], field: &str) -> Vec<ipnet
             },
         )
         .collect()
+}
+
+/// Whether the client's `X-Forwarded-For` may name the client of
+/// `session`, and its `X-Forwarded-Proto` the scheme: the one rule every
+/// reader of those headers goes through (Story 12.8 D-g).
+///
+/// The header is read when the socket peer is in `trusted_proxies`, and
+/// never on a connection whose client address came from a PROXY header,
+/// whatever `trusted_proxies` holds: the trusted peer already said who
+/// the client is, and stacking a header the client wrote on top of it
+/// would let that client choose its own address. A trusted PROXY peer
+/// whose header carried no address (`LOCAL`, or none under `optional`)
+/// is a direct connection from that peer and follows the rule above.
+pub(super) fn forwarded_for_is_trusted(session: &Session, config: &ProxyConfig) -> bool {
+    let downstream = session.as_downstream();
+    let proxied = downstream
+        .digest()
+        .and_then(|digest| digest.socket_digest.as_ref())
+        .is_some_and(|socket| socket.proxied_from().is_some());
+    let peer = downstream
+        .client_addr()
+        .and_then(|addr| addr.as_inet())
+        .map(|addr| addr.ip());
+    forwarded_for_trusted_from(peer, proxied, &config.trusted_proxies)
+}
+
+/// [`forwarded_for_is_trusted`] on what it reads from the session.
+pub(super) fn forwarded_for_trusted_from(
+    peer: Option<std::net::IpAddr>,
+    proxied: bool,
+    trusted_proxies: &[ipnet::IpNet],
+) -> bool {
+    !proxied
+        && peer.is_some_and(|ip| {
+            let ip = ip.to_canonical();
+            trusted_proxies.iter().any(|net| net.contains(&ip))
+        })
 }
 
 /// Precompile a route's allow/deny patterns (bare IPs or CIDRs) into
@@ -527,12 +636,14 @@ impl LoricaProxy {
 
     /// Stage: client IP resolution (never terminal), run before every
     /// stage that can answer the request. Derives the effective client
-    /// IP - the direct TCP peer, or the X-Forwarded-For entry
-    /// [`forwarded_client`] attributes the request to when the direct
-    /// peer is a trusted proxy - stamps `ctx.client_ip`,
-    /// `ctx.client_ip_addr`, `ctx.is_xff`, `ctx.xff_proxy_ip`,
-    /// `ctx.forwarded_proto` (same trust) and `ctx.source`, and returns
-    /// the IP string every later check keys on.
+    /// IP - the connection's client address (the socket peer, or the
+    /// address a trusted PROXY header carried), or the X-Forwarded-For
+    /// entry [`forwarded_client`] attributes the request to when
+    /// [`forwarded_for_is_trusted`] admits the connection - stamps
+    /// `ctx.client_ip`, `ctx.client_ip_addr`, `ctx.is_xff`,
+    /// `ctx.xff_proxy_ip`, `ctx.forwarded_proto` (read under the same
+    /// rule) and `ctx.source`, and returns the IP string every later
+    /// check keys on.
     pub(super) fn resolve_client_ip(
         &self,
         session: &Session,
@@ -545,7 +656,14 @@ impl LoricaProxy {
             .client_addr()
             .and_then(|addr| addr.as_inet())
             .map(|addr| addr.ip());
-        let client = peer.map(|peer| forwarded_client(peer, req, &config.trusted_proxies));
+        let forwarding_trusted = forwarded_for_is_trusted(session, config);
+        let client = peer.map(|peer| {
+            if forwarding_trusted {
+                forwarded_client(peer, req, &config.trusted_proxies)
+            } else {
+                ForwardedClient::peer(peer)
+            }
+        });
 
         // Store client IP and source in context for access logging.
         // Every later per-request consumer (whitelist, blocklist, GeoIP,
@@ -560,8 +678,11 @@ impl LoricaProxy {
         } else {
             None
         };
-        ctx.forwarded_proto =
-            peer.and_then(|peer| forwarded_proto(peer, req, &config.trusted_proxies));
+        ctx.forwarded_proto = if forwarding_trusted {
+            forwarded_proto(req)
+        } else {
+            None
+        };
         ctx.source = req
             .headers
             .get("x-lorica-source")
@@ -755,6 +876,135 @@ impl LoricaProxy {
     /// Whitelisted IPs bypass the limiter (same policy as WAF ban
     /// checks - an operator who added an IP to the whitelist has made
     /// a deliberate trust decision). Terminal: 429 with `Retry-After`.
+    /// Record one rate-limit violation by `ip` and decide whether it
+    /// earns `ip` a ban. Returns the violations per second that crossed
+    /// `ban_threshold` when it does.
+    ///
+    /// The rate is that of the latest completed
+    /// [`RATE_LIMIT_VIOLATION_WINDOW`]. Single-process mode counts in
+    /// `rate_violations` and bans on every violation past the threshold.
+    /// Worker mode counts in the shared region, so the rate is the
+    /// client's on every worker together; every worker then sees the
+    /// crossing, and only the one that takes the completed window
+    /// returns a ban, so the ban is requested once. `now_ns` is
+    /// [`lorica_shmem::now_ns`] and only worker mode reads it.
+    pub fn rate_limit_violation_earns_ban(
+        &self,
+        ip: &str,
+        ban_threshold: u32,
+        now_ns: u64,
+    ) -> Option<f64> {
+        let Some(region) = self.shmem else {
+            let violation_key = format!("violation:{ip}");
+            self.rate_violations.observe(&violation_key, 1);
+            let violations = self.rate_violations.rate(&violation_key);
+            return (violations > ban_threshold as f64).then_some(violations);
+        };
+        let client = ip_to_shmem_key(ip);
+        if !RATE_LIMIT_VIOLATIONS.observe(region, client, now_ns) {
+            lorica_api::metrics::inc_rate_limit_auto_ban_uncounted();
+        }
+        let violations = RATE_LIMIT_VIOLATIONS.rate(region, client, now_ns);
+        (violations > ban_threshold as f64
+            && RATE_LIMIT_VIOLATIONS.take_completed(region, client, now_ns))
+        .then_some(violations)
+    }
+
+    /// Count one request toward the proxy-wide rate the flood defence
+    /// weighs. Single-process mode counts every request in
+    /// `global_rate`, as it always did. Worker mode counts in the shared
+    /// region, so the rate is every worker's together, and only while
+    /// the defence is on (`flood_threshold_rps > 0`): every worker adds
+    /// to the same key, which is not worth contending for nothing.
+    pub fn count_request_for_flood_defence(&self, flood_threshold_rps: u32, now_ns: u64) {
+        match self.shmem {
+            None => {
+                self.global_rate.observe(&"global", 1);
+            }
+            Some(region) => {
+                if flood_threshold_rps > 0 {
+                    PROXY_REQUESTS.observe(region, PROXY_WIDE, now_ns);
+                }
+            }
+        }
+    }
+
+    /// Requests per second the whole proxy received over the latest
+    /// completed second: this process's in single-process mode, every
+    /// worker's together in worker mode.
+    pub fn proxy_wide_rps(&self, now_ns: u64) -> f64 {
+        match self.shmem {
+            None => self.global_rate.rate(&"global"),
+            Some(region) => PROXY_REQUESTS.rate(region, PROXY_WIDE, now_ns),
+        }
+    }
+
+    /// Tokens a per-IP rate-limited request costs under the adaptive
+    /// flood defence: 1, or `flood_threshold_rps / flood_strict_rps`
+    /// rounded while [`Self::proxy_wide_rps`] is above the threshold.
+    pub fn flood_cost(&self, config: &ProxyConfig, now_ns: u64) -> u32 {
+        if config.flood_threshold_rps == 0
+            || self.proxy_wide_rps(now_ns) <= config.flood_threshold_rps as f64
+        {
+            return 1;
+        }
+        let strict = if config.flood_strict_rps > 0 {
+            config.flood_strict_rps
+        } else {
+            config.flood_threshold_rps / 2
+        };
+        if strict > 0 && config.flood_threshold_rps > strict {
+            ((config.flood_threshold_rps as f64 / strict as f64).round() as u32).max(1)
+        } else {
+            1
+        }
+    }
+
+    /// Ban `ip` for `ban_duration_s` (the route's `auto_ban_duration_s`)
+    /// after [`Self::rate_limit_violation_earns_ban`] said so.
+    ///
+    /// The ban holds on this process at once. Single-process mode raises
+    /// the alert here. A worker has no alert sender and its ban list is
+    /// its own, so it queues the ban for the supervisor, which applies it
+    /// on every worker and raises the alert once.
+    pub fn ban_for_rate_limit_abuse(&self, ip: &str, ban_duration_s: i32, violations: f64) {
+        self.ban_list.insert(
+            ip.to_string(),
+            lorica_api::ban::BanRecord {
+                banned_at: Instant::now(),
+                duration_s: ban_duration_s as u64,
+                reason: lorica_api::ban::BanReason::RateLimit,
+            },
+        );
+        warn!(
+            ip = %ip,
+            violations = %violations,
+            ban_duration_s = %ban_duration_s,
+            "IP auto-banned for rate limit abuse"
+        );
+        if let Some(ref sender) = self.alert_sender {
+            sender.send(crate::alerts::ip_banned(
+                ip,
+                crate::alerts::BanCause::RateLimitAbuse,
+                violations,
+                ban_duration_s,
+            ));
+        }
+        if self.shmem.is_some() {
+            let queued = self.rate_limit_bans.push(RateLimitBan {
+                client_ip: ip.to_string(),
+                duration_s: ban_duration_s as u64,
+                violations_per_s: violations,
+            });
+            if !queued {
+                warn!(
+                    ip = %ip,
+                    "rate-limit auto-ban queue full; this ban holds on this worker only"
+                );
+            }
+        }
+    }
+
     pub(super) async fn check_structured_rate_limit(
         &self,
         session: &mut Session,
@@ -794,25 +1044,12 @@ impl LoricaProxy {
         // the token-bucket equivalent of the historical 0.5x "halve the
         // limit" factor. Only PerIp buckets are tightened, matching the
         // legacy per-IP-only semantics.
-        let mut cost: u32 = 1;
-        if config.flood_threshold_rps > 0
-            && rl.scope == lorica_config::models::RateLimitScope::PerIp
-        {
-            let global_rps = self.global_rate.rate(&"global");
-            if global_rps > config.flood_threshold_rps as f64 {
-                let strict = if config.flood_strict_rps > 0 {
-                    config.flood_strict_rps
-                } else {
-                    config.flood_threshold_rps / 2
-                };
-                if strict > 0 && config.flood_threshold_rps > strict {
-                    cost =
-                        ((config.flood_threshold_rps as f64 / strict as f64).round() as u32).max(1);
-                }
-            }
-        }
-
         let now_ns = lorica_shmem::now_ns();
+        let cost = if rl.scope == lorica_config::models::RateLimitScope::PerIp {
+            self.flood_cost(config, now_ns)
+        } else {
+            1
+        };
         let admitted = self.rate_limit_buckets.try_consume(&key, &rl, cost, now_ns);
 
         // Rate-limit response headers (kept even when admitted, matching
@@ -844,33 +1081,10 @@ impl LoricaProxy {
         if let (Some(ban_threshold), Some(ip)) =
             (entry.route.auto_ban_threshold, ctx.client_ip.as_deref())
         {
-            let violation_key = format!("violation:{ip}");
-            self.rate_violations.observe(&violation_key, 1);
-            let violations = self.rate_violations.rate(&violation_key);
-            if violations > ban_threshold as f64 {
-                let ban_duration = entry.route.auto_ban_duration_s;
-                self.ban_list.insert(
-                    ip.to_string(),
-                    lorica_api::ban::BanRecord {
-                        banned_at: Instant::now(),
-                        duration_s: ban_duration as u64,
-                        reason: lorica_api::ban::BanReason::RateLimit,
-                    },
-                );
-                warn!(
-                    ip = %ip,
-                    violations = %violations,
-                    ban_duration_s = %ban_duration,
-                    "IP auto-banned for rate limit abuse"
-                );
-                if let Some(ref sender) = self.alert_sender {
-                    sender.send(crate::alerts::ip_banned(
-                        ip,
-                        crate::alerts::BanCause::RateLimitAbuse,
-                        violations,
-                        ban_duration,
-                    ));
-                }
+            if let Some(violations) =
+                self.rate_limit_violation_earns_ban(ip, ban_threshold, lorica_shmem::now_ns())
+            {
+                self.ban_for_rate_limit_abuse(ip, entry.route.auto_ban_duration_s, violations);
             }
         }
 
@@ -2354,11 +2568,17 @@ impl LoricaProxy {
                     if threshold > 0 {
                         if let Some(region) = self.shmem {
                             // Multi-worker: just bump the shmem counter.
+                            // Its return value is not the count (the
+                            // supervisor reads that); only a refusal
+                            // matters here, and it fails open.
                             let tagged = region.tagged(ip_to_shmem_key(ip));
-                            let _ =
+                            let counted =
                                 region
                                     .waf_auto_ban
                                     .increment(tagged, 1, lorica_shmem::now_ns());
+                            if counted == lorica_shmem::SATURATED {
+                                lorica_api::metrics::inc_waf_auto_ban_uncounted();
+                            }
                         } else {
                             let violations = self
                                 .waf_violations

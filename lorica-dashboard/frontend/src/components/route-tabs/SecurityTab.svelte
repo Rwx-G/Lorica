@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { FORWARD_AUTH_TIMEOUT_MAX_MS, FORWARD_AUTH_VERDICT_CACHE_MAX_MS, ROUTE_DEFAULTS } from '../../lib/route-form';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import ChipListInput from '../ChipListInput.svelte';
   import {
@@ -16,6 +16,11 @@
     form: RouteFormState;
     importedFields?: Set<string>;
     customPresets?: SecurityHeaderPreset[];
+    /**
+     * The built-in preset names, as `GET /settings/schema` publishes
+     * them; empty until that read lands.
+     */
+    builtinPresetNames?: string[];
     backends?: BackendResponse[];
     /**
      * The `mtls.ca_cert_pem` value loaded from the server for this
@@ -31,6 +36,7 @@
     form = $bindable(),
     importedFields,
     customPresets = [],
+    builtinPresetNames = [],
     backends = [],
     initialMtlsCaCertPem = '',
   }: Props = $props();
@@ -46,6 +52,29 @@
   function isModified(field: keyof RouteFormState): boolean {
     return ROUTE_DEFAULTS[field] !== form[field];
   }
+
+  // The route's own preset stays selectable while the lists load, and
+  // if it names a preset that no longer exists.
+  let presetOptions = $derived.by((): { name: string; custom: boolean }[] => {
+    const options = [
+      ...builtinPresetNames.map((name) => ({ name, custom: false })),
+      ...customPresets.map((p) => ({ name: p.name, custom: true })),
+    ];
+    if (form.security_headers && !options.some((o) => o.name === form.security_headers)) {
+      options.unshift({ name: form.security_headers, custom: false });
+    }
+    return options;
+  });
+
+  function presetLabel(name: string): string {
+    return name.charAt(0).toUpperCase() + name.slice(1);
+  }
+
+  // A username with neither a new password nor a stored one would not
+  // be enforced; the API refuses it too.
+  let basicAuthPasswordMissing = $derived(
+    form.basic_auth_username.trim() !== '' && form.basic_auth_password === '' && !form.basic_auth_has_password,
+  );
 
   function isImported(field: string): boolean {
     return importedFields?.has(field) ?? false;
@@ -79,8 +108,8 @@
   }
   function checkForwardAuthTimeout() {
     const n = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(n) || n < 1 || n > 60000) {
-      forwardAuthTimeoutError = 'must be an integer in 1..60000 (ms)';
+    if (!Number.isInteger(n) || n < 1 || n > FORWARD_AUTH_TIMEOUT_MAX_MS) {
+      forwardAuthTimeoutError = `must be an integer in 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} (ms)`;
     } else {
       forwardAuthTimeoutError = null;
     }
@@ -205,16 +234,12 @@
         <label for="security-headers">Preset</label>
         {#if isImported('security_headers')}<span class="imported-badge">imported</span>{/if}
         <select id="security-headers" bind:value={form.security_headers}>
-          <option value="strict">Strict</option>
-          <option value="moderate">Moderate</option>
-          <option value="none">None</option>
-          {#each customPresets as preset (preset.name)}
-            <option value={preset.name}>{preset.name} (custom)</option>
+          {#each presetOptions as preset (preset.name)}
+            <option value={preset.name}>{preset.custom ? `${preset.name} (custom)` : presetLabel(preset.name)}</option>
           {/each}
         </select>
         <span class="hint">
-          Body size limit and rate limit moved to the <strong>Protection</strong> tab in the v1.4.0 UX refactor.
-          The legacy <code>rate_limit_rps</code> / <code>rate_limit_burst</code> fields are deprecated in favour of the token-bucket under Protection &rarr; Rate limit.
+          Body size limit and rate limit are on the <strong>Protection</strong> tab.
         </span>
       </div>
     </div>
@@ -223,7 +248,7 @@
   <section id="sec-ip-lists" class="subsection">
     <SubsectionHeader
       title="IP allow / deny"
-      description="Per-route IP access control. Allowlist wins over denylist (allowlist evaluated first). For network-level pre-TLS filtering, see Settings > Network > connection_deny_cidrs."
+      description="Per-route IP access control. A client must be in the allowlist (when it has entries) and not in the denylist: an address in both is denied. For network-level pre-TLS filtering, see Settings > Network > connection_deny_cidrs."
       accent="purple"
     />
     <div class="subsection-body">
@@ -250,7 +275,7 @@
             placeholder="203.0.113.0/24"
             ariaLabel="IP denylist"
           />
-          <span class="hint">CIDR or bare IP. Runs after the allowlist.</span>
+          <span class="hint">CIDR or bare IP. Checked after the allowlist, and wins over it.</span>
         </div>
       </div>
     </div>
@@ -271,7 +296,8 @@
         </div>
         <div class="form-group" class:modified={isModified('basic_auth_password')}>
           <label for="basic-auth-pass">Password</label>
-          <input id="basic-auth-pass" type="password" bind:value={form.basic_auth_password} placeholder={form.basic_auth_username ? '(unchanged)' : 'Leave empty to disable'} />
+          <input id="basic-auth-pass" type="password" bind:value={form.basic_auth_password} placeholder={form.basic_auth_has_password ? '(unchanged)' : 'Required with a username'} />
+          {#if basicAuthPasswordMissing}<span class="field-error" role="alert">A username needs a password; clear the username to turn Basic auth off.</span>{/if}
           <span class="hint">Send a new value to change it. Stored as Argon2id hash.</span>
         </div>
       </div>
@@ -324,14 +350,14 @@
         id="fa-timeout"
         type="number"
         min="1"
-        max="60000"
+        max={FORWARD_AUTH_TIMEOUT_MAX_MS}
         bind:value={form.forward_auth_timeout_ms}
         disabled={!form.forward_auth_address}
         title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
         onblur={checkForwardAuthTimeout} oninput={checkForwardAuthTimeout}
       />
       {#if forwardAuthTimeoutError}<span class="field-error" role="alert">{forwardAuthTimeoutError}</span>{/if}
-      <span class="hint">Per-request total timeout. 1..60000 ms. Default 5000.</span>
+      <span class="hint">Per-request total timeout. 1..{FORWARD_AUTH_TIMEOUT_MAX_MS} ms. Default 5000.</span>
     </div>
     <div class="form-group" class:modified={form.forward_auth_response_headers !== ''}>
       <label for="fa-response-headers">Response headers to inject</label>
@@ -345,6 +371,26 @@
       />
       <span class="hint">Comma / newline-separated. Copied from auth response to upstream on 2xx only.</span>
     </div>
+  </div>
+
+  <div class="form-group" class:modified={form.forward_auth_verdict_cache_ttl_ms !== 0}>
+    <label for="fa-verdict-cache">Cache allow verdicts (ms)</label>
+    <input
+      id="fa-verdict-cache"
+      type="number"
+      min="0"
+      max={FORWARD_AUTH_VERDICT_CACHE_MAX_MS}
+      bind:value={form.forward_auth_verdict_cache_ttl_ms}
+      disabled={!form.forward_auth_address}
+      title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
+    />
+    <span class="hint">
+      How long an allow answer is reused for the same session cookie before
+      the auth service is asked again; a request without a cookie is always
+      asked. 0 = ask on every request (default). At most
+      {FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms; a session revoked at the auth
+      service stays admitted until its cached verdict expires.
+    </span>
   </div>
 
     </div>
@@ -617,7 +663,7 @@
     font-weight: 600;
     text-transform: uppercase;
     background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
     margin-left: 0.375rem;
     vertical-align: middle;
   }

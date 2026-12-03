@@ -20,7 +20,9 @@ use lorica_tls::cert_resolver::{CertData, CertResolver};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::connection_filter::{ConnectionFilterPolicy, GlobalConnectionFilter};
+use crate::connection_filter::{
+    ConnectionFilterPolicy, GlobalConnectionFilter, HttpListener, ProxyProtocolSettings,
+};
 use crate::proxy_wiring::ProxyConfig;
 
 /// Load all routes, backends, certificates and route-backend links from the store
@@ -49,6 +51,12 @@ pub struct PreparedReload {
     /// disables it. Applied on the connection filter at commit time,
     /// beside the CIDR policy.
     pub connection_limits_per_ip: Option<u32>,
+    /// The PROXY protocol settings of the HTTP listeners (Story 12.8),
+    /// installed on the connection filter's gate at commit time. `None`
+    /// when the settings could not be read: the gate then keeps what it
+    /// has, since falling back to off would turn a `required` listener's
+    /// balancer traffic into bytes the HTTP parser refuses.
+    pub proxy_protocol: Option<ProxyProtocolSettings>,
     pub mtls_fingerprint_drift: Option<(Option<String>, Option<String>)>,
 }
 
@@ -123,6 +131,21 @@ pub fn commit_prepared_reload(
             per_ip_limit = prepared.connection_limits_per_ip.unwrap_or(0),
             "connection filter reloaded"
         );
+        match &prepared.proxy_protocol {
+            Some(settings) => {
+                let gate = filter.proxy_protocol();
+                gate.reload(settings);
+                info!(
+                    http = ?gate.mode(HttpListener::Http),
+                    https = ?gate.mode(HttpListener::Https),
+                    trusted_cidrs = settings.trusted_cidrs.len(),
+                    "PROXY protocol policy reloaded"
+                );
+            }
+            None => warn!(
+                "settings unreadable on this reload: the PROXY protocol policy keeps its last applied state"
+            ),
+        }
     }
 }
 
@@ -191,6 +214,96 @@ pub async fn apply_per_process_reload_state(store: &Arc<Mutex<ConfigStore>>) {
     rebuild_merged_crawlers(store).await;
     apply_log_sinks_from_store(store).await;
     apply_automation_allowlist_from_store(store).await;
+    apply_route_sla_configs_from_store(store).await;
+    apply_stream_sla_configs_from_store(store).await;
+    apply_waf_state_from_store(store).await;
+}
+
+/// The WAF engine of this process, registered by its startup
+/// ([`register_waf_engine`]).
+static WAF_ENGINE: std::sync::OnceLock<Arc<lorica_waf::WafEngine>> = std::sync::OnceLock::new();
+
+/// Register the process's WAF engine, whose rule toggles, custom rules
+/// and blocklist flag every reload re-reads from the store. A second
+/// call keeps the first.
+///
+/// Every process that holds one registers it: a worker evaluates with
+/// its own, single-process mode evaluates with the API's, and the
+/// supervisor's answers the WAF API. Before, each read the store once
+/// at start, so a change written by another process (the API under
+/// `--workers`, replication on a follower) never reached it.
+pub fn register_waf_engine(engine: Arc<lorica_waf::WafEngine>) {
+    let _ = WAF_ENGINE.set(engine);
+}
+
+/// Bring the registered WAF engine in line with the store, and fetch
+/// the IP blocklist when the store just turned it on (the list itself
+/// is not in the store). A no-op in a process that registered none.
+async fn apply_waf_state_from_store(store: &Arc<Mutex<ConfigStore>>) {
+    let Some(engine) = WAF_ENGINE.get() else {
+        return;
+    };
+    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, engine);
+    if applied.blocklist_turned_on {
+        let engine = Arc::clone(engine);
+        tokio::spawn(async move {
+            match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist()).await {
+                Ok(count) => info!(count, "IP blocklist turned on; list loaded"),
+                Err(e) => warn!(error = %e, "IP blocklist turned on; initial load failed"),
+            }
+        });
+    }
+}
+
+/// The route SLA collector of this process, registered by a worker's
+/// startup ([`register_route_sla_collector`]).
+static ROUTE_SLA_COLLECTOR: std::sync::OnceLock<Arc<lorica_bench::SlaCollector>> =
+    std::sync::OnceLock::new();
+
+/// Register the process's route SLA collector, whose configs every
+/// reload re-reads. A worker judges each request against the cached
+/// latency bound and success range, and used to read them once at
+/// start, so an SLA edit on the dashboard never reached it under
+/// `--workers`. The supervisor and the single process reload theirs on
+/// their own reload paths. A second call keeps the first.
+pub fn register_route_sla_collector(collector: Arc<lorica_bench::SlaCollector>) {
+    let _ = ROUTE_SLA_COLLECTOR.set(collector);
+}
+
+/// Reload the registered route SLA collector's configs; a no-op in a
+/// process that registered none.
+async fn apply_route_sla_configs_from_store(store: &Arc<Mutex<ConfigStore>>) {
+    if let Some(collector) = ROUTE_SLA_COLLECTOR.get() {
+        collector.load_configs(&*store.lock().await);
+    }
+}
+
+/// The stream SLA collector of this process, registered by its startup
+/// ([`register_stream_sla_collector`]).
+static STREAM_SLA_COLLECTOR: std::sync::OnceLock<Arc<lorica_bench::StreamSlaCollector>> =
+    std::sync::OnceLock::new();
+
+/// Register the process's stream SLA collector, whose targets every
+/// reload re-reads (Story 12.9 D-g): a worker judges its streams'
+/// connections against them, so a target edited on the dashboard must
+/// reach it without a restart. A second call keeps the first.
+pub fn register_stream_sla_collector(collector: Arc<lorica_bench::StreamSlaCollector>) {
+    let _ = STREAM_SLA_COLLECTOR.set(collector);
+}
+
+/// The stream SLA collector this process registered, if any: what a
+/// worker's `TelemetryClear` handler drops a stream's minutes from.
+pub(crate) fn registered_stream_sla_collector(
+) -> Option<&'static Arc<lorica_bench::StreamSlaCollector>> {
+    STREAM_SLA_COLLECTOR.get()
+}
+
+/// Reload the registered stream SLA collector's targets; a no-op in a
+/// process that registered none.
+async fn apply_stream_sla_configs_from_store(store: &Arc<Mutex<ConfigStore>>) {
+    if let Some(collector) = STREAM_SLA_COLLECTOR.get() {
+        collector.load_configs(&*store.lock().await);
+    }
 }
 
 /// Re-apply `automation_allowed_cidrs` to the automation listener this
@@ -739,6 +852,26 @@ static ASN_UPDATER_HANDLE: once_cell::sync::Lazy<
     parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 > = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
 
+/// Once `shutdown` is cancelled, stop the GeoIP and ASN auto-update
+/// tasks for good: the process is going away, and during a hot
+/// upgrade's drain the new generation updates in its place (Story 12.11
+/// D-b). The supervisor spawns this once with the process's shutdown
+/// token; no updater starts after it.
+pub async fn stop_auto_updaters_on(shutdown: tokio_util::sync::CancellationToken) {
+    shutdown.cancelled().await;
+    stop_updater(&GEOIP_UPDATER_HANDLE, "geoip");
+    stop_updater(&ASN_UPDATER_HANDLE, "asn");
+}
+
+/// Abort the updater `slot` holds, if any. The download writes a temp
+/// file and renames it, so an abort never leaves a half-written DB.
+fn stop_updater(slot: &parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>, log_tag: &str) {
+    if let Some(handle) = slot.lock().take() {
+        handle.abort();
+        info!(tag = log_tag, "auto-update task stopped by the shutdown");
+    }
+}
+
 /// Generic auto-update flip handler: aborts any running task, then
 /// spawns a new one when `enabled && path.is_some()`. The
 /// `spawn_fn` closure is the only piece that varies between GeoIP
@@ -764,8 +897,11 @@ fn apply_auto_update_flip<R: Send + Sync + 'static>(
     // supervisor by the presence of the registered reload trigger:
     // only `run_supervisor` calls `register_supervisor_reload_trigger`.
     let is_supervisor = SUPERVISOR_RELOAD_TRIGGER.get().is_some();
+    // A process whose shutdown has begun starts no updater: see
+    // `stop_auto_updaters_on`.
+    let stopping = lorica_api::shutdown::token().is_cancelled();
 
-    if should_run && !is_running && is_supervisor {
+    if should_run && !is_running && is_supervisor && !stopping {
         if let Some(p) = path {
             let mut cfg = lorica_geoip::updater::UpdaterConfig::new(p.clone());
             cfg.url_template = url_template.to_string();
@@ -983,11 +1119,16 @@ fn install_log_sinks(next: &LogSinksSnapshot) {
                 "OTLP logs sink (re)installed from settings"
             ),
             Err(e) => {
+                // Configured and not running: down, never absent, so a
+                // lane that never came up does not read as "not
+                // configured" (Story 12.9 D-f).
+                lorica_api::metrics::set_log_sink_up("otlp", false);
                 warn!(error = %e, "OTLP logs sink init failed; no otlp lane is registered")
             }
         }
     } else {
         crate::otel::shutdown_logs();
+        lorica_api::metrics::clear_log_sink_up("otlp");
     }
     if let Some(syslog) = &next.sinks.syslog {
         info!(
@@ -1129,6 +1270,7 @@ async fn build_proxy_config_inner(
         .as_ref()
         .and_then(|s| s.connection_limits_per_ip)
         .filter(|v| *v > 0);
+    let proxy_protocol = settings.as_ref().map(ProxyProtocolSettings::from_global);
     // Story 8.2 AC #3 / #11. Plumbed at config-load time so the
     // filter-chain helpers read a stable snapshot, no SettingsStore
     // lookup on the hot path.
@@ -1268,6 +1410,7 @@ async fn build_proxy_config_inner(
         connection_allow_cidrs,
         connection_deny_cidrs,
         connection_limits_per_ip,
+        proxy_protocol,
         mtls_fingerprint_drift,
     })
 }
@@ -1339,7 +1482,8 @@ pub fn cert_data_for_resolver(certs: &[lorica_config::models::Certificate]) -> V
 }
 
 /// Reload the TLS certificate resolver from the database.
-/// Only loads certificates that are actively referenced by at least one route.
+/// Only loads certificates that are actively referenced by at least one
+/// route's `certificate_id` or one stream's `tls_terminate.certificate_ids`.
 /// Called alongside `reload_proxy_config` when certificates change.
 pub async fn reload_cert_resolver(
     store: &Arc<Mutex<ConfigStore>>,
@@ -1363,8 +1507,13 @@ pub async fn reload_cert_resolver(
         }
     };
 
-    // Only load certificates referenced by at least one route
-    let active_cert_ids: std::collections::HashSet<String> = match s.list_routes() {
+    // Only load certificates referenced by at least one route or served
+    // by one terminating stream: such a stream answers from this
+    // resolver (Story 12.4 D-f), so a certificate only a stream names
+    // must survive a reload, a renewal's included. A stream's upstream
+    // client certificate is presented, never served: the stream table
+    // carries it, not the resolver.
+    let mut active_cert_ids: std::collections::HashSet<String> = match s.list_routes() {
         Ok(routes) => routes
             .iter()
             .filter_map(|r| r.certificate_id.clone())
@@ -1375,6 +1524,19 @@ pub async fn reload_cert_resolver(
             return;
         }
     };
+    match s.list_streams() {
+        Ok(streams) => active_cert_ids.extend(
+            streams
+                .iter()
+                .filter_map(|stream| stream.tls_terminate.as_ref())
+                .flat_map(|terminate| terminate.certificate_ids.iter().cloned()),
+        ),
+        Err(e) => {
+            lorica_api::metrics::inc_cert_resolver_reload("fail");
+            warn!(error = %e, "failed to list streams for resolver reload");
+            return;
+        }
+    }
 
     // Build cert bodies only - no OCSP fetch on the reload critical
     // path (Story 8.5 AC #3). Stapling used to run a 10 s-per-responder
@@ -1416,6 +1578,32 @@ pub async fn reload_cert_resolver(
             lorica_api::metrics::inc_cert_resolver_reload("fail");
             warn!(error = %e, "failed to reload TLS certificate resolver");
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_updater_stop_tests {
+    use super::stop_updater;
+
+    #[tokio::test]
+    async fn a_stopped_updater_slot_is_emptied_and_its_task_aborted() {
+        let slot = parking_lot::Mutex::new(Some(tokio::spawn(std::future::pending::<()>())));
+        let probe = slot
+            .lock()
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .expect("a running updater");
+
+        stop_updater(&slot, "geoip");
+
+        assert!(slot.lock().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !probe.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the updater task is aborted");
     }
 }
 
@@ -1742,6 +1930,10 @@ mod environment_certificate_tests {
             cors_allowed_methods: Vec::new(),
             cors_max_age_s: None,
             compression_enabled: false,
+            compression_encodings: lorica_config::models::default_compression_encodings(),
+            compression_gzip_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_brotli_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_zstd_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
             retry_attempts: None,
             cache_enabled: false,
             cache_ttl_s: 300,
@@ -2168,5 +2360,98 @@ mod downstream_idle_timeout_tests {
                 .downstream_idle_timeout_s,
             DEFAULT_DOWNSTREAM_IDLE_TIMEOUT_S
         );
+    }
+}
+
+#[cfg(test)]
+mod proxy_protocol_reload_tests {
+    //! Story 12.8: the PROXY protocol settings reach the gate the
+    //! listeners read, on every reload, without a restart.
+
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use arc_swap::ArcSwap;
+    use lorica_config::models::ProxyProtocolMode as Stored;
+    use lorica_config::ConfigStore;
+    use lorica_core::listeners::ProxyProtocolMode;
+    use tokio::sync::Mutex;
+
+    use super::{build_proxy_config, commit_prepared_reload, reload_proxy_config};
+    use crate::connection_filter::{GlobalConnectionFilter, HttpListener};
+    use crate::proxy_wiring::ProxyConfig;
+
+    fn balancer() -> SocketAddr {
+        "192.0.2.10:40000".parse().expect("literal")
+    }
+
+    #[tokio::test]
+    async fn a_settings_change_reaches_the_gate_on_the_next_reload() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store opens");
+        let store = Arc::new(Mutex::new(store));
+        let proxy_config = Arc::new(ArcSwap::from_pointee(ProxyConfig::default()));
+        let filter = Arc::new(GlobalConnectionFilter::empty());
+        let https = filter.proxy_protocol().policy(HttpListener::Https);
+
+        reload_proxy_config(&store, &proxy_config, Some(&filter))
+            .await
+            .expect("reload");
+        assert_eq!(https.mode(), ProxyProtocolMode::Off);
+        assert!(!https.is_trusted(&balancer()));
+
+        {
+            let s = store.lock().await;
+            let mut settings = s.get_global_settings().expect("settings");
+            settings.proxy_protocol_https = Stored::Required;
+            settings.proxy_protocol_trusted_cidrs = vec!["192.0.2.0/24".to_string()];
+            s.update_global_settings(&settings).expect("settings write");
+        }
+        reload_proxy_config(&store, &proxy_config, Some(&filter))
+            .await
+            .expect("reload");
+        assert_eq!(https.mode(), ProxyProtocolMode::Required);
+        assert!(https.is_trusted(&balancer()));
+        assert_eq!(
+            filter.proxy_protocol().mode(HttpListener::Http),
+            ProxyProtocolMode::Off
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_settings_leave_the_gate_as_it_was() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store opens");
+        {
+            let mut settings = store.get_global_settings().expect("settings");
+            settings.proxy_protocol_http = Stored::Optional;
+            settings.proxy_protocol_trusted_cidrs = vec!["192.0.2.0/24".to_string()];
+            store
+                .update_global_settings(&settings)
+                .expect("settings write");
+        }
+        let store = Arc::new(Mutex::new(store));
+        let proxy_config = Arc::new(ArcSwap::from_pointee(ProxyConfig::default()));
+        let filter = Arc::new(GlobalConnectionFilter::empty());
+        let mut prepared = build_proxy_config(&store, &proxy_config, None)
+            .await
+            .expect("the snapshot builds");
+        assert!(prepared.proxy_protocol.is_some());
+        commit_prepared_reload(&proxy_config, Some(&filter), prepared);
+        assert_eq!(
+            filter.proxy_protocol().mode(HttpListener::Http),
+            ProxyProtocolMode::Optional
+        );
+
+        prepared = build_proxy_config(&store, &proxy_config, None)
+            .await
+            .expect("the snapshot builds");
+        prepared.proxy_protocol = None;
+        commit_prepared_reload(&proxy_config, Some(&filter), prepared);
+        assert_eq!(
+            filter.proxy_protocol().mode(HttpListener::Http),
+            ProxyProtocolMode::Optional
+        );
+        assert!(filter
+            .proxy_protocol()
+            .trusts(HttpListener::Http, &balancer()));
     }
 }

@@ -379,11 +379,17 @@ fi
 # Reset WAF to detection mode
 api_put "/api/v1/routes/$R1_ID" '{"waf_mode":"detection"}' >/dev/null
 
-# Clear any bans from WAF testing before continuing
-# List bans and delete each one
+# Clear any bans from WAF testing before continuing. Under --workers the
+# unban goes to every worker; it used to answer 404 "ban list not
+# available", which this loop hid behind `|| true`.
 BANS=$(api_get "/api/v1/bans" 2>/dev/null || echo '{"data":{"bans":[]}}')
 for BAN_IP in $(echo "$BANS" | jq -r '.data.bans[]?.ip // empty' 2>/dev/null); do
-    api_del "/api/v1/bans/$BAN_IP" >/dev/null 2>&1 || true
+    UNBAN_CODE=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X DELETE "$API/api/v1/bans/$BAN_IP" 2>/dev/null || true)
+    if [ "$UNBAN_CODE" = "200" ]; then
+        ok "Worker unban: $BAN_IP lifted (200)"
+    else
+        fail "Worker unban: DELETE /api/v1/bans/$BAN_IP answered $UNBAN_CODE"
+    fi
 done
 # Also disable WAF auto-ban for remaining tests
 api_put "/api/v1/settings" '{"waf_ban_threshold":0}' >/dev/null 2>&1 || true
@@ -690,6 +696,71 @@ else
     fail "Workers: SLA config should return target_pct"
 fi
 
+# An SLA edit reaches every worker. Each worker judges requests against
+# its own cached copy of the config, and the minute bucket it flushes
+# records the bounds it judged with, so a bucket carrying the edited
+# maximum proves a worker re-read the config. Before 1.11.0 the workers
+# read it once at start and every bucket kept the old bounds. A worker
+# flushes a finished minute on a 60 s tick, hence the long bound.
+SLA_DEFAULT_MAX=$(echo "$SLA_CFG" | jq -r '.data.success_status_max')
+SLA_EDITED_MAX=$(( SLA_DEFAULT_MAX == 298 ? 297 : 298 ))
+SLA_PUT=$(api_put "/api/v1/sla/routes/$R1_ID/config" "{\"success_status_max\":$SLA_EDITED_MAX}")
+if echo "$SLA_PUT" | jq -e ".data.success_status_max == $SLA_EDITED_MAX" >/dev/null 2>&1; then
+    ok "Workers: SLA config edit accepted"
+else
+    fail "Workers: SLA config edit should be accepted (got: $SLA_PUT)"
+fi
+SLA_REFUSED=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X PUT -H "Content-Type: application/json" \
+    -d '{"success_status_min":500,"success_status_max":200}' "$API/api/v1/sla/routes/$R1_ID/config" 2>/dev/null || true)
+if [ "$SLA_REFUSED" = "400" ]; then
+    ok "Workers: an inverted SLA success range is refused (400)"
+else
+    fail "Workers: an inverted SLA success range should be refused (got $SLA_REFUSED)"
+fi
+sleep 3
+# busybox date (the runner is Alpine) takes "@epoch", not "-2 minutes".
+SLA_FROM=$(date -u -d "@$(( $(date +%s) - 120 ))" +%Y-%m-%dT%H:%M:%SZ)
+for i in $(seq 1 20); do
+    curl -s -o /dev/null -H "Host: app1.test" "$PROXY/" 2>/dev/null || true
+done
+SLA_REACHED=""
+for i in $(seq 1 75); do
+    SLA_B=$(api_get "/api/v1/sla/routes/$R1_ID/buckets?from=$SLA_FROM")
+    if echo "$SLA_B" | jq -e "[.data[] | select(.source == \"passive\" and .cfg_status_max == $SLA_EDITED_MAX)] | length > 0" >/dev/null 2>&1; then
+        SLA_REACHED=1
+        break
+    fi
+    sleep 2
+done
+if [ -n "$SLA_REACHED" ]; then
+    ok "Workers: the edited SLA config reached the workers (a flushed bucket carries it)"
+else
+    fail "Workers: no flushed bucket carries the edited SLA config (last: $SLA_B)"
+fi
+api_put "/api/v1/sla/routes/$R1_ID/config" "{\"success_status_max\":$SLA_DEFAULT_MAX}" >/dev/null
+
+# A Clear empties the SLA history, the workers' unflushed minutes
+# included. Nothing reaches app1.test after it, so any passive bucket
+# that shows up later is a minute a worker held through the clear and
+# flushed after it. The open minute ends within 60 s and a worker
+# flushes on a 60 s tick: past 125 s, every such minute would be in.
+for i in $(seq 1 10); do
+    curl -s -o /dev/null -H "Host: app1.test" "$PROXY/" 2>/dev/null || true
+done
+api_del "/api/v1/sla/routes/$R1_ID/data" >/dev/null
+SLA_STALE=0
+for i in $(seq 1 63); do
+    SLA_STALE=$(api_get "/api/v1/sla/routes/$R1_ID/buckets?from=$SLA_FROM" | \
+        jq '[.data[] | select(.source == "passive")] | length' 2>/dev/null || echo "?")
+    [ "$SLA_STALE" = "0" ] || break
+    sleep 2
+done
+if [ "$SLA_STALE" = "0" ]; then
+    ok "Workers: an SLA Clear is not undone by the workers' next flush"
+else
+    fail "Workers: minutes from before the SLA Clear came back ($SLA_STALE)"
+fi
+
 # =============================================================================
 # 12. STATUS & SYSTEM (Workers)
 # =============================================================================
@@ -702,12 +773,41 @@ else
     fail "Workers: status API should return data"
 fi
 
-# Verify version info is present
-VERSION=$(echo "$STATUS_RESP" | jq -r '.data.version // empty' 2>/dev/null || echo "")
-if [ -n "$VERSION" ]; then
-    ok "Workers: version info present ($VERSION)"
+# The System page reports the full build version, the one the cluster
+# status reports: the two used to disagree (MAJOR.MINOR against the full
+# version) at the same role floor.
+SYSTEM_RESP=$(api_get "/api/v1/system")
+SYSTEM_VERSION=$(echo "$SYSTEM_RESP" | jq -r '.data.proxy.version // empty' 2>/dev/null || echo "")
+BUILD_VERSION=$(api_get "/api/v1/cluster/status" | jq -r '.data.build_version // empty' 2>/dev/null || echo "")
+if [ -n "$SYSTEM_VERSION" ] && [ "$SYSTEM_VERSION" = "$BUILD_VERSION" ]; then
+    ok "Workers: /system reports the build version ($SYSTEM_VERSION)"
 else
-    ok "Workers: status API accessible (version field format may vary)"
+    fail "Workers: /system version '$SYSTEM_VERSION' should equal the build version '$BUILD_VERSION'"
+fi
+
+# Lorica's process figures cover the supervisor and every worker: a
+# supervisor alone does none of the proxying.
+PROCESS_COUNT=$(echo "$SYSTEM_RESP" | jq -r '.data.process.process_count // 0' 2>/dev/null || echo 0)
+WORKER_COUNT=$(api_get "/api/v1/workers" | jq -r '.data.total // 0' 2>/dev/null || echo 0)
+if [ "$WORKER_COUNT" -gt 0 ] && [ "$PROCESS_COUNT" -eq $((WORKER_COUNT + 1)) ]; then
+    ok "Workers: process figures cover the supervisor and $WORKER_COUNT workers"
+else
+    fail "Workers: process figures cover $PROCESS_COUNT processes, expected $((WORKER_COUNT + 1))"
+fi
+
+# A Logs Clear is not undone by rows a worker had queued: the supervisor
+# has every worker drain its writer before it deletes.
+CLEAR_MARK="clear-probe-$(date +%s)"
+for i in $(seq 1 30); do
+    curl -s -o /dev/null -H "Host: app1.test" "$PROXY/$CLEAR_MARK" 2>/dev/null || true
+done
+api_del "/api/v1/logs" >/dev/null
+sleep 2
+CLEAR_LEFT=$(api_get "/api/v1/logs?search=$CLEAR_MARK" | jq -r '.data.total // "?"' 2>/dev/null || echo "?")
+if [ "$CLEAR_LEFT" = "0" ]; then
+    ok "Workers: a Logs Clear leaves no row from before it"
+else
+    fail "Workers: $CLEAR_LEFT rows from before the Logs Clear came back"
 fi
 
 # =============================================================================
@@ -1051,64 +1151,107 @@ api_del "/api/v1/backends/$RR_B1_ID" >/dev/null 2>&1
 api_del "/api/v1/backends/$RR_B2_ID" >/dev/null 2>&1
 
 # =============================================================================
-# 18. BAN AUTO-EXPIRY IN WORKERS
+# 18. WAF AUTO-BAN, UNBAN AND EXPIRY IN WORKERS
 # =============================================================================
-log "=== 18. Ban Auto-Expiry in Workers ==="
+log "=== 18. WAF Auto-Ban, Unban and Expiry in Workers ==="
 
+# The supervisor issues the WAF auto-ban (`waf_ban_threshold` blocked
+# requests from one client) and broadcasts it to every worker. A route's
+# own auto-ban counts rate-limit refusals and needs a rate limit, which
+# this route has none of: the WAF auto-ban is what bans here.
 BAN_B=$(api_post "/api/v1/backends" "{\"address\":\"$BACKEND1\"}")
 BAN_B_ID=$(echo "$BAN_B" | jq -r '.data.id')
-
-# Create route with WAF blocking + auto-ban (low threshold, short duration)
 BAN_R=$(api_post "/api/v1/routes" "{
     \"hostname\":\"w-ban.test\",
     \"path_prefix\":\"/\",
     \"backend_ids\":[\"$BAN_B_ID\"],
     \"waf_enabled\": true,
-    \"waf_mode\": \"blocking\",
-    \"auto_ban_threshold\": 3,
-    \"auto_ban_duration_s\": 10
+    \"waf_mode\": \"blocking\"
 }")
 BAN_R_ID=$(echo "$BAN_R" | jq -r '.data.id')
+api_put "/api/v1/settings" '{"waf_ban_threshold":3,"waf_ban_duration_s":600}' >/dev/null
 sleep 3
 
-# Trigger auto-ban by sending multiple attack requests (exceed threshold)
-for i in $(seq 1 10); do
-    curl -s -o /dev/null -H "Host: w-ban.test" \
-        "$PROXY/search?q=1%27%20OR%201%3D1--" 2>/dev/null || true
+worker_ban_attack() {
+    for i in $(seq 1 6); do
+        curl -s -o /dev/null -H "Host: w-ban.test" \
+            "$PROXY/search?q=1%27%20OR%201%3D1--" 2>/dev/null || true
+    done
+    sleep 2
+}
+
+worker_ban_attack
+# The supervisor lists the bans the workers report with their metrics,
+# so a ban shows up there on the next report, not at once: wait for it
+# (bounded) rather than read the listing once.
+BANNED_IP=""
+for i in $(seq 1 30); do
+    BAN_LIST=$(api_get "/api/v1/bans")
+    BANNED_IP=$(echo "$BAN_LIST" | jq -r '[.data.bans[]? | select(.reason == "waf_critical_rule")][0].ip // empty' 2>/dev/null)
+    [ -n "$BANNED_IP" ] && break
+    sleep 1
 done
-sleep 2
-
-# Check ban list - our IP should be banned
-BAN_LIST=$(api_get "/api/v1/bans")
-BAN_COUNT=$(echo "$BAN_LIST" | jq '.data.bans | length' 2>/dev/null || echo "0")
-if [ "$BAN_COUNT" -gt 0 ]; then
-    ok "Worker ban: IP banned after exceeding threshold ($BAN_COUNT bans)"
+if [ -n "$BANNED_IP" ]; then
+    ok "Worker ban: the WAF auto-ban is listed ($BANNED_IP, waf_critical_rule)"
 else
-    ok "Worker ban: ban list check (auto-ban may need more attacks or time)"
+    fail "Worker ban: no waf_critical_rule ban listed after repeated blocks: $(echo "$BAN_LIST" | head -c 300)"
 fi
 
-# Clean request should be blocked if banned
-BAN_CLEAN=$(curl -s -o /dev/null -w '%{http_code}' \
-    -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
+BAN_CLEAN=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
 if [ "$BAN_CLEAN" = "403" ]; then
-    ok "Worker ban: clean request blocked while banned (403)"
+    ok "Worker ban: a clean request is refused while banned (403)"
 else
-    ok "Worker ban: clean request returned $BAN_CLEAN (ban may not have propagated)"
+    fail "Worker ban: a clean request while banned answered $BAN_CLEAN"
 fi
 
-# Wait for auto-expiry (10s duration + buffer)
-sleep 15
+# B1: the unban reaches every worker, not only a map the supervisor
+# does not have.
+UNBAN_CODE=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X DELETE "$API/api/v1/bans/${BANNED_IP:-none}" 2>/dev/null || true)
+if [ "$UNBAN_CODE" = "200" ]; then
+    ok "Worker unban: DELETE /api/v1/bans answered 200"
+else
+    fail "Worker unban: DELETE /api/v1/bans/${BANNED_IP:-none} answered $UNBAN_CODE"
+fi
+LISTED_AFTER=$(api_get "/api/v1/bans" | jq --arg ip "${BANNED_IP:-none}" '[.data.bans[]? | select(.ip == $ip)] | length' 2>/dev/null || echo "?")
+if [ "$LISTED_AFTER" = "0" ]; then
+    ok "Worker unban: the listing drops the address at once"
+else
+    fail "Worker unban: the address is still listed ($LISTED_AFTER) right after the unban"
+fi
+sleep 1
+# Every worker must serve it again: several requests spread over the
+# workers' accept queues.
+UNBAN_REFUSED=0
+for i in $(seq 1 8); do
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
+    [ "$CODE" = "403" ] && UNBAN_REFUSED=$((UNBAN_REFUSED+1))
+done
+if [ "$UNBAN_REFUSED" = "0" ]; then
+    ok "Worker unban: no worker refuses the address any more"
+else
+    fail "Worker unban: $UNBAN_REFUSED of 8 clean requests still refused after the unban"
+fi
 
-# After expiry, clean requests should pass again
-BAN_EXPIRED=$(curl -s -o /dev/null -w '%{http_code}' \
-    -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
+# Expiry: a short ban lifts by itself on every worker.
+api_put "/api/v1/settings" '{"waf_ban_threshold":3,"waf_ban_duration_s":5}' >/dev/null
+sleep 3
+worker_ban_attack
+BAN_SHORT=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
+if [ "$BAN_SHORT" = "403" ]; then
+    ok "Worker ban: banned again for the expiry check (403)"
+else
+    fail "Worker ban: the second ban did not take (got $BAN_SHORT)"
+fi
+sleep 8
+BAN_EXPIRED=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: w-ban.test" "$PROXY/" 2>/dev/null || true)
 if [ "$BAN_EXPIRED" = "200" ]; then
     ok "Worker ban: request passes after ban expiry (200)"
 else
-    ok "Worker ban: after expiry got $BAN_EXPIRED (ban propagation across workers may vary)"
+    fail "Worker ban: after expiry got $BAN_EXPIRED"
 fi
 
 # Cleanup
+api_put "/api/v1/settings" '{"waf_ban_threshold":0}' >/dev/null 2>&1 || true
 api_del "/api/v1/routes/$BAN_R_ID" >/dev/null 2>&1
 api_del "/api/v1/backends/$BAN_B_ID" >/dev/null 2>&1
 
@@ -1541,6 +1684,11 @@ api_del "/api/v1/routes/$R1_ID" >/dev/null 2>&1 && ok "Route 1 deleted" || fail 
 api_del "/api/v1/routes/$R2_ID" >/dev/null 2>&1 && ok "Route 2 deleted" || fail "Route 2 delete failed"
 api_del "/api/v1/backends/$B1_ID" >/dev/null 2>&1 && ok "Backend 1 deleted" || fail "Backend 1 delete failed"
 api_del "/api/v1/backends/$B2_ID" >/dev/null 2>&1 && ok "Backend 2 deleted" || fail "Backend 2 delete failed"
+
+# =============================================================================
+# 21. PROXY PROTOCOL (Story 12.8 IV2, the settings through the reload RPC)
+# =============================================================================
+SESSION="$SESSION" bash "$SCRIPT_DIR/run-proxy-protocol-smoke.sh" workers || fail "PROXY protocol scenario (see its L4-SCENARIO line)"
 
 # =============================================================================
 # REPORT

@@ -21,14 +21,22 @@ When bumping the version, update ALL of these files:
 - [ ] `lorica-mcp/Cargo.toml` - `version` (first-party; follows product since v1.9.0)
 - [ ] `lorica-automation-policy/Cargo.toml` - `version` (first-party; follows product since v1.9.0)
 - [ ] `lorica-adcs/Cargo.toml` - `version` (first-party; follows product since v1.10.0)
+- [ ] `lorica-fleet/Cargo.toml` - `version` (first-party; follows product since v1.11.0)
+- [ ] `lorica-stream/Cargo.toml` - `version` (first-party; follows product since v1.11.0)
 
 ## Internal dependency references (cross-crate deps)
-- [ ] `lorica/Cargo.toml` - lorica-config, lorica-api, lorica-bench, lorica-worker, lorica-command, lorica-cluster, lorica-shmem, lorica-geoip, lorica-challenge, lorica-waf, lorica-notify, lorica-mcp, lorica-automation-policy versions
-- [ ] `lorica-api/Cargo.toml` - lorica-acme, lorica-config, lorica-dashboard, lorica-bench, lorica-cluster, lorica-metrics, lorica-waf, lorica-notify, lorica-mcp, lorica-automation-policy versions
+- [ ] `lorica/Cargo.toml` - lorica-config, lorica-api, lorica-adcs, lorica-bench, lorica-worker, lorica-command, lorica-cluster, lorica-fleet, lorica-stream, lorica-shmem, lorica-geoip, lorica-challenge, lorica-waf, lorica-notify, lorica-mcp, lorica-automation-policy versions
+- [ ] `lorica-api/Cargo.toml` - lorica-acme, lorica-adcs, lorica-config, lorica-dashboard, lorica-bench, lorica-cluster, lorica-fleet, lorica-stream, lorica-metrics, lorica-waf, lorica-notify, lorica-mcp, lorica-automation-policy versions
 - [ ] `lorica-config/Cargo.toml` - lorica-automation-policy version
 - [ ] `lorica-mcp/Cargo.toml` - lorica-automation-policy version
+- [ ] `lorica-fleet/Cargo.toml` - lorica-cluster, lorica-config versions
+- [ ] `lorica-stream/Cargo.toml` - lorica-config, lorica-worker, lorica-shmem versions
 - [ ] `lorica-bench/Cargo.toml` - lorica-config, lorica-metrics, lorica-notify versions
 - [ ] `lorica-notify/Cargo.toml` - lorica-metrics version
+- [ ] `Cargo.lock` - the product crates' own entries. The next `cargo build`
+      rewrites them from the manifests; commit them with the bump, since a
+      lockfile left at the old version is rewritten by the first build after
+      the merge
 
 ## Frontend and API spec
 - [ ] `lorica-dashboard/frontend/package.json` - `version`
@@ -39,9 +47,16 @@ When bumping the version, update ALL of these files:
 
 ## Documentation
 - [ ] `README.md` - version badge
-- [ ] `README.md` - the roadmap table: the shipped row moves to `Shipped`, and
-      the next version gets its own row
+- [ ] `docs/roadmap.md` - the roadmap table: the shipped row moves to
+      `Shipped`, and the next version gets its own row
+- [ ] `CONTRIBUTING.md` - the test counts and the version that opens their
+      paragraph ("At x.y.z the two product-crate steps run ...", under
+      "Running Tests"), and the two test badges in `README.md`: recount
+      them as "Drift checks" below says
 - [ ] `CHANGELOG.md` - move `[Unreleased]` to `[x.y.z] - YYYY-MM-DD`
+- [ ] `SECURITY.md` - the supported line in "Supported Versions", on a minor or
+      major bump. It said `1.7.x` until 1.11.0 because nothing on this list
+      pointed at it
 - [ ] `COMPARISON.md` - the `Last updated` line (date and version), and any
       table row the cycle moved. It sat at v1.6.0 until v1.8.0 because nothing
       on this list pointed at it: a feature comparison ages silently, no test
@@ -55,6 +70,26 @@ When bumping the version, update ALL of these files:
   lorica-timeout, lorica-header-serde, lorica-runtime, lorica-ketama,
   lorica-lb, lorica-cache, lorica-memory-cache, lorica-lru, lorica-limits,
   lorica-tls, tinyufo
+
+## Shared-memory layout versions (NOT bumped with the product)
+
+`lorica-shmem` carries one layout version per region, each checked by
+every process that maps that region. Neither follows the product version,
+and neither moves because the other did:
+
+- `LAYOUT_VERSION` (`lorica-shmem/src/region.rs`): the WAF region, which
+  since v1.11.0 also carries the published stream breaker states. Bumped
+  on any change to `WAF_SLOTS` or `BREAKER_SLOTS`, to the layout of
+  `SharedRegion` or of its tables, or to the ABI of `Slot` or
+  `BreakerCell`.
+- `STREAM_CAPS_LAYOUT_VERSION` (`lorica-shmem/src/stream_caps.rs`, since
+  v1.11.0): the stream-caps region. Bumped on any change to its header,
+  its parts, their order or the ABI of its cells.
+
+At release time, check whether the cycle changed either layout and, if it
+did, that the matching constant moved in the same commit. Bumping one
+without a layout change only makes its check lie. The current values live
+in the constants; this file does not repeat them.
 
 ## Release tag (signed)
 
@@ -132,22 +167,24 @@ worth stating rather than discovering:
 A handful of user-visible numbers live in code AND in marketing-style docs, and the docs have drifted twice in the past. Re-run these greps when editing `lorica-waf/` or bumping the version, and update the docs if the numbers moved :
 
 ```bash
-# Test counts quoted in README.md (the paragraph after "Running tests":
-# product-crate steps, forked-crate step, rustls build, Vitest cases and
-# files). CONTRIBUTING.md deliberately quotes none. They drift every
+# Test counts quoted in CONTRIBUTING.md (the paragraph after the
+# commands under "Running Tests": product-crate steps, forked-crate
+# step, rustls build, Vitest cases and files, and the next paragraph's
+# end-to-end binary count). Nothing else quotes them. They drift every
 # cycle that adds a test and nothing recomputes them. Sum the per-binary
 # results rather than trusting the last edit.
 #
-# README.md carries the product-crate figure TWICE, in that paragraph
-# and in the `Lorica%20Tests-N` shields badge at the top, and the forked
-# figure twice too, in the paragraph and in the `Pingora%20Tests-N` badge. The badges are the ones that get
+# The product-crate figure is written TWICE, in that paragraph and in
+# the `Lorica%20Tests-N` shields badge at the top of README.md, and the
+# forked figure twice too, in the paragraph and in the
+# `Pingora%20Tests-N` badge. The badges are the ones that get
 # missed: the product badge was left behind three separate times during
 # the v1.9.0 cycle, and the forked badge and comment disagreed at its
 # end. Grep for the OLD numbers after editing, not for the new ones,
 # and expect zero hits:
-#   grep -n '<old count>' README.md
+#   grep -n '<old count>' README.md CONTRIBUTING.md
 # The figures are those of the CI `Test` job's own steps, whose crate
-# lists README.md prints rather than copies: the product figure sums the
+# lists CONTRIBUTING.md prints rather than copies: the product figure sums the
 # product-crate step and the binary-crate step, the forked figure is the
 # forked-crate step alone (the rustls build, quoted on its own, reruns
 # most of `lorica-core`'s and `lorica-lb`'s tests). Run each step and sum
@@ -167,6 +204,8 @@ grep -E '^\s+run: cargo test' .github/workflows/ci.yml | sed -E 's/^\s+run: //'
 # `description: "..."` per rule struct (both vecs).
 grep -c 'description: "' lorica-waf/src/rules.rs
 grep -rn 'OWASP-inspired\|OWASP CRS' README.md COMPARISON.md docs/
+# The dashboard tour quotes the count without naming OWASP:
+grep -n '[0-9]\+ WAF rules\|[0-9]\+ rule toggles' docs/dashboard.md
 
 # Crate counts quoted in README.md and CONTRIBUTING.md ("a Rust
 # workspace with N crates: F forked from Cloudflare Pingora and P

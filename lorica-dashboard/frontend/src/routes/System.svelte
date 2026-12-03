@@ -1,20 +1,44 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
-  import { api, type SystemResponse, type WorkerStatus } from '../lib/api';
+  import { onMount } from 'svelte';
+  import { api, type NodeStreamBudget, type SystemResponse, type WorkerStatus } from '../lib/api';
+  import { canWriteRole } from '../lib/auth';
   import { formatBytes } from '../lib/format';
+  import { visibleInterval } from '../lib/visible-interval';
   import Card from '../components/Card.svelte';
+  import StreamBudget from '../components/StreamBudget.svelte';
+  import ThisNodeNote from '../components/ThisNodeNote.svelte';
+
+  /** How often the page re-reads while auto-refresh is on. */
+  const REFRESH_MS = 5000;
 
   let system: SystemResponse | null = $state(null);
   let workers: WorkerStatus[] = $state([]);
   let error = $state('');
   let loading = $state(true);
   let autoRefresh = $state(true);
-  let refreshInterval: ReturnType<typeof setInterval> | null = null;
+
+  // The stream fd budget (Story 12.2 D-e) is node capacity, which the
+  // server gives Operators and above only, the reasoning of the cluster
+  // view's `resources`. The role alone decides, not read-only mode: it
+  // is a read, and a follower answers it for its own node.
+  let budgetNodes: NodeStreamBudget[] = $state([]);
+  let budgetError = $state('');
+
+  async function loadBudget() {
+    const res = await api.getStreamBudget();
+    if (res.error) {
+      budgetError = res.error.message;
+    } else if (res.data) {
+      budgetNodes = res.data.nodes;
+      budgetError = '';
+    }
+  }
 
   async function loadSystem() {
     const [sysRes, workersRes] = await Promise.all([
       api.getSystem(),
       api.getWorkers(),
+      $canWriteRole ? loadBudget() : Promise.resolve(),
     ]);
     if (sysRes.error) {
       error = sysRes.error.message;
@@ -26,20 +50,6 @@
       workers = workersRes.data.workers;
     }
     loading = false;
-  }
-
-  function startAutoRefresh() {
-    stopAutoRefresh();
-    if (autoRefresh) {
-      refreshInterval = setInterval(loadSystem, 5000);
-    }
-  }
-
-  function stopAutoRefresh() {
-    if (refreshInterval) {
-      clearInterval(refreshInterval);
-      refreshInterval = null;
-    }
   }
 
   function formatUptime(seconds: number): string {
@@ -62,18 +72,12 @@
   }
 
   onMount(() => {
-    loadSystem();
-    startAutoRefresh();
+    void loadSystem();
   });
 
-  onDestroy(stopAutoRefresh);
-
   $effect(() => {
-    if (autoRefresh) {
-      startAutoRefresh();
-    } else {
-      stopAutoRefresh();
-    }
+    if (!autoRefresh) return;
+    return visibleInterval(() => void loadSystem(), REFRESH_MS);
   });
 </script>
 
@@ -88,6 +92,8 @@
       <button class="btn btn-secondary" onclick={loadSystem}>Refresh</button>
     </div>
   </div>
+
+  <ThisNodeNote />
 
   {#if error}
     <div class="error-banner">{error}</div>
@@ -204,16 +210,31 @@
       {/if}
     </div>
 
-    <h2>Lorica Process</h2>
+    <h2>Lorica Processes</h2>
+    <p class="text-muted process-note">
+      Summed over {system.process.process_count === 1 ? 'the one Lorica process' : `${system.process.process_count} Lorica processes, the supervisor and its workers`}.
+      CPU is summed over cores: 100% is one core fully busy, so a busy node reads above 100%.
+    </p>
     <div class="card-grid">
-      <Card title="Process Memory" value={formatBytes(system.process.memory_bytes, { units: 'decimal' })} />
-      <Card title="Process CPU" value="{system.process.cpu_usage_percent.toFixed(1)}%" />
+      <Card title="Memory (RSS)" value={formatBytes(system.process.memory_bytes, { units: 'decimal' })} />
+      <Card title="CPU (100% = one core)" value="{system.process.cpu_usage_percent.toFixed(1)}%" />
     </div>
+
+    {#if $canWriteRole}
+      <h2>Stream fd budget</h2>
+      {#if budgetError}
+        <p class="error-text">Could not read the stream fd budget: {budgetError}</p>
+      {:else}
+        <StreamBudget nodes={budgetNodes} />
+      {/if}
+    {/if}
   {/if}
 </div>
 
 <style>
   .system-page { max-width: none; }
+
+  .process-note { margin: 0 0 var(--space-3); font-size: var(--text-sm); }
 
   .header-actions {
     display: flex;
@@ -337,6 +358,10 @@
   .workers-table th {
     color: var(--color-text-muted);
     font-weight: 500;
+  }
+
+  .error-text {
+    color: var(--color-red-text);
   }
 
   .status-dot {

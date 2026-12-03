@@ -61,6 +61,17 @@
 //! AC #1). The `every_global_setting_is_explicitly_routed` test
 //! forces every future `GlobalSettings` field through an explicit
 //! replicate-or-node-local decision at compile time.
+//!
+//! A backend's `health_status` is a node-local observation, not
+//! configuration: every node runs its own health loop against the
+//! backends it reaches, and a backend down from the control plane may
+//! be up from a follower in another network. The blob keeps the field,
+//! so a decoder of any 1.11.0 build reads it, but always carries
+//! [`REPLICATED_HEALTH_STATUS`]; a follower's apply keeps the status it
+//! probed ([`crate::store::ConfigStore::apply_replica`]). The health
+//! loop's flips therefore move no fleet hash and start no replication
+//! round. `lifecycle_state` does replicate: a drain is the operator's
+//! decision, and every node must stop sending the backend new traffic.
 
 use serde::{Deserialize, Serialize};
 
@@ -69,9 +80,14 @@ use crate::models::{
     AutomationEnvironment, Backend, CaptureEmit, CaptureLimits, CaptureMatch, CaptureOutput,
     CaptureRedaction, CaptureRule, CaptureScope, CertExportAcl, Certificate, CustomCrawler,
     DnsProvider, GlobalSettings, NotificationConfig, ProbeConfig, Route, RouteBackend,
-    SecurityHeaderPreset, SlaConfig, SpoofedFallback,
+    SecurityHeaderPreset, SlaConfig, SpoofedFallback, Stream, StreamBackend, StreamSlaConfig,
 };
 use crate::store::ConfigStore;
+
+/// The `health_status` every backend carries in the blob: the value a
+/// backend nobody has probed yet holds (see the module doc).
+pub const REPLICATED_HEALTH_STATUS: crate::models::HealthStatus =
+    crate::models::HealthStatus::Unknown;
 
 /// Version stamped into every canonical blob so a future shape change
 /// is detectable instead of silently mis-decoded.
@@ -83,14 +99,24 @@ use crate::store::ConfigStore;
 /// tolerant peek in [`decode_canonical`] is what makes that the
 /// reported reason.
 ///
-/// Story 10.4 adds `managed_by` on routes and backends and the
-/// `automation_environments` table WITHOUT moving this number: 2 is
-/// the shape of the 1.8.0 blob, and everything that release adds rides
-/// it. A second bump inside one release would tell a mixed-version
-/// fleet that two incompatible things happened when only one did. If
-/// 10.1 and 10.4 ever ship in different releases, that changes, and
-/// `story_10_4_rides_format_version_two_without_a_second_bump` is the
-/// test to revisit.
+/// Raised to 3 by Story 12.1 (1.11.0, decision D-3), which adds
+/// `streams` and `stream_backends` to [`CanonicalConfig`] and
+/// `health_check` to [`Backend`]. All three are unknown fields to a
+/// 1.10.x decoder, so a 1.10.x node must refuse a 1.11.0 blob by
+/// version. The number moves once per release, not once per field:
+/// every later 1.11.0 stream field rides 3, which
+/// `every_1_11_0_shape_rides_format_version_three` records.
+///
+/// What the strict equality costs during a rollout, upgraded followers
+/// first and the control plane last: between the first follower's
+/// upgrade and the control plane's, the control plane still stamps 2,
+/// each upgraded follower refuses that blob semantically, and a
+/// semantic refusal aborts the round fleet-wide. Configuration changes
+/// therefore do not replicate during that window, while every node keeps
+/// serving what it holds. Accepting 2 as "no streams" would remove the
+/// window, but a control plane rolled back to 1.10.x would then push
+/// "no streams" to every 1.11.0 follower and unbind their listeners
+/// fleet-wide; refusing keeps them serving until it is upgraded again.
 ///
 /// This integer names a SHAPE, and nothing about the integer enforces
 /// that. Four migrations (56 to 59) changed [`CanonicalConfig`] under
@@ -100,10 +126,22 @@ use crate::store::ConfigStore;
 /// it digests the field-name set of the blob's whole type inventory,
 /// so a shape change that leaves this number alone fails there and the
 /// decision has to be taken deliberately.
-pub const CANONICAL_FORMAT_VERSION: u32 = 2;
+pub const CANONICAL_FORMAT_VERSION: u32 = 3;
 
 fn default_downstream_idle_timeout_s() -> u32 {
     crate::models::DEFAULT_DOWNSTREAM_IDLE_TIMEOUT_S
+}
+
+fn default_worker_drain_timeout_s() -> u32 {
+    GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S
+}
+
+fn default_stream_listen_socket_cap() -> u32 {
+    GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
+}
+
+fn default_stream_access_log_retention() -> i64 {
+    GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
 }
 
 /// One WAF custom rule in canonical form. The store keeps these as
@@ -232,11 +270,17 @@ impl CanonicalCaptureRule {
 /// log-sink and exporter field is treated as node-local here:
 /// collectors and their credentials are per-node infrastructure the
 /// PRD predates - Story 9.4 revisits that split if fleet-wide sink
-/// policy is wanted.
+/// policy is wanted. Story 12.8's `proxy_protocol_http`,
+/// `proxy_protocol_https` and `proxy_protocol_trusted_cidrs` are
+/// node-local for the reason `trusted_proxies` is: a replicated PROXY
+/// trust list would let one control-plane compromise make every edge
+/// accept forged client addresses. The routing destructure of
+/// [`GlobalSettings`] in this module is what enforces the split; this paragraph
+/// says why.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalGlobalSettings {
-    /// Fallback health-check interval (s).
+    /// Default health-check interval (s) for new backends.
     pub default_health_check_interval_s: i32,
     /// Certificate expiry warning threshold (days).
     pub cert_warning_days: i32,
@@ -264,7 +308,7 @@ pub struct CanonicalGlobalSettings {
     pub header_timeout_s: u32,
     /// Downstream idle timeout (s), HTTP/1.1 keepalive and HTTP/2.
     ///
-    /// The one field of this struct with a serde default, and on
+    /// The first field of this struct with a serde default, and on
     /// purpose: it joined the blob in 1.9.0 under format version 2,
     /// which 1.8.0 already shipped. Followers are upgraded first, so a
     /// 1.9.0 follower decodes a 1.8.0 control plane's blob, which lacks
@@ -283,6 +327,11 @@ pub struct CanonicalGlobalSettings {
     pub custom_security_presets: Vec<SecurityHeaderPreset>,
     /// Access-log retention row cap.
     pub access_log_retention: i64,
+    /// Stream access-log retention row cap, Story 12.9. Replicated like
+    /// `access_log_retention`, and defaulted on the reasoning
+    /// `worker_drain_timeout_s` gives.
+    #[serde(default = "default_stream_access_log_retention")]
+    pub stream_access_log_retention: i64,
     /// WAF-event retention row cap.
     pub waf_event_retention: i64,
     /// Whether SLA bucket purging runs.
@@ -319,6 +368,22 @@ pub struct CanonicalGlobalSettings {
     pub mirror_max_concurrent_per_route: u32,
     /// Global mirror concurrency cap.
     pub mirror_max_concurrent_global: u32,
+    /// How long a configuration change or a stop drains established
+    /// stream connections and in-flight requests (s), Story 12.2.
+    ///
+    /// Replicated because it decides when a fleet-wide edit cuts
+    /// connections, which must not differ between the nodes serving
+    /// it. The serde default is not a version argument (the field joined
+    /// under format version 3, the one version step of 1.11.0, and no
+    /// released blob lacks it): it keeps a 1.11.0 blob encoded before
+    /// the field existed decodable to the shipped default rather than
+    /// to 0, which the API refuses.
+    #[serde(default = "default_worker_drain_timeout_s")]
+    pub worker_drain_timeout_s: u32,
+    /// Per-node cap on stream listening sockets, Story 12.2. Replicated
+    /// and defaulted on the same reasoning as `worker_drain_timeout_s`.
+    #[serde(default = "default_stream_listen_socket_cap")]
+    pub stream_listen_socket_cap: u32,
 }
 
 impl From<&GlobalSettings> for CanonicalGlobalSettings {
@@ -342,6 +407,7 @@ impl From<&GlobalSettings> for CanonicalGlobalSettings {
             waf_ban_duration_s: s.waf_ban_duration_s,
             custom_security_presets: s.custom_security_presets.clone(),
             access_log_retention: s.access_log_retention,
+            stream_access_log_retention: s.stream_access_log_retention,
             waf_event_retention: s.waf_event_retention,
             sla_purge_enabled: s.sla_purge_enabled,
             sla_purge_retention_days: s.sla_purge_retention_days,
@@ -360,6 +426,8 @@ impl From<&GlobalSettings> for CanonicalGlobalSettings {
             bot_stash_per_prefix_max: s.bot_stash_per_prefix_max,
             mirror_max_concurrent_per_route: s.mirror_max_concurrent_per_route,
             mirror_max_concurrent_global: s.mirror_max_concurrent_global,
+            worker_drain_timeout_s: s.worker_drain_timeout_s,
+            stream_listen_socket_cap: s.stream_listen_socket_cap,
         }
     }
 }
@@ -394,6 +462,7 @@ impl CanonicalGlobalSettings {
         settings.waf_ban_duration_s = self.waf_ban_duration_s;
         settings.custom_security_presets = self.custom_security_presets.clone();
         settings.access_log_retention = self.access_log_retention;
+        settings.stream_access_log_retention = self.stream_access_log_retention;
         settings.waf_event_retention = self.waf_event_retention;
         settings.sla_purge_enabled = self.sla_purge_enabled;
         settings.sla_purge_retention_days = self.sla_purge_retention_days;
@@ -412,6 +481,8 @@ impl CanonicalGlobalSettings {
         settings.bot_stash_per_prefix_max = self.bot_stash_per_prefix_max;
         settings.mirror_max_concurrent_per_route = self.mirror_max_concurrent_per_route;
         settings.mirror_max_concurrent_global = self.mirror_max_concurrent_global;
+        settings.worker_drain_timeout_s = self.worker_drain_timeout_s;
+        settings.stream_listen_socket_cap = self.stream_listen_socket_cap;
         before != *self
     }
 
@@ -443,6 +514,42 @@ impl CanonicalGlobalSettings {
             crate::connection_filter::validate_cidr_list(entries, field)?;
         }
         Ok(())
+    }
+}
+
+/// The [`GlobalSettings`] fields that never replicate, by the name the
+/// settings document gives them, sorted: every key of that document
+/// [`CanonicalGlobalSettings`] does not carry.
+///
+/// Read off the two serialised shapes rather than listed, so the
+/// answer is the split the replication actually applies. A field moved
+/// to either side moves here with it, and a list a caller publishes
+/// from this cannot fall behind the blob.
+///
+/// # Examples
+///
+/// ```
+/// let node_local = lorica_config::canonical::node_local_setting_fields();
+/// assert!(node_local.iter().any(|field| field == "log_level"));
+/// assert!(!node_local.iter().any(|field| field == "waf_ban_threshold"));
+/// ```
+pub fn node_local_setting_fields() -> Vec<String> {
+    let settings = GlobalSettings::default();
+    let replicated = serialised_field_names(&CanonicalGlobalSettings::from(&settings));
+    let mut node_local: Vec<String> = serialised_field_names(&settings)
+        .into_iter()
+        .filter(|field| !replicated.contains(field))
+        .collect();
+    node_local.sort_unstable();
+    node_local
+}
+
+/// The top-level keys `value` serialises to, or none for a value that
+/// is not a JSON object.
+fn serialised_field_names<T: Serialize>(value: &T) -> Vec<String> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::Object(fields)) => fields.into_iter().map(|(name, _)| name).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -494,6 +601,20 @@ pub struct CanonicalConfig {
     /// name and the expiry, and refuses the in-place edit the next
     /// pipeline `PUT` would overwrite.
     pub automation_environments: Vec<AutomationEnvironment>,
+    /// Layer-4 streams (Story 12.1), cut per recipient by their
+    /// `node_selector` whatever their `enabled` value: a disabled
+    /// stream is held and bound nowhere, and enabling it must not need
+    /// the payload to change shape.
+    pub streams: Vec<Stream>,
+    /// Stream-to-backend links, cut with their stream.
+    pub stream_backends: Vec<StreamBackend>,
+    /// Stream SLA targets (Story 12.9), cut with their stream: a
+    /// follower judges the streams it serves against the target the
+    /// control plane holds, and a row for a stream it does not hold
+    /// would have nothing to cascade from. Defaulted to none, so a
+    /// 1.11.0 blob encoded before the field existed still decodes.
+    #[serde(default)]
+    pub stream_sla_configs: Vec<StreamSlaConfig>,
 }
 
 /// Recursively rewrite every JSON object with its keys in sorted
@@ -665,6 +786,9 @@ pub fn canonical_config(store: &ConfigStore) -> Result<CanonicalConfig> {
             .map(CanonicalCaptureRule::from)
             .collect(),
         automation_environments: store.list_automation_environments()?,
+        streams: store.list_streams()?,
+        stream_backends: store.list_stream_backends()?,
+        stream_sla_configs: store.list_stream_sla_configs()?,
     };
 
     // Replace secret material with digests BEFORE sorting so the
@@ -681,6 +805,9 @@ pub fn canonical_config(store: &ConfigStore) -> Result<CanonicalConfig> {
     for provider in &mut cfg.dns_providers {
         provider.config = secret_digest(&provider.config);
     }
+    for backend in &mut cfg.backends {
+        backend.health_status = REPLICATED_HEALTH_STATUS;
+    }
 
     sort_by_canonical_repr(&mut cfg.routes);
     sort_by_canonical_repr(&mut cfg.backends);
@@ -696,6 +823,9 @@ pub fn canonical_config(store: &ConfigStore) -> Result<CanonicalConfig> {
     sort_by_canonical_repr(&mut cfg.sla_configs);
     sort_by_canonical_repr(&mut cfg.capture_rules);
     sort_by_canonical_repr(&mut cfg.automation_environments);
+    sort_by_canonical_repr(&mut cfg.streams);
+    sort_by_canonical_repr(&mut cfg.stream_backends);
+    sort_by_canonical_repr(&mut cfg.stream_sla_configs);
 
     Ok(cfg)
 }
@@ -781,8 +911,9 @@ impl SelectorResolution {
 /// filtering on the control plane instead (Story 10.0, backlog #56).
 ///
 /// Restricted: routes the node serves, the links of those routes, the
-/// backends those links reference, the certificates those routes bind,
-/// and the capture rules attached to those routes. Left fleet-wide:
+/// backends those links reference, the certificates those routes bind
+/// (and those its streams name, below), and the capture rules attached
+/// to those routes. Left fleet-wide:
 /// global policy, WAF rules and disabled ids, export ACL patterns, AI
 /// crawler entries, probe and SLA definitions, notification channels
 /// and DNS providers. Those are fleet policy or carry digests only, and
@@ -797,6 +928,19 @@ impl SelectorResolution {
 /// Automation environments are cut the same way (Story 10.4): the row
 /// names its route and carries the owner principal and the labels,
 /// which a node not serving the route has no reason to hold.
+///
+/// Streams are cut by their own `node_selector` with the route
+/// predicate, enabled or not (Story 12.1, D-8: only the bind reads
+/// `enabled`), their links and their SLA targets (Story 12.9) travel
+/// with them, and the backends are the
+/// union of what the kept routes and the kept streams reference. A
+/// node serving only a stream would otherwise receive the stream and
+/// none of its backends, and the apply would delete them. The
+/// certificates are likewise the union of the kept routes' and the
+/// certificates the kept streams name (`Stream::certificate_references`,
+/// the same list that entitles a node to their keys, Story 12.4
+/// Resolved 2): without their rows a terminating stream binds and
+/// refuses every handshake.
 pub fn restrict_for_recipient(
     cfg: &CanonicalConfig,
     node_id: &str,
@@ -816,9 +960,31 @@ pub fn restrict_for_recipient(
         .filter(|rb| kept.contains(rb.route_id.as_str()))
         .cloned()
         .collect();
+    let streams: Vec<Stream> = cfg
+        .streams
+        .iter()
+        .filter(|s| resolution.targets(&s.node_selector, node_id))
+        .cloned()
+        .collect();
+    let kept_streams: std::collections::HashSet<&str> =
+        streams.iter().map(|s| s.id.as_str()).collect();
+    let stream_backends: Vec<StreamBackend> = cfg
+        .stream_backends
+        .iter()
+        .filter(|sb| kept_streams.contains(sb.stream_id.as_str()))
+        .cloned()
+        .collect();
+    let stream_sla_configs: Vec<StreamSlaConfig> = cfg
+        .stream_sla_configs
+        .iter()
+        .filter(|sla| kept_streams.contains(sla.stream_id.as_str()))
+        .cloned()
+        .collect();
+
     let backend_ids: std::collections::HashSet<&str> = route_backends
         .iter()
         .map(|rb| rb.backend_id.as_str())
+        .chain(stream_backends.iter().map(|sb| sb.backend_id.as_str()))
         .collect();
     let backends: Vec<Backend> = cfg
         .backends
@@ -829,6 +995,7 @@ pub fn restrict_for_recipient(
     let cert_ids: std::collections::HashSet<&str> = routes
         .iter()
         .filter_map(|r| r.certificate_id.as_deref())
+        .chain(streams.iter().flat_map(Stream::certificate_references))
         .collect();
     let certificates: Vec<Certificate> = cfg
         .certificates
@@ -852,10 +1019,10 @@ pub fn restrict_for_recipient(
 
     // Every fleet-wide field is listed rather than filled from
     // `..cfg.clone()`: the struct update syntax clones the WHOLE
-    // source first, six large tables included, and then drops the six
+    // source first, every large table included, and then drops the ones
     // the literal above already replaced. At 50 nodes that is 50
     // pointless deep clones of the fleet's routes, backends, links,
-    // certificates, capture rules and environments per round. The cost
+    // certificates, capture rules, environments and streams per round. The cost
     // of spelling the fleet-wide half out is that a new field must be
     // added here; that is the right place to be asked "is this one
     // fleet-wide or is it cut with the route?".
@@ -876,6 +1043,9 @@ pub fn restrict_for_recipient(
         sla_configs: cfg.sla_configs.clone(),
         capture_rules,
         automation_environments,
+        streams,
+        stream_backends,
+        stream_sla_configs,
     }
 }
 
@@ -960,13 +1130,19 @@ pub fn decode_canonical(bytes: &[u8]) -> Result<CanonicalConfig> {
             peek.version, CANONICAL_FORMAT_VERSION
         )));
     }
-    serde_json::from_slice(bytes).map_err(|e| {
+    let mut config: CanonicalConfig = serde_json::from_slice(bytes).map_err(|e| {
         ConfigError::Validation(format!(
             "canonical decode failed at line {} column {}",
             e.line(),
             e.column()
         ))
-    })
+    })?;
+    // A blob without `udp` on a UDP stream reads the UDP defaults, as an
+    // import does; one carrying them is untouched.
+    for stream in &mut config.streams {
+        stream.fill_protocol_defaults();
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -1039,6 +1215,10 @@ mod tests {
             cors_allowed_methods: Vec::new(),
             cors_max_age_s: None,
             compression_enabled: false,
+            compression_encodings: crate::models::default_compression_encodings(),
+            compression_gzip_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_brotli_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_zstd_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
             retry_attempts: None,
             cache_enabled: false,
             cache_ttl_s: 300,
@@ -1186,9 +1366,27 @@ mod tests {
         }
     }
 
+    /// A disabled TCP stream pinned to `edge-b` and its one backend,
+    /// which no route references.
+    fn edge_b_stream() -> (Stream, Backend, StreamBackend) {
+        let mut stream = crate::models::sample_stream(
+            "s-b",
+            "edge-b-postgres",
+            crate::models::StreamProtocol::Tcp,
+            5432,
+        );
+        stream.node_selector = vec!["edge-b".to_string()];
+        stream.enabled = false;
+        let backend = make_backend("b-s", "192.0.2.40:5432");
+        let link = StreamBackend::primary(&stream.id, &backend.id);
+        (stream, backend, link)
+    }
+
     /// Three routes: one fleet-wide, one for each edge, each with its
     /// own backend and certificate. The two edge routes and their
     /// backends are automation-managed, each by its own environment.
+    /// One disabled stream, pinned to `edge-b`, reaches a backend of its
+    /// own ([`edge_b_stream`]).
     fn fleet_config() -> CanonicalConfig {
         let mut fleet = make_route("r-fleet", "fleet.example");
         fleet.node_selector = Vec::new();
@@ -1213,12 +1411,14 @@ mod tests {
         backend_b.managed_by = Some(ManagedBy::Automation {
             environment: "env-b".to_string(),
         });
+        let (stream, stream_backend, stream_link) = edge_b_stream();
+        let stream_sla = edge_b_stream_sla(&stream);
 
         CanonicalConfig {
             version: CANONICAL_FORMAT_VERSION,
             global: CanonicalGlobalSettings::from(&GlobalSettings::default()),
             routes: vec![fleet, a, b],
-            backends: vec![backend_a, backend_b],
+            backends: vec![backend_a, backend_b, stream_backend],
             route_backends: vec![
                 RouteBackend {
                     route_id: "r-a".to_string(),
@@ -1249,7 +1449,178 @@ mod tests {
                 make_environment("env-a", "r-a"),
                 make_environment("env-b", "r-b"),
             ],
+            streams: vec![stream],
+            stream_backends: vec![stream_link],
+            stream_sla_configs: vec![stream_sla],
         }
+    }
+
+    /// The SLA target of [`edge_b_stream`], off the shipped defaults so
+    /// a test can tell it travelled.
+    fn edge_b_stream_sla(stream: &Stream) -> StreamSlaConfig {
+        let mut sla = StreamSlaConfig::default_for_stream(&stream.id);
+        sla.target_pct = 99.5;
+        sla.max_connect_latency_ms = 250;
+        sla.created_at = fixed_now();
+        sla.updated_at = fixed_now();
+        sla
+    }
+
+    #[test]
+    fn a_stream_sla_target_is_cut_with_its_stream() {
+        let fleet = fleet_config();
+        let cut = restrict_for_recipient(&fleet, "id-b", &resolution());
+        assert_eq!(cut.stream_sla_configs, fleet.stream_sla_configs);
+        let elsewhere = restrict_for_recipient(&fleet, "id-a", &resolution());
+        assert!(
+            elsewhere.streams.is_empty() && elsewhere.stream_sla_configs.is_empty(),
+            "a node not serving the stream receives neither it nor its target"
+        );
+        let bytes = encode_canonical(&cut).expect("encode");
+        let decoded = decode_canonical(&bytes).expect("decodes");
+        assert_eq!(decoded.stream_sla_configs, cut.stream_sla_configs);
+    }
+
+    /// A version-3 blob written before Story 12.9 carries neither the
+    /// stream SLA targets nor the stream access-log retention; it decodes
+    /// to no target and the shipped retention.
+    #[test]
+    fn a_blob_without_the_stream_observability_fields_decodes_to_their_defaults() {
+        let mut cfg = fleet_config();
+        cfg.global.stream_access_log_retention = 7;
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        let top = root
+            .as_object_mut()
+            .expect("test setup: the blob is an object");
+        assert!(top.remove("stream_sla_configs").is_some());
+        let global = top["global"]
+            .as_object_mut()
+            .expect("test setup: global is an object");
+        assert!(global.remove("stream_access_log_retention").is_some());
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a blob without them still decodes");
+        assert!(decoded.stream_sla_configs.is_empty());
+        assert_eq!(
+            decoded.global.stream_access_log_retention,
+            GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
+        );
+    }
+
+    #[test]
+    fn the_stream_access_log_retention_replicates_and_the_stream_sink_toggles_do_not() {
+        let source = GlobalSettings {
+            stream_access_log_retention: 0,
+            syslog_stream_enabled: false,
+            otlp_logs_stream_enabled: false,
+            ..GlobalSettings::default()
+        };
+        let canonical = CanonicalGlobalSettings::from(&source);
+        let mut target = GlobalSettings::default();
+        assert!(canonical.apply_to(&mut target), "the retention changed");
+        assert_eq!(target.stream_access_log_retention, 0);
+        assert!(target.syslog_stream_enabled, "node-local, left alone");
+        assert!(target.otlp_logs_stream_enabled, "node-local, left alone");
+        let wire = serde_json::to_value(&canonical).expect("encode");
+        for node_local in ["syslog_stream_enabled", "otlp_logs_stream_enabled"] {
+            assert!(
+                wire.get(node_local).is_none(),
+                "{node_local} is not on the wire"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_is_cut_by_its_selector_with_its_links_and_its_backends() {
+        let cut = restrict_for_recipient(&fleet_config(), "id-b", &resolution());
+        let streams: Vec<&str> = cut.streams.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(streams, vec![crate::models::sample_stream_id("s-b")]);
+        assert!(
+            !cut.streams[0].enabled,
+            "a disabled stream is cut like an enabled one"
+        );
+        assert_eq!(cut.stream_backends, fleet_config().stream_backends);
+        assert!(
+            cut.backends.iter().any(|b| b.id == "b-s"),
+            "a backend only a stream references still reaches the node serving the stream"
+        );
+        assert!(
+            cut.backends.iter().any(|b| b.id == "b-b"),
+            "and the route backends are kept beside it"
+        );
+
+        let other = restrict_for_recipient(&fleet_config(), "id-a", &resolution());
+        assert!(other.streams.is_empty(), "edge-a is not targeted");
+        assert!(other.stream_backends.is_empty());
+        assert!(
+            !other.backends.iter().any(|b| b.id == "b-s"),
+            "another node's stream upstream address"
+        );
+    }
+
+    /// Story 12.4 Resolved 2: the certificates a stream names (the ones
+    /// it terminates with, the client identity it presents upstream)
+    /// travel with the stream to the nodes it targets, as a route's
+    /// certificate does. The cut used to keep route certificates only,
+    /// so a follower bound a terminating stream with no certificate row
+    /// to serve and refused every handshake.
+    #[test]
+    fn a_streams_certificates_are_cut_with_the_stream() {
+        let mut cfg = fleet_config();
+        cfg.streams[0].tls_terminate = Some(
+            serde_json::from_value(serde_json::json!({ "certificate_ids": ["cert-s-served"] }))
+                .expect("test setup: a terminate block"),
+        );
+        cfg.streams[0].upstream_tls = Some(crate::models::StreamUpstreamTls {
+            client_certificate_id: Some("cert-s-client".to_string()),
+            ..crate::models::StreamUpstreamTls::default()
+        });
+        cfg.certificates
+            .push(make_certificate("cert-s-served", "ee:ff"));
+        cfg.certificates
+            .push(make_certificate("cert-s-client", "11:22"));
+
+        let cut = restrict_for_recipient(&cfg, "id-b", &resolution());
+        let ids: Vec<&str> = cut.certificates.iter().map(|c| c.id.as_str()).collect();
+        for id in ["cert-b", "cert-s-served", "cert-s-client"] {
+            assert!(
+                ids.contains(&id),
+                "{id} reaches the node the stream targets: {ids:?}"
+            );
+        }
+
+        let other = restrict_for_recipient(&cfg, "id-a", &resolution());
+        assert!(
+            !other
+                .certificates
+                .iter()
+                .any(|c| c.id == "cert-s-served" || c.id == "cert-s-client"),
+            "a node the stream does not target receives none of its certificates"
+        );
+    }
+
+    #[test]
+    fn a_fleet_wide_stream_reaches_every_recipient() {
+        let mut cfg = fleet_config();
+        cfg.streams[0].node_selector.clear();
+        for node_id in ["id-a", "id-b", "a-node-that-just-joined"] {
+            let cut = restrict_for_recipient(&cfg, node_id, &resolution());
+            assert_eq!(cut.streams.len(), 1, "{node_id}");
+            assert_eq!(cut.stream_backends.len(), 1, "{node_id}");
+            assert!(cut.backends.iter().any(|b| b.id == "b-s"), "{node_id}");
+        }
+    }
+
+    #[test]
+    fn a_stream_survives_an_encode_decode_round_trip_byte_identically() {
+        let cfg = restrict_for_recipient(&fleet_config(), "id-b", &resolution());
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let decoded = decode_canonical(&bytes).expect("test setup: decode");
+        assert_eq!(decoded.streams, cfg.streams);
+        assert_eq!(decoded.stream_backends, cfg.stream_backends);
+        let again = encode_canonical(&decoded).expect("test setup: re-encode");
+        assert_eq!(bytes, again);
     }
 
     #[test]
@@ -1425,12 +1796,326 @@ mod tests {
     }
 
     #[test]
-    fn the_canonical_format_version_is_two() {
+    fn route_compression_settings_ride_the_blob_and_decode_to_their_defaults_when_absent() {
+        use crate::models::{
+            default_compression_encodings, CompressionEncoding, DEFAULT_COMPRESSION_LEVEL,
+        };
+        const COMPRESSION_SETTINGS: [&str; 4] = [
+            "compression_encodings",
+            "compression_gzip_level",
+            "compression_brotli_level",
+            "compression_zstd_level",
+        ];
+        let mut cfg = fleet_config();
+        for route in &mut cfg.routes {
+            route.compression_encodings = vec![CompressionEncoding::Zstd];
+            route.compression_gzip_level = 9;
+            route.compression_brotli_level = 4;
+            route.compression_zstd_level = 3;
+        }
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let decoded = decode_canonical(&bytes).expect("the blob decodes");
+        for route in &decoded.routes {
+            assert_eq!(route.compression_encodings, vec![CompressionEncoding::Zstd]);
+            assert_eq!(route.compression_gzip_level, 9);
+            assert_eq!(route.compression_brotli_level, 4);
+            assert_eq!(route.compression_zstd_level, 3);
+        }
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        for route in root["routes"]
+            .as_array_mut()
+            .expect("test setup: routes is an array")
+        {
+            let route = route
+                .as_object_mut()
+                .expect("test setup: a route is an object");
+            for field in COMPRESSION_SETTINGS {
+                assert!(route.remove(field).is_some(), "{field} is on the wire");
+            }
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a blob without them still decodes");
+        assert!(!decoded.routes.is_empty());
+        for route in &decoded.routes {
+            assert_eq!(route.compression_encodings, default_compression_encodings());
+            for encoding in CompressionEncoding::ALL {
+                assert_eq!(route.compression_level(encoding), DEFAULT_COMPRESSION_LEVEL);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blob_without_the_stream_plane_settings_decodes_to_their_defaults() {
+        const STREAM_PLANE_SETTINGS: [&str; 2] =
+            ["worker_drain_timeout_s", "stream_listen_socket_cap"];
+        let mut cfg = fleet_config();
+        cfg.global.worker_drain_timeout_s = 120;
+        cfg.global.stream_listen_socket_cap = 64;
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        let global = root["global"]
+            .as_object_mut()
+            .expect("test setup: global is an object");
+        for field in STREAM_PLANE_SETTINGS {
+            assert!(global.remove(field).is_some(), "{field} is on the wire");
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a blob without them still decodes");
+        assert_eq!(
+            decoded.global.worker_drain_timeout_s,
+            GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S
+        );
+        assert_eq!(
+            decoded.global.stream_listen_socket_cap,
+            GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
+        );
+    }
+
+    /// A version-3 blob written before Story 12.3 carries none of the
+    /// stream engine settings nor the backup flag; it decodes to their
+    /// defaults, as a stream built by `Stream::new` holds them.
+    #[test]
+    fn a_blob_without_the_stream_engine_settings_decodes_to_their_defaults() {
+        let cfg = fleet_config();
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        let stream = root["streams"][0]
+            .as_object_mut()
+            .expect("test setup: a stream is an object");
+        for field in crate::models::TCP_ENGINE_FIELDS {
+            assert!(
+                stream.remove(field.name).is_some(),
+                "{} on the wire",
+                field.name
+            );
+        }
+        let link = root["stream_backends"][0]
+            .as_object_mut()
+            .expect("test setup: a link is an object");
+        assert!(link.remove("backup").is_some(), "backup on the wire");
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 12.2-shaped blob still decodes");
+        assert_eq!(decoded.streams, cfg.streams);
+        assert_eq!(decoded.stream_backends, cfg.stream_backends);
+    }
+
+    /// A version-3 blob written before Story 12.5 carries no `udp`
+    /// object: a TCP stream decodes as it was, a UDP one with the UDP
+    /// defaults, and a blob carrying them decodes them unchanged.
+    #[test]
+    fn a_blob_without_the_udp_settings_decodes_to_their_defaults() {
+        let mut cfg = fleet_config();
+        let mut dns =
+            crate::models::sample_stream("s-dns", "dns", crate::models::StreamProtocol::Udp, 53);
+        dns.listen_address = "10.0.0.53".parse().expect("test setup: address");
+        dns.udp = crate::models::Stream::default_udp_settings(dns.protocol);
+        cfg.streams.push(dns);
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        assert_eq!(
+            decode_canonical(&bytes).expect("decodes").streams,
+            cfg.streams
+        );
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        for stream in root["streams"].as_array_mut().expect("test setup: streams") {
+            let object = stream.as_object_mut().expect("test setup: an object");
+            assert!(object.remove("udp").is_some(), "udp on the wire");
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 12.3-shaped blob still decodes");
+        assert_eq!(decoded.streams, cfg.streams);
+    }
+
+    /// A terminating stream with every TLS field set, and a passthrough
+    /// stream with a `no_sni` rule, each with a link serving a rule.
+    fn tls_streams() -> (Vec<Stream>, Vec<StreamBackend>) {
+        use crate::models::{
+            MtlsConfig, StreamMatchRule, StreamMatcher, StreamTlsMode, StreamTlsTerminate,
+            StreamUpstreamTls, UpstreamServerName,
+        };
+        let mut terminate =
+            crate::models::sample_stream("s-tls", "tls", crate::models::StreamProtocol::Tcp, 443);
+        terminate.tls_mode = StreamTlsMode::Terminate;
+        terminate.match_rules = vec![StreamMatchRule {
+            name: "web".to_string(),
+            matcher: StreamMatcher::Tls {
+                server_names: vec!["app.example.com".to_string(), "*.example.com".to_string()],
+                alpn: vec!["h2".to_string()],
+            },
+        }];
+        terminate.clienthello_timeout_ms = Some(2_000);
+        terminate.tls_terminate = Some(StreamTlsTerminate {
+            certificate_ids: vec!["cert-1".to_string()],
+            client_auth: Some(MtlsConfig {
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n"
+                    .to_string(),
+                required: true,
+                allowed_organizations: vec!["Acme".to_string()],
+            }),
+        });
+        terminate.upstream_tls = Some(StreamUpstreamTls {
+            server_name: UpstreamServerName::Fixed {
+                name: "origin.internal.example.org".to_string(),
+            },
+            client_certificate_id: Some("cert-2".to_string()),
+            alpn: vec!["postgresql".to_string()],
+            ..StreamUpstreamTls::default()
+        });
+        let mut passthrough = crate::models::sample_stream(
+            "s-pass",
+            "pass",
+            crate::models::StreamProtocol::Tcp,
+            8443,
+        );
+        passthrough.tls_mode = StreamTlsMode::Passthrough;
+        passthrough.match_rules = vec![StreamMatchRule {
+            name: "bare".to_string(),
+            matcher: StreamMatcher::NoSni { alpn: Vec::new() },
+        }];
+        passthrough.no_sni_acknowledged = true;
+        let links = vec![
+            StreamBackend {
+                rule: Some("web".to_string()),
+                ..StreamBackend::primary(&terminate.id, "b-1")
+            },
+            StreamBackend {
+                rule: Some("bare".to_string()),
+                ..StreamBackend::primary(&passthrough.id, "b-1")
+            },
+        ];
+        (vec![terminate, passthrough], links)
+    }
+
+    #[test]
+    fn tls_streams_and_their_rule_links_round_trip_through_the_blob() {
+        let (streams, links) = tls_streams();
+        for stream in &streams {
+            stream.validate().expect("test setup: a valid stream");
+        }
+        let mut cfg = fleet_config();
+        cfg.streams.extend(streams);
+        cfg.stream_backends.extend(links);
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let decoded = decode_canonical(&bytes).expect("decodes");
+        assert_eq!(decoded.streams, cfg.streams);
+        assert_eq!(decoded.stream_backends, cfg.stream_backends);
+    }
+
+    #[test]
+    fn a_blob_without_the_tls_fields_decodes_to_their_defaults() {
+        let cfg = fleet_config();
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        for stream in root["streams"].as_array_mut().expect("test setup: streams") {
+            let object = stream.as_object_mut().expect("test setup: an object");
+            for field in [
+                "tls_mode",
+                "match_rules",
+                "no_sni_acknowledged",
+                "clienthello_timeout_ms",
+                "tls_terminate",
+                "upstream_tls",
+            ] {
+                object.remove(field);
+            }
+        }
+        for link in root["stream_backends"]
+            .as_array_mut()
+            .expect("test setup: links")
+        {
+            link.as_object_mut()
+                .expect("test setup: an object")
+                .remove("rule");
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 12.5-shaped blob still decodes");
+        assert_eq!(decoded.streams, cfg.streams);
+        assert_eq!(decoded.stream_backends, cfg.stream_backends);
+        assert!(decoded
+            .streams
+            .iter()
+            .all(|s| s.tls_mode == crate::models::StreamTlsMode::None));
+    }
+
+    /// A version-3 blob written before Story 12.6 carries none of the
+    /// stream source controls nor the link's `max_active`; it decodes to
+    /// their defaults, and a blob carrying them decodes them unchanged.
+    #[test]
+    fn a_blob_without_the_stream_protection_fields_decodes_to_their_defaults() {
+        let mut cfg = fleet_config();
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        for stream in root["streams"].as_array_mut().expect("test setup: streams") {
+            let object = stream.as_object_mut().expect("test setup: an object");
+            for field in crate::models::Stream::protection_field_names() {
+                assert!(object.remove(field).is_some(), "{field} on the wire");
+            }
+        }
+        for link in root["stream_backends"]
+            .as_array_mut()
+            .expect("test setup: links")
+        {
+            let object = link.as_object_mut().expect("test setup: an object");
+            assert!(
+                object.remove("max_active").is_some(),
+                "max_active on the wire"
+            );
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 12.4-shaped blob still decodes");
+        assert_eq!(decoded.streams, cfg.streams);
+        assert_eq!(decoded.stream_backends, cfg.stream_backends);
+
+        let stream = &mut cfg.streams[0];
+        stream.source_allow_cidrs = vec!["192.0.2.0/24".to_string()];
+        stream.source_deny_cidrs = vec!["192.0.2.66".to_string()];
+        stream.geoip = Some(crate::models::GeoIpConfig {
+            mode: crate::models::GeoIpMode::Denylist,
+            countries: vec!["US".to_string()],
+        });
+        stream.source_max_connections = Some(16);
+        stream.max_pending_connections = 32;
+        stream.source_open_rate = Some(5);
+        stream.open_rate = Some(500);
+        stream.validate().expect("test setup: a valid stream");
+        cfg.stream_backends[0].max_active = Some(100);
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let decoded = decode_canonical(&bytes).expect("decodes");
+        assert_eq!(decoded.streams, cfg.streams);
+        assert_eq!(decoded.stream_backends, cfg.stream_backends);
+    }
+
+    #[test]
+    fn the_stream_plane_settings_replicate_through_apply_to() {
+        let source = GlobalSettings {
+            worker_drain_timeout_s: 600,
+            stream_listen_socket_cap: 256,
+            ..GlobalSettings::default()
+        };
+        let canonical = CanonicalGlobalSettings::from(&source);
+        let mut target = GlobalSettings::default();
+        assert!(canonical.apply_to(&mut target), "both fields changed");
+        assert_eq!(target.worker_drain_timeout_s, 600);
+        assert_eq!(target.stream_listen_socket_cap, 256);
+        assert!(
+            !canonical.apply_to(&mut target),
+            "a second apply is no change"
+        );
+    }
+
+    #[test]
+    fn the_canonical_format_version_is_three() {
         let bytes = encode_canonical(&fleet_config()).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
-        assert_eq!(peek["version"], 2);
-        assert_eq!(CANONICAL_FORMAT_VERSION, 2);
+        assert_eq!(peek["version"], 3);
+        assert_eq!(CANONICAL_FORMAT_VERSION, 3);
     }
 
     /// The field-name set of every type the canonical blob carries,
@@ -1478,8 +2163,134 @@ mod tests {
     /// 69 puts it behind on schema and the handshake refuses it first.
     /// The version stays at 2. Pinned by
     /// `a_1_10_2_blob_without_case_insensitive_paths_decodes_to_case_sensitive_routes`.
+    ///
+    /// Story 12.1 (1.11.0) moved it twice inside one unreleased cycle:
+    /// `Backend` gained `health_check` (D-2), then `CanonicalConfig`
+    /// gained `streams` and `stream_backends` with `Stream` and
+    /// `StreamBackend` joining the inventory. This time
+    /// `CANONICAL_FORMAT_VERSION` moves, from 2 to 3 (D-3): none of the
+    /// three new fields can be defaulted into meaning, because a 1.11.0
+    /// follower reading a blob without `streams` as "no streams" would
+    /// delete its listeners the moment a control plane rolls back to
+    /// 1.10.x. Every later 1.11.0 stream field updates this digest and
+    /// rides 3. The serde-default tests above (`a_1_8_0_blob_...`,
+    /// `a_1_9_blob_...`, `a_1_10_2_blob_...`) now pin only those
+    /// defaults: the blobs they are named after are stamped 2 and are
+    /// refused by version before any field is read.
+    ///
+    /// Story 12.2 (1.11.0) moved it again inside the same cycle:
+    /// `CanonicalGlobalSettings` gained `worker_drain_timeout_s` and
+    /// `stream_listen_socket_cap`, each with a serde default to its
+    /// shipped value. No further version step: Story 12.1 already moved
+    /// the version to 3 in this unreleased release, no released blob is
+    /// stamped 3, and a 1.10.x peer is refused by version and by schema
+    /// before it could meet the new fields. Pinned by
+    /// `a_blob_without_the_stream_plane_settings_decodes_to_their_defaults`
+    /// and `every_1_11_0_shape_rides_format_version_three`.
+    ///
+    /// Story 12.3 (1.11.0) moved it again inside the same cycle: `Stream`
+    /// gained the TCP engine settings (D-q) and `StreamBackend` the
+    /// `backup` flag (D-f), each with a serde default equal to the
+    /// model's. No version step, for Story 12.2's reasons: no released
+    /// blob is stamped 3, a 1.10.x peer is refused by version and by
+    /// schema before it meets them, and a 1.11.0 build from before them
+    /// is refused by schema (migration 75) at the handshake. Pinned by
+    /// `a_blob_without_the_stream_engine_settings_decodes_to_their_defaults`.
+    ///
+    /// Story 12.5 (1.11.0) moved it again inside the same cycle: `Stream`
+    /// gained `udp`, an `Option<UdpSettings>` with a serde default, and
+    /// `UdpSettings` joined the inventory, each of its fields with a serde
+    /// default (`requests_per_session` reads an absent key as no bound,
+    /// as TOML forces). No version step, for Story 12.3's
+    /// reasons: no released blob is stamped 3, a 1.10.x peer is refused by
+    /// version and by schema before it meets the field, and a 1.11.0 build
+    /// from before it is refused by schema (migration 76) at the
+    /// handshake. A blob without `udp` still decodes, a UDP stream in it
+    /// with the UDP defaults. Pinned by
+    /// `a_blob_without_the_udp_settings_decodes_to_their_defaults`.
+    ///
+    /// Story 12.7 (1.11.0) moved it again inside the same cycle, and
+    /// widened what it watches: `HealthCheck` gained `tcp_template` and
+    /// `tcp_send_expect`, and the guard now reads the health check's
+    /// kinds, each kind's fields, `Payload`, `Expectation`,
+    /// `MatchAnchor` and the template names
+    /// (`health_check_shape_lines`), which an enum's shape never put in
+    /// the inventory before. The lines it already had hash to the
+    /// previous digest unchanged. No version step, for Story 12.3's
+    /// reasons: no released blob is stamped 3, a 1.10.x peer is refused
+    /// by version and by schema before it meets the new kinds. A 1.11.0
+    /// build from before them shares this schema; it would refuse a
+    /// blob carrying a new kind or template by its strict decode, which
+    /// is the refusal this guard exists to make deliberate. From here a
+    /// new kind or template name moves this digest
+    /// (`a_template_name_more_moves_the_shape_digest`).
+    ///
+    /// Story 12.4 (1.11.0) moved it again inside the same cycle: `Stream`
+    /// gained the TLS fields (`tls_mode`, `match_rules`,
+    /// `no_sni_acknowledged`, `clienthello_timeout_ms`, `tls_terminate`,
+    /// `upstream_tls`) and `StreamBackend` the `rule` it serves, each
+    /// with a serde default; `StreamMatchRule`, `StreamTlsTerminate`,
+    /// `StreamUpstreamTls` and `MtlsConfig` (reached through a route
+    /// before, through a stream now) joined the inventory, and
+    /// `stream_tls_shape_lines` reads the TLS modes, the matcher kinds
+    /// and the upstream name modes. No version step, for Story 12.3's
+    /// reasons: no released blob is stamped 3, a 1.10.x peer is refused
+    /// by version and by schema before it meets the fields, and a 1.11.0
+    /// build from before them is refused by schema (migration 77) at the
+    /// handshake. A blob without them decodes to streams without TLS.
+    /// Pinned by `a_blob_without_the_tls_fields_decodes_to_their_defaults`.
+    ///
+    /// Story 12.6 (1.11.0) moved it again inside the same cycle: `Stream`
+    /// gained the source controls (`source_allow_cidrs`,
+    /// `source_deny_cidrs`, `geoip`, `source_max_connections`,
+    /// `max_pending_connections`, `source_open_rate`, `open_rate`) and
+    /// `StreamBackend` the link's `max_active`, each with a serde default
+    /// equal to the model's; `GeoIpConfig` (reached through a route
+    /// before, through a stream now) joined the inventory and
+    /// `geoip_shape_lines` reads its modes. No version step, for Story
+    /// 12.3's reasons: no released blob is stamped 3, a 1.10.x peer is
+    /// refused by version and by schema before it meets the fields, and a
+    /// 1.11.0 build from before them is refused by schema (migration 78)
+    /// at the handshake. A blob without them decodes to streams with no
+    /// source control and uncapped links. Pinned by
+    /// `a_blob_without_the_stream_protection_fields_decodes_to_their_defaults`.
+    ///
+    /// Story 12.9 (1.11.0) moved it again inside the same cycle:
+    /// `CanonicalGlobalSettings` gained `stream_access_log_retention` and
+    /// `CanonicalConfig` gained `stream_sla_configs`, `StreamSlaConfig`
+    /// joining the inventory, each with a serde default (the shipped
+    /// retention, no target). No version step, for Story 12.3's reasons:
+    /// no released blob is stamped 3, a 1.10.x peer is refused by
+    /// version and by schema before it meets them, and a 1.11.0 build
+    /// from before them is refused by schema (migration 79) at the
+    /// handshake. Pinned by
+    /// `a_blob_without_the_stream_observability_fields_decodes_to_their_defaults`.
+    ///
+    /// The Phase 1 audit of 1.11.0 (finding C6) moved it without moving
+    /// the shape: no field, type or variant changed, only what the guard
+    /// reads. It used to watch the variants of the enums someone had
+    /// listed, so `LoadBalancing`, `StreamProtocol`, `StreamProxyProtocol`
+    /// and every other enum held by a field went unwatched, and a variant
+    /// added to one (Story 12.13 adds one to `LoadBalancing`) would have
+    /// met an older peer's positional decode error with no red gate. The
+    /// variant lines are now derived from every field of the inventory
+    /// (`enum_field_lines`), which replaced the hand-listed `GeoIpMode`
+    /// and `StreamTlsMode` lines. No version step: the blob decodes as
+    /// before on every peer.
+    ///
+    /// Backlog #98 (1.11.0) moved it again inside the same cycle: `Route`
+    /// gained `compression_encodings`, a list of `CompressionEncoding`
+    /// whose variants the guard now reads, and a level per encoding,
+    /// each with a serde default equal to what the proxy did before
+    /// (every encoding, gzip first, level 6). No version step, for Story
+    /// 12.3's reasons: no released blob is stamped 3, a 1.10.x peer is
+    /// refused by version and by schema before it meets the fields, and
+    /// a 1.11.0 build from before them is refused by schema (migration
+    /// 81) at the handshake. A blob without them decodes to routes
+    /// compressing as before. Pinned by
+    /// `route_compression_settings_ride_the_blob_and_decode_to_their_defaults_when_absent`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "a823349c9508932da6768c21e6da71241ee384287bb870369db859294166e9b7";
+        "b6b0b57c6fda14d09f27860a2bbc08d21115d6f1fa151245c195fa342f93666d";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -1490,19 +2301,39 @@ mod tests {
     /// `Option` a fixture happens to leave `None`, are both in it,
     /// where the JSON of one particular value would carry neither.
     fn field_names<T: serde::de::DeserializeOwned>(type_name: &str) -> Vec<String> {
-        const PROBE: &str = "__lorica_shape_probe__";
-        let Err(error) = serde_json::from_str::<T>(&format!("{{\"{PROBE}\": null}}")) else {
+        let names = names_refused_with::<T>(
+            type_name,
+            serde_json::json!({ SHAPE_PROBE: null }),
+            "unknown field",
+        );
+        assert!(!names.is_empty(), "{type_name}: no field names came back");
+        names
+    }
+
+    const SHAPE_PROBE: &str = "__lorica_shape_probe__";
+
+    /// The names serde lists when `T` refuses `probe` with an error
+    /// starting with `refusal` ("unknown field `X`, expected one of `a`,
+    /// `b` at line .."), sorted: every odd-indexed split on a backtick is
+    /// a quoted name, and the first of them is [`SHAPE_PROBE`]. Empty
+    /// when serde says the shape has none ("there are no fields").
+    fn names_refused_with<T: serde::de::DeserializeOwned>(
+        type_name: &str,
+        probe: serde_json::Value,
+        refusal: &str,
+    ) -> Vec<String> {
+        let Err(error) = serde_json::from_value::<T>(probe.clone()) else {
             panic!(
-                "{type_name} accepted an unknown field, so it carries no \
-                 #[serde(deny_unknown_fields)] and the shape guard cannot read it. Add the \
-                 attribute (the blob's strict decode wants it anyway) or drop the type from \
-                 the inventory and say why"
+                "{type_name} accepted {probe}, so it carries no #[serde(deny_unknown_fields)] \
+                 and the shape guard cannot read it. Add the attribute (the blob's strict \
+                 decode wants it anyway) or drop the type from the inventory and say why"
             );
         };
         let message = error.to_string();
-        // "unknown field `X`, expected one of `a`, `b` at line .."
-        // Every odd-indexed split on a backtick is a quoted name; the
-        // first of them is the probe.
+        assert!(
+            message.starts_with(refusal),
+            "{type_name}: serde did not answer {probe} with \"{refusal}\": {message}"
+        );
         let mut names: Vec<String> = message
             .split('`')
             .skip(1)
@@ -1511,37 +2342,188 @@ mod tests {
             .collect();
         assert_eq!(
             names.first().map(String::as_str),
-            Some(PROBE),
-            "{type_name}: serde did not answer the probe with an unknown-field error: {message}"
+            Some(SHAPE_PROBE),
+            "{type_name}: {message}"
         );
         names.remove(0);
-        assert!(
-            !names.is_empty(),
-            "{type_name}: no field names came back from {message}"
-        );
         names.sort();
         names
     }
 
-    /// One line per type, `Type(field,field,...)`, sorted twice so the
-    /// digest depends on the shape and on nothing else.
-    fn shape_lines() -> Vec<String> {
-        macro_rules! shapes {
-            ($($t:ty),+ $(,)?) => {{
-                let mut lines: Vec<String> = Vec::new();
-                $(
-                    let name = stringify!($t);
-                    lines.push(format!("{name}({})", field_names::<$t>(name).join(",")));
-                )+
-                lines.sort();
-                lines
-            }};
+    /// The variant lines of every field of `T` that holds an enum, read
+    /// from the type: each field [`field_names`] returns is sent
+    /// [`SHAPE_PROBE`] alone, as a scalar, then as the one element of a
+    /// list and as the one key and value of a map, and the first form
+    /// answered with "unknown variant" yields
+    /// `Type.field(variant,variant,...)`, with `[]` or `{}` after the
+    /// field name for the list and map forms.
+    ///
+    /// The scalar form reaches a unit enum. The list form reaches a list
+    /// of them, and also a struct or an internally tagged enum, which
+    /// serde reads from a sequence too, first element first: a struct
+    /// whose first field is an enum, and a tagged enum's tags, answer
+    /// there (`Backend.health_check[]`, `Backend.managed_by[]`). The map
+    /// form reaches a map's values and an externally tagged enum. A field
+    /// whose every form answers otherwise yields nothing; the structs it
+    /// reaches have their own lines, and the fields of each variant of
+    /// the tagged enums that carry data come from their own helpers
+    /// ([`health_check_shape_lines`], [`stream_tls_shape_lines`]).
+    ///
+    /// Derived rather than listed (audit finding C6): a unit enum field
+    /// added to an inventoried type, or a variant added to its enum, moves
+    /// the digest with nothing to remember.
+    fn enum_field_lines<T: serde::de::DeserializeOwned>(type_name: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for field in field_names::<T>(type_name) {
+            let forms = [
+                ("", serde_json::json!(SHAPE_PROBE)),
+                ("[]", serde_json::json!([SHAPE_PROBE])),
+                ("{}", serde_json::json!({ SHAPE_PROBE: SHAPE_PROBE })),
+            ];
+            for (form, value) in forms {
+                let probe = serde_json::json!({ field.as_str(): value });
+                let Err(error) = serde_json::from_value::<T>(probe) else {
+                    continue;
+                };
+                let message = error.to_string();
+                if !message.starts_with("unknown variant") {
+                    continue;
+                }
+                let mut quoted = message.split('`').skip(1).step_by(2);
+                assert_eq!(
+                    quoted.next(),
+                    Some(SHAPE_PROBE),
+                    "{type_name}.{field}: {message}"
+                );
+                let mut variants: Vec<&str> = quoted.collect();
+                variants.sort_unstable();
+                lines.push(format!("{type_name}.{field}{form}({})", variants.join(",")));
+                break;
+            }
         }
-        // The blob's type inventory: `CanonicalConfig` and everything
-        // reachable from its fields. A canonical type absent from this
-        // list is a type the guard does not watch, so adding one is
-        // part of adding a replicated table.
-        shapes![
+        lines
+    }
+
+    /// The shape lines of a backend's health check (Story 12.7, D-4),
+    /// with `template_names` as the template catalogue: the accepted
+    /// kinds, each kind's fields, the payload spellings, the
+    /// expectation's fields and anchors, and the template names. A kind
+    /// or a template name a peer does not know makes it refuse the blob,
+    /// so each moves the digest; a template's bytes do not, since they
+    /// change nothing that decodes.
+    fn health_check_shape_lines(template_names: &[&str]) -> Vec<String> {
+        use crate::models::{Expectation, HealthCheck, MatchAnchor, Payload};
+        let kinds = names_refused_with::<HealthCheck>(
+            "HealthCheck",
+            serde_json::json!({ "kind": SHAPE_PROBE }),
+            "unknown variant",
+        );
+        let mut lines = vec![format!("HealthCheck({})", kinds.join(","))];
+        for kind in &kinds {
+            let fields = names_refused_with::<HealthCheck>(
+                kind,
+                serde_json::json!({ "kind": kind, SHAPE_PROBE: null }),
+                "unknown field",
+            );
+            lines.push(format!("HealthCheck::{kind}({})", fields.join(",")));
+        }
+        let forms = names_refused_with::<Payload>(
+            "Payload",
+            serde_json::json!({ SHAPE_PROBE: "" }),
+            "unknown variant",
+        );
+        lines.push(format!("Payload({})", forms.join(",")));
+        lines.push(format!(
+            "Expectation({})",
+            field_names::<Expectation>("Expectation").join(",")
+        ));
+        let anchors = names_refused_with::<MatchAnchor>(
+            "MatchAnchor",
+            serde_json::json!(SHAPE_PROBE),
+            "unknown variant",
+        );
+        lines.push(format!("MatchAnchor({})", anchors.join(",")));
+        let mut names = template_names.to_vec();
+        names.sort_unstable();
+        lines.push(format!("TcpCheckTemplate({})", names.join(",")));
+        lines
+    }
+
+    /// The shape lines of a stream's internally tagged TLS enums (Story
+    /// 12.4): the matcher kinds and each kind's fields, the upstream name
+    /// modes and each mode's fields. A kind or mode a peer does not know
+    /// makes it refuse the blob, so each moves the digest. The TLS modes,
+    /// a unit enum, are read through `Stream.tls_mode`
+    /// ([`enum_field_lines`]).
+    fn stream_tls_shape_lines() -> Vec<String> {
+        use crate::models::{StreamMatcher, UpstreamServerName};
+        let mut lines = Vec::new();
+        fn tagged<T: serde::de::DeserializeOwned>(
+            lines: &mut Vec<String>,
+            type_name: &str,
+            tag: &str,
+        ) {
+            let variants = names_refused_with::<T>(
+                type_name,
+                serde_json::json!({ tag: SHAPE_PROBE }),
+                "unknown variant",
+            );
+            lines.push(format!("{type_name}({})", variants.join(",")));
+            for variant in &variants {
+                let fields = names_refused_with::<T>(
+                    variant,
+                    serde_json::json!({ tag: variant, SHAPE_PROBE: null }),
+                    "unknown field",
+                );
+                lines.push(format!("{type_name}::{variant}({})", fields.join(",")));
+            }
+        }
+        tagged::<StreamMatcher>(&mut lines, "StreamMatcher", "kind");
+        tagged::<UpstreamServerName>(&mut lines, "UpstreamServerName", "mode");
+        lines
+    }
+
+    fn catalogue_template_names() -> Vec<&'static str> {
+        lorica_automation_policy::TCP_CHECK_TEMPLATES
+            .iter()
+            .map(|template| template.name)
+            .collect()
+    }
+
+    /// One line per type, `Type(field,field,...)`, and one per unit
+    /// enum field of a type, sorted twice so the digest depends on the
+    /// shape and on nothing else.
+    fn shape_lines() -> Vec<String> {
+        shape_lines_with(&catalogue_template_names())
+    }
+
+    /// One type of the blob's inventory, with the readers the guard runs
+    /// on it.
+    struct Inventoried {
+        name: &'static str,
+        fields: fn(&str) -> Vec<String>,
+        enum_fields: fn(&str) -> Vec<String>,
+    }
+
+    /// The blob's type inventory: `CanonicalConfig` and every struct
+    /// reachable from its fields. A canonical type absent from this list
+    /// is a type the guard does not watch, so adding one is part of
+    /// adding a replicated table. An enum reached through a field is read
+    /// through that field ([`enum_field_lines`]) and needs no entry; the
+    /// fields of each variant of `HealthCheck`, `StreamMatcher` and
+    /// `UpstreamServerName` come from [`health_check_shape_lines`] and
+    /// [`stream_tls_shape_lines`].
+    fn inventory() -> Vec<Inventoried> {
+        macro_rules! inventory {
+            ($($t:ty),+ $(,)?) => {
+                vec![$(Inventoried {
+                    name: stringify!($t),
+                    fields: field_names::<$t>,
+                    enum_fields: enum_field_lines::<$t>,
+                }),+]
+            };
+        }
+        inventory![
             CanonicalConfig,
             CanonicalGlobalSettings,
             CanonicalWafRule,
@@ -1566,7 +2548,63 @@ mod tests {
             crate::models::CaptureLimits,
             crate::models::CaptureOutput,
             crate::models::CaptureRedaction,
+            crate::models::Stream,
+            crate::models::StreamBackend,
+            crate::models::UdpSettings,
+            crate::models::StreamMatchRule,
+            crate::models::StreamTlsTerminate,
+            crate::models::StreamUpstreamTls,
+            crate::models::MtlsConfig,
+            crate::models::GeoIpConfig,
+            crate::models::StreamSlaConfig,
         ]
+    }
+
+    /// [`shape_lines`] with `template_names` as the template catalogue.
+    fn shape_lines_with(template_names: &[&str]) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        for t in inventory() {
+            lines.push(format!("{}({})", t.name, (t.fields)(t.name).join(",")));
+            lines.extend((t.enum_fields)(t.name));
+        }
+        lines.extend(health_check_shape_lines(template_names));
+        lines.extend(stream_tls_shape_lines());
+        lines.sort();
+        lines
+    }
+
+    /// Every unit enum a field of the inventory holds has its variants
+    /// in the digest (audit finding C6): before, only the enums someone
+    /// had listed by hand did, and a variant added to `LoadBalancing` or
+    /// `StreamProtocol` would have met a 1.11.x peer's positional decode
+    /// error with no red gate.
+    #[test]
+    fn every_enum_field_of_the_inventory_has_a_variant_line() {
+        let lines = shape_lines();
+        let derived: Vec<String> = inventory()
+            .iter()
+            .flat_map(|t| (t.enum_fields)(t.name))
+            .collect();
+        let missing: Vec<&String> = derived.iter().filter(|l| !lines.contains(*l)).collect();
+        assert!(
+            missing.is_empty(),
+            "enum fields whose variants the digest does not watch: {missing:#?}"
+        );
+        // The probe reads what it is meant to: fields the audit found
+        // unwatched, on a route and on a stream, each a scalar enum.
+        for field in [
+            "crate::models::Route.load_balancing(",
+            "crate::models::Stream.load_balancing(",
+            "crate::models::Stream.protocol(",
+            "crate::models::Stream.proxy_protocol_send(",
+            "crate::models::Stream.tls_mode(",
+            "crate::models::GeoIpConfig.mode(",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.starts_with(field)),
+                "{field} not read: {derived:#?}"
+            );
+        }
     }
 
     /// The guard `CANONICAL_FORMAT_VERSION` cannot be on its own.
@@ -1590,6 +2628,17 @@ mod tests {
              Current inventory:\n{}",
             shape_lines().join("\n")
         );
+    }
+
+    /// The guard really watches template names: one more name in the
+    /// catalogue is one more name a peer that lacks it would refuse.
+    #[test]
+    fn a_template_name_more_moves_the_shape_digest() {
+        let digest = |names: &[&str]| sha256_hex(shape_lines_with(names).join("\n").as_bytes());
+        let mut names = catalogue_template_names();
+        let shipped = digest(&names);
+        names.push("test_only_extra_template");
+        assert_ne!(digest(&names), shipped);
     }
 
     #[test]
@@ -1631,29 +2680,42 @@ mod tests {
     // Story 10.4: ownership marks and the environment row
     // -----------------------------------------------------------------
 
-    /// A GUARD, not an accident: Story 10.4 adds `managed_by` and
-    /// `automation_environments` to the blob under the SAME version
-    /// Story 10.1 set, because both ship in 1.8.0 and a second bump
-    /// inside one release would lie to a mixed-version fleet. A future
-    /// change that moves this number must be deliberate about it; this
-    /// test is where that deliberation gets recorded.
+    /// A GUARD, not an accident: Story 12.1 takes the one version step
+    /// of 1.11.0 (D-3), and every 1.11.0 shape rides it. Stories 12.2
+    /// to 12.11 add stream fields inside version 3 and update
+    /// `CANONICAL_SHAPE_DIGEST`; a second bump inside one release would
+    /// tell a mixed-version fleet that two incompatible things happened
+    /// when only one did. A change that moves this number must be
+    /// deliberate about it; this test is where that deliberation gets
+    /// recorded. It replaces the 1.8.0 guard of the same kind (Story
+    /// 10.4 rode version 2 beside Story 10.1).
     #[test]
-    fn story_10_4_rides_format_version_two_without_a_second_bump() {
-        assert_eq!(CANONICAL_FORMAT_VERSION, 2);
-        let cfg = fleet_config();
+    fn every_1_11_0_shape_rides_format_version_three() {
+        assert_eq!(CANONICAL_FORMAT_VERSION, 3);
+        let mut cfg = fleet_config();
+        cfg.backends[0].health_check = crate::models::HealthCheck::Http {
+            path: "/healthz".to_string(),
+        };
+        cfg.backends[0].health_check_path = Some("/healthz".to_string());
+        assert!(!cfg.streams.is_empty(), "the fixture carries a stream");
         assert!(
-            cfg.routes.iter().any(|r| r.managed_by.is_some()),
-            "the fixture carries a managed_by mark"
-        );
-        assert!(
-            !cfg.automation_environments.is_empty(),
-            "the fixture carries an environment row"
+            !cfg.stream_backends.is_empty(),
+            "the fixture carries a stream link"
         );
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
-        assert_eq!(peek["version"], 2, "a 10.4 blob is still a version-2 blob");
-        decode_canonical(&bytes).expect("a version-2 decoder accepts a 10.4 blob");
+        assert_eq!(peek["version"], 3, "a 1.11.0 blob is a version-3 blob");
+        for field in ["streams", "stream_backends"] {
+            assert!(peek.get(field).is_some(), "{field} is on the wire");
+        }
+        assert_eq!(peek["backends"][0]["health_check"]["kind"], "http");
+        let decoded = decode_canonical(&bytes).expect("a version-3 decoder accepts it");
+        assert_eq!(decoded.streams, cfg.streams);
+        assert_eq!(
+            decoded.backends[0].health_check,
+            cfg.backends[0].health_check
+        );
     }
 
     #[test]
@@ -1743,17 +2805,48 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_stamped_version_two_is_refused_by_version() {
+        // A 1.10.x control plane encodes version 2, without `streams`,
+        // `stream_backends` or `Backend.health_check`. The refusal must
+        // name the version, not whichever missing or unknown field the
+        // strict decoder would otherwise reach first, and it must be a
+        // refusal: read as "no streams", it would unbind every stream
+        // of an upgraded follower (D-3).
+        let bytes = encode_canonical(&fleet_config()).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        let object = root
+            .as_object_mut()
+            .expect("test setup: the blob is an object");
+        object.insert("version".to_string(), serde_json::json!(2));
+        object.remove("streams");
+        object.remove("stream_backends");
+        for backend in object["backends"]
+            .as_array_mut()
+            .expect("test setup: backends is an array")
+        {
+            backend
+                .as_object_mut()
+                .expect("test setup: a backend is an object")
+                .remove("health_check");
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let err = decode_canonical(&older).expect_err("a version 2 blob is refused");
+        let message = err.to_string();
+        assert!(message.contains("format version 2"), "{message}");
+        assert!(message.contains("supports 3"), "{message}");
+    }
+
+    #[test]
     fn a_blob_stamped_version_one_is_refused_by_version() {
-        // A 1.7.x node encodes version 1. The refusal must name the
-        // version, not whichever unknown field the strict decoder would
-        // otherwise reach first.
+        // A 1.7.x node encodes version 1.
         let mut cfg = fleet_config();
         cfg.version = 1;
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let err = decode_canonical(&bytes).expect_err("a version 1 blob is refused");
         let message = err.to_string();
         assert!(message.contains("format version 1"), "{message}");
-        assert!(message.contains("supports 2"), "{message}");
+        assert!(message.contains("supports 3"), "{message}");
     }
 
     #[test]
@@ -1866,6 +2959,9 @@ mod tests {
                 sla_configs: Vec::new(),
                 capture_rules: Vec::new(),
                 automation_environments: Vec::new(),
+                streams: Vec::new(),
+                stream_backends: Vec::new(),
+                stream_sla_configs: Vec::new(),
             };
             let resolution = SelectorResolution::from_rows(rows.clone());
 
@@ -1921,6 +3017,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             health_check_enabled: true,
             health_check_interval_s: 10,
             health_check_path: None,
+            health_check: crate::models::HealthCheck::TcpConnect,
             lifecycle_state: LifecycleState::Normal,
             active_connections: 0,
             tls_upstream: false,
@@ -2025,6 +3122,31 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             store
                 .link_route_backend(rid, bid)
                 .expect("test setup: link inserts");
+        }
+        let mut streams = vec![
+            crate::models::sample_stream(
+                "s1-fixed",
+                "ldap",
+                crate::models::StreamProtocol::Tcp,
+                389,
+            ),
+            crate::models::sample_stream(
+                "s2-fixed",
+                "ldaps",
+                crate::models::StreamProtocol::Tcp,
+                636,
+            ),
+        ];
+        let mut stream_links: Vec<String> = backends.iter().map(|b| b.id.clone()).collect();
+        if reversed {
+            streams.reverse();
+            stream_links.reverse();
+        }
+        for s in &streams {
+            store.create_stream(s).expect("test setup: stream inserts");
+            store
+                .set_stream_backends(&s.id, &stream_links)
+                .expect("test setup: stream links insert");
         }
         for c in &certs {
             store
@@ -2147,6 +3269,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             waf_ban_duration_s: _,
             custom_security_presets: _,
             access_log_retention: _,
+            stream_access_log_retention: _,
             waf_event_retention: _,
             sla_purge_enabled: _,
             sla_purge_retention_days: _,
@@ -2165,10 +3288,15 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             bot_stash_per_prefix_max: _,
             mirror_max_concurrent_per_route: _,
             mirror_max_concurrent_global: _,
+            worker_drain_timeout_s: _,
+            stream_listen_socket_cap: _,
             // Node-local by decision (module doc lists the rationale).
             management_port: _,
             log_level: _,
             trusted_proxies: _,
+            proxy_protocol_http: _,
+            proxy_protocol_https: _,
+            proxy_protocol_trusted_cidrs: _,
             otlp_endpoint: _,
             otlp_protocol: _,
             otlp_service_name: _,
@@ -2199,6 +3327,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             syslog_waf_enabled: _,
             syslog_audit_enabled: _,
             syslog_capture_enabled: _,
+            syslog_stream_enabled: _,
             syslog_tls_ca_pem: _,
             syslog_tls_client_cert_pem: _,
             syslog_tls_client_key_pem: _,
@@ -2209,12 +3338,66 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             otlp_logs_waf_enabled: _,
             otlp_logs_audit_enabled: _,
             otlp_logs_capture_enabled: _,
+            otlp_logs_stream_enabled: _,
             // The automation listener only ever runs on a control
             // plane (a follower refuses to start it), and the set of
             // machines allowed to reach THIS node's socket is a
             // property of where the node sits, not of fleet policy.
             automation_allowed_cidrs: _,
         } = GlobalSettings::default();
+    }
+
+    #[test]
+    fn the_node_local_list_and_the_blob_split_the_settings_document_exactly() {
+        // The list the API publishes and the fields the blob carries
+        // must partition the document: a field on neither side would be
+        // one the dashboard labels fleet-wide while no node receives it.
+        let settings = GlobalSettings::default();
+        let document = serialised_field_names(&settings);
+        let replicated = serialised_field_names(&CanonicalGlobalSettings::from(&settings));
+        let node_local = node_local_setting_fields();
+        assert!(
+            !node_local.is_empty() && !replicated.is_empty(),
+            "a side came back empty; the serialisation went blind"
+        );
+        for field in &replicated {
+            assert!(
+                document.contains(field),
+                "the blob carries `{field}`, which the settings document does not name: \
+                 a rename on one side splits the document wrongly"
+            );
+            assert!(!node_local.contains(field), "`{field}` is on both sides");
+        }
+        for field in &document {
+            assert!(
+                replicated.contains(field) != node_local.contains(field),
+                "`{field}` is on neither side or on both"
+            );
+        }
+
+        // And the split is the one replication applies, run on every
+        // toggle: flipping a node-local one leaves the projection as it
+        // was, flipping a replicated one moves it.
+        let baseline = CanonicalGlobalSettings::from(&settings);
+        let document_value = serde_json::to_value(&settings).expect("settings serialise");
+        let mut toggles = 0;
+        for (field, value) in document_value.as_object().expect("an object") {
+            let Some(flag) = value.as_bool() else {
+                continue;
+            };
+            toggles += 1;
+            let mut flipped = document_value.clone();
+            flipped[field] = serde_json::json!(!flag);
+            let flipped: GlobalSettings =
+                serde_json::from_value(flipped).expect("settings deserialise");
+            let moved = CanonicalGlobalSettings::from(&flipped) != baseline;
+            assert_eq!(
+                moved,
+                replicated.contains(field),
+                "`{field}`: the projection and the node-local list disagree"
+            );
+        }
+        assert!(toggles > 0, "no boolean setting found; the walk went blind");
     }
 
     #[test]

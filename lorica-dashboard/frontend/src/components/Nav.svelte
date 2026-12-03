@@ -3,6 +3,9 @@
   import { api } from '../lib/api';
   import { auth, canWriteRole } from '../lib/auth';
   import { clusterStatus, isClustered } from '../lib/cluster';
+  import { modalFocus } from '../lib/modal-focus';
+  import { showToast } from '../lib/toast';
+  import PasswordChangeForm from './PasswordChangeForm.svelte';
 
   // `cluster: true` hides the entry on a standalone install: an
   // operator who never clustered must not see fleet navigation.
@@ -19,6 +22,7 @@
     { path: '/backends', label: 'Backends', icon: 'server' },
     { path: '/certificates', label: 'Certificates', icon: 'lock' },
     { path: '/routes', label: 'Routes', icon: 'route' },
+    { path: '/streams', label: 'Streams', icon: 'stream' },
     { section: 'Security' },
     { path: '/security', label: 'Security', icon: 'shield' },
     { path: '/probes', label: 'Probes', icon: 'radio' },
@@ -55,12 +59,28 @@
     await api.logout();
     auth.set({ status: 'unauthenticated' });
   }
+
+  /** The build this node runs, from the fleet status every role reads. */
+  const version = $derived($clusterStatus?.build_version ?? null);
+  const username = $derived($auth.status === 'authenticated' ? $auth.username : null);
+
+  // Self-service password change (every role: the server's floor on
+  // `PUT /auth/password` is Viewer). The server rotates the session
+  // cookie on success, so the dialog closes on a live session.
+  let changingPassword = $state(false);
+  function passwordChanged() {
+    changingPassword = false;
+    showToast('Password changed');
+  }
 </script>
 
 <nav class="sidebar">
   <div class="sidebar-header">
     <img src="/logo.png" alt="Lorica" class="sidebar-logo" />
     <span class="sidebar-title">Lorica</span>
+    {#if version}
+      <span class="sidebar-version" title="The version this node runs">v{version}</span>
+    {/if}
   </div>
 
   <ul class="nav-list">
@@ -84,6 +104,14 @@
   </ul>
 
   <div class="sidebar-footer">
+    {#if username}
+      <p class="signed-in" title="Signed in as {username}">{username}</p>
+      <button class="nav-item" onclick={() => (changingPassword = true)}>
+        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+        <span class="nav-icon">{@html getIcon('lock')}</span>
+        <span>Change password</span>
+      </button>
+    {/if}
     <button class="nav-item logout-btn" onclick={handleLogout}>
       <!-- eslint-disable-next-line svelte/no-at-html-tags -->
       <span class="nav-icon">{@html getIcon('logout')}</span>
@@ -92,10 +120,32 @@
   </div>
 </nav>
 
+{#if changingPassword}
+  <div
+    class="overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="change-password-title"
+    tabindex="-1"
+    onkeydown={(e) => { if (e.key === 'Escape') changingPassword = false; }}
+    {@attach modalFocus}
+  >
+    <div class="modal" role="document">
+      <h2 id="change-password-title">Change your password</h2>
+      <PasswordChangeForm
+        idPrefix="self"
+        onchanged={passwordChanged}
+        oncancel={() => (changingPassword = false)}
+      />
+    </div>
+  </div>
+{/if}
+
 <script lang="ts" module>
   function getIcon(name: string): string {
     const icons: Record<string, string> = {
       grid: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>',
+      stream: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h14"/><path d="M14 5l3 3-3 3"/><path d="M21 16H7"/><path d="M10 13l-3 3 3 3"/></svg>',
       route: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></svg>',
       server: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>',
       lock: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
@@ -216,9 +266,25 @@
     opacity: 1;
   }
 
+  .sidebar-version {
+    margin-left: auto;
+    font-size: var(--text-xs);
+    color: var(--color-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
   .sidebar-footer {
     border-top: 1px solid var(--color-border);
     padding: var(--space-2);
+  }
+
+  .signed-in {
+    margin: var(--space-1) var(--space-3) var(--space-2);
+    font-size: var(--text-xs);
+    color: var(--color-text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .logout-btn:hover {

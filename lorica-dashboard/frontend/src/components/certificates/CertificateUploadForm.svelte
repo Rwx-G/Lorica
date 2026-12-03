@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, type CreateCertificateRequest } from '../../lib/api';
+  import { validCertificateDomain } from '../../lib/cert-usage';
 
   interface Props {
     onClose: () => void;
@@ -13,8 +14,6 @@
   let formKeyPem = $state('');
   let formError = $state('');
   let formSubmitting = $state(false);
-
-  const DOMAIN_PATTERN = /^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') onClose();
@@ -31,7 +30,7 @@
 
   function validateForm(): string {
     if (!formDomain.trim()) return 'Domain is required';
-    if (!DOMAIN_PATTERN.test(formDomain.trim())) return 'Invalid domain pattern';
+    if (!validCertificateDomain(formDomain)) return 'Invalid domain pattern';
     if (!formCertPem.trim()) return 'Certificate PEM is required';
     if (!formCertPem.trim().startsWith('-----BEGIN CERTIFICATE-----'))
       return 'Certificate PEM must start with -----BEGIN CERTIFICATE-----';
@@ -51,7 +50,7 @@
     formError = '';
 
     const body: CreateCertificateRequest = {
-      domain: formDomain,
+      domain: formDomain.trim(),
       cert_pem: formCertPem,
       key_pem: formKeyPem,
     };

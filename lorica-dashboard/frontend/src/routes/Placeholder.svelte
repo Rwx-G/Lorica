@@ -1,14 +1,16 @@
 <script lang="ts">
   interface Props {
     title: string;
+    /** One sentence under the title: what happened and what to do. */
+    message: string;
   }
 
-  let { title }: Props = $props();
+  let { title, message }: Props = $props();
 </script>
 
 <div class="placeholder">
   <h1>{title}</h1>
-  <p>This section is not yet implemented.</p>
+  <p>{message}</p>
 </div>
 
 <style>

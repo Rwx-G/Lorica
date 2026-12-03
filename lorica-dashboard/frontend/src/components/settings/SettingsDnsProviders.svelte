@@ -5,20 +5,28 @@
     type DnsProviderConfig,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
-  import { isSuperAdmin } from '../../lib/auth';
+  import { formatDate } from '../../lib/format';
+  import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
 
   let {
     dnsProviders = $bindable([]),
+    loadError = '',
     expandedSections = $bindable({}),
     toggleSection,
     onReload,
   }: {
     dnsProviders: DnsProviderResponse[];
+    /** Why the list could not be read, or ''; shown instead of an empty list. */
+    loadError?: string;
     expandedSections: Record<string, boolean>;
     toggleSection: (key: string) => void;
     onReload: () => Promise<void>;
   } = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
 
   // DNS Provider form state
   let showDnsProviderForm = $state(false);
@@ -68,8 +76,11 @@
     dnsProviderEditing = p;
     dnsProviderName = p.name;
     dnsProviderType = p.provider_type;
-    // Credentials are write-only, fields start empty on edit
-    dpOvhEndpoint = 'eu.api.ovh.com';
+    // Credentials are write-only, fields start empty on edit. The stored
+    // OVH endpoint is not shown back either, and an update replaces the
+    // whole configuration: preselecting one would move a provider to it
+    // silently, so the operator picks it again.
+    dpOvhEndpoint = '';
     dpOvhAppKey = '';
     dpOvhAppSecret = '';
     dpOvhConsumerKey = '';
@@ -90,6 +101,11 @@
 
     if (!dnsProviderName.trim()) {
       dnsProviderError = 'Name is required';
+      dnsProviderSaving = false;
+      return;
+    }
+    if (dnsProviderType === 'ovh' && dpOvhEndpoint === '') {
+      dnsProviderError = 'Choose the OVH API endpoint: the stored one is not shown back, and the update replaces it.';
       dnsProviderSaving = false;
       return;
     }
@@ -114,25 +130,31 @@
 
     const body = { name: dnsProviderName.trim(), provider_type: dnsProviderType, config };
 
-    if (dnsProviderEditing) {
-      const res = await api.updateDnsProvider(dnsProviderEditing.id, body);
-      if (res.error) { dnsProviderError = res.error.message; dnsProviderSaving = false; return; }
-    } else {
-      const res = await api.createDnsProvider(body);
-      if (res.error) { dnsProviderError = res.error.message; dnsProviderSaving = false; return; }
+    const editing = dnsProviderEditing !== null;
+    const res = dnsProviderEditing
+      ? await api.updateDnsProvider(dnsProviderEditing.id, body)
+      : await api.createDnsProvider(body);
+    dnsProviderSaving = false;
+    if (res.error) {
+      dnsProviderError = res.error.message;
+      showToast(`Failed to save the DNS provider: ${res.error.message}`, 'error');
+      return;
     }
     showDnsProviderForm = false;
-    dnsProviderSaving = false;
+    showToast(editing ? `DNS provider ${body.name} updated` : `DNS provider ${body.name} created`, 'success');
     await onReload();
   }
 
   async function confirmDeleteDnsProvider() {
     if (!deletingDnsProvider) return;
-    const res = await api.deleteDnsProvider(deletingDnsProvider.id);
-    if (res.error) {
-      showToast(res.error.message, 'error');
-    }
+    const target = deletingDnsProvider;
     deletingDnsProvider = null;
+    const res = await api.deleteDnsProvider(target.id);
+    if (res.error) {
+      showToast(`Failed to delete ${target.name}: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast(`DNS provider ${target.name} deleted`, 'success');
     await onReload();
   }
 
@@ -151,14 +173,16 @@
 <!-- DNS Providers -->
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expandedSections.dns_providers} aria-expanded={Boolean(expandedSections.dns_providers)} onclick={() => toggleSection('dns_providers')}>
-    <h2>DNS Providers</h2>
+    <h2>DNS providers</h2>
     <span class="settings-chevron" class:expanded={expandedSections.dns_providers}></span>
   </button>
   {#if expandedSections.dns_providers}
     <div class="settings-section-body">
       <p class="settings-hint">Global DNS provider credentials for ACME DNS-01 certificate provisioning. Credentials are stored encrypted and never shown back.</p>
 
-      {#if dnsProviders.length === 0}
+      {#if loadError}
+        <div class="settings-form-error" role="alert">The DNS providers could not be loaded: {loadError}</div>
+      {:else if dnsProviders.length === 0}
         <p class="settings-empty-text">No DNS providers configured.</p>
       {:else}
         <div class="settings-table-wrap">
@@ -176,12 +200,15 @@
                 <tr>
                   <td>{dp.name}</td>
                   <td class="settings-capitalize">{dp.provider_type}</td>
-                  <td class="mono">{new Date(dp.created_at).toLocaleDateString()}</td>
+                  <td class="mono">{formatDate(dp.created_at)}</td>
                   <td class="settings-actions-cell">
-                    {#if $isSuperAdmin}
+                    <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
+                    {#if $isSuperAdminRole}
                       <button class="settings-btn-action settings-btn-test" onclick={() => handleTestDnsProvider(dp.id)} disabled={testingDnsProvider === dp.id}>
                         {testingDnsProvider === dp.id ? 'Testing...' : 'Test'}
                       </button>
+                    {/if}
+                    {#if $isSuperAdmin}
                       <button class="settings-btn-action settings-btn-edit" onclick={() => openDnsProviderEdit(dp)}>Edit</button>
                       <button class="settings-btn-action settings-btn-delete" onclick={() => deletingDnsProvider = dp}>Delete</button>
                     {/if}
@@ -203,9 +230,9 @@
 
 <!-- DNS Provider form modal -->
 {#if showDnsProviderForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showDnsProviderForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showDnsProviderForm = false; }} role="dialog" aria-modal="true" tabindex="-1">
+  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showDnsProviderForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showDnsProviderForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3>{dnsProviderEditing ? 'Edit' : 'Add'} DNS Provider</h3>
+      <h3 id={dialogTitleId}>{dnsProviderEditing ? 'Edit' : 'Add'} DNS Provider</h3>
 
       <div class="settings-form-row">
         <label for="dp-name">Name <span class="settings-required">*</span></label>
@@ -213,7 +240,7 @@
       </div>
 
       <div class="settings-form-row">
-        <label for="dp-type">Provider Type</label>
+        <label for="dp-type">Provider type</label>
         <select id="dp-type" bind:value={dnsProviderType}>
           <option value="ovh">OVH</option>
           <option value="cloudflare">Cloudflare</option>
@@ -224,20 +251,23 @@
 
       {#if dnsProviderType === 'ovh'}
         <div class="settings-form-row">
-          <label for="dp-ovh-appkey">Application Key <span class="settings-required">*</span></label>
+          <label for="dp-ovh-appkey">Application key <span class="settings-required">*</span></label>
           <input id="dp-ovh-appkey" type="text" bind:value={dpOvhAppKey} placeholder="OVH Application Key" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-ovh-appsecret">Application Secret <span class="settings-required">*</span></label>
+          <label for="dp-ovh-appsecret">Application secret <span class="settings-required">*</span></label>
           <input id="dp-ovh-appsecret" type="password" bind:value={dpOvhAppSecret} placeholder="OVH Application Secret" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-ovh-ck">Consumer Key <span class="settings-required">*</span></label>
+          <label for="dp-ovh-ck">Consumer key <span class="settings-required">*</span></label>
           <input id="dp-ovh-ck" type="password" bind:value={dpOvhConsumerKey} placeholder="OVH Consumer Key" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-ovh-endpoint">API Endpoint</label>
+          <label for="dp-ovh-endpoint">API endpoint <span class="settings-required">*</span></label>
           <select id="dp-ovh-endpoint" bind:value={dpOvhEndpoint}>
+            {#if dpOvhEndpoint === ''}
+              <option value="" disabled>Choose the endpoint</option>
+            {/if}
             <option value="eu.api.ovh.com">Europe (eu.api.ovh.com)</option>
             <option value="ca.api.ovh.com">Canada (ca.api.ovh.com)</option>
             <option value="api.us.ovhcloud.com">US (api.us.ovhcloud.com)</option>
@@ -245,7 +275,7 @@
         </div>
       {:else if dnsProviderType === 'cloudflare'}
         <div class="settings-form-row">
-          <label for="dp-cf-token">API Token <span class="settings-required">*</span></label>
+          <label for="dp-cf-token">API token <span class="settings-required">*</span></label>
           <input id="dp-cf-token" type="password" bind:value={dpCfApiToken} placeholder="Cloudflare API token" />
         </div>
         <div class="settings-form-row">
@@ -254,15 +284,15 @@
         </div>
       {:else if dnsProviderType === 'route53'}
         <div class="settings-form-row">
-          <label for="dp-r53-key">AWS Access Key ID <span class="settings-required">*</span></label>
+          <label for="dp-r53-key">AWS access key ID <span class="settings-required">*</span></label>
           <input id="dp-r53-key" type="text" bind:value={dpR53AccessKey} placeholder="Access key ID" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-r53-secret">AWS Secret Access Key <span class="settings-required">*</span></label>
+          <label for="dp-r53-secret">AWS secret access key <span class="settings-required">*</span></label>
           <input id="dp-r53-secret" type="password" bind:value={dpR53SecretKey} placeholder="Secret access key" />
         </div>
         <div class="settings-form-row">
-          <label for="dp-r53-zone">Hosted Zone ID <span class="settings-required">*</span></label>
+          <label for="dp-r53-zone">Hosted zone ID <span class="settings-required">*</span></label>
           <input id="dp-r53-zone" type="text" bind:value={dpR53HostedZoneId} placeholder="Hosted zone ID" />
         </div>
       {:else if dnsProviderType === 'aliyun'}

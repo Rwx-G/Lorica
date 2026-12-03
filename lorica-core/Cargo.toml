@@ -30,7 +30,7 @@ bstr = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }
 tokio-stream = { workspace = true }
 futures = "0.3"
-arc-swap = "1"
+arc-swap = { version = "1", optional = true }
 async-trait = { workspace = true }
 httparse = { workspace = true }
 bytes = { workspace = true }
@@ -68,7 +68,7 @@ daggy = "0.9"
 # under systemd with Type=simple; the legacy --daemon flag now
 # emits a warning in src/server/daemon.rs and falls through to
 # foreground execution. See ROADMAP.md audit follow-ups.
-nix = { version = "0.31", features = ["socket", "uio", "net", "fs", "signal", "user", "process"] }
+nix = { version = "0.32", features = ["socket", "uio", "net", "fs", "signal", "user", "process"] }
 
 [dev-dependencies]
 h2 = { workspace = true, features = ["unstable"] }
@@ -81,7 +81,7 @@ reqwest = { workspace = true, features = ["http2"] }
 # The tests' reqwest clients take their TLS from `lorica_tls::http_client`;
 # a dev-dependency because the normal one is behind the `rustls` feature.
 lorica-tls = { version = "0.1.0", path = "../lorica-tls" }
-rstest = "0.28"
+rstest = "0.29"
 # Types only (ServerCertVerifier, CertificateDer, DigitallySignedStruct in
 # the connector tests). No provider feature: the runtime provider arrives
 # through lorica-tls, which pins ring. Left on default features this entry
@@ -114,10 +114,16 @@ required-features = ["integration-tests"]
 name = "server_phase_gracefulshutdown"
 required-features = ["integration-tests"]
 
+# Lorica: PROXY protocol accept (Story 12.8). Its TLS case also needs
+# `rustls`, and is compiled out without it.
+[[test]]
+name = "proxy_protocol"
+required-features = ["connection_filter"]
+
 [features]
 default = []
 integration-tests = []
-rustls = ["lorica-tls", "any_tls", "dep:x509-parser", "ouroboros"]
+rustls = ["lorica-tls", "any_tls", "dep:x509-parser", "ouroboros", "dep:arc-swap"]
 any_tls = []
 connection_filter = []
 prometheus = ["dep:prometheus"]

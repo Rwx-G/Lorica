@@ -82,6 +82,42 @@ pub const FANNED_IN_AUDIT_CAP_ACTION: &str = "cluster.audit.cap_cut";
 /// lives.
 const AUDIT_CHUNK: i64 = 2_000;
 
+/// Rows one hold of the connection deletes during a row-capped
+/// retention pass ([`LogStore::trim_oldest_rows`]): access logs, WAF
+/// events, stream logs.
+///
+/// A busy node can owe millions of rows to the hourly pass, and that
+/// pass used to delete them in one statement, holding the connection
+/// the log writers need for seconds. Each deleted row also leaves the
+/// four secondary indexes of `access_logs`, so a chunk costs more per
+/// row than the audit cut above. On a million-row copy of `access_logs`
+/// with rows in production order (timestamps rising with the id), a
+/// chunk of this size measured about 5 ms, 16 ms at worst, against
+/// about 15 ms for 5,000 rows and 40 ms for 10,000: this size keeps a
+/// hold well inside the tens of milliseconds the writers' batching
+/// absorbs, with room for a slower disk. The price is one commit per
+/// chunk, which WAL with `synchronous=NORMAL` makes cheap.
+pub(crate) const LOG_RETENTION_CHUNK: u64 = 2_000;
+
+/// How long a row-capped retention pass sleeps between two chunks.
+///
+/// Chunked, the pass no longer holds the connection, but run chunk
+/// after chunk it still keeps one core busy for as long as it lasts:
+/// tens of seconds on a node that logged millions of rows in the hour,
+/// on a core the proxy workers may share. Twice a chunk's usual length
+/// keeps the pass to about a third of a core, for a pass about three
+/// times as long, which an hourly job can afford.
+pub(crate) const LOG_RETENTION_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// What a production retention pass does between two chunks: sleep
+/// [`LOG_RETENTION_PAUSE`], then go on unless the process's shutdown
+/// has begun. A pass is a blocking task the runtime waits for on its
+/// way out, and the rows it leaves are the next pass's.
+pub(crate) fn pause_between_retention_chunks() -> bool {
+    std::thread::sleep(LOG_RETENTION_PAUSE);
+    !crate::shutdown::token().is_cancelled()
+}
+
 /// How old an audit row is, for day-based retention: when this store
 /// received it for a fanned-in row, its own timestamp for a local one
 /// (the same clock). `received_at` is empty on rows older than the
@@ -226,6 +262,73 @@ pub struct RetentionOutcome {
     pub deleted: u64,
     /// Of those, rows the drain cursor had not passed.
     pub undrained: u64,
+}
+
+/// A log table bounded by a row count, which
+/// [`LogStore::trim_oldest_rows`] trims oldest first.
+///
+/// Table names come from this enum only, never from input, which is
+/// what makes interpolating them into the statements below safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowCappedTable {
+    /// `access_logs`, bounded by `access_log_retention`.
+    Access,
+    /// `waf_events`, bounded by `waf_event_retention`.
+    Waf,
+    /// `stream_access_logs`, bounded by `stream_access_log_retention`.
+    Stream,
+}
+
+impl RowCappedTable {
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 3] = [Self::Access, Self::Waf, Self::Stream];
+
+    fn table(self) -> &'static str {
+        match self {
+            Self::Access => "access_logs",
+            Self::Waf => "waf_events",
+            Self::Stream => "stream_access_logs",
+        }
+    }
+
+    /// What the error texts call the table's rows.
+    fn rows(self) -> &'static str {
+        match self {
+            Self::Access => "access log",
+            Self::Waf => "WAF event",
+            Self::Stream => "stream log",
+        }
+    }
+
+    /// The `(MIN, MAX)` ids, as two scalar subqueries: SQLite answers a
+    /// lone `MIN` or `MAX` of the rowid with one seek at an end of the
+    /// table, and both in one select with a scan of every row.
+    fn span_sql(self) -> String {
+        let table = self.table();
+        format!("SELECT (SELECT MIN(id) FROM {table}), (SELECT MAX(id) FROM {table})")
+    }
+
+    /// The last id of the next chunk: the newest of the `?2` oldest rows
+    /// at or below id `?1`.
+    fn chunk_end_sql(self) -> String {
+        format!(
+            "SELECT MAX(id) FROM (SELECT id FROM {} WHERE id <= ?1 ORDER BY id ASC LIMIT ?2)",
+            self.table()
+        )
+    }
+
+    /// The rows above the drain cursor `?1` up to the chunk end `?2`.
+    fn undrained_sql(self) -> String {
+        format!(
+            "SELECT COUNT(*) FROM {} WHERE id > ?1 AND id <= ?2",
+            self.table()
+        )
+    }
+
+    /// Every row up to the chunk end `?1`.
+    fn delete_sql(self) -> String {
+        format!("DELETE FROM {} WHERE id <= ?1", self.table())
+    }
 }
 
 /// One access-log row on its way out to the cluster telemetry drain
@@ -568,6 +671,9 @@ impl LogStore {
         ))
         .map_err(|e| format!("failed to initialize the audit fan-in schema: {e}"))?;
 
+        // Story 12.9: the stream access log, a table of its own.
+        crate::stream_logs::create_schema(&conn)?;
+
         let conn = Arc::new(Mutex::new(conn));
         let (audit_tx, audit_rx) = tokio::sync::mpsc::channel(AUDIT_QUEUE_CAPACITY);
         Self::spawn_audit_writer(Arc::clone(&conn), audit_rx);
@@ -722,6 +828,13 @@ impl LogStore {
     #[cfg(test)]
     pub(crate) fn block_audit_writer_for_test(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+
+    /// The connection every table of the file is written through, for
+    /// the stores that keep their SQL beside their types
+    /// ([`crate::stream_logs`]).
+    pub(crate) fn conn(&self) -> &Mutex<Connection> {
+        &self.conn
     }
 
     /// Insert a log entry.
@@ -1036,80 +1149,124 @@ impl LogStore {
         Ok(entries)
     }
 
-    /// The `(MIN, MAX)` ids of `access_logs`, as two scalar subqueries:
-    /// SQLite answers a lone `MIN` or `MAX` of the rowid with one seek
-    /// at an end of the table, and both in one select with a scan of
-    /// every row.
-    const ACCESS_LOG_SPAN_SQL: &'static str =
-        "SELECT (SELECT MIN(id) FROM access_logs), (SELECT MAX(id) FROM access_logs)";
-
-    /// [`LogStore::ACCESS_LOG_SPAN_SQL`] for `waf_events`.
-    const WAF_EVENTS_SPAN_SQL: &'static str =
-        "SELECT (SELECT MIN(id) FROM waf_events), (SELECT MAX(id) FROM waf_events)";
-
-    /// Delete entries older than the retention limit, keeping at most `max_entries` rows.
-    /// Trim the access log table to the most recent `max_entries`. Returns the number deleted.
+    /// Trim the access log table to its most recent `max_entries` rows,
+    /// as [`LogStore::trim_oldest_rows`] describes, in chunks of
+    /// [`LOG_RETENTION_CHUNK`] rows.
     ///
-    /// Sized from `MIN(id)` / `MAX(id)` (two `O(log n)` seeks on the
-    /// PRIMARY KEY rowid, see [`LogStore::ACCESS_LOG_SPAN_SQL`]) instead
-    /// of `SELECT COUNT(*)` (which scans the whole table and could
-    /// freeze the writer's `Mutex<Connection>` for hundreds of
-    /// milliseconds at millions of rows).
-    /// `(MAX - MIN + 1)` over-estimates after deletes leave gaps in
-    /// the id sequence, which is fine here: trimming slightly more
-    /// aggressively than strictly needed cannot violate the retention
-    /// contract. The actual DELETE remains exact via the inner ORDER
-    /// BY + LIMIT subquery.
+    /// Blocking, and long on a busy node: call it from a blocking
+    /// thread, never on an async runtime's worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQLite error text on a read or delete failure.
+    /// Chunks deleted before the failure stay deleted.
     pub fn enforce_retention(
         &self,
         max_entries: u64,
         drain_cursor: Option<u64>,
     ) -> Result<RetentionOutcome, String> {
-        let conn = self.conn.lock();
-        let bounds: Option<(i64, i64)> = conn
-            .query_row(Self::ACCESS_LOG_SPAN_SQL, [], |row| {
-                let lo: Option<i64> = row.get(0)?;
-                let hi: Option<i64> = row.get(1)?;
-                Ok(lo.zip(hi))
-            })
-            .map_err(|e| format!("failed to compute access log bounds: {e}"))?;
+        self.trim_oldest_rows(
+            RowCappedTable::Access,
+            max_entries,
+            drain_cursor,
+            LOG_RETENTION_CHUNK,
+            pause_between_retention_chunks,
+        )
+    }
 
-        let approx_count = match bounds {
-            None => 0u64,
-            Some((lo, hi)) => (hi - lo + 1).max(0) as u64,
+    /// Trim `table` to its most recent `max_entries` rows, oldest first
+    /// by `id`, deleting at most `chunk_rows` rows per hold of the
+    /// connection, and report what went.
+    ///
+    /// The pass is sized once, at its start, from `MIN(id)` and
+    /// `MAX(id)`: two seeks on the rowid instead of a `COUNT(*)` that
+    /// scans the whole table under the lock every writer waits on.
+    /// `MAX - MIN + 1` over-counts by the gaps earlier deletes left,
+    /// so a pass can delete more than strictly needed, never less: of
+    /// the rows present when it started, at most `max_entries` remain.
+    /// It deletes that many of the oldest rows at or below the `MAX(id)`
+    /// it read. Ids only grow (`AUTOINCREMENT`), so rows written while
+    /// the pass runs are above that bound and are left to the next one,
+    /// even when the over-count asks for more rows than the bound holds.
+    ///
+    /// Between chunks the connection is released with a fair unlock, so
+    /// a writer or a reader already waiting on it runs before the next
+    /// chunk, and `between_chunks` is called with it released (the
+    /// production callers pass [`pause_between_retention_chunks`]; the
+    /// tests take the lock there). The pass ends there, short of its
+    /// target, when `between_chunks` returns `false`.
+    ///
+    /// `undrained` counts the deleted rows above `drain_cursor`. Each
+    /// chunk's share is counted under the same lock as that chunk's
+    /// delete, over exactly the rows it deletes, so the two figures
+    /// cannot disagree; the pass reports their sums.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQLite error text on a read or delete failure.
+    /// Chunks deleted before the failure stay deleted.
+    pub(crate) fn trim_oldest_rows(
+        &self,
+        table: RowCappedTable,
+        max_entries: u64,
+        drain_cursor: Option<u64>,
+        chunk_rows: u64,
+        mut between_chunks: impl FnMut() -> bool,
+    ) -> Result<RetentionOutcome, String> {
+        let sql_int = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        let (target, last_id) = {
+            let conn = self.conn.lock();
+            let span: Option<(i64, i64)> = conn
+                .query_row(&table.span_sql(), [], |row| {
+                    let low: Option<i64> = row.get(0)?;
+                    let high: Option<i64> = row.get(1)?;
+                    Ok(low.zip(high))
+                })
+                .map_err(|e| format!("failed to compute {} bounds: {e}", table.rows()))?;
+            let Some((low, high)) = span else {
+                return Ok(RetentionOutcome::default());
+            };
+            let approx_count = u64::try_from(high - low + 1).unwrap_or(0);
+            if approx_count <= max_entries {
+                return Ok(RetentionOutcome::default());
+            }
+            (approx_count - max_entries, high)
         };
 
-        if approx_count <= max_entries {
-            return Ok(RetentionOutcome::default());
+        let chunk_end_sql = table.chunk_end_sql();
+        let undrained_sql = table.undrained_sql();
+        let delete_sql = table.delete_sql();
+        let mut outcome = RetentionOutcome::default();
+        loop {
+            let take = sql_int((target - outcome.deleted).min(chunk_rows));
+            let conn = self.conn.lock();
+            let chunk_end: Option<i64> = conn
+                .query_row(&chunk_end_sql, params![last_id, take], |row| row.get(0))
+                .map_err(|e| format!("failed to size a {} retention chunk: {e}", table.rows()))?;
+            // Nothing left at or below the pass's bound: the span
+            // over-counted, and the rest of the target is not there.
+            let Some(chunk_end) = chunk_end else {
+                return Ok(outcome);
+            };
+            if let Some(cursor) = drain_cursor {
+                let undrained: i64 = conn
+                    .query_row(&undrained_sql, params![sql_int(cursor), chunk_end], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|e| format!("failed to count undrained {} rows: {e}", table.rows()))?;
+                outcome.undrained += u64::try_from(undrained).unwrap_or(0);
+            }
+            let deleted = conn
+                .execute(&delete_sql, params![chunk_end])
+                .map_err(|e| format!("failed to enforce {} retention: {e}", table.rows()))?;
+            outcome.deleted += deleted as u64;
+            // A plain unlock followed by this loop's next lock can win the
+            // connection back before a waiting writer wakes.
+            parking_lot::MutexGuard::unlock_fair(conn);
+            if outcome.deleted >= target || !between_chunks() {
+                return Ok(outcome);
+            }
         }
-
-        let to_delete = (approx_count - max_entries) as i64;
-        // Counted under the same lock as the delete, over exactly the
-        // rows the delete targets, so the two figures cannot disagree.
-        let undrained = match drain_cursor {
-            Some(cursor) => conn
-                .query_row(
-                    "SELECT COUNT(*) FROM access_logs
-                     WHERE id > ?1
-                       AND id IN (SELECT id FROM access_logs ORDER BY id ASC LIMIT ?2)",
-                    params![cursor as i64, to_delete],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|e| format!("failed to count undrained access rows: {e}"))?
-                as u64,
-            None => 0,
-        };
-        let deleted = conn
-            .execute(
-                "DELETE FROM access_logs WHERE id IN (SELECT id FROM access_logs ORDER BY id ASC LIMIT ?1)",
-                params![to_delete],
-            )
-            .map_err(|e| format!("failed to enforce access log retention: {e}"))?;
-
-        Ok(RetentionOutcome {
-            deleted: deleted as u64,
-            undrained,
-        })
     }
 
     /// Clear all entries.
@@ -1599,81 +1756,32 @@ impl LogStore {
         Ok(id.unwrap_or(0).max(0) as u64)
     }
 
-    /// Trim the WAF events table to roughly the most recent
-    /// `max_entries`. Returns the number deleted.
+    /// Trim the WAF events table to its most recent `max_entries` rows,
+    /// as [`LogStore::trim_oldest_rows`] describes, in chunks of
+    /// [`LOG_RETENTION_CHUNK`] rows.
     ///
-    /// Sized from `MIN(id)` / `MAX(id)`, two `O(log n)` index seeks on
-    /// the rowid ([`LogStore::WAF_EVENTS_SPAN_SQL`]), for exactly the
-    /// reason the access-log path already
-    /// documents: `SELECT COUNT(*)` scans the whole table and can
-    /// freeze this store's single `Mutex<Connection>` for hundreds of
-    /// milliseconds at millions of rows. This path counted until
-    /// Story 9.6, which is why a retention pass could stall the
-    /// ingest writer and fire its drop counter for a reason that had
-    /// nothing to do with load.
-    ///
-    /// The estimate over-counts when ids are sparse (earlier deletes
-    /// leave gaps), so a pass can under-delete on a table pruned
-    /// before. That is the safe direction, and the next hourly pass
-    /// catches up.
-    ///
-    /// Deleted in chunks with the lock RELEASED between them, so a
-    /// large backlog does not hold the store against the writer for
-    /// the whole pass.
+    /// This path counted with `SELECT COUNT(*)` until Story 9.6, which
+    /// is why a retention pass could stall the ingest writer and fire
+    /// its drop counter for a reason that had nothing to do with load.
+    /// Blocking: call it from a blocking thread, never on an async
+    /// runtime's worker.
     ///
     /// # Errors
     ///
     /// Returns the SQLite error text on a read or delete failure.
+    /// Chunks deleted before the failure stay deleted.
     pub fn enforce_waf_retention(
         &self,
         max_entries: u64,
         drain_cursor: Option<u64>,
     ) -> Result<RetentionOutcome, String> {
-        const CHUNK: i64 = 2_000;
-        let mut outcome = RetentionOutcome::default();
-        loop {
-            let deleted = {
-                let conn = self.conn.lock();
-                let span: (Option<i64>, Option<i64>) = conn
-                    .query_row(Self::WAF_EVENTS_SPAN_SQL, [], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .map_err(|e| format!("failed to size WAF events: {e}"))?;
-                let (Some(min_id), Some(max_id)) = span else {
-                    return Ok(outcome);
-                };
-                let estimated = (max_id - min_id + 1).max(0);
-                if estimated <= max_entries as i64 {
-                    return Ok(outcome);
-                }
-                let take = (estimated - max_entries as i64).min(CHUNK);
-                // Counted under the same lock, over exactly the rows this
-                // chunk is about to delete (backlog #76).
-                if let Some(cursor) = drain_cursor {
-                    outcome.undrained += conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM waf_events
-                             WHERE id > ?1
-                               AND id IN (SELECT id FROM waf_events ORDER BY id ASC LIMIT ?2)",
-                            params![cursor as i64, take],
-                            |row| row.get::<_, i64>(0),
-                        )
-                        .map_err(|e| format!("failed to count undrained WAF rows: {e}"))?
-                        as u64;
-                }
-                conn.execute(
-                    "DELETE FROM waf_events WHERE id IN (
-                         SELECT id FROM waf_events ORDER BY id ASC LIMIT ?1
-                     )",
-                    params![take],
-                )
-                .map_err(|e| format!("failed to enforce WAF event retention: {e}"))?
-            };
-            if deleted == 0 {
-                return Ok(outcome);
-            }
-            outcome.deleted += deleted as u64;
-        }
+        self.trim_oldest_rows(
+            RowCappedTable::Waf,
+            max_entries,
+            drain_cursor,
+            LOG_RETENTION_CHUNK,
+            pause_between_retention_chunks,
+        )
     }
 
     // ---- Notification History ----
@@ -3256,7 +3364,7 @@ impl LogStore {
 /// SQLite has no default escape character, so a pattern containing a
 /// backslash means nothing without this clause; it is part of the
 /// predicate, not a decoration on it.
-const LIKE_ESCAPE: &str = r"ESCAPE '\'";
+pub(crate) const LIKE_ESCAPE: &str = r"ESCAPE '\'";
 
 /// `text` as a `LIKE` operand that matches itself and nothing else.
 ///
@@ -3265,7 +3373,7 @@ const LIKE_ESCAPE: &str = r"ESCAPE '\'";
 /// `%` matches every row while reading as a narrow filter, which is a
 /// result an operator or a model draws a conclusion from. The
 /// backslash goes first, or it would escape the escapes added after it.
-fn like_operand(text: &str) -> String {
+pub(crate) fn like_operand(text: &str) -> String {
     text.replace('\\', r"\\")
         .replace('%', r"\%")
         .replace('_', r"\_")
@@ -5032,11 +5140,9 @@ mod fleet_audit_tests {
         // entry of a covering index under the lock the writers wait on,
         // on every pass.
         let (store, _dir) = store();
-        for (table, sql) in [
-            ("access_logs", LogStore::ACCESS_LOG_SPAN_SQL),
-            ("waf_events", LogStore::WAF_EVENTS_SPAN_SQL),
-        ] {
-            let plan = plan_of(&store, sql, &[]);
+        for capped in RowCappedTable::ALL {
+            let table = capped.table();
+            let plan = plan_of(&store, &capped.span_sql(), &[]);
             assert!(
                 !plan.contains(&format!("SCAN {table}")),
                 "the {table} span scans: {plan}"
@@ -5046,6 +5152,35 @@ mod fleet_audit_tests {
                 2,
                 "one seek per end of {table}: {plan}"
             );
+        }
+    }
+
+    #[test]
+    fn every_retention_chunk_statement_seeks_the_rowid() {
+        // A chunk runs under the lock the writers wait on, once per
+        // couple of thousand rows of a pass that can owe millions: a
+        // statement that scanned the table would cost a whole-table read
+        // per chunk.
+        let (store, _dir) = store();
+        let range: [&dyn rusqlite::ToSql; 2] = [&1i64, &10i64];
+        let bound: [&dyn rusqlite::ToSql; 1] = [&10i64];
+        for capped in RowCappedTable::ALL {
+            let table = capped.table();
+            for (sql, binds) in [
+                (capped.chunk_end_sql(), &range[..]),
+                (capped.undrained_sql(), &range[..]),
+                (capped.delete_sql(), &bound[..]),
+            ] {
+                let plan = plan_of(&store, &sql, binds);
+                assert!(
+                    plan.contains(&format!("SEARCH {table} USING INTEGER PRIMARY KEY")),
+                    "{sql} seeks the rowid: {plan}"
+                );
+                assert!(
+                    !plan.contains(&format!("SCAN {table}")),
+                    "{sql} scans: {plan}"
+                );
+            }
         }
     }
 }
@@ -5393,6 +5528,196 @@ mod retention_loss_tests {
             .enforce_retention(1_000, Some(0))
             .expect("retention under the cap");
         assert_eq!(outcome, RetentionOutcome::default());
+    }
+
+    /// Write one row into `table`.
+    fn insert_one(store: &LogStore, table: RowCappedTable, n: u64) {
+        insert_rows(store, table, n..n + 1);
+    }
+
+    /// Write one row per number of `numbers` into `table`, in one batch.
+    fn insert_rows(store: &LogStore, table: RowCappedTable, numbers: std::ops::Range<u64>) {
+        match table {
+            RowCappedTable::Access => store
+                .insert_batch(&numbers.map(access_entry).collect::<Vec<_>>())
+                .expect("access rows"),
+            RowCappedTable::Waf => store
+                .insert_waf_events_batch(
+                    &numbers
+                        .map(|n| lorica_waf::WafEvent {
+                            rule_id: 942100,
+                            description: format!("event {n}"),
+                            category: lorica_waf::RuleCategory::SqlInjection,
+                            severity: 5,
+                            matched_field: "query".into(),
+                            matched_value: "x".into(),
+                            timestamp: "2026-09-09T12:00:00Z".into(),
+                            client_ip: "192.0.2.10".into(),
+                            route_hostname: "example.com".into(),
+                            action: "blocked".into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .expect("WAF rows"),
+            RowCappedTable::Stream => store
+                .insert_stream_batch(
+                    &numbers
+                        .map(|_| {
+                            crate::stream_logs::StreamLogEntry::from_connection(
+                                &crate::stream_logs::test_support::tcp_connection(
+                                    lorica_config::models::StreamEndReason::ClientClose,
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .expect("stream rows"),
+        }
+    }
+
+    /// The production pass over `table`: what the hourly loop calls.
+    fn production_pass(store: &LogStore, table: RowCappedTable, keep: u64) -> RetentionOutcome {
+        match table {
+            RowCappedTable::Access => store.enforce_retention(keep, None),
+            RowCappedTable::Waf => store.enforce_waf_retention(keep, None),
+            RowCappedTable::Stream => store.enforce_stream_retention(keep, None),
+        }
+        .expect("retention")
+    }
+
+    #[test]
+    fn the_production_pass_rests_between_its_chunks() {
+        // Run chunk after chunk, a pass over millions of rows kept a core
+        // busy for tens of seconds, a core the proxy workers may share.
+        // Two chunks here, so exactly one rest between them.
+        for table in RowCappedTable::ALL {
+            let (store, _dir) = tmp_store();
+            let rows = LOG_RETENTION_CHUNK + 2;
+            insert_rows(&store, table, 0..rows);
+            let started = std::time::Instant::now();
+            let outcome = production_pass(&store, table, 1);
+            assert!(
+                started.elapsed() >= LOG_RETENTION_PAUSE,
+                "{table:?}: the pass rested between its two chunks"
+            );
+            assert_eq!(outcome.deleted, rows - 1, "{table:?}");
+        }
+    }
+
+    #[test]
+    fn a_pass_told_to_stop_between_chunks_keeps_what_it_has_not_reached() {
+        // A pass is a blocking task the runtime waits for on its way out:
+        // at shutdown it stops after the chunk in hand, and the rows it
+        // leaves are the next pass's.
+        for table in RowCappedTable::ALL {
+            let (store, _dir) = tmp_store();
+            insert_rows(&store, table, 1..21);
+            let mut asked = 0;
+            let outcome = store
+                .trim_oldest_rows(table, 6, None, 4, || {
+                    asked += 1;
+                    false
+                })
+                .expect("retention");
+            assert_eq!(asked, 1, "{table:?}: asked once, after the first chunk");
+            assert_eq!(outcome.deleted, 4, "{table:?}");
+            assert_eq!(ids_of(&store, table).len(), 16, "{table:?}");
+        }
+    }
+
+    fn ids_of(store: &LogStore, table: RowCappedTable) -> Vec<i64> {
+        let conn = store.conn.lock();
+        let mut stmt = conn
+            .prepare(&format!("SELECT id FROM {} ORDER BY id", table.table()))
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .expect("query");
+        rows.map(|id| id.expect("id")).collect()
+    }
+
+    #[test]
+    fn a_pass_over_several_chunks_deletes_the_oldest_rows_and_lets_others_in_between() {
+        // The hourly pass used to delete its whole target in one
+        // statement on the async runtime, holding the connection for
+        // seconds on a busy node. Chunked, it must delete exactly the rows
+        // the single statement did, count the same undrained rows, and
+        // leave the connection free between chunks.
+        for table in RowCappedTable::ALL {
+            let (store, _dir) = tmp_store();
+            for n in 1..=20 {
+                insert_one(&store, table, n);
+            }
+            let mut handoffs = 0;
+            // Keep 6 of 20 rows in chunks of 4: 14 deleted over chunks of
+            // 4, 4, 4 and 2. The drain sent rows up to id 7, so ids 8 to
+            // 14 are the deleted rows it never sent.
+            let outcome = store
+                .trim_oldest_rows(table, 6, Some(7), 4, || {
+                    handoffs += 1;
+                    assert!(
+                        store.conn.try_lock().is_some(),
+                        "{table:?}: the connection is free between chunks"
+                    );
+                    // A writer that gets in between: its row is newer than
+                    // the pass's bound and is not part of it.
+                    insert_one(&store, table, 100 + handoffs);
+                    true
+                })
+                .expect("retention");
+            assert_eq!(outcome.deleted, 14, "{table:?}");
+            assert_eq!(outcome.undrained, 7, "{table:?}");
+            assert_eq!(handoffs, 3, "{table:?}: one handoff between each chunk");
+            assert_eq!(
+                ids_of(&store, table),
+                [15, 16, 17, 18, 19, 20, 21, 22, 23],
+                "{table:?}: the newest six survive, with the rows written during the pass"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pass_sized_over_gaps_stops_at_the_rows_it_was_sized_on() {
+        // The span over-counts after earlier deletes leave gaps, so the
+        // target can exceed the rows present. The single statement then
+        // deleted every row present and nothing written after; the
+        // chunks must stop at the same place rather than eat into rows
+        // the writers add between them.
+        for table in RowCappedTable::ALL {
+            let (store, _dir) = tmp_store();
+            for n in 1..=10 {
+                insert_one(&store, table, n);
+            }
+            store
+                .conn
+                .lock()
+                .execute(
+                    &format!("DELETE FROM {} WHERE id BETWEEN 3 AND 8", table.table()),
+                    [],
+                )
+                .expect("punch a gap");
+            // Rows 1, 2, 9 and 10 remain over a span of 10: keeping 2 asks
+            // for 8 deletions, and only 4 rows are there. In chunks of 2,
+            // a writer adds a row after each of the two chunks that delete
+            // something, before the third finds nothing left at or below
+            // id 10.
+            let mut written = 0;
+            let outcome = store
+                .trim_oldest_rows(table, 2, Some(1), 2, || {
+                    written += 1;
+                    insert_one(&store, table, 100 + written);
+                    true
+                })
+                .expect("retention");
+            assert_eq!(outcome.deleted, 4, "{table:?}");
+            assert_eq!(outcome.undrained, 3, "{table:?}: ids 2, 9 and 10");
+            assert_eq!(written, 2, "{table:?}");
+            assert_eq!(
+                ids_of(&store, table),
+                [11, 12],
+                "{table:?}: the rows written during the pass survive it"
+            );
+        }
     }
 
     #[test]

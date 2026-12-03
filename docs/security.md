@@ -3,16 +3,18 @@
 ## Threat Model
 
 The threat model lives in [docs/security/threat-model.md](security/threat-model.md):
-assets, trust boundaries, and the threat categories T1 to T9 with one
+assets, trust boundaries, and the threat categories T1 to T12 with one
 mitigation table each (network, application, management API, data at rest,
 supply chain, cluster plane, operational, automation plane and request
-capture, and the management MCP server), followed by the residual risks. It is one document rather than a
+capture, the management MCP server, the AD CS authority, active health
+checks that send bytes, and stream listeners with the PROXY protocol),
+followed by the residual risks. It is one document rather than a
 summary here and a copy there, because the copy that used to sit in this
 section stopped being true two releases before anyone noticed.
 
 ### Known Limitations
 
-- **WAF body scan is bounded.** The WAF engine inspects the URI path, query string, selected headers AND the first 1 MiB of the request body (path-traversal and protocol-violation rules are excluded from body scanning to limit false positives - see v1.1.0 changelog). Bodies exceeding the 1 MiB scan window are handled per the route's `waf_mode` (v1.5.2 audit H-2) : Blocking mode returns `413 Payload Too Large` ; Detection mode emits a `BodyTruncated` WAF event, increments `lorica_waf_events_total{category="protocol_violation",action="detected"}`, and lets the request through with a partial scan on the first 1 MiB. The 1 MiB cap is currently hard-coded ; an operator-tunable knob remains on the backlog. Backend applications remain responsible for input validation on bodies > 1 MiB.
+- **WAF body scan is bounded.** The WAF engine inspects the URI path, query string, selected headers AND the first `waf_body_scan_max_bytes` of an inspectable request body (per route since v1.8.0, 1 MiB when unset; path-traversal and protocol-violation rules are excluded from body scanning to limit false positives - see v1.1.0 changelog). Bodies exceeding the scan window are handled per the route's `waf_mode` (v1.5.2 audit H-2) : Blocking mode returns `413 Payload Too Large` ; Detection mode emits a `BodyTruncated` WAF event, increments `lorica_waf_events_total{category="protocol_violation",action="detected"}`, and lets the request through with a partial scan of the window. Backend applications remain responsible for input validation past the window. See [WAF body inspection](#waf-body-inspection-v172-v180).
 - **HTTP-01 ACME challenge** requires port 80 reachable from Internet. Not suitable for NAT/internal deployments: use DNS-01 there (automated through a configured DNS provider, or manual).
 - **HTTPS listener** requires the operator to bind port 443 at boot ; the listener itself is up before any cert is loaded. Certificate add / update / delete + ACME issuance (HTTP-01 / DNS-01 / DNS-01 manual) + ACME auto-renewal hot-reload into the running process across both single-process and multi-worker modes (v1.5.2 fix). A new cert becomes serveable as soon as at least one route's `certificate_id` references it - the resolver filters by route-reference to avoid loading orphan certs. Same window exists for cert removal. Port-level changes (`http_port` / `https_port`) still require a restart - those re-bind the TCP listener.
 
@@ -35,12 +37,17 @@ The unit also carries `Type=notify` + `NotifyAccess=all` + `KillMode=mixed`
 + `TimeoutStopSec=90` for the zero-downtime hot binary upgrade. Upgrade
 uploads are gated on an operator-managed Ed25519 signature; see
 [hot-upgrade.md](hot-upgrade.md) and
-[installation.md](installation.md#hot-binary-upgrade).
+[installation.md](installation.md#hot-binary-upgrade). Since 1.11.0 a stop
+drains for `worker_drain_timeout_s` and extends systemd's stop timeout while
+it does, so `TimeoutStopSec` no longer has to exceed the drain.
 
 ### Network
 - Management API binds to **localhost only** (127.0.0.1)
 - Use socat or SSH tunnel for remote administration
-- Proxy ports (80/443) are the only externally exposed services
+- Proxy ports (80/443) are the only externally exposed services by default.
+  Since 1.11.0 every stream an operator creates opens one more port, or a
+  range of them, on the nodes it targets ([streams.md](streams.md)); review a
+  stream as a firewall change ([hardening guide](security/hardening-guide.md#stream-listeners-v1110))
 
 ### Access control (RBAC, v1.6.0)
 
@@ -63,10 +70,29 @@ dashboard (Story 8.3):
 - Login rejects disabled accounts with the same generic message and
   post-verification timing as a wrong password (no account
   enumeration oracle).
+- **The forced password change is enforced by the server (since
+  1.11.0).** After the first run or an admin reset, a session that
+  owes a password change reaches the password change
+  (`PUT /api/v1/auth/password`), `/auth/me` and logout, and nothing
+  else: every other call answers `403` with `error.code`
+  `password_change_required`, whatever client holds the session.
+  Before 1.11.0 only the dashboard's change screen stood in the way,
+  and reloading the page walked past it. Every role can change its own
+  password from the dashboard's sidebar; a wrong current password is a
+  `400` and does not end the session.
+- **Background polling does not renew a session (since 1.11.0).** A
+  request the dashboard makes more than 10 s after the operator's last
+  click or key press carries `X-Lorica-Background: 1` and leaves the
+  30-minute idle timeout running, so an unattended tab signs out.
 - Password policy on set/change: minimum 14 characters plus
-  upper/lower/digit/symbol classes (tunable via
-  `password_min_length` / `password_require_complexity`); Argon2id
-  (19 MiB, t=2) for storage.
+  upper/lower/digit/symbol classes by default; Argon2id (19 MiB, t=2)
+  for storage. A SuperAdmin tunes it with `password_min_length` and
+  `password_require_complexity` on `PUT /api/v1/settings` (since
+  1.11.0; before that only a config import could). The accepted range
+  of the minimum is published by `GET /api/v1/settings/schema` and an
+  import is held to the same range. The policy replicates to every node
+  of a fleet, and applies to the next password set, never to a stored
+  hash.
 - Migration details: [migrations/v1.6.0-rbac.md](migrations/v1.6.0-rbac.md).
 
 ### Tamper-evident admin audit log (v1.6.0)
@@ -128,7 +154,161 @@ Story 8.9 hardening knobs, all live-reloadable via settings:
   default 32, `mirror_max_concurrent_global` default 4096): shadow /
   mirror sub-requests use a per-route semaphore plus a coarse global
   net, so one slow shadow target cannot starve every other route's
-  mirrors.
+  mirrors. Since v1.11.0 a mirror copy is set up only after every
+  stage that can refuse the request on security grounds, the WAF
+  included, so a shadow backend never sees a request the primary was
+  protected from. Before v1.11.0 it was set up right after backend
+  selection, ahead of the IP lists, Basic auth and the WAF.
+
+### Route access controls refuse what they cannot enforce (v1.11.0)
+
+A route's access controls are refused on write when they would be
+stored but not enforced, rather than read leniently:
+
+- **Basic auth.** A `basic_auth_username` without a password is refused
+  (`400`, "basic_auth_password is required when basic_auth_username is
+  set"). Before 1.11.0 such a route was stored and shown as protected
+  while the proxy enforced nothing. Clear the username to turn Basic
+  auth off. A route stored that way before 1.11.0 is not rewritten, and
+  an edit that does not touch Basic auth still passes on it, so it
+  still enforces nothing: give it a password or clear its username.
+- **IP lists.** Every entry of `ip_allowlist` and `ip_denylist` must
+  parse as an address or a CIDR, or the write is refused (`400`, naming
+  the list). Before 1.11.0 a mistyped entry was dropped, which on a
+  deny list admitted the very client it named.
+
+### Client address from a PROXY header (v1.11.0)
+
+Behind a layer-4 load balancer (a cloud NLB, HAProxy in `mode tcp`, a
+Lorica stream), every connection reaches Lorica from the balancer's
+address. The HTTP and HTTPS listeners can take the real client address
+from a PROXY protocol header (v1 or v2) the balancer writes at the start
+of each connection, so that access logs, WAF and bot verdicts, rate
+limits, GeoIP, the connection filter and the per-IP connection cap all
+see the client rather than the balancer, and so does the
+`X-Forwarded-For` Lorica sends upstream.
+
+**PROXY header or `trusted_proxies`.** They answer the same question at
+two different layers. `trusted_proxies` trusts an HTTP proxy's
+`X-Forwarded-For` header, read once the request is parsed; that works
+only for a proxy that terminates HTTP. A layer-4 balancer forwards
+bytes and cannot write a header into an HTTPS request it never
+decrypts: use the PROXY header there. Use `trusted_proxies` behind an
+HTTP proxy or a CDN.
+
+**Settings** (Settings, Network tab, "PROXY protocol"; management API
+`PUT /api/v1/settings`):
+
+| Setting | Values | Default |
+|---|---|---|
+| `proxy_protocol_http` | `off`, `required`, `optional` | `off` |
+| `proxy_protocol_https` | `off`, `required`, `optional` | `off` |
+| `proxy_protocol_trusted_cidrs` | CIDRs; a bare IP is a host prefix | empty |
+
+- `required`: a peer in the trust list must send a header, or its
+  connection is closed. `optional`: a peer in the trust list may send
+  none (a balancer's health check that sends no header), and is then
+  served on its own socket address. HTTP and HTTPS are set apart
+  because one balancer commonly fronts 443 only while 80 stays direct.
+- A mode other than `off` with an empty trust list is refused, and so
+  are `0.0.0.0/0` and `::/0`: trusting every address is no trust check.
+- A change applies to connections accepted after it, with no restart.
+
+**Mixed listeners: direct clients keep working.** A listener with PROXY
+on still serves peers outside the trust list, as direct clients whose
+address is their socket address. What they may not do is send a PROXY
+header: the first bytes of a direct connection are classified before
+the TLS handshake or the HTTP parser sees them, and a v1 or v2 signature
+closes the connection, counted as `untrusted_peer`. A real client is
+decided on its first byte or within a few more, inside the handshake
+timeout every direct client already has.
+
+**Precedence: no stacking.** On a connection whose client address came
+from a PROXY header, the client's `X-Forwarded-For` is never read,
+whatever `trusted_proxies` holds, even when the carried address is
+itself in `trusted_proxies`, and neither is its `X-Forwarded-Proto`: the
+scheme of such a connection is the one Lorica sees, `https` when it
+terminated TLS and `http` otherwise. A trusted peer whose header carried no
+address (`LOCAL`, `UNKNOWN`) or that sent none under `optional` is a
+direct connection from that peer and follows the `trusted_proxies` rule
+on its socket address, as before. The two lists may overlap; nothing
+refuses it. Upstream, `X-Real-IP` is the client address and Lorica
+appends it to whatever `X-Forwarded-For` the client sent, exactly as for
+a direct connection, so a backend that reads the rightmost entry gets
+the same guarantee with or without a balancer in front.
+
+**Behind a balancer that terminates TLS.** A balancer that decrypts
+HTTPS, then sends a PROXY header and plain HTTP to Lorica's HTTP
+listener, produces connections Lorica sees as `http`. Lorica does not
+read the balancer's `X-Forwarded-Proto`, by the precedence rule above,
+nor the TLS flag of a PROXY v2 header (`PP2_TYPE_SSL`), which any peer
+in the trust list could set. On such a listener a route with
+`force_https` redirects every request to `https://` and the browser
+loops, and backends receive `X-Forwarded-Proto: http`. Pick one of:
+
+- TLS passthrough (recommended): the balancer forwards the encrypted
+  bytes with the PROXY header to Lorica's HTTPS listener, and Lorica
+  terminates TLS. The scheme is `https`, the client address comes from
+  the header, and the certificate, mTLS and SNI routing stay Lorica's.
+- A balancer that terminates TLS and speaks HTTP: leave PROXY `off` on
+  that listener and list the balancer in `trusted_proxies`. Its
+  `X-Forwarded-For` and `X-Forwarded-Proto` are then believed, under the
+  rules of "The client address (v1.10.10)" below.
+- Keep the PROXY header with TLS terminated at the balancer only for
+  routes without `force_https` whose backends do not depend on the
+  scheme.
+
+**What changes for `connection_allow_cidrs`.** For a trusted peer, the
+global connection filter and the per-IP connection cap run on the
+carried client address, after the header, and the balancer itself is
+not filtered: the trust list is its gate. A node in allowlist mode does
+not need the balancer in `connection_allow_cidrs`, and does need the
+real clients there. Turning PROXY on therefore changes what that list is
+matched against; review it in the same change.
+
+**Bounds.** The header is read only from a trusted peer, at most 4,096
+bytes, complete within 5 s of accept (constants of
+`lorica-core/src/protocols/proxy_protocol.rs`, shared with the stream
+listeners). A v2 header's TLVs are checked for structure and otherwise
+ignored, and an IPv4-mapped carried address is read as IPv4. The
+balancer's own address is not in the access log; it appears in the
+refusal log.
+
+**Node-local, on purpose.** The three settings never replicate, like
+`trusted_proxies`: a replicated trust list would let one control-plane
+compromise make every edge trust forged addresses from a network of
+the attacker's choosing. Set them on each node. On a follower, whose
+local writes are refused, set them before enrollment or inside a
+break-glass window ([cluster.md](cluster.md#follower-read-only-and-break-glass)).
+They are refused on every automation and MCP surface: they are not on
+the admin tier's settings allowlist, and a test keeps every
+`proxy_protocol_` key off it.
+
+**Watching it.** Every header read ends in one outcome of the closed
+`ProxyHeaderOutcome` enum (`lorica-core/src/listeners/proxy_protocol.rs`):
+an accepted one (a v1 or v2 header with an address, a header with none,
+no header under `optional`) or a refusal (a header from an untrusted
+peer, none under `required`, malformed, oversized, unsupported, or too
+late). They are counted per listener (`http`, `https`) on
+`lorica_proxy_protocol_accepted_total{listener,kind}` and
+`lorica_proxy_protocol_refused_total{listener,reason}`, summed across
+workers. A refusal also writes a `warn` line with the listener, the
+reason, the socket peer and the parser's detail, at most one per
+listener and reason every 10 s, then one line counting what the window
+held back, so a spoofing attempt cannot set the log's write rate. A
+rising `untrusted_peer` count is someone sending headers from outside
+the trust list.
+
+**Loopback.** Never trusted by default. Putting `127.0.0.1/32` or
+`::1/128` in the trust list lets any local process present any client
+address to that listener; do it only for the 443 hairpin of a stream in
+front of Lorica's own HTTPS listener, with that listener in `optional`
+so local tools that send no header keep working as the loopback client
+they are.
+
+Streams have a PROXY accept of their own, per stream and replicated with
+it, with no `optional` mode and never on UDP; [streams.md](streams.md)
+describes it.
 
 ### Request authority validation
 
@@ -502,7 +682,7 @@ body, and only one of them moved:
 | Cap | Scope | Applies to | Over the cap |
 |-----|-------|-----------|--------------|
 | `max_request_body_bytes` | per route, operator-set | every body | `413`, always |
-| WAF scan window (1 MiB, compiled in) | per route, fixed | inspectable bodies only | `413` in Blocking, `BodyTruncated` event plus a partial scan in Detection |
+| WAF scan window (`waf_body_scan_max_bytes`, 1 MiB when unset) | per route, operator-set since v1.8.0 | inspectable bodies only | `413` in Blocking, `BodyTruncated` event plus a partial scan in Detection |
 
 So an inspectable body is bounded by both, and a non-inspectable body
 by `max_request_body_bytes` alone. Set it: with the WAF no longer
@@ -555,19 +735,26 @@ per request before any stage can answer it:
   entry that is not an IP stops the reading at the trusted hop that wrote
   it. What a client writes into the header itself sits left of what the
   trusted proxy appends, so it is never picked.
+- On a connection whose client address came from a PROXY header (v1.11.0,
+  see "Client address from a PROXY header" above), the carried address.
+  `X-Forwarded-For` is ignored whatever `trusted_proxies` holds, even when
+  the balancer or the carried address is in it: the balancer already
+  named the client, and a header the client wrote cannot override it.
+  This is one rule for both headers, applied in one place.
 
 The result is only as narrow as `trusted_proxies`: a range clients can
 also connect from, or a front proxy that passes the header through
 without appending, lets a client choose its address again.
 
 `X-Forwarded-Proto` follows the same trust. On a plain-HTTP connection
-from a peer inside `trusted_proxies`, its value decides the scheme
-`force_https` and `redirect_hostname` see and the `X-Forwarded-Proto`
-sent upstream, provided it is `http` or `https`; any other value is
-ignored. From any other peer the header is ignored and a plain-HTTP
-connection is `http`, so a client cannot skip `force_https` or tell a
-backend its connection was encrypted. A connection Lorica terminated
-TLS on is `https` whatever the header says.
+from a peer inside `trusted_proxies` that did not come through a PROXY
+header, its value decides the scheme `force_https` and
+`redirect_hostname` see and the `X-Forwarded-Proto` sent upstream,
+provided it is `http` or `https`; any other value is ignored. From any
+other peer, and on a PROXY-header connection, the header is ignored and
+a plain-HTTP connection is `http`, so a client cannot skip `force_https`
+or tell a backend its connection was encrypted. A connection Lorica
+terminated TLS on is `https` whatever the header says.
 
 Up to 1.10.9 the header was believed from any peer. A deployment behind
 a proxy that terminates TLS and forwards plain HTTP to a `force_https`
@@ -683,20 +870,21 @@ companion `style-src-attr 'unsafe-inline'` keeps Svelte's runtime inline
 ## Fuzz Testing
 
 Fuzz targets are set up for:
-1. **HTTP request parsing** - malformed headers, oversized requests
-2. **API JSON input** - invalid JSON, extreme values, nested objects
-3. **WAF rule evaluation** - crafted attack payloads
+1. **API JSON input** (`fuzz_api_input`) - invalid JSON, extreme values, nested objects
+2. **WAF rule evaluation** (`fuzz_waf_evaluate`) - crafted attack payloads
+3. **OCSP response parsing** (`fuzz_ocsp_response`) - the hand-rolled DER decoding of a stapled response
+4. **PROXY protocol headers** (`fuzz_proxy_protocol`, v1.11.0) - the v1 and v2 parser and the signature check a listener runs on its first bytes: no panic, a header never longer than its input or the 4 KiB bound, and the same verdict however the bytes are split
+
+The `Fuzz Testing` workflow (`.github/workflows/fuzz.yml`) runs every
+target of its matrix weekly; that matrix, not this list, is what runs.
 
 Run fuzz tests (requires nightly Rust):
 ```bash
 # Install cargo-fuzz
 cargo install cargo-fuzz
 
-# Run HTTP parser fuzz target
-cargo +nightly fuzz run fuzz_http_parse -- -max_total_time=3600
-
-# Run API input fuzz target
-cargo +nightly fuzz run fuzz_api_input -- -max_total_time=3600
+# Run one target, for example the PROXY protocol parser
+cargo +nightly fuzz run fuzz_proxy_protocol -- -max_total_time=3600
 ```
 
 Fuzz targets are in `fuzz/` directory (not included in release builds).

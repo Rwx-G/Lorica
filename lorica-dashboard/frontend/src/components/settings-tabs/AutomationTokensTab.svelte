@@ -89,7 +89,9 @@
     type AutomationTokenResponse,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
+  import { formatDateTime } from '../../lib/format';
   import { isSuperAdmin } from '../../lib/auth';
 
   interface Props {
@@ -98,6 +100,9 @@
   }
 
   let { expanded, toggleSection }: Props = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
 
   let tokens = $state<AutomationTokenResponse[]>([]);
   let loading = $state(false);
@@ -164,10 +169,16 @@
   }
 
   async function create(): Promise<void> {
-    saving = true;
     formError = '';
     const lifetime = formLifetimeDays.trim();
     const maxTtl = formMaxTtlSeconds.trim();
+    // Text inputs, not number ones: a number input hands the binding a
+    // number (or null), and the trims below would throw on it.
+    if (![lifetime, maxTtl].every((value) => value === '' || /^\d+$/.test(value))) {
+      formError = 'Lifetime and TTL ceiling take a whole number, or nothing for the default.';
+      return;
+    }
+    saving = true;
     // Omitted fields are omitted, never sent as null: the API takes an
     // absent field as "use the model's default", and the model owns
     // every cap. The form restates none of them, so a refusal here is
@@ -236,14 +247,11 @@
     }
   }
 
-  function when(value: string | null): string {
-    return value === null ? 'never' : new Date(value).toLocaleString();
-  }
 </script>
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Automation Tokens</h2>
+    <h2>Automation tokens</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
@@ -304,8 +312,8 @@
                     <span class="text-muted">not applicable</span>
                   {/if}
                 </td>
-                <td class="text-muted">{when(token.expires_at)}</td>
-                <td class="text-muted">{when(token.last_used_at)}</td>
+                <td class="text-muted">{formatDateTime(token.expires_at)}</td>
+                <td class="text-muted">{formatDateTime(token.last_used_at)}</td>
                 <td class="settings-actions-cell">
                   {#if $isSuperAdmin && token.revoked_at === null}
                     <button
@@ -342,10 +350,12 @@
     onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}
     role="dialog"
     aria-modal="true"
+    aria-labelledby={dialogTitleId}
     tabindex="-1"
+    {@attach modalFocus}
   >
     <div class="settings-dialog" role="document">
-      <h3>Create Automation Token</h3>
+      <h3 id={dialogTitleId}>Create Automation Token</h3>
 
       <div class="settings-form-row">
         <label for="automation-token-name">Name <span class="settings-required">*</span></label>
@@ -439,7 +449,8 @@
         <label for="automation-token-lifetime">Lifetime (days)</label>
         <input
           id="automation-token-lifetime"
-          type="number"
+          type="text"
+          inputmode="numeric"
           bind:value={formLifetimeDays}
           placeholder="365"
           autocomplete="off"
@@ -451,7 +462,8 @@
         <label for="automation-token-max-ttl">Environment TTL ceiling (seconds)</label>
         <input
           id="automation-token-max-ttl"
-          type="number"
+          type="text"
+          inputmode="numeric"
           bind:value={formMaxTtlSeconds}
           placeholder="604800"
           autocomplete="off"
@@ -480,7 +492,7 @@
   credential they just created. Only the explicit button closes it.
 -->
 {#if mintedToken !== null}
-  <div class="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="minted-token-title">
+  <div class="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="minted-token-title" tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
       <h3 id="minted-token-title">Copy this token now</h3>
       <p class="warning" role="alert">
@@ -521,11 +533,11 @@
   }
   .badge-scope {
     background: var(--color-primary-subtle);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
   }
   .badge-revoked {
     background: var(--color-red);
-    color: white;
+    color: var(--color-text-on-solid);
   }
 
   tr.revoked {
@@ -567,7 +579,7 @@
   }
 
   .tier-warning {
-    color: var(--color-orange);
+    color: var(--color-orange-text);
     font-size: 0.8125rem;
     line-height: 1.5;
   }
@@ -589,10 +601,4 @@
     user-select: all;
   }
 
-  .field-error {
-    display: block;
-    color: var(--color-red);
-    font-size: var(--text-xs);
-    margin-top: 0.25rem;
-  }
 </style>

@@ -51,6 +51,10 @@ mod tests {
             cors_allowed_methods: Vec::new(),
             cors_max_age_s: None,
             compression_enabled: false,
+            compression_encodings: crate::models::default_compression_encodings(),
+            compression_gzip_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_brotli_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
+            compression_zstd_level: crate::models::DEFAULT_COMPRESSION_LEVEL,
             retry_attempts: None,
             cache_enabled: false,
             cache_ttl_s: 300,
@@ -103,6 +107,7 @@ mod tests {
             health_check_enabled: true,
             health_check_interval_s: 10,
             health_check_path: None,
+            health_check: crate::models::HealthCheck::TcpConnect,
             lifecycle_state: LifecycleState::Normal,
             active_connections: 0,
             tls_upstream: false,
@@ -542,6 +547,299 @@ mod tests {
             .get_backend(&backend.id)
             .expect("test setup: backend fetch")
             .is_none());
+    }
+
+    /// Every stored column of the backend `id`, by name, as SQLite holds it.
+    fn stored_backend_columns(
+        store: &ConfigStore,
+        id: &str,
+    ) -> std::collections::BTreeMap<String, rusqlite::types::Value> {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT * FROM backends WHERE id = ?1")
+            .expect("test setup: statement prepares");
+        let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+        stmt.query_row([id], |row| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| Ok((name.clone(), row.get(index)?)))
+                .collect()
+        })
+        .expect("test setup: backend row read")
+    }
+
+    fn assert_only_columns_changed(
+        before: &std::collections::BTreeMap<String, rusqlite::types::Value>,
+        after: &std::collections::BTreeMap<String, rusqlite::types::Value>,
+        written: &[&str],
+    ) {
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        for (column, value) in before {
+            if written.contains(&column.as_str()) {
+                assert_ne!(&after[column], value, "{column} was written");
+            } else {
+                assert_eq!(&after[column], value, "{column} left as it was");
+            }
+        }
+    }
+
+    #[test]
+    fn set_backend_health_status_writes_the_status_and_nothing_else() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut backend = make_backend();
+        backend.health_check_path = Some("/healthz".into());
+        backend.health_check = HealthCheck::Http {
+            path: "/healthz".into(),
+        };
+        store
+            .create_backend(&backend)
+            .expect("test setup: backend inserts");
+        let before = stored_backend_columns(&store, &backend.id);
+
+        store
+            .set_backend_health_status(&backend.id, &HealthStatus::Down)
+            .expect("status stored");
+
+        let after = stored_backend_columns(&store, &backend.id);
+        assert_only_columns_changed(&before, &after, &["health_status"]);
+        let fetched = store
+            .get_backend(&backend.id)
+            .expect("test setup: backend fetch")
+            .expect("test setup: value present");
+        assert_eq!(fetched.health_status, HealthStatus::Down);
+    }
+
+    #[test]
+    fn set_backend_lifecycle_state_writes_the_state_and_its_timestamp_and_nothing_else() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut backend = make_backend();
+        backend.lifecycle_state = LifecycleState::Closing;
+        backend.updated_at = Utc::now() - chrono::Duration::hours(1);
+        store
+            .create_backend(&backend)
+            .expect("test setup: backend inserts");
+        let before = stored_backend_columns(&store, &backend.id);
+        let closed_at = Utc::now();
+
+        store
+            .set_backend_lifecycle_state(&backend.id, &LifecycleState::Closed, closed_at)
+            .expect("lifecycle state stored");
+
+        let after = stored_backend_columns(&store, &backend.id);
+        assert_only_columns_changed(&before, &after, &["lifecycle_state", "updated_at"]);
+        let fetched = store
+            .get_backend(&backend.id)
+            .expect("test setup: backend fetch")
+            .expect("test setup: value present");
+        assert_eq!(fetched.lifecycle_state, LifecycleState::Closed);
+        assert_eq!(fetched.updated_at.timestamp(), closed_at.timestamp());
+    }
+
+    #[test]
+    fn the_health_loop_writers_refuse_an_unknown_backend() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        assert!(matches!(
+            store.set_backend_health_status("missing", &HealthStatus::Down),
+            Err(crate::error::ConfigError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.set_backend_lifecycle_state("missing", &LifecycleState::Closed, Utc::now()),
+            Err(crate::error::ConfigError::NotFound(_))
+        ));
+    }
+
+    // ---- Send/expect health checks (Story 12.7) ----
+
+    /// A custom check sending `send` and expecting `+` as a prefix.
+    fn custom_check(send: &str) -> HealthCheck {
+        HealthCheck::TcpSendExpect {
+            send: Some(Payload::Text(send.to_string())),
+            expect: vec![Expectation {
+                anchor: MatchAnchor::Prefix,
+                bytes: Payload::Text("+".to_string()),
+            }],
+            timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
+        }
+    }
+
+    fn oversized_check() -> HealthCheck {
+        custom_check(&"a".repeat(SEND_MAX_BYTES + 1))
+    }
+
+    fn assert_refused_naming(result: crate::error::Result<()>, field: &str) {
+        match result {
+            Err(crate::error::ConfigError::Validation(reason)) => {
+                assert!(reason.contains(field), "{reason}");
+            }
+            other => panic!("expected a validation refusal naming {field}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn both_store_writers_refuse_an_invalid_health_check() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut backend = make_backend();
+        backend.set_health_check(oversized_check());
+        assert_refused_naming(store.create_backend(&backend), "health_check.send");
+        assert!(store
+            .get_backend(&backend.id)
+            .expect("test setup: backend read")
+            .is_none());
+
+        backend.set_health_check(custom_check("PING\r\n"));
+        store
+            .create_backend(&backend)
+            .expect("a valid custom check is stored");
+        let mut edited = backend.clone();
+        edited.set_health_check(oversized_check());
+        assert_refused_naming(store.update_backend(&edited), "health_check.send");
+
+        let mut tls = backend.clone();
+        tls.tls_upstream = true;
+        assert_refused_naming(store.update_backend(&tls), "tls_upstream");
+
+        let stored = store
+            .get_backend(&backend.id)
+            .expect("test setup: backend read")
+            .expect("test setup: backend kept");
+        assert_eq!(stored.health_check, custom_check("PING\r\n"));
+        assert!(!stored.tls_upstream);
+    }
+
+    /// The rollback rule of Story 12.7 D-5: a definition this binary
+    /// cannot parse (a later release's kind or template) is probed by
+    /// the legacy path and survives the health loop's writes untouched,
+    /// so a rollback does not destroy it within a few cycles.
+    #[test]
+    fn a_status_flip_keeps_a_definition_this_binary_cannot_parse_byte_for_byte() {
+        const LATER_RELEASE: &str =
+            r#"{"kind":"tcp_template","template":"memcached_stats","timeout_ms":500}"#;
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let backend = make_backend();
+        store
+            .create_backend(&backend)
+            .expect("test setup: backend inserts");
+        store
+            .conn
+            .execute(
+                "UPDATE backends SET health_check_json = ?1 WHERE id = ?2",
+                rusqlite::params![LATER_RELEASE, backend.id],
+            )
+            .expect("test setup: a later release's definition");
+        assert_eq!(
+            store
+                .get_backend(&backend.id)
+                .expect("an unknown definition is not a corrupt row")
+                .expect("test setup: backend kept")
+                .health_check,
+            HealthCheck::TcpConnect,
+            "read by the legacy path"
+        );
+
+        store
+            .set_backend_health_status(&backend.id, &HealthStatus::Down)
+            .expect("status stored");
+        store
+            .set_backend_lifecycle_state(&backend.id, &LifecycleState::Closing, Utc::now())
+            .expect("lifecycle stored");
+
+        let kept: String = store
+            .conn
+            .query_row(
+                "SELECT health_check_json FROM backends WHERE id = ?1",
+                rusqlite::params![backend.id],
+                |row| row.get(0),
+            )
+            .expect("test setup: column read");
+        assert_eq!(kept, LATER_RELEASE);
+    }
+
+    #[test]
+    fn a_replica_with_an_oversized_payload_is_refused_naming_the_backend() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut backend = make_backend();
+        backend.set_health_check(custom_check("PING\r\n"));
+        store
+            .create_backend(&backend)
+            .expect("test setup: backend inserts");
+        let mut cfg = crate::canonical::canonical_config(&store).expect("test setup: snapshot");
+        let blob = crate::canonical::encode_canonical(&cfg).expect("test setup: encode");
+        ConfigStore::prepare_replica(&blob, &crate::canonical::sha256_hex(&blob))
+            .expect("a valid custom check replicates");
+
+        cfg.backends[0].set_health_check(oversized_check());
+        let blob = crate::canonical::encode_canonical(&cfg).expect("test setup: encode");
+        match ConfigStore::prepare_replica(&blob, &crate::canonical::sha256_hex(&blob)) {
+            Err(crate::ReplicaError::Refused(reason)) => {
+                assert!(
+                    reason.contains(&format!("backend {}", backend.id))
+                        && reason.contains("health_check.send"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_import_with_an_oversized_payload_is_refused_naming_the_backend() {
+        const MARKER: &str = "send-expect-marker";
+        let source = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut backend = make_backend();
+        backend.set_health_check(HealthCheck::TcpSendExpect {
+            send: Some(Payload::Text(MARKER.to_string())),
+            expect: vec![
+                Expectation {
+                    anchor: MatchAnchor::Prefix,
+                    bytes: Payload::Hex("2b".to_string()),
+                },
+                Expectation {
+                    anchor: MatchAnchor::Contains,
+                    bytes: Payload::Text("PONG".to_string()),
+                },
+            ],
+            timeout_ms: 2_000,
+        });
+        source
+            .create_backend(&backend)
+            .expect("test setup: backend inserts");
+        let exported = export_to_toml(&source).expect("test setup: export");
+        let data = parse_toml(&exported).expect("a custom check exports and imports");
+        assert_eq!(data.backends[0].health_check, backend.health_check);
+
+        let target = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let resident = make_backend();
+        target
+            .create_backend(&resident)
+            .expect("test setup: the target's own backend");
+
+        let oversized = exported.replace(MARKER, &"a".repeat(SEND_MAX_BYTES + 1));
+        let reason = parse_toml(&oversized)
+            .expect_err("an oversized payload is refused")
+            .to_string();
+        assert!(
+            reason.contains(&format!("backend '{}'", backend.id))
+                && reason.contains("health_check.send"),
+            "{reason}"
+        );
+
+        let mut built_elsewhere = data;
+        built_elsewhere.backends[0].set_health_check(oversized_check());
+        assert_refused_naming(
+            import_to_store(&target, &built_elsewhere).map(|_| ()),
+            &format!("backend '{}'", backend.id),
+        );
+        assert!(
+            target
+                .get_backend(&resident.id)
+                .expect("test setup: backend read")
+                .is_some(),
+            "the refusal came before the store was cleared"
+        );
     }
 
     // ---- Route-Backend links ----
@@ -1184,6 +1482,265 @@ created_at = "2026-01-01T00:00:00Z"
         assert_eq!(fetched.trusted_proxies.len(), 2);
         assert_eq!(fetched.trusted_proxies[0], "192.168.0.0/16");
         assert_eq!(fetched.trusted_proxies[1], "10.0.0.1");
+    }
+
+    // ---- PROXY protocol settings (Story 12.8) ----
+
+    const PROXY_PROTOCOL_MODES: [ProxyProtocolMode; 3] = [
+        ProxyProtocolMode::Off,
+        ProxyProtocolMode::Required,
+        ProxyProtocolMode::Optional,
+    ];
+
+    #[test]
+    fn test_proxy_protocol_settings_default_off_and_empty() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let settings = store
+            .get_global_settings()
+            .expect("test setup: global settings fetch");
+        assert_eq!(settings.proxy_protocol_http, ProxyProtocolMode::Off);
+        assert_eq!(settings.proxy_protocol_https, ProxyProtocolMode::Off);
+        assert!(settings.proxy_protocol_trusted_cidrs.is_empty());
+        assert!(settings.validate_proxy_protocol().is_ok());
+    }
+
+    #[test]
+    fn test_proxy_protocol_settings_round_trip() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        for http in PROXY_PROTOCOL_MODES {
+            for https in PROXY_PROTOCOL_MODES {
+                let settings = GlobalSettings {
+                    proxy_protocol_http: http,
+                    proxy_protocol_https: https,
+                    proxy_protocol_trusted_cidrs: vec![
+                        "10.0.0.0/24".to_string(),
+                        "2001:db8::1".to_string(),
+                    ],
+                    ..GlobalSettings::default()
+                };
+                store
+                    .update_global_settings(&settings)
+                    .expect("test setup: global settings update");
+                let fetched = store
+                    .get_global_settings()
+                    .expect("test setup: global settings fetch");
+                assert_eq!(fetched.proxy_protocol_http, http);
+                assert_eq!(fetched.proxy_protocol_https, https);
+                assert_eq!(
+                    fetched.proxy_protocol_trusted_cidrs,
+                    settings.proxy_protocol_trusted_cidrs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_an_unknown_stored_proxy_protocol_mode_is_corrupt() {
+        for key in ["proxy_protocol_http", "proxy_protocol_https"] {
+            let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO global_settings (key, value) VALUES (?1, 'sometimes')",
+                    rusqlite::params![key],
+                )
+                .expect("test setup: raw row");
+            let err = store
+                .get_global_settings()
+                .expect_err("an unknown mode is not read as off");
+            assert!(
+                matches!(err, crate::error::ConfigError::Corrupt(_)),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_proxy_protocol_settings_survive_export_and_import() {
+        let store1 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let settings = GlobalSettings {
+            proxy_protocol_http: ProxyProtocolMode::Optional,
+            proxy_protocol_https: ProxyProtocolMode::Required,
+            proxy_protocol_trusted_cidrs: vec!["192.0.2.0/28".to_string()],
+            ..GlobalSettings::default()
+        };
+        store1
+            .update_global_settings(&settings)
+            .expect("test setup: global settings update");
+        let toml_str = export_to_toml(&store1).expect("test setup: toml export succeeds");
+
+        let store2 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let data = parse_toml(&toml_str).expect("the export imports");
+        import_to_store(&store2, &data).expect("test setup: import succeeds");
+        let fetched = store2
+            .get_global_settings()
+            .expect("test setup: global settings fetch");
+        assert_eq!(fetched.proxy_protocol_http, ProxyProtocolMode::Optional);
+        assert_eq!(fetched.proxy_protocol_https, ProxyProtocolMode::Required);
+        assert_eq!(fetched.proxy_protocol_trusted_cidrs, ["192.0.2.0/28"]);
+    }
+
+    #[test]
+    fn test_an_export_without_proxy_protocol_settings_imports_with_it_off() {
+        let toml_str = "version = 1\n\n\
+                        [global_settings]\n\
+                        management_port = 9443\n\
+                        log_level = \"info\"\n\
+                        default_health_check_interval_s = 10\n";
+        let data = parse_toml(toml_str).expect("an older export imports");
+        assert_eq!(
+            data.global_settings.proxy_protocol_http,
+            ProxyProtocolMode::Off
+        );
+        assert_eq!(
+            data.global_settings.proxy_protocol_https,
+            ProxyProtocolMode::Off
+        );
+        assert!(data.global_settings.proxy_protocol_trusted_cidrs.is_empty());
+    }
+
+    #[test]
+    fn test_import_refuses_an_unusable_proxy_protocol_configuration() {
+        for (extra, reason) in [
+            ("proxy_protocol_trusted_cidrs = [\"0.0.0.0/0\"]", "a v4 /0"),
+            ("proxy_protocol_trusted_cidrs = [\"::/0\"]", "a v6 /0"),
+            (
+                "proxy_protocol_https = \"required\"",
+                "a mode on with no peer",
+            ),
+            (
+                "proxy_protocol_http = \"optional\"",
+                "a mode on with no peer",
+            ),
+        ] {
+            let toml_str = format!(
+                "version = 1\n\n\
+                 [global_settings]\n\
+                 management_port = 9443\n\
+                 log_level = \"info\"\n\
+                 default_health_check_interval_s = 10\n\
+                 {extra}\n"
+            );
+            let err = parse_toml(&toml_str).expect_err(reason).to_string();
+            assert!(err.contains("proxy_protocol_trusted_cidrs"), "{err}");
+        }
+    }
+
+    /// The export of `route` as a TOML document to edit.
+    fn exported_with(route: &Route) -> toml::Value {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        store.create_route(route).expect("test setup: route");
+        toml::from_str(&export_to_toml(&store).expect("test setup: export"))
+            .expect("test setup: the export is TOML")
+    }
+
+    #[test]
+    fn test_route_compression_settings_survive_export_and_import() {
+        let mut route = make_route();
+        route.compression_enabled = true;
+        route.compression_encodings = vec![CompressionEncoding::Brotli, CompressionEncoding::Gzip];
+        route.compression_gzip_level = 1;
+        route.compression_brotli_level = 11;
+        route.compression_zstd_level = 19;
+        let toml_str = toml::to_string(&exported_with(&route)).expect("re-encode");
+
+        let target = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let data = parse_toml(&toml_str).expect("the export imports");
+        import_to_store(&target, &data).expect("test setup: import succeeds");
+        let imported = target
+            .get_route(&route.id)
+            .expect("route reads")
+            .expect("route imported");
+        assert_eq!(imported.compression_encodings, route.compression_encodings);
+        assert_eq!(imported.compression_gzip_level, 1);
+        assert_eq!(imported.compression_brotli_level, 11);
+        assert_eq!(imported.compression_zstd_level, 19);
+    }
+
+    #[test]
+    fn test_a_route_exported_before_the_compression_settings_imports_with_the_defaults() {
+        let mut document = exported_with(&make_route());
+        let route = document
+            .get_mut("routes")
+            .and_then(|routes| routes.as_array_mut())
+            .and_then(|routes| routes.first_mut())
+            .and_then(|route| route.as_table_mut())
+            .expect("test setup: the export carries the route");
+        for field in [
+            "compression_encodings",
+            "compression_gzip_level",
+            "compression_brotli_level",
+            "compression_zstd_level",
+        ] {
+            assert!(
+                route.remove(field).is_some(),
+                "test setup: {field} exported"
+            );
+        }
+        let data = parse_toml(&toml::to_string(&document).expect("re-encode"))
+            .expect("an older export imports");
+        let imported = &data.routes[0];
+        assert_eq!(
+            imported.compression_encodings,
+            default_compression_encodings()
+        );
+        for encoding in CompressionEncoding::ALL {
+            assert_eq!(
+                imported.compression_level(encoding),
+                DEFAULT_COMPRESSION_LEVEL
+            );
+        }
+    }
+
+    #[test]
+    fn test_an_import_preview_reports_a_changed_compression_setting() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let route = make_route();
+        store.create_route(&route).expect("test setup: route");
+        let toml_str = export_to_toml(&store).expect("test setup: export");
+        let unchanged = crate::import::parse_toml_for_preview(&toml_str).expect("preview");
+        assert!(crate::diff::compute_diff(&store, &unchanged)
+            .expect("diff")
+            .routes
+            .is_empty());
+
+        let edits: [fn(&mut Route); 5] = [
+            |r| r.compression_enabled = !r.compression_enabled,
+            |r| r.compression_encodings = vec![CompressionEncoding::Zstd],
+            |r| r.compression_gzip_level = 1,
+            |r| r.compression_brotli_level = 11,
+            |r| r.compression_zstd_level = 19,
+        ];
+        for edit in edits {
+            let mut incoming = crate::import::parse_toml_for_preview(&toml_str).expect("preview");
+            edit(&mut incoming.routes[0]);
+            let diff = crate::diff::compute_diff(&store, &incoming).expect("diff");
+            assert_eq!(diff.routes.modified.len(), 1, "{:?}", diff.routes);
+        }
+    }
+
+    #[test]
+    fn test_import_refuses_compression_settings_the_api_refuses() {
+        for (field, value) in [
+            ("compression_gzip_level", toml::Value::Integer(10)),
+            ("compression_brotli_level", toml::Value::Integer(0)),
+            ("compression_zstd_level", toml::Value::Integer(22)),
+            ("compression_encodings", toml::Value::Array(Vec::new())),
+        ] {
+            let mut document = exported_with(&make_route());
+            document
+                .get_mut("routes")
+                .and_then(|routes| routes.as_array_mut())
+                .and_then(|routes| routes.first_mut())
+                .and_then(|route| route.as_table_mut())
+                .expect("test setup: the export carries the route")
+                .insert(field.to_string(), value);
+            let err = parse_toml(&toml::to_string(&document).expect("re-encode"))
+                .expect_err(field)
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
+        }
     }
 
     #[test]
@@ -2964,14 +3521,23 @@ cert_critical_days = 3
     // ---- Backend address validation ----
 
     #[test]
-    fn test_backend_address_missing_port_rejected() {
+    fn test_backend_address_without_port_needs_checks_off() {
+        // Since Story 12.1 (D-6) a portless address is a backend for
+        // port-range streams, which supply the port. It has nothing to
+        // probe, so it is refused while active checks are on.
         let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
         let mut backend = make_backend();
         backend.address = "192.168.1.10".into(); // no port
-        let result = store.create_backend(&backend);
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("ip:port"));
+        backend.health_check_enabled = true;
+        let err = store
+            .create_backend(&backend)
+            .expect_err("a portless backend with checks on is refused")
+            .to_string();
+        assert!(err.contains("no port to probe"), "{err}");
+        backend.health_check_enabled = false;
+        store
+            .create_backend(&backend)
+            .expect("a portless backend with checks off is stored");
     }
 
     #[test]
@@ -4362,6 +4928,7 @@ cert_critical_days = 3
             applied_config_hash: String::new(),
             cert_not_after: now + chrono::Duration::days(90),
             revoked_at: None,
+            reserved_ports: None,
         }
     }
 
@@ -4456,6 +5023,7 @@ cert_critical_days = 3
                 last_seen_at: now,
                 applied_config_generation: 7,
                 applied_config_hash: "cafebabe".to_string(),
+                reserved_ports: None,
             })
             .expect("touch");
         let node = store.get_cluster_node("n1").expect("read").expect("row");
@@ -4557,6 +5125,7 @@ cert_critical_days = 3
                     last_seen_at: now,
                     applied_config_generation: 9,
                     applied_config_hash: "deadbeef".to_string(),
+                    reserved_ports: None,
                 },
                 crate::store::LiveNodeFacts {
                     node_id: "ghost".to_string(),
@@ -4566,6 +5135,7 @@ cert_critical_days = 3
                     last_seen_at: now,
                     applied_config_generation: 0,
                     applied_config_hash: String::new(),
+                    reserved_ports: None,
                 },
             ])
             .expect("batch touch");
@@ -4619,6 +5189,33 @@ cert_critical_days = 3
         // Leaving wipes the identity.
         let store = ConfigStore::open_in_memory().expect("store");
         assert!(!store.delete_cluster_identity().expect("delete absent"));
+    }
+
+    #[test]
+    fn leaving_the_fleet_resets_every_telemetry_cursor() {
+        let store = ConfigStore::open_in_memory().expect("store");
+        for (position, cursor) in crate::TelemetryCursor::ALL.into_iter().enumerate() {
+            store
+                .advance_telemetry_cursor(cursor, position as u64 + 10)
+                .expect("advance");
+        }
+        let keys: std::collections::BTreeSet<&str> = crate::TelemetryCursor::ALL
+            .iter()
+            .map(|cursor| cursor.as_key())
+            .collect();
+        assert_eq!(
+            keys.len(),
+            crate::TelemetryCursor::ALL.len(),
+            "one key per cursor"
+        );
+        store.delete_cluster_identity().expect("leave");
+        for cursor in crate::TelemetryCursor::ALL {
+            assert_eq!(
+                store.telemetry_cursor(cursor).expect("read"),
+                0,
+                "{cursor:?}"
+            );
+        }
     }
     /// One writer's slice of a minute, for `merge_sla_bucket` tests.
     fn sla_slice(
@@ -4796,6 +5393,327 @@ cert_critical_days = 3
             .query_sla_buckets("r-sla-history", &from, &to, "passive")
             .expect("query")
             .is_empty());
+    }
+
+    // ---- Story 12.9: stream SLA ----
+
+    /// A stored TCP stream for the stream SLA tests, and its id.
+    fn stored_stream(store: &ConfigStore, label: &str) -> String {
+        let stream = crate::models::sample_stream(label, label, StreamProtocol::Tcp, 5432);
+        store.create_stream(&stream).expect("test setup: stream");
+        stream.id
+    }
+
+    fn this_minute() -> chrono::DateTime<Utc> {
+        Utc::now()
+            .with_nanosecond(0)
+            .expect("test setup")
+            .with_second(0)
+            .expect("test setup")
+    }
+
+    /// One writer's slice of a minute: `judged` connections, `failed` of
+    /// them failed, and every connected one at `latency_ms`, or nothing
+    /// connected when `latency_ms` is `None` (a UDP slice).
+    fn stream_sla_slice(
+        stream_id: &str,
+        minute: chrono::DateTime<Utc>,
+        judged: i64,
+        failed: i64,
+        latency_ms: Option<i64>,
+    ) -> StreamSlaBucket {
+        let config = StreamSlaConfig::default_for_stream(stream_id);
+        let mut bucket = StreamSlaBucket::empty(&config, minute, "passive");
+        bucket.judged_count = judged;
+        bucket.success_count = judged - failed;
+        bucket.failure_count = failed;
+        if let Some(latency) = latency_ms {
+            let connected = judged - failed;
+            bucket.connected_count = connected;
+            bucket.connect_latency_sum_ms = Some(latency * connected);
+            bucket.connect_latency_min_ms = Some(latency);
+            bucket.connect_latency_max_ms = Some(latency);
+            bucket.connect_latency_p50_ms = Some(latency);
+            bucket.connect_latency_p95_ms = Some(latency);
+            bucket.connect_latency_p99_ms = Some(latency);
+        }
+        bucket
+    }
+
+    #[test]
+    fn a_stream_without_a_stored_sla_target_reads_the_shipped_default() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let id = stored_stream(&store, "sla-default");
+        let config = store.get_stream_sla_config(&id).expect("read");
+        assert_eq!(config.target_pct, StreamSlaConfig::DEFAULT_TARGET_PCT);
+        assert_eq!(
+            config.max_connect_latency_ms,
+            StreamSlaConfig::DEFAULT_MAX_CONNECT_LATENCY_MS
+        );
+        assert!(store.list_stream_sla_configs().expect("list").is_empty());
+        assert!(config.connect_within_bound(500));
+        assert!(!config.connect_within_bound(501));
+        assert!(!config.connect_within_bound(u64::MAX));
+    }
+
+    #[test]
+    fn a_stream_sla_target_round_trips_and_keeps_its_creation_time() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let id = stored_stream(&store, "sla-upsert");
+        let mut config = StreamSlaConfig::default_for_stream(&id);
+        config.target_pct = 99.0;
+        config.max_connect_latency_ms = 50;
+        store.upsert_stream_sla_config(&config).expect("insert");
+        let stored = store.get_stream_sla_config(&id).expect("read");
+        assert_eq!(stored.target_pct, 99.0);
+        assert_eq!(stored.max_connect_latency_ms, 50);
+
+        let mut edited = stored.clone();
+        edited.target_pct = 95.0;
+        edited.created_at = stored.created_at + chrono::Duration::days(1);
+        store.upsert_stream_sla_config(&edited).expect("update");
+        let reread = store.get_stream_sla_config(&id).expect("read");
+        assert_eq!(reread.target_pct, 95.0);
+        assert_eq!(
+            reread.created_at, stored.created_at,
+            "an edit is not a create"
+        );
+        assert_eq!(store.list_stream_sla_configs().expect("list"), vec![reread]);
+    }
+
+    #[test]
+    fn a_stream_sla_target_for_an_unknown_stream_is_refused() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let config =
+            StreamSlaConfig::default_for_stream(&crate::models::sample_stream_id("no-stream"));
+        assert!(store.upsert_stream_sla_config(&config).is_err());
+    }
+
+    #[test]
+    fn deleting_a_stream_removes_its_sla_target_and_leaves_its_history() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let id = stored_stream(&store, "sla-cascade");
+        let kept = stored_stream(&store, "sla-kept");
+        for stream_id in [&id, &kept] {
+            store
+                .upsert_stream_sla_config(&StreamSlaConfig::default_for_stream(stream_id))
+                .expect("target");
+        }
+        let minute = this_minute();
+        store
+            .merge_stream_sla_bucket(&stream_sla_slice(&id, minute, 4, 0, Some(10)))
+            .expect("bucket");
+
+        store.delete_stream(&id).expect("delete stream");
+        let held: Vec<String> = store
+            .list_stream_sla_configs()
+            .expect("list")
+            .into_iter()
+            .map(|c| c.stream_id)
+            .collect();
+        assert_eq!(held, vec![kept], "the target goes with its stream");
+
+        let from = minute - chrono::Duration::minutes(1);
+        let to = minute + chrono::Duration::minutes(1);
+        assert_eq!(
+            store
+                .query_stream_sla_buckets(&id, &from, &to, "passive")
+                .expect("query")
+                .len(),
+            1,
+            "the history outlives the stream, as a route's does"
+        );
+        assert_eq!(store.prune_sla_buckets(&to).expect("prune"), 1);
+        assert!(store
+            .query_stream_sla_buckets(&id, &from, &to, "passive")
+            .expect("query")
+            .is_empty());
+    }
+
+    #[test]
+    fn the_streams_with_sla_buckets_are_listed_per_source_held_or_not() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let recorded = stored_stream(&store, "sla-recorded");
+        let gone = stored_stream(&store, "sla-gone");
+        let quiet = stored_stream(&store, "sla-quiet");
+        store
+            .upsert_stream_sla_config(&StreamSlaConfig::default_for_stream(&quiet))
+            .expect("a target and no data");
+        let minute = this_minute();
+        for (stream_id, earlier) in [(&recorded, 0), (&recorded, 1), (&gone, 0)] {
+            store
+                .merge_stream_sla_bucket(&stream_sla_slice(
+                    stream_id,
+                    minute - chrono::Duration::minutes(earlier),
+                    1,
+                    0,
+                    None,
+                ))
+                .expect("bucket");
+        }
+        store.delete_stream(&gone).expect("delete stream");
+
+        let listed = store
+            .list_stream_ids_with_sla_buckets("passive")
+            .expect("list");
+        assert_eq!(listed, [recorded, gone].into_iter().collect());
+        assert!(store
+            .list_stream_ids_with_sla_buckets("active")
+            .expect("list")
+            .is_empty());
+    }
+
+    #[test]
+    fn stream_sla_slices_of_one_minute_add_up() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let id = stored_stream(&store, "sla-merge");
+        let minute = this_minute();
+        // Two workers' slices of one minute, and a third with nothing
+        // connected: its NULL latencies must not erase the others'.
+        store
+            .merge_stream_sla_bucket(&stream_sla_slice(&id, minute, 10, 1, Some(40)))
+            .expect("first worker");
+        store
+            .merge_stream_sla_bucket(&stream_sla_slice(&id, minute, 20, 0, Some(90)))
+            .expect("second worker");
+        store
+            .merge_stream_sla_bucket(&stream_sla_slice(&id, minute, 3, 3, None))
+            .expect("a slice where nothing connected");
+
+        let from = minute - chrono::Duration::minutes(1);
+        let to = minute + chrono::Duration::minutes(1);
+        let buckets = store
+            .query_stream_sla_buckets(&id, &from, &to, "passive")
+            .expect("query");
+        assert_eq!(buckets.len(), 1, "one row per minute and source");
+        let b = &buckets[0];
+        assert_eq!(b.judged_count, 33);
+        assert_eq!(b.success_count, 29);
+        assert_eq!(b.failure_count, 4);
+        assert_eq!(b.connected_count, 29);
+        assert_eq!(b.connect_latency_sum_ms, Some(9 * 40 + 20 * 90));
+        assert_eq!(b.connect_latency_min_ms, Some(40));
+        assert_eq!(b.connect_latency_max_ms, Some(90));
+        assert_eq!(b.connect_latency_p50_ms, Some(90));
+        assert_eq!(b.connect_latency_p99_ms, Some(90));
+
+        let summary = store
+            .compute_stream_sla_summary(&id, &from, &to, "1h", "passive")
+            .expect("summary");
+        assert_eq!(summary.judged_count, 33);
+        assert_eq!(summary.success_count, 29);
+        assert_eq!(summary.failure_count, 4);
+        assert_eq!(
+            summary.avg_connect_latency_ms,
+            Some((9.0 * 40.0 + 20.0 * 90.0) / 29.0),
+            "the mean divides by what connected, not by what was judged"
+        );
+        assert_eq!(summary.p95_connect_latency_ms, Some(90));
+        assert_eq!(summary.target_pct, StreamSlaConfig::DEFAULT_TARGET_PCT);
+        assert!(!summary.meets_target);
+    }
+
+    #[test]
+    fn a_udp_stream_sla_reports_availability_without_latency() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let id = stored_stream(&store, "sla-udp");
+        let minute = this_minute();
+        for _ in 0..2 {
+            store
+                .merge_stream_sla_bucket(&stream_sla_slice(&id, minute, 50, 0, None))
+                .expect("a UDP slice");
+        }
+        let from = minute - chrono::Duration::minutes(1);
+        let to = minute + chrono::Duration::minutes(1);
+        let bucket = &store
+            .query_stream_sla_buckets(&id, &from, &to, "passive")
+            .expect("query")[0];
+        assert_eq!(bucket.judged_count, 100);
+        assert_eq!(bucket.connected_count, 0);
+        assert_eq!(bucket.connect_latency_sum_ms, None);
+        assert_eq!(bucket.connect_latency_min_ms, None);
+        let summary = store
+            .compute_stream_sla_summary(&id, &from, &to, "1h", "passive")
+            .expect("summary");
+        assert_eq!(summary.sla_pct, 100.0);
+        assert!(summary.meets_target);
+        assert_eq!(summary.avg_connect_latency_ms, None);
+        assert_eq!(summary.p50_connect_latency_ms, None);
+    }
+
+    #[test]
+    fn an_empty_stream_sla_window_reads_the_live_target() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let id = stored_stream(&store, "sla-empty");
+        let mut config = StreamSlaConfig::default_for_stream(&id);
+        config.target_pct = 90.0;
+        store.upsert_stream_sla_config(&config).expect("target");
+        let minute = this_minute();
+        let summary = store
+            .compute_stream_sla_summary(
+                &id,
+                &(minute - chrono::Duration::hours(1)),
+                &minute,
+                "1h",
+                "passive",
+            )
+            .expect("summary");
+        assert_eq!(summary.judged_count, 0);
+        assert_eq!(summary.target_pct, 90.0);
+        assert_eq!(summary.avg_connect_latency_ms, None);
+        let export = store
+            .export_stream_sla_data(&id, &(minute - chrono::Duration::hours(1)), &minute)
+            .expect("export");
+        assert_eq!(export["stream_id"], id.as_str());
+        assert_eq!(export["config"]["target_pct"], 90.0);
+        assert_eq!(store.delete_stream_sla_buckets(&id).expect("delete"), 0);
+    }
+
+    /// The migration's column defaults are the model's: a row written
+    /// with none of the snapshot columns reads as the shipped target.
+    #[test]
+    fn the_stream_sla_column_defaults_are_the_model_defaults() {
+        let store = ConfigStore::open_in_memory().expect("test setup");
+        let id = stored_stream(&store, "sla-columns");
+        let minute = this_minute();
+        store
+            .conn
+            .execute(
+                "INSERT INTO stream_sla_buckets (stream_id, bucket_start) VALUES (?1, ?2)",
+                rusqlite::params![id, minute.to_rfc3339()],
+            )
+            .expect("bare bucket");
+        store
+            .conn
+            .execute(
+                "INSERT INTO stream_sla_configs (stream_id, created_at, updated_at) \
+                 VALUES (?1, ?2, ?2)",
+                rusqlite::params![id, minute.to_rfc3339()],
+            )
+            .expect("bare target");
+        let bucket = &store
+            .query_stream_sla_buckets(
+                &id,
+                &(minute - chrono::Duration::minutes(1)),
+                &(minute + chrono::Duration::minutes(1)),
+                "passive",
+            )
+            .expect("query")[0];
+        let shipped =
+            StreamSlaBucket::empty(&StreamSlaConfig::default_for_stream(&id), minute, "passive");
+        assert_eq!(
+            StreamSlaBucket {
+                id: None,
+                ..bucket.clone()
+            },
+            shipped
+        );
+        let config = store.get_stream_sla_config(&id).expect("read");
+        assert_eq!(config.target_pct, StreamSlaConfig::DEFAULT_TARGET_PCT);
+        assert_eq!(
+            config.max_connect_latency_ms,
+            StreamSlaConfig::DEFAULT_MAX_CONNECT_LATENCY_MS
+        );
     }
 
     #[test]

@@ -49,3 +49,25 @@ export function formatBytes(
   if (exp === 0) return `${Math.round(value)} ${suffixes[0]}`;
   return `${value.toFixed(precision)} ${suffixes[exp]}`;
 }
+
+function parsedDate(value: string | null | undefined): Date | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/**
+ * A timestamp as the Settings page shows one: the viewer's locale date
+ * and time. A missing one reads as `empty`, and one that does not parse
+ * is shown as the server sent it rather than as "Invalid Date".
+ */
+export function formatDateTime(value: string | null | undefined, empty = 'never'): string {
+  if (!value) return empty;
+  return parsedDate(value)?.toLocaleString() ?? value;
+}
+
+/** The same, the date alone. */
+export function formatDate(value: string | null | undefined, empty = '-'): string {
+  if (!value) return empty;
+  return parsedDate(value)?.toLocaleDateString() ?? value;
+}

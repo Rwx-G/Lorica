@@ -24,8 +24,17 @@
 //!
 //! - `listener:0.0.0.0:8080`: a TCP listener
 //! - `shmem`: the anonymous memfd holding the `SharedRegion`
+//! - `rpc`: the worker end of the pipelined RPC socketpair
+//! - `stream-ctl`: the worker end of the stream control channel
+//!   ([`crate::stream_ctl`])
+//! - `stream:<tcp|udp>:<bind_gen>:<addr>`: a stream socket, sent only
+//!   over the stream control channel, never in the fork bundle
+//! - `stream-caps:<caps_gen>`: the memfd of one stream's caps region
+//!   (`lorica_shmem::StreamCapsRegion`), sent only over the stream control
+//!   channel, never in the fork bundle
 
 use std::io::{IoSlice, IoSliceMut};
+use std::net::SocketAddr;
 use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
@@ -34,29 +43,84 @@ use nix::sys::socket::{
     UnixAddr,
 };
 
+use crate::stream_ctl::ATTACH_HEADER_MAX_LEN;
 use crate::WorkerError;
 
-/// Maximum number of FDs that can be passed in a single message. Covers
-/// the worst case: one HTTP listener + one HTTPS listener + one shmem
-/// memfd + headroom for future RPC / shared-state descriptors.
-const MAX_FDS: usize = 32;
+/// Maximum number of FDs that can be passed in a single message, on the
+/// fork bundle and on one stream control `attach` alike. The kernel's own
+/// ceiling (`SCM_MAX_FD`, 253) is far above; keeping it at 32 also bounds
+/// the fds in flight per worker on the stream control channel, which the
+/// kernel charges to the sender's `RLIMIT_NOFILE` (`ETOOMANYREFS`).
+pub const MAX_FDS: usize = 32;
 
-/// Upper bound on one wire token's encoded size. The longest token today
-/// is `listener:[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535` which is
-/// under 60 bytes; we give it 128 B of headroom for future schemes.
-const MAX_TOKEN_LEN: usize = 128;
+/// Upper bound on one wire token's encoded size. The longest token is a
+/// stream socket token, bounded by [`STREAM_SOCKET_TOKEN_MAX_LEN`]; the
+/// rest is headroom for future schemes.
+pub(crate) const MAX_TOKEN_LEN: usize = 128;
 
-/// Maximum size of the tag payload buffer. Must be large enough to hold
-/// `MAX_FDS` space-separated tokens (each up to `MAX_TOKEN_LEN`). The
-/// compile-time assertion below enforces that invariant so future
+/// Maximum size of the tag payload buffer, on the fork bundle and on the
+/// stream control channel. It must hold the longest `attach` header plus
+/// `MAX_FDS` space-separated tokens of up to `MAX_TOKEN_LEN` bytes each.
+/// The compile-time assertion below enforces that invariant so future
 /// `FdKind` variants with longer tokens trip the build instead of
 /// producing silent `MSG_TRUNC` on the wire (audit L-2).
-const PAYLOAD_BUF_SIZE: usize = 4096;
+pub(crate) const PAYLOAD_BUF_SIZE: usize = 8192;
+
+/// Longest decimal rendering of a `u64`.
+pub(crate) const U64_MAX_DIGITS: usize = 20;
+
+/// Longest text form of a `SocketAddr`: an IPv6 address of eight full
+/// groups (39 bytes), a scope id of up to ten digits after `%`, the
+/// brackets and a five-digit port.
+const SOCKET_ADDR_MAX_LEN: usize = 1 + 39 + 1 + 10 + 2 + 5;
+
+/// Longest stream socket token: `stream:udp:<u64>:<addr>`.
+pub(crate) const STREAM_SOCKET_TOKEN_MAX_LEN: usize =
+    "stream:udp:".len() + U64_MAX_DIGITS + 1 + SOCKET_ADDR_MAX_LEN;
 
 const _: () = assert!(
-    MAX_FDS * MAX_TOKEN_LEN <= PAYLOAD_BUF_SIZE,
-    "PAYLOAD_BUF_SIZE must fit MAX_FDS tokens of MAX_TOKEN_LEN bytes each"
+    STREAM_SOCKET_TOKEN_MAX_LEN <= MAX_TOKEN_LEN,
+    "a stream socket token must fit MAX_TOKEN_LEN"
 );
+
+const _: () = assert!(
+    ATTACH_HEADER_MAX_LEN + MAX_FDS * (1 + MAX_TOKEN_LEN) <= PAYLOAD_BUF_SIZE,
+    "PAYLOAD_BUF_SIZE must fit the attach header plus MAX_FDS separated tokens of MAX_TOKEN_LEN"
+);
+
+/// Transport protocol of a stream socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamProto {
+    /// A listening TCP socket, shared by every worker.
+    Tcp,
+    /// A UDP socket, one per worker slot in a `SO_REUSEPORT` group.
+    Udp,
+}
+
+impl StreamProto {
+    /// The wire and API spelling: `tcp` or `udp`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StreamProto::Tcp => "tcp",
+            StreamProto::Udp => "udp",
+        }
+    }
+
+    /// Parse the spelling produced by [`Self::as_str`].
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "tcp" => Some(StreamProto::Tcp),
+            "udp" => Some(StreamProto::Udp),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for StreamProto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// What a passed file descriptor is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,32 +135,77 @@ pub enum FdKind {
     /// verdict caches, and breaker state with the supervisor. See
     /// `docs/architecture/worker-shared-state.md` § 4.
     Rpc,
+    /// The worker's end of the `SOCK_SEQPACKET` stream control channel
+    /// ([`crate::stream_ctl`]), over which the supervisor attaches and
+    /// detaches stream sockets at runtime.
+    StreamCtl,
+    /// One socket of a stream binding, sent in a stream control `attach`.
+    /// `bind_gen` names the binding (all its sockets); `addr` is the
+    /// socket's bind address.
+    StreamSocket {
+        proto: StreamProto,
+        bind_gen: u64,
+        addr: SocketAddr,
+    },
+    /// The memfd of one UDP stream's caps region, sent in a stream
+    /// control `caps`. `caps_gen` names the region among the stream's
+    /// successive ones (a size change replaces it).
+    StreamCaps { caps_gen: u64 },
 }
 
 impl FdKind {
     /// Serialise as a wire token (one space-separated item in the payload).
-    fn to_token(&self) -> String {
+    pub(crate) fn to_token(&self) -> String {
         match self {
             FdKind::Listener { addr } => format!("listener:{addr}"),
             FdKind::Shmem => "shmem".to_string(),
             FdKind::Rpc => "rpc".to_string(),
+            FdKind::StreamCtl => "stream-ctl".to_string(),
+            FdKind::StreamSocket {
+                proto,
+                bind_gen,
+                addr,
+            } => format!("stream:{proto}:{bind_gen}:{addr}"),
+            FdKind::StreamCaps { caps_gen } => format!("stream-caps:{caps_gen}"),
         }
     }
 
     /// Parse a wire token produced by [`Self::to_token`].
-    fn from_token(tok: &str) -> Result<Self, WorkerError> {
+    pub(crate) fn from_token(tok: &str) -> Result<Self, WorkerError> {
         if tok == "shmem" {
             Ok(FdKind::Shmem)
         } else if tok == "rpc" {
             Ok(FdKind::Rpc)
+        } else if tok == "stream-ctl" {
+            Ok(FdKind::StreamCtl)
+        } else if let Some(caps_gen) = tok.strip_prefix("stream-caps:") {
+            Ok(FdKind::StreamCaps {
+                caps_gen: parse_decimal_u64(caps_gen)?,
+            })
         } else if let Some(addr) = tok.strip_prefix("listener:") {
             Ok(FdKind::Listener {
                 addr: addr.to_string(),
+            })
+        } else if let Some(rest) = tok.strip_prefix("stream:") {
+            let (proto, rest) = rest.split_once(':').ok_or(WorkerError::InvalidPayload)?;
+            let (bind_gen, addr) = rest.split_once(':').ok_or(WorkerError::InvalidPayload)?;
+            Ok(FdKind::StreamSocket {
+                proto: StreamProto::from_wire(proto).ok_or(WorkerError::InvalidPayload)?,
+                bind_gen: bind_gen.parse().map_err(|_| WorkerError::InvalidPayload)?,
+                addr: addr.parse().map_err(|_| WorkerError::InvalidPayload)?,
             })
         } else {
             Err(WorkerError::InvalidPayload)
         }
     }
+}
+
+/// A decimal `u64` of digits only: `str::parse` would also take a sign.
+fn parse_decimal_u64(tok: &str) -> Result<u64, WorkerError> {
+    if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WorkerError::InvalidPayload);
+    }
+    tok.parse().map_err(|_| WorkerError::InvalidPayload)
 }
 
 /// A typed FD entry sent over the command channel at worker fork.
@@ -152,34 +261,15 @@ pub fn send_worker_fds(sock: RawFd, entries: &[FdEntry]) -> Result<(), WorkerErr
 /// leak on error paths) and M-6 (silent `MSG_TRUNC` truncation).
 pub fn recv_worker_fds(sock: RawFd) -> Result<Vec<FdEntry>, WorkerError> {
     let mut buf = [0u8; PAYLOAD_BUF_SIZE];
-    let mut cmsg_buf = nix::cmsg_space!([RawFd; MAX_FDS]);
 
     // Collect OwnedFds up front. If the function returns Err anywhere
     // below, `drop` closes each FD. If it returns Ok we `into_raw_fd`
     // to hand ownership to the caller.
-    let (owned_fds, bytes, truncated) = {
-        let mut iov = [IoSliceMut::new(&mut buf)];
-        let msg =
-            socket::recvmsg::<UnixAddr>(sock, &mut iov, Some(&mut cmsg_buf), MsgFlags::empty())
-                .map_err(WorkerError::RecvFds)?;
+    let received =
+        recv_with_rights(sock, &mut buf, MsgFlags::empty()).map_err(WorkerError::RecvFds)?;
+    let (owned_fds, bytes) = (received.fds, received.bytes);
 
-        let mut owned = Vec::<OwnedFd>::new();
-        for cmsg in msg.cmsgs().map_err(WorkerError::RecvFds)? {
-            if let ControlMessageOwned::ScmRights(received) = cmsg {
-                for raw in received {
-                    // SAFETY: `ScmRights` yields fresh kernel FDs that the
-                    // kernel passed with exclusive ownership; wrapping them
-                    // in `OwnedFd` is the canonical close-on-drop idiom.
-                    owned.push(unsafe { OwnedFd::from_raw_fd(raw) });
-                }
-            }
-        }
-        let truncated =
-            msg.flags.contains(MsgFlags::MSG_TRUNC) || msg.flags.contains(MsgFlags::MSG_CTRUNC);
-        (owned, msg.bytes, truncated)
-    };
-
-    if truncated {
+    if received.truncated {
         // Payload or cmsg buffer was too small: the kernel silently
         // dropped bytes / FDs. Returning Err here also drops `owned_fds`
         // via `OwnedFd::drop` so no FD leak (audit H-2 / M-6).
@@ -214,6 +304,122 @@ pub fn recv_worker_fds(sock: RawFd) -> Result<Vec<FdEntry>, WorkerError> {
         .collect())
 }
 
+/// One `recvmsg` with its `SCM_RIGHTS` fds already owned.
+pub struct ReceivedRights {
+    /// Payload bytes written into the caller's buffer.
+    pub bytes: usize,
+    /// `MSG_TRUNC` or `MSG_CTRUNC`: payload or fds were lost.
+    pub truncated: bool,
+    /// Every fd the kernel installed, owned so any error path closes it.
+    pub fds: Vec<OwnedFd>,
+}
+
+/// Send `payload` with `fds` attached as one `SCM_RIGHTS` message on a
+/// connected unix socket, and return how many payload bytes the kernel
+/// took.
+///
+/// On a stream socket the kernel may take less than the whole payload;
+/// the descriptors travel with the bytes it took, so the caller sends the
+/// rest without any.
+pub fn send_with_rights(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> Result<usize, WorkerError> {
+    let iov = [IoSlice::new(payload)];
+    let rights = [ControlMessage::ScmRights(fds)];
+    let cmsg: &[ControlMessage<'_>] = if fds.is_empty() { &[] } else { &rights };
+    socket::sendmsg::<UnixAddr>(sock, &iov, cmsg, MsgFlags::empty(), None)
+        .map_err(WorkerError::SendFds)
+}
+
+/// [`recv_with_rights`] for a receiver outside this crate, always with
+/// `MSG_CMSG_CLOEXEC`: descriptors received from another process must not
+/// leak into the processes this one forks and execs.
+pub fn recv_with_rights_cloexec(
+    sock: RawFd,
+    buf: &mut [u8],
+) -> Result<ReceivedRights, WorkerError> {
+    recv_with_rights(sock, buf, MsgFlags::MSG_CMSG_CLOEXEC).map_err(WorkerError::RecvFds)
+}
+
+/// `recvmsg` into `buf` with room for [`MAX_FDS`] passed fds, owning every
+/// fd the kernel installed, including on `MSG_CTRUNC`.
+///
+/// nix refuses to iterate a control buffer flagged `MSG_CTRUNC`
+/// (`ENOBUFS`), yet the kernel has installed the fds that fit into it
+/// (and, when the receiver runs out of descriptors, those it managed to
+/// install). Propagating that refusal would leak them, so a truncated
+/// buffer is read by [`salvage_rights`] instead.
+pub(crate) fn recv_with_rights(
+    sock: RawFd,
+    buf: &mut [u8],
+    flags: MsgFlags,
+) -> nix::Result<ReceivedRights> {
+    let mut cmsg_buf = nix::cmsg_space!([RawFd; MAX_FDS]);
+    let (bytes, msg_flags, mut fds) = {
+        let mut iov = [IoSliceMut::new(buf)];
+        let msg = socket::recvmsg::<UnixAddr>(sock, &mut iov, Some(&mut cmsg_buf), flags)?;
+        let mut owned = Vec::<OwnedFd>::new();
+        if !msg.flags.contains(MsgFlags::MSG_CTRUNC) {
+            for cmsg in msg.cmsgs()? {
+                if let ControlMessageOwned::ScmRights(received) = cmsg {
+                    for raw in received {
+                        // SAFETY: `ScmRights` yields fresh kernel FDs that the
+                        // kernel passed with exclusive ownership; wrapping them
+                        // in `OwnedFd` is the canonical close-on-drop idiom.
+                        owned.push(unsafe { OwnedFd::from_raw_fd(raw) });
+                    }
+                }
+            }
+        }
+        (msg.bytes, msg.flags, owned)
+    };
+    if msg_flags.contains(MsgFlags::MSG_CTRUNC) {
+        fds = salvage_rights(&cmsg_buf);
+    }
+    Ok(ReceivedRights {
+        bytes,
+        truncated: msg_flags.intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC),
+        fds,
+    })
+}
+
+/// Own the fds of every `SCM_RIGHTS` header in a control buffer the
+/// kernel flagged `MSG_CTRUNC`. Linux writes only whole headers whose
+/// `cmsg_len` covers the fds it installed; the rest of the buffer is
+/// still zeroed, and a zero `cmsg_len` ends the walk.
+fn salvage_rights(control: &[u8]) -> Vec<OwnedFd> {
+    use nix::libc::{cmsghdr, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET};
+
+    // SAFETY: `CMSG_LEN` is pure arithmetic on its argument.
+    let data_offset = unsafe { CMSG_LEN(0) } as usize;
+    let fd_size = std::mem::size_of::<RawFd>();
+    let mut fds = Vec::new();
+    let mut offset = 0usize;
+    while offset + std::mem::size_of::<cmsghdr>() <= control.len() {
+        // SAFETY: the bounds check above keeps the read inside `control`,
+        // and `read_unaligned` places no alignment requirement on it.
+        let header: cmsghdr =
+            unsafe { std::ptr::read_unaligned(control[offset..].as_ptr().cast::<cmsghdr>()) };
+        // `cmsg_len` is `size_t` on glibc and `socklen_t` on musl.
+        #[allow(clippy::unnecessary_cast)]
+        let len = header.cmsg_len as usize;
+        if len < data_offset || offset + len > control.len() {
+            break;
+        }
+        if header.cmsg_level == SOL_SOCKET && header.cmsg_type == SCM_RIGHTS {
+            for raw in control[offset + data_offset..offset + len].chunks_exact(fd_size) {
+                let mut bytes = [0u8; std::mem::size_of::<RawFd>()];
+                bytes.copy_from_slice(raw);
+                // SAFETY: the kernel installed this descriptor for this
+                // process alone while filling the header; nothing else
+                // owns it.
+                fds.push(unsafe { OwnedFd::from_raw_fd(RawFd::from_ne_bytes(bytes)) });
+            }
+        }
+        // SAFETY: `CMSG_SPACE` is pure arithmetic on its argument.
+        offset += unsafe { CMSG_SPACE((len - data_offset) as u32) } as usize;
+    }
+    fds
+}
+
 /// Backwards-compatible wrapper used by tests that only care about
 /// listener FDs. The on-wire tokens are still the typed form so
 /// [`send_listener_fds`] interoperates with [`recv_worker_fds`].
@@ -236,14 +442,23 @@ pub fn send_listener_fds(sock: RawFd, fds: &[RawFd], addrs: &[String]) -> Result
 }
 
 /// Backwards-compatible wrapper: drops non-listener entries so callers
-/// that only need listeners stay simple.
+/// that only need listeners stay simple. A dropped entry's FD is closed.
 pub fn recv_listener_fds(sock: RawFd) -> Result<Vec<(RawFd, String)>, WorkerError> {
     let entries = recv_worker_fds(sock)?;
     Ok(entries
         .into_iter()
         .filter_map(|e| match e.kind {
             FdKind::Listener { addr } => Some((e.fd, addr)),
-            FdKind::Shmem | FdKind::Rpc => None,
+            FdKind::Shmem
+            | FdKind::Rpc
+            | FdKind::StreamCtl
+            | FdKind::StreamSocket { .. }
+            | FdKind::StreamCaps { .. } => {
+                // SAFETY: `recv_worker_fds` handed this FD over with
+                // exclusive ownership and nothing else refers to it.
+                unsafe { close_fd(e.fd) };
+                None
+            }
         })
         .collect())
 }
@@ -506,13 +721,208 @@ mod tests {
             FdKind::Listener {
                 addr: "[::]:443".to_string(),
             },
+            FdKind::StreamCtl,
+            FdKind::StreamSocket {
+                proto: StreamProto::Tcp,
+                bind_gen: 0,
+                addr: "0.0.0.0:5432".parse().unwrap(),
+            },
+            FdKind::StreamSocket {
+                proto: StreamProto::Udp,
+                bind_gen: 7,
+                addr: "[::]:53".parse().unwrap(),
+            },
+            FdKind::StreamSocket {
+                proto: StreamProto::Udp,
+                bind_gen: u64::MAX,
+                addr: "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+                    .parse()
+                    .unwrap(),
+            },
+            FdKind::StreamCaps { caps_gen: 0 },
+            FdKind::StreamCaps { caps_gen: u64::MAX },
         ];
         for k in cases {
             let t = k.to_token();
+            assert!(t.len() <= MAX_TOKEN_LEN, "{t} exceeds MAX_TOKEN_LEN");
             let back = FdKind::from_token(&t).unwrap();
             assert_eq!(back, k);
         }
         // Unknown tag is an error.
         assert!(FdKind::from_token("wat:garbage").is_err());
+    }
+
+    #[test]
+    fn test_recv_worker_fds_closes_what_arrived_on_ctrunc() {
+        // One fd more than the control buffer holds: the kernel installs
+        // MAX_FDS of them and flags MSG_CTRUNC, which nix refuses to
+        // iterate. Every installed copy must still be closed.
+        let (parent_fd, child_fd) = create_socketpair().expect("socketpair failed");
+        let passed: Vec<OwnedFd> = (0..=MAX_FDS)
+            .map(|_| {
+                socket::socket(
+                    AddressFamily::Unix,
+                    SockType::Stream,
+                    SockFlag::empty(),
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let entries: Vec<FdEntry> = passed
+            .iter()
+            .map(|fd| FdEntry {
+                fd: fd.as_raw_fd(),
+                kind: FdKind::Rpc,
+            })
+            .collect();
+        send_worker_fds(parent_fd.as_raw_fd(), &entries).unwrap();
+        assert!(matches!(
+            recv_worker_fds(child_fd.as_raw_fd()),
+            Err(WorkerError::InvalidPayload)
+        ));
+        for fd in &passed {
+            let ino = nix::sys::stat::fstat(fd).unwrap().st_ino;
+            let target = format!("socket:[{ino}]");
+            let open = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    std::fs::read_link(e.path())
+                        .map(|l| l.to_string_lossy() == target)
+                        .unwrap_or(false)
+                })
+                .count();
+            assert_eq!(open, 1, "a received copy of {target} leaked");
+        }
+    }
+
+    #[test]
+    fn test_stream_ctl_and_stream_socket_tokens() {
+        assert_eq!(FdKind::StreamCtl.to_token(), "stream-ctl");
+        let longest = FdKind::StreamSocket {
+            proto: StreamProto::Udp,
+            bind_gen: u64::MAX,
+            addr: "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+                .parse()
+                .unwrap(),
+        };
+        assert_eq!(
+            longest.to_token(),
+            "stream:udp:18446744073709551615:[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+        );
+    }
+
+    #[test]
+    fn test_stream_socket_token_bound_matches_the_worst_case() {
+        // The constant is arithmetic; this pins it to what `Display`
+        // really renders for the longest address, scope id included.
+        let worst = FdKind::StreamSocket {
+            proto: StreamProto::Udp,
+            bind_gen: u64::MAX,
+            addr: SocketAddr::V6(std::net::SocketAddrV6::new(
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+                65535,
+                0,
+                u32::MAX,
+            )),
+        };
+        let token = worst.to_token();
+        assert_eq!(token.len(), STREAM_SOCKET_TOKEN_MAX_LEN, "{token}");
+        assert_eq!(FdKind::from_token(&token).unwrap(), worst);
+    }
+
+    #[test]
+    fn test_stream_socket_token_rejects_malformed_forms() {
+        for bad in [
+            "stream:",
+            "stream:tcp",
+            "stream:tcp:1",
+            "stream:sctp:1:127.0.0.1:80",
+            "stream:tcp:x:127.0.0.1:80",
+            "stream:tcp:-1:127.0.0.1:80",
+            "stream:tcp:1:127.0.0.1",
+            "stream:tcp:1:localhost:80",
+            "stream:udp:1:[::1]:70000",
+        ] {
+            assert!(FdKind::from_token(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn test_stream_caps_token_is_documented_and_strict() {
+        assert_eq!(
+            FdKind::StreamCaps { caps_gen: 12 }.to_token(),
+            "stream-caps:12"
+        );
+        for bad in [
+            "stream-caps:",
+            "stream-caps:+1",
+            "stream-caps:-1",
+            "stream-caps:x",
+            "stream-caps:18446744073709551616",
+            "stream-caps:1:2",
+        ] {
+            assert!(FdKind::from_token(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn test_legacy_listener_wrapper_filters_out_stream_kinds() {
+        let (parent_fd, child_fd) = create_socketpair().expect("socketpair failed");
+        let ctl = socket::socket(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            SockFlag::empty(),
+            None,
+        )
+        .unwrap();
+        let stream_sock = socket::socket(
+            AddressFamily::Inet,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .unwrap();
+        let listener = socket::socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .unwrap();
+        let caps = nix::sys::memfd::memfd_create(
+            c"lorica-stream-caps-test",
+            nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        let entries = [
+            FdEntry {
+                fd: ctl.as_raw_fd(),
+                kind: FdKind::StreamCtl,
+            },
+            FdEntry {
+                fd: caps.as_raw_fd(),
+                kind: FdKind::StreamCaps { caps_gen: 1 },
+            },
+            FdEntry {
+                fd: stream_sock.as_raw_fd(),
+                kind: FdKind::StreamSocket {
+                    proto: StreamProto::Tcp,
+                    bind_gen: 3,
+                    addr: "127.0.0.1:5432".parse().unwrap(),
+                },
+            },
+            FdEntry {
+                fd: listener.as_raw_fd(),
+                kind: FdKind::Listener {
+                    addr: "127.0.0.1:9000".to_string(),
+                },
+            },
+        ];
+        send_worker_fds(parent_fd.as_raw_fd(), &entries).unwrap();
+        let pairs = recv_listener_fds(child_fd.as_raw_fd()).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].1, "127.0.0.1:9000");
     }
 }

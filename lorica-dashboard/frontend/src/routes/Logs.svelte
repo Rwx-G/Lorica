@@ -1,11 +1,34 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { SvelteURLSearchParams } from 'svelte/reactivity';
+  import { get } from 'svelte/store';
   import { api, type LogEntry, type LogsQuery } from '../lib/api';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import NodeFilter from '../components/NodeFilter.svelte';
+  import StreamLogView from '../components/StreamLogView.svelte';
   import { canReadFleet, canWrite } from '../lib/auth';
-  import { nodeScope, type NodeScope } from '../lib/cluster';
+  import { clusterStatus, nodeScope, type NodeScope } from '../lib/cluster';
+  import { downloadFrom } from '../lib/download';
+  import {
+    TIME_RANGES,
+    createScopedLoader,
+    formatLogTimestamp,
+    logRowKey,
+    mergeLiveTail,
+    rangeStart,
+    readFleetPages,
+    toDatetimeLocal,
+  } from '../lib/log-view';
+  import { currentQuery } from '../lib/router';
+  import { logsViewOf, streamOf, type LogsView } from '../lib/stream-links';
+  import { showToast } from '../lib/toast';
+  import { visibleInterval } from '../lib/visible-interval';
+
+  // HTTP access log or stream access log (Story 12.9), as the link that
+  // opened the page asks; the stream table may arrive filtered on one
+  // stream.
+  const openedWith = get(currentQuery);
+  let view = $state<LogsView>(logsViewOf(openedWith));
+  const linkedStream = streamOf(openedWith);
 
   let entries: LogEntry[] = $state([]);
   let total = $state(0);
@@ -58,91 +81,115 @@
   let exportFrom = $state('');
   let exportTo = $state('');
 
-  // Initialize default export date range (last 24 hours)
+  // The default export window: the last 24 hours, in the browser's zone,
+  // which is how the `datetime-local` inputs read their values.
   function initExportDefaults() {
     const now = new Date();
-    const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-    // Format as datetime-local value (YYYY-MM-DDTHH:MM)
-    exportTo = now.toISOString().slice(0, 16);
-    exportFrom = yesterday.toISOString().slice(0, 16);
+    exportTo = toDatetimeLocal(now);
+    exportFrom = toDatetimeLocal(new Date(now.getTime() - 24 * 60 * 60 * 1000));
   }
 
-  function exportLogs() {
-    const params = new SvelteURLSearchParams();
-    if (exportFrom) params.set('time_from', new Date(exportFrom).toISOString());
-    if (exportTo) params.set('time_to', new Date(exportTo).toISOString());
-    params.set('format', exportFormat);
-    window.open(`/api/v1/logs/export?${params}`, '_blank');
+  /** The status bounds of the status filter's choice, if it has any. */
+  function statusBounds(category: string): { status_min: number; status_max: number } | null {
+    const hundreds = Number(category.charAt(0));
+    if (!category.endsWith('xx') || !Number.isInteger(hundreds) || hundreds < 1) return null;
+    return { status_min: hundreds * 100, status_max: hundreds * 100 + 99 };
+  }
+
+  /** The search, host, client IP and status filters on screen, as the backend reads them. */
+  function screenFilters(): LogsQuery {
+    const params: LogsQuery = {};
+    if (searchText.trim()) params.search = searchText.trim();
+    if (filterRoute.trim()) params.route = filterRoute.trim();
+    if (filterClientIp.trim()) params.client_ip = filterClientIp.trim();
+    const bounds = statusBounds(filterStatusCategory);
+    if (bounds) Object.assign(params, bounds);
+    return params;
+  }
+
+  let exporting = $state(false);
+
+  // The export takes the filters on screen, and its own window in
+  // place of the time-range filter.
+  async function exportLogs() {
+    const url = api.logsExportUrl({
+      ...screenFilters(),
+      ...(exportFrom ? { time_from: new Date(exportFrom).toISOString() } : {}),
+      ...(exportTo ? { time_to: new Date(exportTo).toISOString() } : {}),
+      format: exportFormat,
+    });
+    exporting = true;
+    const outcome = await downloadFrom(url, `access-logs.${exportFormat}`);
+    exporting = false;
+    if (!outcome.ok) showToast(`Export failed: ${outcome.message}`, 'error');
   }
 
   const POLL_INTERVAL_MS = 5000;
   let wsConnected = $state(false);
 
   function matchesFilters(e: LogEntry): boolean {
-    if (filterStatusCategory === '2xx' && (e.status < 200 || e.status > 299)) return false;
-    if (filterStatusCategory === '3xx' && (e.status < 300 || e.status > 399)) return false;
-    if (filterStatusCategory === '4xx' && (e.status < 400 || e.status > 499)) return false;
-    if (filterStatusCategory === '5xx' && (e.status < 500 || e.status > 599)) return false;
+    const bounds = statusBounds(filterStatusCategory);
+    if (bounds && (e.status < bounds.status_min || e.status > bounds.status_max)) return false;
     if (searchText.trim()) {
       const s = searchText.trim().toLowerCase();
       if (!e.method.toLowerCase().includes(s)
         && !e.path.toLowerCase().includes(s)
         && !e.host.toLowerCase().includes(s)
-        && !e.backend.toLowerCase().includes(s)) return false;
+        && !e.backend.toLowerCase().includes(s)
+        && !(e.error ?? '').toLowerCase().includes(s)) return false;
     }
     if (filterRoute.trim() && !e.host.includes(filterRoute.trim())) return false;
     if (filterClientIp.trim() && !e.client_ip.startsWith(filterClientIp.trim())) return false;
     return true;
   }
 
+  /** A late fan-in page would otherwise land under this node's live tail, or the reverse. */
+  const readScoped = createScopedLoader();
+
   /**
-   * Bumped by every read. Polls, Refresh, filter changes and node
-   * switches overlap, and responses land in any order: one that is no
-   * longer the latest is dropped, or a late fan-in page would land
-   * under this node's live tail, or the reverse.
+   * The live-tail rows that arrived since the latest read of this
+   * node's log started. The stored page may not hold them yet (each
+   * writer batches its inserts), so they are kept on top of it when it
+   * lands rather than replaced by it.
    */
-  let latestLoad = 0;
+  let tailSinceRead: LogEntry[] = [];
+
+  /** Follower id to name, from the roster the shell already polls. */
+  const nodeNames = $derived(
+    new Map(($clusterStatus?.fleet ?? []).map((n) => [n.node_id, n.name])),
+  );
 
   async function loadLogs() {
-    const load = ++latestLoad;
-    const requested = scope;
-    const params: LogsQuery = { limit: filterLimit };
-    if (searchText.trim()) params.search = searchText.trim();
-    if (filterRoute.trim()) params.route = filterRoute.trim();
-    if (filterClientIp.trim()) params.client_ip = filterClientIp.trim();
-    if (filterStatusCategory === '2xx') { params.status_min = 200; params.status_max = 299; }
-    else if (filterStatusCategory === '3xx') { params.status_min = 300; params.status_max = 399; }
-    else if (filterStatusCategory === '4xx') { params.status_min = 400; params.status_max = 499; }
-    else if (filterStatusCategory === '5xx') { params.status_min = 500; params.status_max = 599; }
+    const params: LogsQuery = { ...screenFilters(), limit: filterLimit };
+    const from = rangeStart(filterTimeRange);
+    if (from) params.time_from = from;
+    tailSinceRead = [];
 
-    if (filterTimeRange) {
-      const now = new Date();
-      let from: Date;
-      if (filterTimeRange === '5m') from = new Date(now.getTime() - 5 * 60 * 1000);
-      else if (filterTimeRange === '15m') from = new Date(now.getTime() - 15 * 60 * 1000);
-      else if (filterTimeRange === '1h') from = new Date(now.getTime() - 60 * 60 * 1000);
-      else if (filterTimeRange === '6h') from = new Date(now.getTime() - 6 * 60 * 60 * 1000);
-      else from = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-      params.time_from = from.toISOString();
-    }
-
-    // On a control plane with a follower picked, or all of them, read
-    // the FAN-IN store rather than this node's own log. It filters on
-    // host and time only, so the page hides the other filters there.
-    // The fan-in view has no total, by design, so the count is the
-    // page itself rather than a number the server had to scan for.
-    if (requested.store === 'fan-in') {
-      const res = await api.getFleetLogs({
-        ...(requested.node ? { node: requested.node } : {}),
-        ...(filterRoute.trim() ? { route: filterRoute.trim() } : {}),
-        ...(typeof params.time_from === 'string' ? { from: params.time_from } : {}),
-        limit: filterLimit,
-      });
-      if (load !== latestLoad) return;
-      if (res.error) {
-        error = res.error.message;
-      } else if (res.data) {
-        entries = res.data.rows.map((r) => ({
+    const outcome = await readScoped(scope, {
+      local: () => api.getLogs(params),
+      // On a control plane with a follower picked, or all of them, read
+      // the FAN-IN store rather than this node's own log. It filters on
+      // host and time only, so the page hides the other filters there.
+      fanIn: (node) =>
+        readFleetPages(filterLimit, (page) =>
+          api.getFleetLogs({
+            ...(node ? { node } : {}),
+            ...(filterRoute.trim() ? { route: filterRoute.trim() } : {}),
+            ...(from ? { from } : {}),
+            ...page,
+          }),
+        ),
+      showLocal: (data) => {
+        entries = mergeLiveTail(data.entries, tailSinceRead, filterLimit);
+        entriesSource = 'local';
+        total = data.total + (entries.length - Math.min(data.entries.length, entries.length));
+      },
+      // The fan-in view has no total, by design, so the count is the
+      // rows read rather than a number the server had to scan for. The
+      // fan-in store answers newest first and the table, like this
+      // node's, shows `entries` reversed, so they are put oldest first.
+      showFanIn: (rows) => {
+        entries = [...rows].reverse().map((r) => ({
           id: r.id,
           timestamp: r.timestamp,
           method: r.method,
@@ -160,25 +207,13 @@
           source: '',
           request_id: r.request_id,
         }));
-        fleetNodeById = Object.fromEntries(res.data.rows.map((r) => [r.id, r.node_id]));
+        fleetNodeById = Object.fromEntries(rows.map((r) => [r.id, r.node_id]));
         entriesSource = 'fan-in';
-        total = res.data.rows.length;
-        error = '';
-      }
-      loading = false;
-      return;
-    }
-
-    const res = await api.getLogs(params);
-    if (load !== latestLoad) return;
-    if (res.error) {
-      error = res.error.message;
-    } else if (res.data) {
-      entries = res.data.entries;
-      entriesSource = 'local';
-      total = res.data.total;
-      error = '';
-    }
+        total = rows.length;
+      },
+    });
+    if (outcome.stale) return;
+    error = outcome.error;
     loading = false;
   }
 
@@ -216,15 +251,6 @@
     return 'var(--color-text)';
   }
 
-  function formatTimestamp(ts: string): string {
-    try {
-      const d = new Date(ts);
-      return d.toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    } catch {
-      return ts;
-    }
-  }
-
   onMount(() => {
     loadLogs();
   });
@@ -242,17 +268,20 @@
   // labelled as if its origin were unknown. A fan-in read polls
   // instead. Reading `readsFanIn` here moves the page between the tail
   // and polling as the operator picks this node or a follower.
+  //
+  // The live tail and the poll feed the HTTP table only; the stream
+  // table polls on its own, so switching to it ends both here.
   $effect(() => {
     localStorage.setItem('lorica-logs-autorefresh', String(autoRefresh));
-    if (!autoRefresh) return;
+    if (!autoRefresh || view !== 'http') return;
 
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let stopPollTimer: (() => void) | null = null;
     const startPolling = () => {
-      pollTimer ??= setInterval(loadLogs, POLL_INTERVAL_MS);
+      stopPollTimer ??= visibleInterval(() => void loadLogs(), POLL_INTERVAL_MS);
     };
     const stopPolling = () => {
-      if (pollTimer !== null) clearInterval(pollTimer);
-      pollTimer = null;
+      stopPollTimer?.();
+      stopPollTimer = null;
     };
 
     startPolling();
@@ -269,6 +298,7 @@
         const entry: LogEntry = JSON.parse(event.data);
         if (matchesFilters(entry)) {
           entries = [...entries.slice(-(filterLimit - 1)), entry];
+          tailSinceRead.push(entry);
           total += 1;
         }
       } catch { /* ignore malformed messages */ }
@@ -297,41 +327,42 @@
     { value: '4xx', label: '4xx Client Error' },
     { value: '5xx', label: '5xx Server Error' },
   ];
-
-  const timeRanges = [
-    { value: '', label: 'All time' },
-    { value: '5m', label: 'Last 5 min' },
-    { value: '15m', label: 'Last 15 min' },
-    { value: '1h', label: 'Last 1 hour' },
-    { value: '6h', label: 'Last 6 hours' },
-    { value: '24h', label: 'Last 24 hours' },
-  ];
 </script>
 
 <div class="logs-page">
   <div class="page-header">
     <h1>Access Logs</h1>
     <div class="header-actions">
+      <div class="view-switch" role="group" aria-label="Log table">
+        <button class="btn btn-secondary" class:active={view === 'http'} aria-pressed={view === 'http'} onclick={() => (view = 'http')}>HTTP</button>
+        <button class="btn btn-secondary" class:active={view === 'streams'} aria-pressed={view === 'streams'} onclick={() => (view = 'streams')}>Streams</button>
+      </div>
       <label class="auto-refresh">
         <input type="checkbox" bind:checked={autoRefresh} />
         <span>{wsConnected ? 'Live (WebSocket)' : 'Auto-refresh (5s)'}</span>
         {#if wsConnected}<span class="ws-dot" title="WebSocket connected"></span>{/if}
       </label>
-      <button class="btn btn-secondary" onclick={loadLogs}>Refresh</button>
-      <!-- Export and Clear act on this node's own log, so they are
-           absent while the table shows followers' rows rather than
-           wired to a target other than the one displayed. -->
-      {#if entriesSource === 'local'}
-        <button
-          class="btn btn-secondary"
-          onclick={() => { if (!showExport) initExportDefaults(); showExport = !showExport; }}
-        >Export</button>
-        {#if $canWrite}
-          <button class="btn btn-danger" onclick={() => (showClearConfirm = true)}>Clear</button>
+      {#if view === 'http'}
+        <button class="btn btn-secondary" onclick={loadLogs}>Refresh</button>
+        <!-- Export and Clear act on this node's own log, so they are
+             absent while the table shows followers' rows rather than
+             wired to a target other than the one displayed. -->
+        {#if entriesSource === 'local'}
+          <button
+            class="btn btn-secondary"
+            onclick={() => { if (!showExport) initExportDefaults(); showExport = !showExport; }}
+          >Export</button>
+          {#if $canWrite}
+            <button class="btn btn-danger" onclick={() => (showClearConfirm = true)}>Clear</button>
+          {/if}
         {/if}
       {/if}
     </div>
   </div>
+
+  {#if view === 'streams'}
+    <StreamLogView initialStreamId={linkedStream} {autoRefresh} />
+  {:else}
 
   {#if showExport && entriesSource === 'local'}
     <div class="export-panel">
@@ -351,8 +382,9 @@
             <option value="json">JSON</option>
           </select>
         </label>
-        <button class="btn btn-primary" onclick={exportLogs}>Download</button>
+        <button class="btn btn-primary" onclick={exportLogs} disabled={exporting}>{exporting ? 'Downloading...' : 'Download'}</button>
       </div>
+      <p class="export-hint">Exports this node's rows matching the search, host, client IP and status filters above, over this window, up to the server's export cap.</p>
     </div>
   {/if}
 
@@ -396,7 +428,7 @@
       </select>
     {/if}
     <select class="filter-select" bind:value={filterTimeRange} onchange={loadLogs}>
-      {#each timeRanges as tr (tr.value)}
+      {#each TIME_RANGES as tr (tr.value)}
         <option value={tr.value}>{tr.label}</option>
       {/each}
     </select>
@@ -416,11 +448,11 @@
 
   {#if loading}
     <p class="loading">Loading...</p>
-  {:else if entries.length === 0}
+  {:else if entries.length === 0 && !error}
     <div class="empty-state">
       <p>No log entries yet. Logs appear when requests are proxied.</p>
     </div>
-  {:else}
+  {:else if entries.length > 0}
     <div class="table-wrapper">
       <table>
         <thead>
@@ -440,12 +472,13 @@
           </tr>
         </thead>
         <tbody>
-          {#each [...entries].reverse() as entry (entry.id)}
+          {#each [...entries].reverse() as entry (entriesSource === 'fan-in' ? `fan-in:${entry.id}` : logRowKey(entry))}
             <tr>
               {#if entriesSource === 'fan-in'}
-                <td class="mono">{fleetNodeById[entry.id] ?? '-'}</td>
+                {@const nodeId = fleetNodeById[entry.id]}
+                <td class="mono" title={nodeId}>{(nodeId && nodeNames.get(nodeId)) || nodeId || '-'}</td>
               {/if}
-              <td class="mono time-col">{formatTimestamp(entry.timestamp)}</td>
+              <td class="mono time-col">{formatLogTimestamp(entry.timestamp)}</td>
               <td class="method-col">
                 <span class="method-badge">{entry.method}</span>
               </td>
@@ -483,6 +516,7 @@
       </table>
     </div>
   {/if}
+  {/if}
 
   {#if showClearConfirm}
     <ConfirmDialog
@@ -502,6 +536,28 @@
     display: flex;
     align-items: center;
     gap: var(--space-3);
+  }
+
+  .view-switch {
+    display: flex;
+  }
+
+  .view-switch .btn {
+    border-radius: 0;
+  }
+
+  .view-switch .btn:first-child {
+    border-radius: var(--radius-md) 0 0 var(--radius-md);
+  }
+
+  .view-switch .btn:last-child {
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  }
+
+  .view-switch .btn.active {
+    background: var(--color-primary-subtle);
+    color: var(--color-primary-text);
+    border-color: var(--color-primary);
   }
 
   .auto-refresh {
@@ -530,6 +586,12 @@
     align-items: flex-end;
     gap: var(--space-4);
     flex-wrap: wrap;
+  }
+
+  .export-hint {
+    margin: var(--space-2) 0 0;
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
   }
 
   .export-label {
@@ -627,7 +689,7 @@
     font-weight: 600;
     font-family: var(--mono);
     background: var(--color-primary-subtle);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
   }
 
   .ip-col {
@@ -654,12 +716,12 @@
 
   .source-badge.loadtest {
     background: rgba(245, 158, 11, 0.15);
-    color: var(--color-orange);
+    color: var(--color-orange-text);
   }
 
   .source-badge.internal {
     background: rgba(148, 163, 184, 0.15);
-    color: var(--color-text-muted);
+    color: var(--color-text);
   }
 
   .host-col {

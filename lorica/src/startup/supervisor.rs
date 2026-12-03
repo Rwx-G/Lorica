@@ -29,6 +29,7 @@ use lorica::reload::reload_proxy_config;
 
 use crate::cli::Cli;
 use crate::startup;
+use crate::startup::stream_plane;
 use crate::startup::{
     persist_initial_password, restrict_key_permissions, shutdown_signal,
     try_init_otel_from_settings,
@@ -84,7 +85,7 @@ fn capture_gauges_from(
 pub(crate) fn run_supervisor(cli: Cli) {
     use lorica_command::CommandChannel;
     use lorica_worker::manager::{WorkerConfig, WorkerEvent, WorkerManager};
-    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
     use tokio::sync::broadcast;
@@ -92,6 +93,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
     use crate::startup::hot_upgrade;
 
     let data_dir_path = PathBuf::from(&cli.data_dir);
+
+    // The generation this process takes over from, by the parent pid it
+    // has at start: it drains until its report arrives or it is no
+    // longer this process's parent (Story 12.11 D-h).
+    let predecessor: Option<u32> = cli.hot_upgrade.then(std::os::unix::process::parent_id);
 
     // Hot upgrade (Story 8.4), NEW supervisor side: pull the inherited
     // listening sockets from the outgoing supervisor's transfer socket
@@ -111,6 +117,8 @@ pub(crate) fn run_supervisor(cli: Cli) {
                     // live, and it rebinds on the next liveness edge).
                     cluster_listeners = i.cluster.len(),
                     automation_listeners = i.automation.len(),
+                    stream_tcp_listeners = i.stream_tcp.len(),
+                    stream_udp_slots = i.stream_udp.len(),
                     "hot upgrade: pulled inherited listeners from outgoing supervisor"
                 );
                 Some(i)
@@ -126,6 +134,41 @@ pub(crate) fn run_supervisor(cli: Cli) {
 
     let worker_count = cli.workers.resolved();
 
+    // The ports this node's listeners hold, for the workers' stream
+    // engines, which never connect to them (Story 12.3 D-m). Workers are
+    // forked before the cluster plane starts, so its binds are read the
+    // way the plane validates them; an invalid one stops the process
+    // when the plane starts.
+    let worker_reserved_ports = {
+        let listener_ports = crate::cli::ReservedPorts {
+            management: cli.management_port,
+            http: cli.http_port,
+            https: cli.https_port,
+            cluster: None,
+            enrollment: None,
+            automation: None,
+        };
+        let cluster_binds = cli.cluster_listen.as_deref().and_then(|value| {
+            crate::cli::validate_cluster_listen(
+                value,
+                cli.cluster_enrollment_listen.as_deref(),
+                cli.cluster_advertise.as_deref(),
+                listener_ports,
+                cli.cluster_listen_any,
+            )
+            .ok()
+        });
+        crate::cli::ReservedPorts {
+            cluster: cluster_binds.as_ref().map(|b| b.operational.port()),
+            enrollment: cluster_binds.as_ref().map(|b| b.enrollment.port()),
+            automation: cli
+                .automation_listen
+                .as_deref()
+                .and_then(crate::cli::requested_port),
+            ..listener_ports
+        }
+    };
+
     let config = WorkerConfig {
         worker_count,
         data_dir: cli.data_dir.clone(),
@@ -136,6 +179,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         https_addr: Some(format!("0.0.0.0:{}", cli.https_port)),
         https_port: cli.https_port,
         upstream_crl_file: cli.upstream_crl_file.clone(),
+        reserved_ports: Some(crate::cli::reserved_ports_arg(worker_reserved_ports)),
     };
 
     // Run DB migrations BEFORE forking workers to avoid SQLite lock contention.
@@ -291,6 +335,13 @@ pub(crate) fn run_supervisor(cli: Cli) {
             ))
         })
         .collect();
+    // The third channel of each worker, the stream control one (Story
+    // 12.2 D-a), registered with the runtime below.
+    let stream_ctl_fds: Vec<(u32, OwnedFd)> = manager
+        .workers_mut()
+        .iter_mut()
+        .filter_map(|w| Some((w.id(), w.take_stream_ctl_fd()?)))
+        .collect();
 
     // Now start the async runtime for API server + worker monitoring
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
@@ -299,6 +350,20 @@ pub(crate) fn run_supervisor(cli: Cli) {
         if let Err(e) = std::fs::create_dir_all(&data_dir) {
             error!(error = %e, path = %data_dir.display(), "failed to create data directory");
             std::process::exit(1);
+        }
+        // Drain reports a crash left behind (Story 12.11 D-g); a young
+        // one may still be awaited by a chained upgrade and is kept.
+        match hot_upgrade::remove_stale_drain_reports(
+            &data_dir,
+            std::process::id(),
+            hot_upgrade::DRAIN_REPORT_WAIT,
+        ) {
+            Ok(removed) => {
+                for path in removed {
+                    info!(path = %path.display(), "hot upgrade: stale drain report deleted");
+                }
+            }
+            Err(e) => warn!(error = %e, "hot upgrade: stale drain reports not cleaned up"),
         }
 
         // Load or create encryption key for certificate private keys at rest
@@ -489,6 +554,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // an auto-ban would make the two indistinguishable in
         // `GET /api/v1/bans` and in the fleet view.
         let (ban_bc_tx, _) = broadcast::channel::<(String, u64, i32)>(1024);
+        // Operator actions on state each worker holds (an unban, a
+        // blocklist refetch), fanned out the same way as the bans.
+        let (directive_bc_tx, _) = broadcast::channel::<lorica_api::workers::WorkerDirective>(
+            lorica_api::workers::WORKER_DIRECTIVE_CAPACITY,
+        );
         let (config_reload_tx, mut config_reload_rx) = tokio::sync::watch::channel(0u64);
 
         // Register the watch sender with the reload module so the
@@ -497,6 +567,9 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // coordinator below, which makes the freshly-downloaded
         // .mmdb visible to the data plane without a manual save.
         lorica::reload::register_supervisor_reload_trigger(config_reload_tx.clone());
+        tokio::spawn(lorica::reload::stop_auto_updaters_on(
+            lorica_api::shutdown::token(),
+        ));
 
         // Fire the hot-reload path once at boot so the updater
         // tasks spawn if `*_auto_update_enabled` is persisted true.
@@ -570,8 +643,9 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // admitted and report back the outcome; the supervisor owns
         // the Closed/Open/HalfOpen state machine so probe admission
         // never races across workers. See design § 7 WPAR-3.
-        let breaker_registry: Arc<SupervisorBreakerRegistry> =
-            Arc::new(SupervisorBreakerRegistry::new(5, Duration::from_secs(10)));
+        let breaker_registry: Arc<SupervisorBreakerRegistry> = Arc::new(
+            SupervisorBreakerRegistry::new(5, Duration::from_secs(10)).publishing_to(shmem_region),
+        );
 
         // Shared shutdown flag. Set by the SIGTERM handler before
         // `manager.shutdown_all()` so the worker monitor short-circuits
@@ -596,6 +670,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
             };
             let reload_rx = reload_bc_tx.subscribe();
             let ban_rx = ban_bc_tx.subscribe();
+            let directive_rx = directive_bc_tx.subscribe();
             let hb_seq = Arc::clone(&sequence);
             let hb_metrics = Arc::clone(&worker_metrics);
             let agg_metrics = Arc::clone(&aggregated_metrics);
@@ -624,6 +699,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 worker_pid,
                 channel,
                 ban_rx,
+                directive_rx,
                 reload_rx,
                 hb_seq,
                 hb_shutting_down,
@@ -644,19 +720,6 @@ pub(crate) fn run_supervisor(cli: Cli) {
 
         // Create non-blocking alert sender (broadcast channel for proxy/health/acme -> dispatcher)
         let alert_sender = lorica_notify::AlertSender::new(256);
-
-        // Start health check background task (runs in supervisor, not
-        // workers). No backend_connections in supervisor - drain
-        // monitoring is per-worker. Spawn shared with single-process
-        // mode (audit H-9, see `startup::spawn_health_check_loop`).
-        let health_handle = startup::spawn_health_check_loop(
-            &store,
-            &proxy_config,
-            None,
-            alert_sender.clone(),
-            Some(reload_bc_tx.clone()),
-        )
-        .await;
 
         // Create WAF engine in supervisor for API access (rules listing,
         // blocklist toggle, events). Workers have their own engines for
@@ -693,8 +756,10 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 }
             });
         }
-        // The supervisor is the sole WAF ban issuer: see
-        // `SupervisorWafIngest::check_auto_ban`.
+        // The supervisor is the sole WAF ban issuer (see
+        // `SupervisorWafIngest::check_auto_ban`) and relays the
+        // rate-limit bans workers decide to every worker (see
+        // `SupervisorWafIngest::handle_rate_limit_ban`).
         let waf_ingest = Arc::new(super::waf_forward::SupervisorWafIngest {
             engine: Arc::clone(&waf_engine),
             alerts: alert_sender.clone(),
@@ -752,6 +817,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
             notification_history: _,
             probe_scheduler,
             sla_collector,
+            stream_sla_collector,
         } = startup::start_alerting_stack(&store, &alert_sender, log_store.clone()).await;
         let _log_store_retry = startup::log_store_health::spawn_log_store_retry(
             log_store.clone(),
@@ -766,39 +832,6 @@ pub(crate) fn run_supervisor(cli: Cli) {
             startup::log_store_health::LOG_STORE_WATCH_INTERVAL,
         );
 
-        // Config-change bridge: every change signalled on the watch
-        // channel (API, environment reaper, GeoIP updater, cluster
-        // replication) reaches the workers and the supervisor's own
-        // state through `ConfigReloadBridge::apply_config_change`. A
-        // change already pending when this spawns is not lost: the
-        // watch receiver still reports it.
-        let reload_bridge = ConfigReloadBridge::new(
-            Arc::clone(&worker_rpc_endpoints),
-            Arc::clone(&reload_generation),
-            Arc::clone(&sequence),
-            Arc::clone(&rate_limits),
-            reload_bc_tx.clone(),
-            SupervisorReloadTargets {
-                store: Arc::clone(&store),
-                proxy_config: Arc::clone(&proxy_config),
-                probe_scheduler: Arc::clone(&probe_scheduler),
-                sla_collector: Arc::clone(&sla_collector),
-                notify_dispatcher: Arc::clone(&notify_dispatcher),
-            },
-        );
-        let supervisor_reload_store = Arc::clone(&store);
-        tokio::spawn(async move {
-            while config_reload_rx.changed().await.is_ok() {
-                // Per-process hot-reload hooks (GeoIP / ASN updater
-                // lifecycle, OTel exporter, log sinks, bot HMAC secret)
-                // on the SUPERVISOR side; without this they would only
-                // refresh at boot.
-                lorica::reload::apply_supervisor_settings_from_store(&supervisor_reload_store)
-                    .await;
-                reload_bridge.apply_config_change().await;
-            }
-        });
-
         // Start API server
         let api_store = Arc::clone(&store);
         let api_log_buffer = Arc::clone(&log_buffer);
@@ -806,6 +839,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         let api_log_store = log_store.store();
         let api_worker_metrics = Arc::clone(&worker_metrics);
         let api_aggregated_metrics = Arc::clone(&aggregated_metrics);
+        let api_worker_directives = directive_bc_tx.clone();
         // Pipelined metrics refresher (WPAR-7 pull-on-scrape). Captures
         // the per-worker RPC endpoint map, the AggregatedMetrics
         // handle, and a dedup lock so concurrent /metrics scrapes
@@ -827,6 +861,14 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 METRICS_PULL_DEDUP_TTL,
             ))
         });
+        let clearer_endpoints = Arc::clone(&worker_rpc_endpoints);
+        let api_worker_telemetry_clearer: lorica_api::workers::WorkerTelemetryClearer =
+            Arc::new(move |request| {
+                Box::pin(clear_worker_telemetry_via_rpc(
+                    Arc::clone(&clearer_endpoints),
+                    request,
+                ))
+            });
         let management_port = cli.management_port;
         let api_db_path = db_path.clone();
         // `task_tracker` is already defined above (before the WAF
@@ -886,6 +928,42 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 }
             }
         }
+        // The ports this process's listeners hold outside the cluster
+        // plane, described once: a follower reports them, and the
+        // cluster plane's own ports are added below for the API.
+        let listener_ports = crate::cli::ReservedPorts {
+            management: management_port,
+            http: hu_cli.http_port,
+            https: hu_cli.https_port,
+            cluster: None,
+            enrollment: None,
+            automation: hu_cli
+                .automation_listen
+                .as_deref()
+                .and_then(crate::cli::requested_port),
+        };
+        // The stream plane's registry and budget inputs (Story 12.2):
+        // read here, ahead of the cluster runtime, because a follower
+        // reports them in its heartbeat (D-i); the driver that writes
+        // the registry is built further down, once the role is known.
+        let stream_states = lorica_stream::StreamBindStates::new();
+        let fd_limit = match lorica_worker::stream_sockets::process_fd_limit() {
+            Ok(limit) => {
+                info!(fd_limit = limit, "process fd limit");
+                limit
+            }
+            Err(e) => {
+                // A zero budget refuses every stream with `fd_budget`
+                // and the reason, rather than guessing a limit.
+                error!(error = %e, "process fd limit unreadable; no stream can bind");
+                0
+            }
+        };
+        let api_stream_plane = lorica_api::stream_budget::StreamPlaneState::new(
+            stream_states.clone(),
+            fd_limit,
+            u32::try_from(worker_count).unwrap_or(u32::MAX),
+        );
         let startup::ClusterStartup {
             plane: mut cluster_plane,
             follower: mut follower_plane,
@@ -897,14 +975,12 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 advertise: hu_cli.cluster_advertise.clone(),
                 listen_any: hu_cli.cluster_listen_any,
                 reserved: crate::cli::ReservedPorts {
-                    management: management_port,
-                    http: hu_cli.http_port,
-                    https: hu_cli.https_port,
-                    // These are the cluster plane's own binds, and the
-                    // automation API is not started yet, so neither
-                    // port exists for them to collide with.
-                    cluster: None,
+                    // The cluster binds are the plane's own, and the
+                    // automation API is not started yet: the automation
+                    // validator refuses that pair once the plane's
+                    // ports are known.
                     automation: None,
+                    ..listener_ports
                 },
                 inherited_operational,
                 auto_activate: hu_cli.cluster_auto_activate,
@@ -913,6 +989,8 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 config_reload: config_reload_tx.clone(),
                 data_dir: PathBuf::from(&hu_cli.data_dir),
             },
+            listener_ports,
+            api_stream_plane.clone(),
             &store,
             // Supervisor mode: the ban map lives in each worker, so a
             // fleet-wide ban rides the same broadcast the local WAF
@@ -928,15 +1006,14 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // only a control plane has a fan-in store, and the retention
         // loop below needs it.
         let fleet_telemetry = match &cluster_runtime {
-            lorica_api::cluster::ClusterRuntime::ControlPlane(runtime) => runtime.telemetry.clone(),
+            lorica_fleet::ClusterRuntime::ControlPlane(runtime) => runtime.telemetry.clone(),
             _ => None,
         };
 
         // Story 10.4 AC #7: collect environments past their expiry.
-        // Gated on the fleet role here and on the stored identity at
-        // every tick; a follower never sweeps, replication does.
+        // Gated on the stored identity at every tick; a follower never
+        // sweeps, replication does, and one that leaves starts to.
         let _environment_reaper = startup::environment_reaper::spawn_environment_reaper(
-            &cluster_runtime,
             Arc::clone(&store),
             log_store.clone(),
             config_reload_tx.clone(),
@@ -963,14 +1040,160 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // return value.
         let automation_handoff = Arc::new(startup::automation::AutomationHandoff::default());
         let task_automation_handoff = Arc::clone(&automation_handoff);
-        let automation_http_port = hu_cli.http_port;
-        let automation_https_port = hu_cli.https_port;
-        // Read before the plane moves into the API task: the
-        // automation bind must not land on the port the cluster plane
-        // just took.
-        let cluster_operational_port: Option<u16> =
-            cluster_plane.as_ref().map(|plane| plane.operational_port());
+        // Read before the plane moves into the API task: the automation
+        // bind must not land on a port the cluster plane just took, and
+        // the API checks streams against every port of this process.
+        let process_reserved_ports = crate::cli::ReservedPorts {
+            cluster: cluster_plane.as_ref().map(|plane| plane.operational_port()),
+            enrollment: cluster_plane.as_ref().map(|plane| plane.enrollment_port()),
+            ..listener_ports
+        };
         let oidc_verifier = super::single::build_oidc_verifier();
+
+        // The stream plane (Story 12.2): this supervisor binds every
+        // stream socket and attaches it to the workers over their stream
+        // control channels. Built once the role and this process's own
+        // ports are known, before the reload bridge that drives it. The
+        // registry and the budget inputs are the ones read above, which
+        // the API and the follower's heartbeat read too.
+        let stream_plane = {
+            let links: Vec<(u32, stream_plane::SeqpacketLink)> = stream_ctl_fds
+                .into_iter()
+                .filter_map(|(id, fd)| match stream_plane::SeqpacketLink::new(fd) {
+                    Ok(link) => Some((id, link)),
+                    Err(e) => {
+                        error!(worker_id = id, error = %e,
+                               "stream control channel not registered; this worker serves no stream");
+                        None
+                    }
+                })
+                .collect();
+            let mut plane = stream_plane::StreamPlane::new(
+                links,
+                u32::try_from(worker_count).unwrap_or(u32::MAX),
+                lorica_stream::FdBudget::from_limit(fd_limit),
+                process_reserved_ports,
+                stream_states.clone(),
+                stream_plane::STREAM_CTL_ACK_TIMEOUT,
+            );
+            // D-j: the TCP stream listeners of the outgoing supervisor,
+            // adopted before the first reconcile.
+            if let Some(inherited) = inherited.as_ref() {
+                plane.adopt_inherited(
+                    inherited
+                        .stream_tcp
+                        .iter()
+                        .map(|entry| {
+                            // SAFETY: received via SCM_RIGHTS in
+                            // `pull_inherited_listeners` and owned by
+                            // nothing else; the plane adopts or closes it.
+                            (entry.clone(), unsafe { OwnedFd::from_raw_fd(entry.fd) })
+                        })
+                        .collect(),
+                );
+                // Story 12.11 D-e: the UDP slot sockets, adopted group by
+                // group, slot `k` to worker `k`.
+                plane.adopt_inherited_udp(
+                    inherited
+                        .stream_udp
+                        .iter()
+                        .map(|entry| {
+                            // SAFETY: as above, received via SCM_RIGHTS
+                            // and owned by nothing else.
+                            (entry.clone(), unsafe { OwnedFd::from_raw_fd(entry.fd) })
+                        })
+                        .collect(),
+                );
+            }
+            // Stream observability (Story 12.9): the workers count and
+            // log; this process sees the node, so it renders the
+            // aggregate, reads the regions and raises the stream alerts.
+            let role = stream_plane::PlaneRole::of(&cluster_runtime);
+            let stream_alerts = Arc::new(lorica::stream_alerts::StreamAlerts::new(
+                alert_sender.clone(),
+                role.label(),
+                breaker_registry.failure_threshold,
+            ));
+            breaker_registry.set_stream_alerts(Arc::clone(&stream_alerts));
+            let metrics = lorica_api::stream_metrics::stream_metrics();
+            metrics.set_bind_states(stream_states.clone());
+            stream_plane::StreamPlaneHandle::new(
+                plane,
+                Arc::clone(&store),
+                role,
+                Some(log_store.clone()),
+                alert_sender.clone(),
+            )
+            .with_fleet_exit(&cluster_runtime)
+            .with_watch(stream_plane::PlaneWatch::new(
+                stream_alerts,
+                metrics.clone(),
+                // Each worker sees its own edge: the node's count is the
+                // aggregate of every worker's reports.
+                |stream_id| {
+                    lorica_api::stream_metrics::stream_metrics()
+                        .counter_total(
+                            lorica_api::stream_metrics::StreamFamily::CeilingReached,
+                            &[stream_id],
+                        )
+                        .unwrap_or(0)
+                },
+            ))
+        };
+
+        // Start health check background task (runs in supervisor, not
+        // workers). No backend_connections in supervisor - drain
+        // monitoring is per-worker. Spawn shared with single-process
+        // mode (audit H-9, see `startup::spawn_health_check_loop`).
+        // Spawned once the stream plane exists: a confirmed flip also
+        // refreshes every worker's stream table (Story 12.3 D-i).
+        let health_handle = startup::spawn_health_check_loop(
+            &store,
+            &proxy_config,
+            None,
+            alert_sender.clone(),
+            Some(reload_bc_tx.clone()),
+            Some(stream_plane.refresh_hook()),
+        )
+        .await;
+
+        // Config-change bridge: every change signalled on the watch
+        // channel (API, environment reaper, GeoIP updater, cluster
+        // replication) reaches the stream plane, the workers and the
+        // supervisor's own state through
+        // `ConfigReloadBridge::apply_config_change`. A change already
+        // pending when this spawns is not lost: the watch receiver still
+        // reports it.
+        let reload_bridge = ConfigReloadBridge::new(
+            Arc::clone(&worker_rpc_endpoints),
+            Arc::clone(&reload_generation),
+            Arc::clone(&sequence),
+            Arc::clone(&rate_limits),
+            reload_bc_tx.clone(),
+            SupervisorReloadTargets {
+                store: Arc::clone(&store),
+                proxy_config: Arc::clone(&proxy_config),
+                probe_scheduler: Arc::clone(&probe_scheduler),
+                sla_collector: Arc::clone(&sla_collector),
+                notify_dispatcher: Arc::clone(&notify_dispatcher),
+            },
+            Some(stream_plane.clone()),
+        );
+        let supervisor_reload_store = Arc::clone(&store);
+        // Ends with the process's shutdown: a hot upgrade's outgoing
+        // generation applies no change any more, the new one does.
+        let reload_shutdown = lorica_api::shutdown::token();
+        tokio::spawn(async move {
+            while startup::next_config_change(&mut config_reload_rx, &reload_shutdown).await {
+                // Per-process hot-reload hooks (GeoIP / ASN updater
+                // lifecycle, OTel exporter, log sinks, bot HMAC secret)
+                // on the SUPERVISOR side; without this they would only
+                // refresh at boot.
+                lorica::reload::apply_supervisor_settings_from_store(&supervisor_reload_store)
+                    .await;
+                reload_bridge.apply_config_change().await;
+            }
+        });
 
         let api_handle = tokio::spawn(async move {
             let state = AppState {
@@ -982,6 +1205,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 data_dir: PathBuf::from(&cli.data_dir),
                 http_port: cli.http_port,
                 https_port: cli.https_port,
+                reserved_ports: process_reserved_ports,
                 config_reload_tx: Some(config_reload_tx),
                 // Supervisor: cache/ban are per-worker process, surfaced
                 // to the API as metrics aggregated over the command channel.
@@ -989,7 +1213,9 @@ pub(crate) fn run_supervisor(cli: Cli) {
                     worker_metrics: api_worker_metrics,
                     aggregated_metrics: api_aggregated_metrics,
                     metrics_refresher: Some(api_metrics_refresher),
+                    worker_telemetry_clearer: Some(api_worker_telemetry_clearer),
                     upgrade_trigger: upgrade_tx,
+                    worker_directives: api_worker_directives,
                 },
                 waf_event_buffer: Some(waf_event_buffer),
                 waf_engine: Some(waf_engine),
@@ -997,6 +1223,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 acme_challenge_store: Some(lorica_api::acme::AcmeChallengeStore::with_db_path(api_db_path)),
                 pending_dns_challenges: std::sync::Arc::new(dashmap::DashMap::new()),
                 sla_collector: Some(Arc::clone(&sla_collector)),
+                stream_sla_collector: Some(Arc::clone(&stream_sla_collector)),
                 load_test_engine: Some(load_test_engine),
                 notification_history: {
                     let d = notify_dispatcher.lock().await;
@@ -1011,6 +1238,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 renewals: Arc::new(lorica_api::acme::RenewalLedger::new()),
                 automation_writes: lorica_api::middleware::rate_limit::RateLimiter::new(),
                 adcs: lorica_api::adcs::AdcsRuntime::new(Some(api_alert_sender.clone())),
+                stream_plane: api_stream_plane,
             };
             // The automation API rides the same `AppState` as the
             // management API and starts before it, so a refused
@@ -1020,13 +1248,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 startup::automation::AutomationOptions {
                     automation_listen,
                     listen_any: automation_listen_any,
-                    reserved: crate::cli::ReservedPorts {
-                        management: management_port,
-                        http: automation_http_port,
-                        https: automation_https_port,
-                        cluster: cluster_operational_port,
-                        automation: None,
-                    },
+                    reserved: process_reserved_ports,
                     inherited: inherited_automation,
                     handoff: task_automation_handoff,
                 },
@@ -1034,10 +1256,16 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 state.clone(),
             )
             .await;
-            if let Err(e) = automation {
-                error!(error = %e, "automation listener failed to start");
-                std::process::exit(1);
-            }
+            // Held by this task, so that aborting it at a hot upgrade's
+            // handoff stops the automation server with the management one
+            // (Story 12.11 D-b).
+            let _automation_server = match automation {
+                Ok(server) => server.map(tokio_util::task::AbortOnDropHandle::new),
+                Err(e) => {
+                    error!(error = %e, "automation listener failed to start");
+                    std::process::exit(1);
+                }
+            };
 
             // Session store + ACME auto-renewal + cert-expiry notifier
             // + server loop, shared with single-process mode (audit
@@ -1058,6 +1286,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
             // Only a control plane holds a fan-in store; every other
             // role passes `None` and the per-node quota is skipped.
             fleet_telemetry,
+            lorica_api::shutdown::token(),
         );
 
 
@@ -1066,6 +1295,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         let monitor_mgr = Arc::clone(&manager);
         let monitor_reload_tx = reload_bc_tx.clone();
         let monitor_ban_tx = ban_bc_tx.clone();
+        let monitor_directive_tx = directive_bc_tx.clone();
         let monitor_seq = Arc::clone(&sequence);
         let monitor_hb_metrics = Arc::clone(&worker_metrics);
         let monitor_agg_metrics = Arc::clone(&aggregated_metrics);
@@ -1081,6 +1311,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         let monitor_store = Arc::clone(&store);
         let monitor_verdict_cache = Arc::clone(&verdict_cache);
         let monitor_breaker_registry = Arc::clone(&breaker_registry);
+        let monitor_stream_plane = stream_plane.clone();
         // `shutting_down` is declared above, shared with the per-worker
         // heartbeat tasks. The monitor short-circuits on the same flag
         // so shutdown-driven worker SIGKILLs don't trigger a respawn:
@@ -1089,7 +1320,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // `std::sync::Mutex`, not a tokio one), so abort cannot fire
         // while the supervisor is holding that mutex inside
         // `manager.shutdown_all()`. The monitor would then unblock
-        // 30 s later, see the SIGKILL'd workers as crashed, and
+        // once the drain ended, see the SIGKILL'd workers as crashed, and
         // respawn them - the exact race that drove systemd to SIGKILL
         // the whole service group past `TimeoutStopSec`.
         let monitor_shutting_down = Arc::clone(&shutting_down);
@@ -1108,7 +1339,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                     });
                     // Re-check after acquiring the mutex: shutdown may have
                     // grabbed the mutex while we waited (the supervisor
-                    // shutdown path holds it for the full ~30 s drain). If
+                    // shutdown path holds it for the whole drain). If
                     // we observe the flag now, the workers we are about to
                     // see as "crashed" were actually SIGKILL'd by us and
                     // must not be respawned.
@@ -1156,6 +1387,13 @@ pub(crate) fn run_supervisor(cli: Cli) {
                     // counters need this reset.
                     lorica_api::metrics::forget_worker_generic_counters(id);
 
+                    // The dead worker's UDP sessions are gone with its
+                    // process: release their counts from every stream
+                    // caps region now (Story 12.5 D-d), whether or not a
+                    // respawn follows. The replay releases again first
+                    // thing, which then finds nothing.
+                    monitor_stream_plane.worker_lost(id);
+
                     // Re-check shutdown flag before respawning - a
                     // crash detected just before SIGTERM should not
                     // trigger a respawn that races shutdown.
@@ -1185,7 +1423,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                         }
                     }
 
-                    let (restart_result, new_pid) = {
+                    let (restart_result, new_pid, new_stream_ctl) = {
                         let mut mgr = monitor_mgr.lock().unwrap_or_else(|e| {
                             warn!("worker monitor mutex poisoned, recovering");
                             e.into_inner()
@@ -1197,8 +1435,27 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             .find(|(wid, _)| *wid == id)
                             .map(|(_, pid)| pid.as_raw())
                             .unwrap_or(0);
-                        (result, pid)
+                        let stream_ctl = mgr
+                            .workers_mut()
+                            .iter_mut()
+                            .find(|w| w.id() == id)
+                            .and_then(|w| w.take_stream_ctl_fd());
+                        (result, pid, stream_ctl)
                     };
+
+                    // Replay every live stream binding to the new worker
+                    // (D-a), each UDP stream's caps region ahead of its
+                    // `attach`. Its UDP slot sockets never closed: the
+                    // supervisor kept them through the crash, so the
+                    // group, and every other client's worker, is
+                    // unchanged.
+                    if let Some(fd) = new_stream_ctl {
+                        match stream_plane::SeqpacketLink::new(fd) {
+                            Ok(link) => monitor_stream_plane.replay(id, link).await,
+                            Err(e) => error!(worker_id = id, error = %e,
+                                             "stream control channel of the restarted worker not registered"),
+                        }
+                    }
 
                     match restart_result {
                         Ok(Some((new_cmd_fd, new_rpc_fd))) => {
@@ -1235,6 +1492,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                 Ok(channel) => {
                                     let rx = monitor_reload_tx.subscribe();
                                     let ban_rx = monitor_ban_tx.subscribe();
+                                    let directive_rx = monitor_directive_tx.subscribe();
                                     let seq = Arc::clone(&monitor_seq);
                                     let hb_metrics = Arc::clone(&monitor_hb_metrics);
                                     let agg_metrics = Arc::clone(&monitor_agg_metrics);
@@ -1243,6 +1501,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                         new_pid,
                                         channel,
                                         ban_rx,
+                                        directive_rx,
                                         rx,
                                         seq,
                                         Arc::clone(&monitor_shutting_down),
@@ -1264,6 +1523,14 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 }
             }
         });
+
+        // The first stream reconcile runs before READY (D-a), so a start
+        // returns with the stream ports listening. Each worker's answer
+        // is bounded by the ack timeout, and a bind failure is a state,
+        // never a delay.
+        stream_plane.after_commit().await;
+        let _stream_bind_retry = stream_plane.spawn_retry_loop();
+        let _stream_caps_tick = stream_plane.spawn_caps_tick();
 
         // Hot upgrade (Story 8.4), NEW supervisor side: now that workers
         // are forked from the inherited sockets and the API task is
@@ -1295,6 +1562,17 @@ pub(crate) fn run_supervisor(cli: Cli) {
                     // operator can see the completed upgrade on /metrics
                     // (audit M4).
                     lorica_api::metrics::record_hot_upgrade("completed");
+                    // The outgoing generation now drains for up to
+                    // `worker_drain_timeout_s`; its drain metrics arrive
+                    // with its report (Story 12.11 D-g, D-h).
+                    if let Some(predecessor) = predecessor {
+                        tokio::spawn(receive_drain_report(
+                            data_dir_path.clone(),
+                            std::process::id(),
+                            predecessor,
+                            Arc::clone(&store),
+                        ));
+                    }
                 }
                 Ok(false) => {
                     // No ack within the deadline: the old never saw us (or
@@ -1331,6 +1609,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
             tokio::select! {
                 _ = shutdown_signal() => {
                     info!("supervisor shutting down");
+                    // First, so systemd's stop timeout never cuts the
+                    // drain below short (D-f). Never stopped: it renews
+                    // until the process exits.
+                    let _stop_keepalive =
+                        startup::drain::start_stop_keepalive(hot_upgrade::notify_socket());
                     // Stop accepting cluster sessions and tear down the
                     // established ones before the workers drain.
                     if let Some(plane) = cluster_plane.take() {
@@ -1349,13 +1632,19 @@ pub(crate) fn run_supervisor(cli: Cli) {
                     // backstop.
                     shutting_down.store(true, std::sync::atomic::Ordering::Release);
                     monitor_handle.abort();
+                    // The drain is the setting as it is now. Each worker's
+                    // watcher ends it as soon as its traffic is gone, so
+                    // the SIGKILL past the margin only meets a worker
+                    // whose watcher failed.
+                    let drain = startup::drain::stored_drain_timeout(&*store.lock().await);
+                    stream_plane.quiesce(drain).await;
                     manager
                         .lock()
                         .unwrap_or_else(|e| {
                             warn!("worker manager mutex poisoned during shutdown, recovering");
                             e.into_inner()
                         })
-                        .shutdown_all();
+                        .shutdown_all(drain + startup::drain::WORKER_KILL_MARGIN);
                     startup::drain_for_exit(&shutdown_task_tracker).await;
                     api_handle.abort();
                     health_handle.abort();
@@ -1426,14 +1715,23 @@ pub(crate) fn run_supervisor(cli: Cli) {
                         // `--automation-listen`, in which case the new
                         // side binds nothing either.
                         automation_fds: automation_handoff.fds(),
+                        // TCP stream listeners hold their ports without
+                        // SO_REUSEPORT: the new generation inherits them
+                        // or meets EADDRINUSE until this one exits (D-j).
+                        // UDP groups are handed over whole, so their size
+                        // never changes and no client is remapped
+                        // (Story 12.11 D-e).
+                        stream_fds: stream_plane.handoff_fds().await,
                         child_argv,
                     })
                     .await;
 
                     match run.decision {
                         hot_upgrade::HandoffDecision::Drain => {
-                            info!("hot upgrade: new supervisor is up; draining old workers");
-                            // The new supervisor owns its own dup of
+                            info!("hot upgrade: new supervisor is up; draining the old generation");
+                            // Story 12.11 D-b, in its order.
+                            //
+                            // 1. The new supervisor owns its own dup of
                             // the cluster socket and serves the new
                             // takeover epoch: stop accepting and end
                             // every session here NOW, so no follower
@@ -1450,37 +1748,67 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             // seen as a crash and respawned.
                             shutting_down.store(true, std::sync::atomic::Ordering::Release);
                             monitor_handle.abort();
-                            // Drain in-flight connections, timing it for
-                            // the histogram. Only after this completes do
-                            // the old listening sockets close (the manager
-                            // drops at process exit); until then both old
-                            // and new accept from the shared queue, so no
-                            // connection is dropped.
-                            let drain_start = Instant::now();
-                            let clean = manager
-                                .lock()
-                                .unwrap_or_else(|e| {
-                                    warn!("worker manager mutex poisoned during handoff, recovering");
-                                    e.into_inner()
+                            // 2. Stop serving the management and
+                            // automation APIs: the new supervisor accepts
+                            // on its own copies of both sockets, so no
+                            // request is refused and every new one reaches
+                            // the new binary. The health loop and every
+                            // periodic control-plane loop stop with them.
+                            // What the draining workers still call stays
+                            // up: their command channels, the RPC handlers
+                            // (rate limits, forward-auth verdicts,
+                            // breakers), the log and WAF fan-in, and the
+                            // stream plane.
+                            api_handle.abort();
+                            health_handle.abort();
+                            lorica_api::shutdown::begin();
+                            // 3. Read once: the drain an operator previewed
+                            // is the one applied.
+                            let drain = startup::drain::stored_drain_timeout(&*store.lock().await);
+                            // 4 and 5. Quiesce for the upgrade, then
+                            // SIGTERM and wait up to the drain plus the
+                            // kill margin. Until each old worker exits,
+                            // both generations accept HTTP from the
+                            // shared queues, so no connection is dropped.
+                            let terminate_manager = Arc::clone(&manager);
+                            let drained = stream_plane
+                                .drain_for_upgrade(drain, move |bound| {
+                                    terminate_manager
+                                        .lock()
+                                        .unwrap_or_else(|e| {
+                                            warn!("worker manager mutex poisoned during handoff, recovering");
+                                            e.into_inner()
+                                        })
+                                        .drain_for_handoff(bound)
                                 })
-                                .drain_for_handoff();
-                            let drain_secs = drain_start.elapsed().as_secs_f64();
-                            lorica_api::metrics::observe_hot_upgrade_drain(drain_secs);
-                            if !clean {
-                                lorica_api::metrics::record_hot_upgrade(
-                                    hot_upgrade::RollbackReason::DrainTimeout.metric_outcome(),
-                                );
+                                .await;
+                            // 6. The new generation records the drain's
+                            // metrics from this report: this process's
+                            // registry dies with it.
+                            let end = drained.end();
+                            match run.child.and_then(|child| u32::try_from(child.as_raw()).ok()) {
+                                Some(new_pid) => {
+                                    let report = drained.report(std::process::id(), new_pid, drain);
+                                    match hot_upgrade::write_drain_report(&data_dir_path, &report) {
+                                        Ok(path) => info!(path = %path.display(), "hot upgrade: drain report written"),
+                                        Err(e) => warn!(error = %e,
+                                            "hot upgrade: drain report not written; the new generation records no drain metrics"),
+                                    }
+                                }
+                                None => warn!("hot upgrade: the new supervisor's pid is unknown; no drain report written"),
+                            }
+                            if end.reached_the_deadline() {
                                 warn!(
-                                    drain_secs,
-                                    "hot upgrade: drain exceeded the window, stragglers were force-killed"
+                                    end = end.as_str(),
+                                    drain_s = drain.as_secs(),
+                                    "hot upgrade: the drain reached worker_drain_timeout_s with traffic still open"
                                 );
                             }
                             startup::drain_for_exit(&shutdown_task_tracker).await;
-                            api_handle.abort();
-                            health_handle.abort();
                             lorica::otel::shutdown();
                             info!(
-                                drain_secs,
+                                drain_secs = drained.drain_secs,
+                                end = end.as_str(),
                                 "hot upgrade complete; exiting so the new supervisor takes over"
                             );
                             std::process::exit(0);
@@ -1563,6 +1891,103 @@ pub(crate) fn run_supervisor(cli: Cli) {
     });
 }
 
+/// The new generation's half of the drain report (Story 12.11 D-g, D-h):
+/// while `predecessor` drains, the preview says so; every
+/// [`hot_upgrade::DRAIN_REPORT_POLL`] look for the report it writes for
+/// `self_pid`, and once it is there record its metrics in this process,
+/// log one summary line and delete it. The wait ends without a report
+/// when `predecessor` is no longer this process's parent or after
+/// [`hot_upgrade::DRAIN_REPORT_WAIT`], with a warning.
+async fn receive_drain_report(
+    data_dir: PathBuf,
+    self_pid: u32,
+    predecessor: u32,
+    store: Arc<Mutex<ConfigStore>>,
+) {
+    use crate::startup::hot_upgrade;
+
+    lorica_api::upgrade::set_previous_generation(Some(predecessor));
+    let started = Instant::now();
+    let mut tick = tokio::time::interval(hot_upgrade::DRAIN_REPORT_POLL);
+    loop {
+        tick.tick().await;
+        // The parent is read before the file: the old generation writes
+        // its report before it exits, so once it is gone the report is
+        // there or never will be.
+        let gone = std::os::unix::process::parent_id() != predecessor;
+        match hot_upgrade::read_drain_report(&data_dir, self_pid) {
+            Ok(Some(report)) => {
+                record_received_drain_report(&report, &store).await;
+                break;
+            }
+            Ok(None) if gone => {
+                warn!(
+                    previous_pid = predecessor,
+                    "hot upgrade: the previous generation exited without a drain report"
+                );
+                break;
+            }
+            Ok(None) if started.elapsed() > hot_upgrade::DRAIN_REPORT_WAIT => {
+                warn!(
+                    previous_pid = predecessor,
+                    waited_s = started.elapsed().as_secs(),
+                    "hot upgrade: no drain report from the previous generation"
+                );
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(error = %e, "hot upgrade: the drain report is unreadable; deleted");
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(hot_upgrade::drain_report_path(&data_dir, self_pid));
+    lorica_api::upgrade::set_previous_generation(None);
+}
+
+/// Record `report` against the streams this node holds now and log its
+/// summary line.
+async fn record_received_drain_report(
+    report: &crate::startup::hot_upgrade::DrainReport,
+    store: &Arc<Mutex<ConfigStore>>,
+) {
+    let held: Option<std::collections::BTreeSet<String>> = match store.lock().await.list_streams() {
+        Ok(streams) => Some(streams.into_iter().map(|s| s.id).collect()),
+        Err(e) => {
+            warn!(error = %e, "hot upgrade: streams unreadable; every stream of the drain report is recorded");
+            None
+        }
+    };
+    let recorded = crate::startup::hot_upgrade::record_drain_report(report, |id| {
+        held.as_ref().is_none_or(|held| held.contains(id))
+    });
+    for stream_id in &recorded.skipped {
+        info!(%stream_id, "hot upgrade: the drain report names a stream this node no longer holds; not recorded");
+    }
+    let (closed, finished) = report
+        .streams
+        .values()
+        .fold((0u64, 0u64), |(c, f), counts| {
+            (
+                c.saturating_add(counts.closed),
+                f.saturating_add(counts.finished),
+            )
+        });
+    info!(
+        previous_pid = report.old_pid,
+        drain_timeout_s = report.drain_timeout_s,
+        drain_secs = report.drain_secs,
+        end = report.end.as_str(),
+        workers_unreported = report.workers_unreported,
+        http_cut = report.http_cut,
+        streams = report.streams.len(),
+        closed,
+        finished,
+        "hot upgrade: the previous generation drained"
+    );
+}
+
 /// Restore WAF runtime state for the supervisor from persisted settings:
 /// the IP blocklist (enable flag plus an initial Data-Shield fetch when
 /// on), the disabled-rule set, and custom rules. The supervisor owns the
@@ -1571,39 +1996,16 @@ async fn supervisor_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let s = store.lock().await;
-    if let Ok(settings) = s.get_global_settings() {
-        if settings.ip_blocklist_enabled {
-            waf_engine.ip_blocklist().set_enabled(true);
-            match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
-                Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
-                Err(e) => warn!(error = %e, "supervisor: IP blocklist initial load failed"),
-            }
+    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
+    if applied.blocklist_turned_on {
+        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
+            Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
+            Err(e) => warn!(error = %e, "supervisor: IP blocklist initial load failed"),
         }
     }
-    if let Ok(disabled_ids) = s.load_waf_disabled_rules() {
-        if !disabled_ids.is_empty() {
-            waf_engine.set_disabled_rules(&disabled_ids);
-            info!(
-                count = disabled_ids.len(),
-                "supervisor: WAF disabled rules restored"
-            );
-        }
-    }
-    if let Ok(custom_rules) = s.load_waf_custom_rules() {
-        for (id, desc, cat, pattern, severity, _enabled) in &custom_rules {
-            let category = cat
-                .parse()
-                .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-            let _ = waf_engine.add_custom_rule(*id, desc.clone(), category, pattern, *severity);
-        }
-        if !custom_rules.is_empty() {
-            info!(
-                count = custom_rules.len(),
-                "supervisor: WAF custom rules restored"
-            );
-        }
-    }
+    // From here every reload re-reads the WAF state, so the engine the
+    // WAF API answers from follows what replication writes.
+    lorica::reload::register_waf_engine(Arc::clone(waf_engine));
 }
 
 /// Drive one worker's command channel: BanIp fan-out, ConfigReload,
@@ -1617,6 +2019,7 @@ fn spawn_worker_channel_task(
     worker_pid: i32,
     mut channel: lorica_command::CommandChannel,
     mut ban_rx: tokio::sync::broadcast::Receiver<(String, u64, i32)>,
+    mut directive_rx: tokio::sync::broadcast::Receiver<lorica_api::workers::WorkerDirective>,
     mut reload_rx: tokio::sync::broadcast::Receiver<u64>,
     hb_seq: Arc<std::sync::atomic::AtomicU64>,
     hb_shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -1632,7 +2035,8 @@ fn spawn_worker_channel_task(
 
         loop {
             tokio::select! {
-                // BanIp command from supervisor's global WAF counter
+                // BanIp command: a WAF or rate-limit auto-ban, or an
+                // operator ban, applied on every worker
                 ban_result = ban_rx.recv() => {
                     match ban_result {
                         Ok((ip, duration_s, reason)) => {
@@ -1673,6 +2077,37 @@ fn spawn_worker_channel_task(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             break;
                         }
+                    }
+                }
+                // An operator action on state this worker holds.
+                directive = directive_rx.recv() => {
+                    let directive = match directive {
+                        Ok(d) => d,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            warn!(worker_id, dropped = n, "worker directive broadcast lagged");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let seq = hb_seq.fetch_add(1, Ordering::Relaxed);
+                    let cmd = match &directive {
+                        lorica_api::workers::WorkerDirective::Unban(ip) => {
+                            Command::unban_ip(seq, ip.as_str())
+                        }
+                        lorica_api::workers::WorkerDirective::RefreshBlocklist => {
+                            Command::new(CommandType::BlocklistRefresh, seq)
+                        }
+                    };
+                    if let Err(e) = channel.send(&cmd).await {
+                        warn!(worker_id, ?directive, error = %e, "worker directive send failed");
+                        continue;
+                    }
+                    match channel.recv::<Response>().await {
+                        Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
+                            error!(worker_id, ?directive, message = %resp.message, "worker refused a directive");
+                        }
+                        Ok(_) => info!(worker_id, ?directive, "worker applied a directive"),
+                        Err(e) => warn!(worker_id, ?directive, error = %e, "worker directive response failed"),
                     }
                 }
                 // Config reload triggered by API.
@@ -1826,6 +2261,11 @@ fn spawn_worker_channel_task(
                                 lorica_api::metrics::apply_worker_generic_counters(
                                     worker_id,
                                     &gc,
+                                );
+                                lorica::stream_report::apply_worker_report(
+                                    lorica_api::stream_metrics::stream_metrics(),
+                                    worker_id,
+                                    &report,
                                 );
                             }
                         }
@@ -2149,6 +2589,15 @@ struct SupervisorBreakerRegistry {
     entries: dashmap::DashMap<String, parking_lot::Mutex<SupervisorBreakerEntry>>,
     failure_threshold: u32,
     cooldown: Duration,
+    /// Where a stream's opened circuit is reported (Story 12.9 D-h),
+    /// set once the alert channel and the stream plane exist, after the
+    /// first RPC handlers already hold the registry.
+    stream_alerts: std::sync::OnceLock<Arc<lorica::stream_alerts::StreamAlerts>>,
+    /// Where the state of every stream circuit is published for the
+    /// workers' admissions (Story 12.3 D-g, amended 2026-11-24): the
+    /// shared region they map. `None` publishes nothing, and every
+    /// admission keeps asking.
+    published: Option<&'static lorica_shmem::SharedRegion>,
 }
 
 impl SupervisorBreakerRegistry {
@@ -2157,6 +2606,70 @@ impl SupervisorBreakerRegistry {
             entries: dashmap::DashMap::new(),
             failure_threshold,
             cooldown,
+            stream_alerts: std::sync::OnceLock::new(),
+            published: None,
+        }
+    }
+
+    /// Publish every state change of a stream circuit into `region`'s
+    /// [`lorica_shmem::BreakerStates`], so a worker admits on a closed
+    /// circuit and refuses on an open one inside its cooldown without a
+    /// round trip.
+    fn publishing_to(mut self, region: &'static lorica_shmem::SharedRegion) -> Self {
+        self.published = Some(region);
+        self
+    }
+
+    /// Write `state`, the new state of a stream circuit, where the
+    /// workers read it. Called under the entry's lock, before the answer
+    /// to the query or report that changed it leaves: a worker's awaited
+    /// failure report returns only once its effect is readable.
+    fn publish(&self, route_id: &str, backend: &str, state: SupervisorBreakerState) {
+        let Some(region) = self.published else {
+            return;
+        };
+        if !route_id.starts_with(lorica::stream_engine::STREAM_BREAKER_PREFIX) {
+            return;
+        }
+        let published = match state {
+            SupervisorBreakerState::Closed => lorica_shmem::BreakerState::Closed,
+            SupervisorBreakerState::Open { opened_at } => {
+                // The time left is taken before the clock is read, so the
+                // published end is never earlier than this registry's.
+                let left = self.cooldown.saturating_sub(opened_at.elapsed());
+                lorica_shmem::BreakerState::Open {
+                    until_ns: lorica_shmem::now_ns()
+                        .saturating_add(u64::try_from(left.as_nanos()).unwrap_or(u64::MAX)),
+                }
+            }
+            SupervisorBreakerState::HalfOpen { .. } => lorica_shmem::BreakerState::HalfOpen,
+        };
+        let key = region.breaker_key(route_id, backend);
+        if !region.stream_breakers.publish(key, published) {
+            tracing::warn!(
+                route_id,
+                backend,
+                "stream breaker state not published: its table window is full; \
+                 admissions of this circuit keep asking the supervisor"
+            );
+        }
+    }
+
+    /// Report the circuits of streams (`stream:<id>` keys) that open
+    /// from now on to `alerts`.
+    fn set_stream_alerts(&self, alerts: Arc<lorica::stream_alerts::StreamAlerts>) {
+        let _ = self.stream_alerts.set(alerts);
+    }
+
+    /// The outcome a worker reported: [`Self::report`], then a circuit
+    /// it opened for a stream raises `stream_backend_down`.
+    fn report_outcome(&self, route_id: &str, backend: &str, success: bool, was_probe: bool) {
+        if !self.report(route_id, backend, success, was_probe) {
+            return;
+        }
+        let stream_id = route_id.strip_prefix(lorica::stream_engine::STREAM_BREAKER_PREFIX);
+        if let (Some(stream_id), Some(alerts)) = (stream_id, self.stream_alerts.get()) {
+            alerts.breaker_opened(stream_id, backend);
         }
     }
 
@@ -2187,7 +2700,8 @@ impl SupervisorBreakerRegistry {
             })
         });
         let mut guard = entry.value().lock();
-        match guard.state {
+        let before = guard.state;
+        let decision = match guard.state {
             SupervisorBreakerState::Closed => lorica_command::BreakerDecision::Allow,
             SupervisorBreakerState::Open { opened_at } => {
                 if opened_at.elapsed() >= self.cooldown {
@@ -2230,11 +2744,17 @@ impl SupervisorBreakerRegistry {
                     Some(_) => lorica_command::BreakerDecision::Deny,
                 }
             }
+        };
+        if guard.state != before {
+            self.publish(route_id, backend, guard.state);
         }
+        decision
     }
 
-    /// Update breaker state after a worker reports the outcome.
-    fn report(&self, route_id: &str, backend: &str, success: bool, was_probe: bool) {
+    /// Update breaker state after a worker reports the outcome. Returns
+    /// whether the report opened a closed circuit: the start of an
+    /// incident. A failed probe re-opens within the same incident.
+    fn report(&self, route_id: &str, backend: &str, success: bool, was_probe: bool) -> bool {
         let key = Self::key(route_id, backend);
         let entry = self.entries.entry(key).or_insert_with(|| {
             parking_lot::Mutex::new(SupervisorBreakerEntry {
@@ -2243,6 +2763,8 @@ impl SupervisorBreakerRegistry {
             })
         });
         let mut guard = entry.value().lock();
+        let before = guard.state;
+        let was_closed = matches!(guard.state, SupervisorBreakerState::Closed);
         if success {
             guard.consecutive_failures = 0;
             if was_probe
@@ -2266,6 +2788,10 @@ impl SupervisorBreakerRegistry {
                 };
             }
         }
+        if guard.state != before {
+            self.publish(route_id, backend, guard.state);
+        }
+        was_closed && matches!(guard.state, SupervisorBreakerState::Open { .. })
     }
 }
 
@@ -2306,7 +2832,7 @@ async fn handle_breaker_report(
             return;
         }
     };
-    registry.report(&r.route_id, &r.backend, r.success, r.was_probe);
+    registry.report_outcome(&r.route_id, &r.backend, r.success, r.was_probe);
     let _ = inc.reply(lorica_command::Response::ok(0)).await;
 }
 
@@ -2353,6 +2879,7 @@ struct ConfigReloadBridge {
     rate_limits: Arc<lorica::proxy_wiring::SupervisorRateLimits>,
     legacy_broadcast: tokio::sync::broadcast::Sender<u64>,
     supervisor_state: SupervisorReloadTargets,
+    stream_plane: Option<stream_plane::StreamPlaneHandle<stream_plane::SeqpacketLink>>,
 }
 
 impl ConfigReloadBridge {
@@ -2363,6 +2890,7 @@ impl ConfigReloadBridge {
         rate_limits: Arc<lorica::proxy_wiring::SupervisorRateLimits>,
         legacy_broadcast: tokio::sync::broadcast::Sender<u64>,
         supervisor_state: SupervisorReloadTargets,
+        stream_plane: Option<stream_plane::StreamPlaneHandle<stream_plane::SeqpacketLink>>,
     ) -> Self {
         Self {
             worker_endpoints,
@@ -2371,11 +2899,23 @@ impl ConfigReloadBridge {
             rate_limits,
             legacy_broadcast,
             supervisor_state,
+            stream_plane,
         }
     }
 
+    /// The three steps of Story 12.2 D-d around the workers' commit:
+    /// stream bindings no longer desired are detached before it, so an
+    /// accept never meets a stream the committed config no longer has;
+    /// new ones are bound and attached after it, then every worker
+    /// refreshes its stream table.
     async fn apply_config_change(&self) {
+        if let Some(plane) = &self.stream_plane {
+            plane.before_commit().await;
+        }
         self.reload_workers().await;
+        if let Some(plane) = &self.stream_plane {
+            plane.after_commit().await;
+        }
         // Route policies may have changed whichever way the workers
         // reloaded: the next RateLimitDelta re-reads them (audit M-4).
         self.rate_limits.invalidate_policies();
@@ -2622,6 +3162,52 @@ async fn coordinate_config_reload(
 // ---------------------------------------------------------------------------
 
 const METRICS_PULL_PER_WORKER_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long a worker has to flush its access-log writer and drop its SLA
+/// minutes before a clear goes on without it. A flush is one batched
+/// insert, so this is generous on purpose: a clear is rare and an
+/// operator waits on it.
+const TELEMETRY_CLEAR_PER_WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask every worker registered in `endpoints` to hand over or drop the
+/// telemetry `request` names, concurrently; resolves to the ids of the
+/// workers that did not confirm.
+async fn clear_worker_telemetry_via_rpc(
+    endpoints: Arc<dashmap::DashMap<u32, lorica_command::RpcEndpoint>>,
+    request: lorica_api::workers::WorkerTelemetryClear,
+) -> Vec<u32> {
+    let payload = lorica_command::TelemetryClear {
+        access_logs: request.access_logs,
+        sla_route_id: request.sla_route_id.unwrap_or_default(),
+        sla_stream_id: request.sla_stream_id.unwrap_or_default(),
+    };
+    let targets: Vec<(u32, lorica_command::RpcEndpoint)> = endpoints
+        .iter()
+        .map(|e| (*e.key(), e.value().clone()))
+        .collect();
+    let futures = targets.into_iter().map(|(wid, ep)| {
+        let payload = payload.clone();
+        async move {
+            let res = ep
+                .request_rpc(
+                    lorica_command::CommandType::TelemetryClear,
+                    lorica_command::command::Payload::TelemetryClear(payload),
+                    TELEMETRY_CLEAR_PER_WORKER_TIMEOUT,
+                )
+                .await;
+            let confirmed = matches!(
+                res,
+                Ok(ref resp) if resp.typed_status() == lorica_command::ResponseStatus::Ok
+            );
+            (wid, confirmed)
+        }
+    });
+    futures_util::future::join_all(futures)
+        .await
+        .into_iter()
+        .filter_map(|(wid, confirmed)| (!confirmed).then_some(wid))
+        .collect()
+}
 const METRICS_PULL_DEDUP_TTL: Duration = Duration::from_millis(250);
 
 async fn pull_all_metrics_via_rpc(
@@ -2740,6 +3326,12 @@ async fn pull_all_metrics_via_rpc(
                         })
                         .collect();
                     lorica_api::metrics::apply_worker_generic_counters(wid, &gc);
+                    // The workers' stream counters (Story 12.9 D-e).
+                    lorica::stream_report::apply_worker_report(
+                        lorica_api::stream_metrics::stream_metrics(),
+                        wid,
+                        &report,
+                    );
                 }
                 _ => {
                     lorica_api::metrics::inc_supervisor_rpc_outcome("metrics_pull", "error");
@@ -2986,6 +3578,57 @@ mod supervisor_tests {
     }
 
     #[test]
+    fn a_stream_circuit_the_registry_opens_alerts_once_per_incident_and_holds() {
+        const BACKEND: &str = "192.0.2.10:5432";
+        let sender = lorica_notify::AlertSender::new(16);
+        let mut alerts = sender.subscribe();
+        let r = SupervisorBreakerRegistry::new(2, Duration::from_millis(0));
+        r.set_stream_alerts(Arc::new(lorica::stream_alerts::StreamAlerts::new(
+            sender,
+            "standalone",
+            2,
+        )));
+        let key = lorica::stream_engine::stream_breaker_key("s1");
+
+        r.report_outcome(&key, BACKEND, false, false);
+        r.report_outcome(&key, BACKEND, false, false);
+        r.report_outcome(&key, BACKEND, false, false);
+        // The probe fails: the same incident.
+        assert_eq!(
+            r.query(&key, BACKEND),
+            lorica_command::BreakerDecision::AllowProbe
+        );
+        r.report_outcome(&key, BACKEND, false, true);
+        // An HTTP route's circuit is not a stream's.
+        r.report_outcome("route-1", BACKEND, false, false);
+        r.report_outcome("route-1", BACKEND, false, false);
+
+        let alert = alerts.try_recv().expect("one stream_backend_down");
+        assert_eq!(
+            alert.alert_type,
+            lorica_notify::events::AlertType::StreamBackendDown
+        );
+        assert_eq!(alert.details["stream_id"], "s1");
+        assert_eq!(alert.details["address"], BACKEND);
+        assert_eq!(alert.details["threshold"], "2");
+        assert!(alerts.try_recv().is_err(), "one alert per incident");
+
+        // Closed, then open again within the hold: a new incident, held.
+        assert_eq!(
+            r.query(&key, BACKEND),
+            lorica_command::BreakerDecision::AllowProbe
+        );
+        r.report_outcome(&key, BACKEND, true, true);
+        r.report_outcome(&key, BACKEND, false, false);
+        r.report_outcome(&key, BACKEND, false, false);
+        assert_eq!(
+            r.query(&key, BACKEND),
+            lorica_command::BreakerDecision::AllowProbe
+        );
+        assert!(alerts.try_recv().is_err(), "held for the incident's pair");
+    }
+
+    #[test]
     fn breaker_registry_isolates_routes_sharing_backend() {
         let r = SupervisorBreakerRegistry::new(1, Duration::from_secs(60));
         r.report("route-a", "b", false, false);
@@ -2996,6 +3639,778 @@ mod supervisor_tests {
         assert_eq!(
             r.query("route-b", "b"),
             lorica_command::BreakerDecision::Allow
+        );
+    }
+
+    /// A worker's end of a real RPC socketpair whose supervisor end
+    /// serves breaker traffic from `registry`, as the supervisor's RPC
+    /// loop does.
+    fn breaker_rpc_worker(registry: Arc<SupervisorBreakerRegistry>) -> lorica_command::RpcEndpoint {
+        counted_breaker_rpc_worker(registry, Arc::default())
+    }
+
+    /// The breaker traffic that reaches the supervisor end of one test
+    /// worker's channel.
+    #[derive(Default)]
+    struct BreakerTraffic {
+        queries: std::sync::atomic::AtomicUsize,
+        /// Every report as `(success, was_probe)`, in the order the
+        /// registry applied them.
+        reports: parking_lot::Mutex<Vec<(bool, bool)>>,
+    }
+
+    /// [`breaker_rpc_worker`], recording in `traffic` every breaker query
+    /// and report that reaches the supervisor end.
+    fn counted_breaker_rpc_worker(
+        registry: Arc<SupervisorBreakerRegistry>,
+        traffic: Arc<BreakerTraffic>,
+    ) -> lorica_command::RpcEndpoint {
+        let (supervisor_end, worker_end) =
+            tokio::net::UnixStream::pair().expect("test setup: UnixStream::pair");
+        let (supervisor_ep, mut supervisor_incoming) =
+            lorica_command::RpcEndpoint::new(supervisor_end);
+        let (worker_ep, _worker_incoming) = lorica_command::RpcEndpoint::new(worker_end);
+        tokio::spawn(async move {
+            let _keep_open = supervisor_ep;
+            while let Some(inc) = supervisor_incoming.recv().await {
+                match inc.command_type() {
+                    lorica_command::CommandType::BreakerQuery => {
+                        traffic
+                            .queries
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        handle_breaker_query(inc, &registry).await
+                    }
+                    lorica_command::CommandType::BreakerReport => {
+                        if let Some(lorica_command::command::Payload::BreakerReport(r)) =
+                            &inc.command().payload
+                        {
+                            traffic.reports.lock().push((r.success, r.was_probe));
+                        }
+                        handle_breaker_report(inc, &registry).await
+                    }
+                    _ => {
+                        let _ = inc.reply_error("not a breaker command").await;
+                    }
+                }
+            }
+        });
+        worker_ep
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_breaker_traffic_of_two_workers_trips_the_stream_entry_and_not_the_route() {
+        use lorica::stream_engine::{stream_breaker_key, StreamBreakerGate};
+        use lorica_stream::{Admission, BreakerGate};
+
+        const STREAM_ID: &str = "6f1c1a52-5b0e-4f7e-9a51-1a7c5a1b2c3d";
+        const ROUTE_ID: &str = "0b7e3c2a-1d4f-4e5a-8b6c-7d8e9f0a1b2c";
+        let registry = Arc::new(SupervisorBreakerRegistry::new(5, Duration::from_secs(10)));
+        let backend = stream_backend();
+
+        let workers: Vec<(StreamBreakerGate, lorica::proxy_wiring::BreakerEngine)> = (0..2)
+            .map(|_| {
+                let engine = lorica::proxy_wiring::BreakerEngine::rpc(
+                    breaker_rpc_worker(Arc::clone(&registry)),
+                    Duration::from_millis(500),
+                );
+                (StreamBreakerGate::new(), engine)
+            })
+            .collect();
+        // Before a worker's RPC endpoint exists the gate admits, the
+        // fail-open policy of an RPC failure (D-g).
+        assert_eq!(
+            workers[0].0.admit(STREAM_ID, &backend).await,
+            Admission::Allow
+        );
+        for (gate, engine) in &workers {
+            gate.install(engine.clone());
+        }
+
+        // Connect failures from both workers, the threshold between them.
+        for _ in 0..3 {
+            workers[0].0.record(STREAM_ID, &backend, false, false).await;
+        }
+        assert_eq!(
+            workers[1].0.admit(STREAM_ID, &backend).await,
+            Admission::Allow
+        );
+        for _ in 0..2 {
+            workers[1].0.record(STREAM_ID, &backend, false, false).await;
+        }
+
+        for (gate, _) in &workers {
+            assert_eq!(
+                gate.admit(STREAM_ID, &backend).await,
+                Admission::Deny,
+                "one registry entry for the (stream, backend), whichever worker asks"
+            );
+        }
+        assert!(registry
+            .entries
+            .contains_key(&SupervisorBreakerRegistry::key(
+                &stream_breaker_key(STREAM_ID),
+                &backend.address
+            )));
+        // A route on the same backend address asks the same registry
+        // under its own key and stays closed.
+        assert_eq!(
+            workers[0].1.admit(ROUTE_ID, &backend.address).await,
+            lorica::proxy_wiring::BreakerAdmission::Allow
+        );
+        assert_eq!(
+            registry.query(ROUTE_ID, &backend.address),
+            lorica_command::BreakerDecision::Allow
+        );
+    }
+
+    /// The one backend of the stream breaker tests.
+    fn stream_backend() -> lorica_config::models::Backend {
+        lorica_config::models::Backend {
+            id: "b1".into(),
+            address: "192.0.2.10:5432".into(),
+            name: "b1".into(),
+            group_name: String::new(),
+            weight: 1,
+            health_status: lorica_config::models::HealthStatus::Healthy,
+            health_check_enabled: false,
+            health_check_interval_s: 10,
+            health_check_path: None,
+            health_check: lorica_config::models::HealthCheck::TcpConnect,
+            lifecycle_state: lorica_config::models::LifecycleState::Normal,
+            active_connections: 0,
+            tls_upstream: false,
+            tls_skip_verify: false,
+            tls_sni: None,
+            h2_upstream: false,
+            managed_by: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    const PUBLISHED_STREAM_ID: &str = "3a9d1c7e-2b4f-4c8a-9e1d-5f6a7b8c9d0e";
+
+    /// Two workers' stream gates over one registry that publishes into a
+    /// fresh shared region, as the supervisor's does: each gate reads the
+    /// region through a mapping of its own, as a forked worker does, and
+    /// asks over an RPC endpoint of its own. The breaker traffic of each
+    /// worker that reaches the registry is recorded in `traffic`.
+    struct PublishedWorkers {
+        registry: Arc<SupervisorBreakerRegistry>,
+        region: &'static lorica_shmem::SharedRegion,
+        gates: Vec<lorica::stream_engine::StreamBreakerGate>,
+        traffic: Vec<Arc<BreakerTraffic>>,
+    }
+
+    impl PublishedWorkers {
+        fn new(threshold: u32, cooldown: Duration) -> Self {
+            use std::os::fd::IntoRawFd;
+            let (region, fd) =
+                lorica_shmem::SharedRegion::create_supervisor().expect("test setup: region");
+            let registry =
+                Arc::new(SupervisorBreakerRegistry::new(threshold, cooldown).publishing_to(region));
+            let traffic: Vec<Arc<BreakerTraffic>> = (0..2).map(|_| Arc::default()).collect();
+            let gates = traffic
+                .iter()
+                .map(|traffic| {
+                    let worker_fd = fd.try_clone().expect("test setup: dup").into_raw_fd();
+                    // SAFETY: a fresh duplicate of the region's own memfd,
+                    // owned by nothing else.
+                    let mapping = unsafe { lorica_shmem::SharedRegion::open_worker(worker_fd) }
+                        .expect("test setup: worker mapping");
+                    let gate =
+                        lorica::stream_engine::StreamBreakerGate::new().reading_published(mapping);
+                    gate.install(lorica::proxy_wiring::BreakerEngine::rpc(
+                        counted_breaker_rpc_worker(Arc::clone(&registry), Arc::clone(traffic)),
+                        Duration::from_millis(500),
+                    ));
+                    gate
+                })
+                .collect();
+            PublishedWorkers {
+                registry,
+                region,
+                gates,
+                traffic,
+            }
+        }
+
+        /// The breaker queries of both workers.
+        fn queries(&self) -> usize {
+            self.traffic
+                .iter()
+                .map(|t| t.queries.load(std::sync::atomic::Ordering::SeqCst))
+                .sum()
+        }
+
+        /// The reports of `worker` the registry applied, in order.
+        fn reports(&self, worker: usize) -> Vec<(bool, bool)> {
+            self.traffic[worker].reports.lock().clone()
+        }
+
+        /// The reports of `worker` once there are at least `count`, or
+        /// as they stand after `within`.
+        async fn reports_within(
+            &self,
+            worker: usize,
+            count: usize,
+            within: Duration,
+        ) -> Vec<(bool, bool)> {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let reports = self.reports(worker);
+                if reports.len() >= count || tokio::time::Instant::now() >= deadline {
+                    return reports;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        async fn admit(&self, worker: usize) -> lorica_stream::Admission {
+            use lorica_stream::BreakerGate;
+            self.gates[worker]
+                .admit(PUBLISHED_STREAM_ID, &stream_backend())
+                .await
+        }
+
+        async fn record(&self, worker: usize, success: bool, was_probe: bool) {
+            use lorica_stream::BreakerGate;
+            self.gates[worker]
+                .record(PUBLISHED_STREAM_ID, &stream_backend(), success, was_probe)
+                .await
+        }
+
+        /// Admit from `worker` until it answers `expected`, for at most
+        /// `within`.
+        async fn admits_within(
+            &self,
+            worker: usize,
+            expected: lorica_stream::Admission,
+            within: Duration,
+        ) -> bool {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                if self.admit(worker).await == expected {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_stream_circuit_admits_in_every_worker_without_a_round_trip() {
+        use lorica_stream::Admission;
+        let w = PublishedWorkers::new(5, Duration::from_secs(10));
+        // Failures below the threshold leave the circuit closed.
+        w.record(0, false, false).await;
+        w.record(1, false, false).await;
+        for _ in 0..50 {
+            for worker in 0..2 {
+                assert_eq!(w.admit(worker).await, Admission::Allow);
+            }
+        }
+        assert_eq!(w.queries(), 0, "a closed circuit is admitted locally");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_stream_circuit_refuses_in_every_worker_without_a_round_trip() {
+        use lorica_stream::Admission;
+        const ROUTE_ID: &str = "0b7e3c2a-1d4f-4e5a-8b6c-7d8e9f0a1b2c";
+        let w = PublishedWorkers::new(5, Duration::from_secs(10));
+        for _ in 0..3 {
+            w.record(0, false, false).await;
+        }
+        for _ in 0..2 {
+            w.record(1, false, false).await;
+        }
+        for _ in 0..50 {
+            for worker in 0..2 {
+                assert_eq!(w.admit(worker).await, Admission::Deny);
+            }
+        }
+        assert_eq!(
+            w.queries(),
+            0,
+            "an open circuit inside its cooldown is refused locally"
+        );
+        // HTTP keeps asking: a route's circuit is never published.
+        for _ in 0..5 {
+            w.registry
+                .report_outcome(ROUTE_ID, &stream_backend().address, false, false);
+        }
+        assert_eq!(
+            w.registry.query(ROUTE_ID, &stream_backend().address),
+            lorica_command::BreakerDecision::Deny
+        );
+        let route_key = w.region.breaker_key(ROUTE_ID, &stream_backend().address);
+        assert_eq!(
+            w.region.stream_breakers.lookup(route_key),
+            Some(lorica_shmem::BreakerState::Closed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_circuit_one_worker_opens_is_refused_by_the_other_at_its_next_admission() {
+        use lorica_stream::Admission;
+        let w = PublishedWorkers::new(1, Duration::from_secs(10));
+        assert_eq!(w.admit(1).await, Admission::Allow);
+        // The failure report is awaited, and the supervisor publishes
+        // before it answers: no window is left for the other worker.
+        w.record(0, false, false).await;
+        assert_eq!(w.admit(1).await, Admission::Deny);
+        assert_eq!(w.queries(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_half_open_probe_stays_single_across_two_workers_and_its_success_closes_for_both() {
+        use lorica_stream::Admission;
+        let cooldown = Duration::from_millis(50);
+        let w = PublishedWorkers::new(1, cooldown);
+        w.record(0, false, false).await;
+        assert_eq!(w.admit(1).await, Admission::Deny);
+        assert_eq!(w.queries(), 0);
+
+        // Past the cooldown both workers ask, and the supervisor grants
+        // one probe.
+        tokio::time::sleep(cooldown + Duration::from_millis(20)).await;
+        let (first, second) = tokio::join!(w.admit(0), w.admit(1));
+        let mut answers = [first, second];
+        answers.sort_by_key(|a| *a == Admission::AllowProbe);
+        assert_eq!(answers, [Admission::Deny, Admission::AllowProbe]);
+        assert_eq!(w.queries(), 2, "past the cooldown the supervisor decides");
+        let prober = if first == Admission::AllowProbe { 0 } else { 1 };
+        // While the probe is out the circuit is half-open: still asked,
+        // still refused.
+        assert_eq!(w.admit(1 - prober).await, Admission::Deny);
+        assert_eq!(w.queries(), 3);
+
+        // The probe's success report is not awaited (C9); once it lands,
+        // both workers admit locally again.
+        w.record(prober, true, true).await;
+        for worker in 0..2 {
+            assert!(
+                w.admits_within(worker, Admission::Allow, Duration::from_secs(2))
+                    .await,
+                "worker {worker} never saw the circuit close"
+            );
+        }
+        let settled = w.queries();
+        for worker in 0..2 {
+            assert_eq!(w.admit(worker).await, Admission::Allow);
+        }
+        assert_eq!(w.queries(), settled, "closed again, admitted locally");
+    }
+
+    const SUCCESS: (bool, bool) = (true, false);
+    const FAILURE: (bool, bool) = (false, false);
+    const PROBE_SUCCESS: (bool, bool) = (true, true);
+    /// Far longer than a report's round trip on a socketpair.
+    const DELIVERY: Duration = Duration::from_secs(2);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_of_stream_successes_is_one_report_then_one_at_the_end_of_its_window() {
+        use lorica::stream_engine::STREAM_SUCCESS_REPORT_WINDOW;
+        let w = PublishedWorkers::new(5, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(
+            w.reports_within(0, 1, DELIVERY).await,
+            [SUCCESS],
+            "the first success of a circuit is sent at once"
+        );
+
+        for _ in 0..200 {
+            w.record(0, true, false).await;
+        }
+        assert_eq!(w.reports(0), [SUCCESS], "held back inside the window");
+        tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW * 4).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS, SUCCESS],
+            "one trailing report for the whole burst, then nothing"
+        );
+        assert!(w.reports(1).is_empty(), "the other worker reported nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_held_back_stream_success_reaches_the_supervisor_when_its_window_ends() {
+        use lorica_stream::Admission;
+        let w = PublishedWorkers::new(3, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, false, false).await;
+        w.record(0, false, false).await;
+        // Inside the window the first success opened: held back.
+        w.record(0, true, false).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE, FAILURE]);
+
+        assert_eq!(
+            w.reports_within(0, 4, DELIVERY).await,
+            [SUCCESS, FAILURE, FAILURE, SUCCESS],
+            "the trailing success is sent when the window ends"
+        );
+        // It reset the consecutive failures: one more does not open.
+        w.record(1, false, false).await;
+        assert_eq!(w.admit(1).await, Admission::Allow);
+        assert_eq!(
+            w.registry.query(
+                &lorica::stream_engine::stream_breaker_key(PUBLISHED_STREAM_ID),
+                &stream_backend().address
+            ),
+            lorica_command::BreakerDecision::Allow
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_back_stream_success_reaches_the_supervisor_before_the_failure_after_it() {
+        use lorica::stream_engine::STREAM_SUCCESS_REPORT_WINDOW;
+        use lorica_stream::Admission;
+        let w = PublishedWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, false, false).await;
+        for _ in 0..10 {
+            w.record(0, true, false).await;
+        }
+        // The failure report is awaited, and the success held back
+        // before it is sent first: no waiting for the window here.
+        w.record(0, false, false).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE, SUCCESS, FAILURE]);
+        assert_eq!(
+            w.admit(1).await,
+            Admission::Allow,
+            "failure, success, failure: one consecutive failure, below the threshold"
+        );
+
+        // The other worker's failure is the second consecutive one.
+        w.record(1, false, false).await;
+        for worker in 0..2 {
+            assert_eq!(w.admit(worker).await, Admission::Deny);
+        }
+        tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS, FAILURE, SUCCESS, FAILURE],
+            "the success sent before the failure is not sent again"
+        );
+        assert_eq!(w.admit(0).await, Admission::Deny);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_probe_success_is_reported_at_once_inside_a_window() {
+        let w = PublishedWorkers::new(5, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        for _ in 0..5 {
+            w.record(0, true, false).await;
+        }
+        w.record(0, true, true).await;
+        // The probe lands while the successes before it are still held.
+        assert_eq!(
+            w.reports_within(0, 2, DELIVERY).await,
+            [SUCCESS, PROBE_SUCCESS]
+        );
+        assert_eq!(
+            w.reports_within(0, 3, DELIVERY).await,
+            [SUCCESS, PROBE_SUCCESS, SUCCESS]
+        );
+    }
+
+    /// The registry's answer for the circuit of [`PublishedWorkers`].
+    fn published_circuit_decision(w: &PublishedWorkers) -> lorica_command::BreakerDecision {
+        w.registry.query(
+            &lorica::stream_engine::stream_breaker_key(PUBLISHED_STREAM_ID),
+            &stream_backend().address,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_stream_success_is_dropped_once_another_worker_opens_its_circuit() {
+        use lorica::stream_engine::STREAM_SUCCESS_REPORT_WINDOW;
+        use lorica_stream::Admission;
+        let w = PublishedWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        // Held: its attempt was admitted while the circuit was closed.
+        w.record(0, true, false).await;
+        // The backend dies; the other worker's failures open the circuit.
+        w.record(1, false, false).await;
+        w.record(1, false, false).await;
+        assert_eq!(w.admit(0).await, Admission::Deny);
+
+        tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS],
+            "a stale success would close the circuit the failures opened"
+        );
+        assert_eq!(
+            published_circuit_decision(&w),
+            lorica_command::BreakerDecision::Deny,
+            "still open, inside its cooldown"
+        );
+        for worker in 0..2 {
+            assert_eq!(w.admit(worker).await, Admission::Deny);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_stream_success_is_dropped_before_a_failure_of_its_open_circuit() {
+        use lorica::stream_engine::STREAM_SUCCESS_REPORT_WINDOW;
+        let w = PublishedWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false).await;
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, true, false).await;
+        w.record(1, false, false).await;
+        w.record(1, false, false).await;
+
+        // The worker's own failure, with the circuit open: the held
+        // success is not sent ahead of it.
+        w.record(0, false, false).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE]);
+        tokio::time::sleep(STREAM_SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE]);
+        assert_eq!(
+            published_circuit_decision(&w),
+            lorica_command::BreakerDecision::Deny
+        );
+    }
+
+    const HTTP_ROUTE_ID: &str = "7c2e9a41-3f5b-4d6e-8a7c-9b0d1e2f3a4b";
+    const HTTP_BACKEND: &str = "192.0.2.20:8080";
+
+    /// Two workers' HTTP breaker engines over one registry, each over an
+    /// RPC endpoint of its own, as `LoricaProxy` holds them in worker
+    /// mode: every admission asks (a route's circuit is never published),
+    /// and every outcome is reported with
+    /// [`lorica::proxy_wiring::BreakerEngine::record_detached`], as
+    /// `logging()` does. The breaker traffic of each worker that reaches
+    /// the registry is recorded in `traffic`.
+    struct HttpWorkers {
+        registry: Arc<SupervisorBreakerRegistry>,
+        engines: Vec<lorica::proxy_wiring::BreakerEngine>,
+        traffic: Vec<Arc<BreakerTraffic>>,
+    }
+
+    impl HttpWorkers {
+        fn new(threshold: u32, cooldown: Duration) -> Self {
+            let registry = Arc::new(SupervisorBreakerRegistry::new(threshold, cooldown));
+            let traffic: Vec<Arc<BreakerTraffic>> = (0..2).map(|_| Arc::default()).collect();
+            let engines = traffic
+                .iter()
+                .map(|traffic| {
+                    lorica::proxy_wiring::BreakerEngine::rpc(
+                        counted_breaker_rpc_worker(Arc::clone(&registry), Arc::clone(traffic)),
+                        Duration::from_millis(500),
+                    )
+                })
+                .collect();
+            HttpWorkers {
+                registry,
+                engines,
+                traffic,
+            }
+        }
+
+        /// The reports of `worker` the registry applied, in order.
+        fn reports(&self, worker: usize) -> Vec<(bool, bool)> {
+            self.traffic[worker].reports.lock().clone()
+        }
+
+        /// The reports of `worker` once there are at least `count`, or
+        /// as they stand after `within`.
+        async fn reports_within(
+            &self,
+            worker: usize,
+            count: usize,
+            within: Duration,
+        ) -> Vec<(bool, bool)> {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let reports = self.reports(worker);
+                if reports.len() >= count || tokio::time::Instant::now() >= deadline {
+                    return reports;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// The admission of the next request of `worker`. Its channel
+        /// serves one command at a time, in order, so the answer follows
+        /// every report of `worker` the registry has already received.
+        async fn admit(&self, worker: usize) -> lorica::proxy_wiring::BreakerAdmission {
+            self.engines[worker]
+                .admit(HTTP_ROUTE_ID, HTTP_BACKEND)
+                .await
+        }
+
+        /// The outcome of a request of `worker`, reported as `logging()`
+        /// reports it: the call returns before anything is sent.
+        fn record(&self, worker: usize, success: bool, was_probe: bool) {
+            self.engines[worker].record_detached(HTTP_ROUTE_ID, HTTP_BACKEND, success, was_probe);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_of_http_successes_is_one_report_then_one_at_the_end_of_its_window() {
+        use lorica::proxy_wiring::breaker_reports::SUCCESS_REPORT_WINDOW;
+        let w = HttpWorkers::new(5, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(
+            w.reports_within(0, 1, DELIVERY).await,
+            [SUCCESS],
+            "the first success of a circuit is sent at once"
+        );
+
+        for _ in 0..200 {
+            w.record(0, true, false);
+        }
+        assert_eq!(w.reports(0), [SUCCESS], "held back inside the window");
+        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 4).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS, SUCCESS],
+            "one trailing report for the whole burst, then nothing"
+        );
+        assert!(w.reports(1).is_empty(), "the other worker reported nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_back_http_success_reaches_the_supervisor_before_the_failure_after_it() {
+        use lorica::proxy_wiring::breaker_reports::SUCCESS_REPORT_WINDOW;
+        use lorica::proxy_wiring::BreakerAdmission;
+        let w = HttpWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, false, false);
+        for _ in 0..10 {
+            w.record(0, true, false);
+        }
+        // Neither failure is awaited, and the success held back between
+        // them still lands between them: no waiting for the window here.
+        w.record(0, false, false);
+        assert_eq!(
+            w.reports_within(0, 4, DELIVERY).await,
+            [SUCCESS, FAILURE, SUCCESS, FAILURE]
+        );
+        assert_eq!(
+            w.admit(0).await,
+            BreakerAdmission::Allow,
+            "failure, success, failure: one consecutive failure, below the threshold"
+        );
+
+        // The other worker's failure is the second consecutive one.
+        w.record(1, false, false);
+        assert_eq!(w.reports_within(1, 1, DELIVERY).await, [FAILURE]);
+        assert_eq!(w.admit(1).await, BreakerAdmission::Deny);
+        assert_eq!(w.admit(0).await, BreakerAdmission::Deny);
+        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS, FAILURE, SUCCESS, FAILURE],
+            "the success sent before the failure is not sent again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_http_probe_success_is_reported_at_once_inside_a_window() {
+        let w = HttpWorkers::new(5, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        for _ in 0..5 {
+            w.record(0, true, false);
+        }
+        w.record(0, true, true);
+        // The probe lands while the successes before it are still held.
+        assert_eq!(
+            w.reports_within(0, 2, DELIVERY).await,
+            [SUCCESS, PROBE_SUCCESS]
+        );
+        assert_eq!(
+            w.reports_within(0, 3, DELIVERY).await,
+            [SUCCESS, PROBE_SUCCESS, SUCCESS]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_http_probe_a_worker_is_granted_closes_the_circuit_for_both_workers() {
+        use lorica::proxy_wiring::BreakerAdmission;
+        let cooldown = Duration::from_millis(50);
+        let w = HttpWorkers::new(1, cooldown);
+        w.record(0, false, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [FAILURE]);
+        assert_eq!(w.admit(0).await, BreakerAdmission::Deny);
+
+        // Past the cooldown the supervisor grants one probe: the request
+        // it admits is the one `logging()` reports with `was_probe`.
+        tokio::time::sleep(cooldown + Duration::from_millis(20)).await;
+        assert_eq!(w.admit(0).await, BreakerAdmission::Probe);
+        assert_eq!(w.admit(1).await, BreakerAdmission::Deny);
+        w.record(0, true, true);
+        assert_eq!(
+            w.reports_within(0, 2, DELIVERY).await,
+            [FAILURE, PROBE_SUCCESS]
+        );
+        for worker in 0..2 {
+            assert_eq!(w.admit(worker).await, BreakerAdmission::Allow);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_http_success_is_dropped_once_another_worker_opens_its_circuit() {
+        use lorica::proxy_wiring::breaker_reports::SUCCESS_REPORT_WINDOW;
+        use lorica::proxy_wiring::BreakerAdmission;
+        let w = HttpWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        // Held: its request was admitted while the circuit was closed.
+        w.record(0, true, false);
+        // The backend dies; the other worker's failures open the circuit.
+        w.record(1, false, false);
+        w.record(1, false, false);
+        assert_eq!(w.reports_within(1, 2, DELIVERY).await, [FAILURE, FAILURE]);
+        assert_eq!(w.admit(1).await, BreakerAdmission::Deny);
+        // This worker's next request asks, and learns the circuit is open.
+        assert_eq!(w.admit(0).await, BreakerAdmission::Deny);
+
+        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(
+            w.reports(0),
+            [SUCCESS],
+            "a stale success would close the circuit the failures opened"
+        );
+        assert_eq!(
+            w.registry.query(HTTP_ROUTE_ID, HTTP_BACKEND),
+            lorica_command::BreakerDecision::Deny,
+            "still open, inside its cooldown"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_http_success_is_dropped_before_a_failure_of_its_open_circuit() {
+        use lorica::proxy_wiring::breaker_reports::SUCCESS_REPORT_WINDOW;
+        use lorica::proxy_wiring::BreakerAdmission;
+        let w = HttpWorkers::new(2, Duration::from_secs(10));
+        w.record(0, true, false);
+        assert_eq!(w.reports_within(0, 1, DELIVERY).await, [SUCCESS]);
+        w.record(0, true, false);
+        w.record(1, false, false);
+        w.record(1, false, false);
+        assert_eq!(w.reports_within(1, 2, DELIVERY).await, [FAILURE, FAILURE]);
+        assert_eq!(w.admit(0).await, BreakerAdmission::Deny);
+
+        // The failure of a request admitted before the circuit opened: the
+        // held success is not sent ahead of it.
+        w.record(0, false, false);
+        assert_eq!(w.reports_within(0, 2, DELIVERY).await, [SUCCESS, FAILURE]);
+        tokio::time::sleep(SUCCESS_REPORT_WINDOW * 3).await;
+        assert_eq!(w.reports(0), [SUCCESS, FAILURE]);
+        assert_eq!(
+            w.registry.query(HTTP_ROUTE_ID, HTTP_BACKEND),
+            lorica_command::BreakerDecision::Deny
         );
     }
 
@@ -3055,6 +4470,7 @@ mod supervisor_tests {
                 sla_collector: Arc::new(lorica_bench::SlaCollector::new()),
                 notify_dispatcher: Arc::clone(&dispatcher),
             },
+            None,
         );
         BridgeFixture {
             bridge,

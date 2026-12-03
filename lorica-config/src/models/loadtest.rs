@@ -38,6 +38,86 @@ pub struct LoadTestConfig {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The HTTP methods a load test may send.
+pub const LOAD_TEST_METHODS: [&str; 5] = ["GET", "POST", "PUT", "DELETE", "HEAD"];
+/// Fewest concurrent virtual users of a load test.
+pub const LOAD_TEST_CONCURRENCY_MIN: i32 = 1;
+/// Most concurrent virtual users of a load test. Above the configured
+/// safe limit a run still asks for confirmation.
+pub const LOAD_TEST_CONCURRENCY_MAX: i32 = 10_000;
+/// Lowest target rate of a load test (requests per second).
+pub const LOAD_TEST_RPS_MIN: i32 = 1;
+/// Highest target rate of a load test (requests per second).
+pub const LOAD_TEST_RPS_MAX: i32 = 100_000;
+/// Shortest load test (s).
+pub const LOAD_TEST_DURATION_S_MIN: i32 = 1;
+/// Longest load test (s).
+pub const LOAD_TEST_DURATION_S_MAX: i32 = 3_600;
+/// Lowest auto-abort error rate (%): 0 aborts on the first failure past
+/// the warm-up.
+pub const LOAD_TEST_ERROR_THRESHOLD_PCT_MIN: f64 = 0.0;
+/// Highest auto-abort error rate (%): 100 never aborts on errors.
+pub const LOAD_TEST_ERROR_THRESHOLD_PCT_MAX: f64 = 100.0;
+
+impl LoadTestConfig {
+    /// Why this configuration cannot be stored, naming the field, or
+    /// `Ok`: a name, a method of [`LOAD_TEST_METHODS`], and the ranges
+    /// above. The target URL and the schedule are checked by the API and
+    /// the scheduler, which own their rules.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the first field out of bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("name must not be empty".into());
+        }
+        if !LOAD_TEST_METHODS.contains(&self.method.as_str()) {
+            return Err(format!(
+                "method must be one of {} (got `{}`)",
+                LOAD_TEST_METHODS.join(", "),
+                self.method
+            ));
+        }
+        let ranges = [
+            (
+                "concurrency",
+                self.concurrency,
+                LOAD_TEST_CONCURRENCY_MIN,
+                LOAD_TEST_CONCURRENCY_MAX,
+            ),
+            (
+                "requests_per_second",
+                self.requests_per_second,
+                LOAD_TEST_RPS_MIN,
+                LOAD_TEST_RPS_MAX,
+            ),
+            (
+                "duration_s",
+                self.duration_s,
+                LOAD_TEST_DURATION_S_MIN,
+                LOAD_TEST_DURATION_S_MAX,
+            ),
+        ];
+        for (field, value, min, max) in ranges {
+            if !(min..=max).contains(&value) {
+                return Err(format!("{field} must be in {min}..={max} (got {value})"));
+            }
+        }
+        if !(LOAD_TEST_ERROR_THRESHOLD_PCT_MIN..=LOAD_TEST_ERROR_THRESHOLD_PCT_MAX)
+            .contains(&self.error_threshold_pct)
+        {
+            return Err(format!(
+                "error_threshold_pct must be in \
+                 {LOAD_TEST_ERROR_THRESHOLD_PCT_MIN}..={LOAD_TEST_ERROR_THRESHOLD_PCT_MAX} \
+                 (got {})",
+                self.error_threshold_pct
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Default upper bound on concurrent virtual users per load test.
 pub const SAFE_LIMIT_CONCURRENCY: i32 = 100;
 /// Default upper bound on a single load test's duration, in seconds.

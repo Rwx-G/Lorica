@@ -27,7 +27,7 @@ use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::io::{IoSlice, IoSliceMut};
 #[cfg(target_os = "linux")]
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::os::unix::io::RawFd;
@@ -151,8 +151,14 @@ where
 
     socket::listen(&listen_fd, Backlog::new(8).unwrap()).unwrap();
 
-    let fd = match accept_with_retry_timeout(listen_raw_fd, max_retry) {
-        Ok(fd) => fd,
+    // The accepted connection is needed for this transfer only. It is
+    // owned, so it closes on every path out of this function, including
+    // the early return below; otherwise every completed hot binary
+    // upgrade leaks one connected unix socket for the life of the
+    // process (upstream b2b35fda; the MSG_CMSG_CLOEXEC half of that
+    // commit is already in, see the comment below).
+    let conn = match accept_with_retry_timeout(&listen_fd, max_retry) {
+        Ok(conn) => conn,
         Err(e) => {
             error!("Giving up reading socket from: {path}, error: {e:?}");
             //cleanup
@@ -161,18 +167,6 @@ where
             return Err(e);
         }
     };
-
-    // The accepted connection is needed for this transfer only. Take
-    // ownership so it closes on every path out of this function,
-    // including the early return below; otherwise every completed hot
-    // binary upgrade leaks one connected unix socket for the life of
-    // the process (upstream b2b35fda; the MSG_CMSG_CLOEXEC half of that
-    // commit is already in, see the comment below).
-    //
-    // SAFETY: `fd` was just returned by accept(2) above and is owned by
-    // nobody else; the only other use of it in this function is through
-    // `conn` from here on.
-    let conn = unsafe { OwnedFd::from_raw_fd(fd) };
 
     let mut io_vec = [IoSliceMut::new(payload); 1];
     let mut cmsg_buf = nix::cmsg_space!([RawFd; MAX_FDS]);
@@ -224,11 +218,11 @@ const MAX_RETRY: usize = 5;
 const RETRY_INTERVAL: time::Duration = time::Duration::from_secs(1);
 
 #[cfg(target_os = "linux")]
-fn accept_with_retry_timeout(listen_fd: i32, max_retry: usize) -> Result<i32, Errno> {
+fn accept_with_retry_timeout(listen_fd: &OwnedFd, max_retry: usize) -> Result<OwnedFd, Errno> {
     let mut retried = 0;
     loop {
         match socket::accept(listen_fd) {
-            Ok(fd) => return Ok(fd),
+            Ok(conn) => return Ok(conn),
             Err(e) => {
                 if retried > max_retry {
                     return Err(e);

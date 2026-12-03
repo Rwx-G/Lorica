@@ -188,6 +188,32 @@ impl ConfigStore {
         Ok(updated)
     }
 
+    /// The ids of the certificates something on this node uses: the one
+    /// each route serves, and every certificate a stream names
+    /// ([`Stream::certificate_references`]: the ones it terminates with
+    /// and the client certificate it presents to its backends).
+    ///
+    /// The set the renewal loop renews and the startup purge keeps. It
+    /// reads the same stream references as the certificate delete
+    /// guard, so a certificate the API refuses to delete is never
+    /// treated as unused.
+    pub fn certificate_ids_in_use(&self) -> Result<std::collections::HashSet<String>> {
+        let mut in_use: std::collections::HashSet<String> = self
+            .list_routes()?
+            .into_iter()
+            .filter_map(|route| route.certificate_id)
+            .collect();
+        for stream in self.list_streams()? {
+            in_use.extend(
+                stream
+                    .certificate_references()
+                    .into_iter()
+                    .map(str::to_string),
+            );
+        }
+        Ok(in_use)
+    }
+
     /// Delete a certificate by ID. Returns `NotFound` if the ID does not exist.
     pub fn delete_certificate(&self, id: &str) -> Result<()> {
         let changed = self
@@ -230,5 +256,47 @@ impl ConfigStore {
             adcs_template_oid: row.get(16)?,
             adcs_request_id: row.get(17)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::{
+        sample_stream, StreamMatchRule, StreamMatcher, StreamProtocol, StreamTlsMode,
+        StreamTlsTerminate, StreamUpstreamTls,
+    };
+    use crate::ConfigStore;
+
+    /// A certificate only a stream names is in use, whether the stream
+    /// serves it or presents it to its backends. The renewal loop read
+    /// routes alone and never renewed it (B2).
+    #[test]
+    fn a_certificate_only_a_stream_names_is_in_use() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut stream = sample_stream("pg", "pg", StreamProtocol::Tcp, 5433);
+        stream.tls_mode = StreamTlsMode::Terminate;
+        stream.match_rules = vec![StreamMatchRule {
+            name: "db".to_string(),
+            matcher: StreamMatcher::Tls {
+                server_names: vec!["db.example.com".to_string()],
+                alpn: Vec::new(),
+            },
+        }];
+        stream.tls_terminate = Some(StreamTlsTerminate {
+            certificate_ids: vec!["served".to_string()],
+            client_auth: None,
+        });
+        stream.upstream_tls = Some(StreamUpstreamTls {
+            client_certificate_id: Some("presented".to_string()),
+            ..StreamUpstreamTls::default()
+        });
+        store
+            .create_stream(&stream)
+            .expect("test setup: stream stored");
+
+        let in_use = store.certificate_ids_in_use().expect("in-use set");
+        assert!(in_use.contains("served"));
+        assert!(in_use.contains("presented"));
+        assert_eq!(in_use.len(), 2);
     }
 }

@@ -56,6 +56,7 @@ mod row_helpers;
 mod sessions;
 mod settings;
 mod sla;
+mod streams;
 mod users;
 mod waf;
 
@@ -197,6 +198,17 @@ const MIGRATIONS: &[Migration] = &[
     (68, migrate_canonical_route_names),
     (69, migrate_route_case_insensitive_paths),
     (70, migrate_address_spellings),
+    (71, migrate_streams),
+    (72, migrate_backend_health_check),
+    (73, migrate_cluster_node_reserved_ports),
+    (74, migrate_subscribe_stream_alerts),
+    (75, migrate_stream_engine_settings),
+    (76, migrate_stream_udp_settings),
+    (77, migrate_stream_tls),
+    (78, migrate_stream_protection),
+    (79, migrate_stream_sla),
+    (80, migrate_subscribe_stream_observability_alerts),
+    (81, migrate_route_compression_settings),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -219,15 +231,22 @@ pub enum TelemetryCursor {
     /// Progress through this node's OWN `audit_log` rows
     /// (Story 9.9 AC #2).
     Audit,
+    /// Progress through the local `stream_access_logs` table
+    /// (Story 12.9 D-i).
+    Stream,
 }
 
 impl TelemetryCursor {
+    /// Every cursor, for the passes that reset or seed them all.
+    pub const ALL: [TelemetryCursor; 4] = [Self::Access, Self::Waf, Self::Audit, Self::Stream];
+
     /// The `cluster_state` key, a compile-time constant of this module.
     pub fn as_key(self) -> &'static str {
         match self {
             Self::Access => "telemetry_access_cursor",
             Self::Waf => "telemetry_waf_cursor",
             Self::Audit => "telemetry_audit_cursor",
+            Self::Stream => "telemetry_stream_cursor",
         }
     }
 }
@@ -1213,6 +1232,20 @@ fn migrate_subscribe_adcs_alerts(conn: &Connection) -> rusqlite::Result<()> {
     subscribe_explicit_channels(conn, &ADCS_ALERT_TYPES)
 }
 
+/// The alert type Story 12.2 introduced, as migration 74 subscribes
+/// existing channels to it. Frozen for the reason given on
+/// `LOG_STORE_ALERT_TYPES`.
+const STREAM_ALERT_TYPES: [&str; 1] = ["stream_bind_failed"];
+
+/// Subscribe every notification channel saved with an explicit
+/// alert-type list to the stream bind-failure alert, for the reason
+/// migration 63 gave: a channel saved before the type existed never had
+/// the box to tick, and a stream whose port never opened would page
+/// nobody.
+fn migrate_subscribe_stream_alerts(conn: &Connection) -> rusqlite::Result<()> {
+    subscribe_explicit_channels(conn, &STREAM_ALERT_TYPES)
+}
+
 /// Append `new_types` to every channel whose stored list is explicit.
 /// An empty list or one holding `*` already receives every type, and a
 /// row whose list does not parse is left for
@@ -1585,6 +1618,343 @@ fn migrate_address_spellings(conn: &Connection) -> rusqlite::Result<()> {
              the row is kept as it is",
             row.now
         );
+    }
+    Ok(())
+}
+
+/// `streams` and `stream_backends` (Story 12.1, D-1): the layer-4
+/// listener and its links to the backends it shares with HTTP routes.
+///
+/// Ports are two integers, a single port being `port_first =
+/// port_last`, so the overlap check is an interval comparison the
+/// `(protocol, port_first, port_last)` index serves. The `CHECK`s hold
+/// only what no setting can change, 1..=65535 and `first <= last`; the
+/// range cap is `STREAM_PORT_RANGE_MAX`, enforced by `Stream::validate`.
+/// Both foreign keys cascade, like `route_backends`, so deleting a
+/// stream or a backend, and `clear_all`, need no ordering. The store
+/// reads `streams` through `STREAM_COLUMNS`, never `SELECT *`, so a
+/// later story adds a column with its own migration.
+///
+/// New tables only, the `UNIQUE` name index on the new table: 1.10.6
+/// opening this database after a rollback never names either table,
+/// and its `clear_all` deleting `backends` cascades into
+/// `stream_backends`, leaving streams with no backends rather than a
+/// constraint failure.
+fn migrate_streams(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS streams (
+            id             TEXT PRIMARY KEY,
+            name           TEXT NOT NULL,
+            group_name     TEXT NOT NULL DEFAULT '',
+            protocol       TEXT NOT NULL CHECK (protocol IN ('tcp', 'udp')),
+            enabled        INTEGER NOT NULL DEFAULT 1,
+            listen_address TEXT NOT NULL,
+            port_first     INTEGER NOT NULL CHECK (port_first BETWEEN 1 AND 65535),
+            port_last      INTEGER NOT NULL CHECK (port_last BETWEEN port_first AND 65535),
+            node_selector  TEXT NOT NULL DEFAULT '[]',
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_streams_name ON streams(name);
+        CREATE INDEX IF NOT EXISTS idx_streams_protocol_ports
+            ON streams(protocol, port_first, port_last);
+        CREATE TABLE IF NOT EXISTS stream_backends (
+            stream_id  TEXT NOT NULL REFERENCES streams(id) ON DELETE CASCADE,
+            backend_id TEXT NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
+            PRIMARY KEY (stream_id, backend_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_stream_backends_backend
+            ON stream_backends(backend_id);",
+    )
+}
+
+/// `backends.health_check_json`: the typed health check (Story 12.1,
+/// D-2), JSON of `HealthCheck`, beside the legacy `health_check_path`.
+///
+/// Nullable, no default and no backfill: NULL means "no typed
+/// definition stored", which is every row 1.10.6 or earlier wrote, and
+/// `HealthCheck::reconcile` reads such a row by its path. A 1.11.0
+/// write fills both columns.
+///
+/// 1.10.6 opening this database after a rollback reads `backends`
+/// through its explicit column list and writes it with explicit column
+/// lists, so it never sees the column: its inserts leave it NULL and its
+/// updates leave it as it was, the case the reconciliation rule exists
+/// for.
+fn migrate_backend_health_check(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(conn, "backends", "health_check_json", "TEXT")
+}
+
+/// `cluster_nodes.reserved_ports_json`: the ports a follower's own
+/// listeners hold, as it last reported them in its heartbeat (Story
+/// 12.1, D-4), JSON of `listen_ports::ReservedPorts`. The control plane
+/// refuses a stream on a node whose ports it overlaps, including while
+/// that node is offline and after a control-plane restart, which is why
+/// it is persisted rather than kept as session state.
+///
+/// Nullable, no default: NULL is a node that has not reported since the
+/// control plane runs 1.11.0. 1.10.6 opening this database after a
+/// rollback writes `cluster_nodes` with explicit column lists and never
+/// names the column.
+fn migrate_cluster_node_reserved_ports(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(conn, "cluster_nodes", "reserved_ports_json", "TEXT")
+}
+
+/// The `streams` columns migration 75 adds, with their DDL. Frozen here
+/// on purpose: the migration records the defaults this release shipped,
+/// and `a_stream_stored_before_migration_75_reads_with_the_model_defaults`
+/// holds them equal to `Stream::new`.
+const STREAM_ENGINE_COLUMNS: [(&str, &str); 16] = [
+    ("load_balancing", "TEXT NOT NULL DEFAULT 'round_robin'"),
+    ("connect_timeout_ms", "INTEGER NOT NULL DEFAULT 5000"),
+    ("idle_timeout_s", "INTEGER NOT NULL DEFAULT 600"),
+    ("total_timeout_s", "INTEGER"),
+    ("max_connect_attempts", "INTEGER NOT NULL DEFAULT 3"),
+    ("backend_keepalive", "INTEGER NOT NULL DEFAULT 1"),
+    ("backend_keepalive_idle_s", "INTEGER NOT NULL DEFAULT 60"),
+    ("close_on_backend_down", "INTEGER NOT NULL DEFAULT 0"),
+    ("proxy_protocol_send", "TEXT NOT NULL DEFAULT 'off'"),
+    ("proxy_protocol_accept", "INTEGER NOT NULL DEFAULT 0"),
+    ("proxy_protocol_trusted_cidrs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("source_addresses", "TEXT NOT NULL DEFAULT '[]'"),
+    ("allow_local_backend", "INTEGER NOT NULL DEFAULT 0"),
+    ("upload_rate_bps", "INTEGER"),
+    ("download_rate_bps", "INTEGER"),
+    ("max_connections", "INTEGER NOT NULL DEFAULT 1024"),
+];
+
+/// The TCP engine settings of a stream (Story 12.3, D-q) as columns of
+/// `streams`, and `stream_backends.backup` (D-f).
+///
+/// Each column carries the model's default, or is nullable where the
+/// model's `None` means "no limit", so a row written before this
+/// migration reads as the stream it was. No `CHECK` on the enumerated
+/// text: `load_balancing` grows in Story 12.13 and validation lives in
+/// `Stream::validate` (12.1 D-1). Idempotent through
+/// `add_column_if_absent`.
+///
+/// 1.10.6 opening this database after a rollback never names `streams`
+/// or `stream_backends` (12.1 D-2), so the new columns are invisible to
+/// it.
+fn migrate_stream_engine_settings(conn: &Connection) -> rusqlite::Result<()> {
+    for (column, ddl) in STREAM_ENGINE_COLUMNS {
+        add_column_if_absent(conn, "streams", column, ddl)?;
+    }
+    add_column_if_absent(
+        conn,
+        "stream_backends",
+        "backup",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+}
+
+/// The `streams` columns migration 76 adds: the UDP settings (Story
+/// 12.5 D-l), one column each, all nullable. NULL on every TCP row; on a
+/// UDP row only `udp_source_session_cap` and `udp_requests_per_session`
+/// may be NULL, meaning the default cap and no request bound.
+const STREAM_UDP_COLUMNS: [&str; 9] = [
+    "udp_max_sessions",
+    "udp_source_session_cap",
+    "udp_requests_per_session",
+    "udp_responses_per_request",
+    "udp_response_bytes_ratio",
+    "udp_unbounded_responses",
+    "udp_source_datagram_rate",
+    "udp_source_byte_rate",
+    "udp_max_datagram_bytes",
+];
+
+/// The UDP settings of a stream (Story 12.5 D-l) as columns of
+/// `streams`, and the defaults on the UDP rows that exist when it runs.
+///
+/// A UDP row written before it held every Story 12.3 default, the TCP
+/// idle timeout included (12.3's UDP rule required it), so such a row
+/// gets the UDP settings' defaults and the UDP idle timeout where it
+/// still holds the TCP one. The defaults are frozen here on purpose, as
+/// migration 75's are: the migration records what this release shipped,
+/// and `a_udp_stream_stored_before_migration_76_reads_with_the_udp_defaults`
+/// holds them equal to `Stream::new`. Idempotent: the columns through
+/// `add_column_if_absent`, the fill only on UDP rows it has not filled.
+///
+/// 1.10.6 opening this database after a rollback never names `streams`
+/// (12.1 D-2), so the new columns are invisible to it.
+fn migrate_stream_udp_settings(conn: &Connection) -> rusqlite::Result<()> {
+    for column in STREAM_UDP_COLUMNS {
+        add_column_if_absent(conn, "streams", column, "INTEGER")?;
+    }
+    conn.execute(
+        "UPDATE streams SET udp_max_sessions = 4096, udp_requests_per_session = 64, \
+         udp_responses_per_request = 1, udp_response_bytes_ratio = 32, \
+         udp_unbounded_responses = 0, udp_source_datagram_rate = 1000, \
+         udp_source_byte_rate = 524288, udp_max_datagram_bytes = 8192, \
+         idle_timeout_s = CASE WHEN idle_timeout_s = 600 THEN 10 ELSE idle_timeout_s END \
+         WHERE protocol = 'udp' AND udp_max_sessions IS NULL",
+        [],
+    )?;
+    Ok(())
+}
+
+/// The `streams` columns migration 77 adds, with their DDL. Frozen here
+/// on purpose, as migration 75's are:
+/// `a_stream_stored_before_migration_77_reads_with_the_tls_defaults`
+/// holds them equal to `Stream::new`.
+const STREAM_TLS_COLUMNS: [(&str, &str); 6] = [
+    ("tls_mode", "TEXT NOT NULL DEFAULT 'none'"),
+    ("match_rules", "TEXT NOT NULL DEFAULT '[]'"),
+    ("no_sni_acknowledged", "INTEGER NOT NULL DEFAULT 0"),
+    ("clienthello_timeout_ms", "INTEGER"),
+    ("tls_terminate", "TEXT"),
+    ("upstream_tls", "TEXT"),
+];
+
+/// TLS at layer 4 (Story 12.4, D-k): the TLS mode, rules and settings of
+/// a stream as columns of `streams`, and `stream_backends.rule`, the rule
+/// a link serves.
+///
+/// Each `streams` column carries the model's default, or is nullable
+/// where the model's `None` means "not set", so a row written before
+/// this migration reads as the stream it was: no TLS. `match_rules`,
+/// `tls_terminate` and `upstream_tls` hold JSON. `stream_backends.rule`
+/// is nullable, NULL on every link of a stream that reads no
+/// ClientHello. No `CHECK` on the enumerated text (12.1 D-1).
+/// Idempotent through `add_column_if_absent`.
+///
+/// 1.10.6 opening this database after a rollback never names `streams`
+/// or `stream_backends` (12.1 D-2), so the new columns are invisible to
+/// it.
+fn migrate_stream_tls(conn: &Connection) -> rusqlite::Result<()> {
+    for (column, ddl) in STREAM_TLS_COLUMNS {
+        add_column_if_absent(conn, "streams", column, ddl)?;
+    }
+    add_column_if_absent(conn, "stream_backends", "rule", "TEXT")
+}
+
+/// The `streams` columns migration 78 adds, with their DDL. Frozen here
+/// on purpose, as migration 75's are:
+/// `a_stream_stored_before_migration_78_reads_with_the_protection_defaults`
+/// holds them equal to `Stream::new`.
+const STREAM_PROTECTION_COLUMNS: [(&str, &str); 7] = [
+    ("source_max_connections", "INTEGER"),
+    ("max_pending_connections", "INTEGER NOT NULL DEFAULT 256"),
+    ("source_allow_cidrs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("source_deny_cidrs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("geoip", "TEXT"),
+    ("source_open_rate", "INTEGER"),
+    ("open_rate", "INTEGER"),
+];
+
+/// Protecting stream listeners (Story 12.6, D-m): the source controls of
+/// a stream as columns of `streams`, and `stream_backends.max_active`,
+/// the cap of a link.
+///
+/// Each `streams` column carries the model's default, or is nullable
+/// where the model's `None` means "not set", so a row written before
+/// this migration reads as the stream it was: no source control, the
+/// default pending cap. The two CIDR lists and `geoip` hold JSON.
+/// `stream_backends.max_active` is nullable, NULL on an uncapped link.
+/// Idempotent through `add_column_if_absent`.
+///
+/// 1.10.6 opening this database after a rollback never names `streams`
+/// or `stream_backends` (12.1 D-2), so the new columns are invisible to
+/// it.
+fn migrate_stream_protection(conn: &Connection) -> rusqlite::Result<()> {
+    for (column, ddl) in STREAM_PROTECTION_COLUMNS {
+        add_column_if_absent(conn, "streams", column, ddl)?;
+    }
+    add_column_if_absent(conn, "stream_backends", "max_active", "INTEGER")
+}
+
+/// Story 12.9: the stream SLA target and its minute buckets, tables of
+/// their own rather than new keys in `sla_configs` and `sla_buckets`,
+/// so no route query has to tell a stream row from a route row.
+///
+/// `stream_sla_configs` cascades from `streams`, the `sla_configs`
+/// stance: configuration for a stream goes with the stream.
+/// `stream_sla_buckets` has no foreign key, for the reason migration 55
+/// gives for `sla_buckets`: a replica apply deletes and rewrites every
+/// stream, and a record of what a stream served must not go with it.
+/// History leaves by time only, through `prune_sla_buckets`.
+///
+/// The latency columns are nullable: a UDP session has no connect, and a
+/// minute in which nothing connected has no latency to report.
+/// `connected_count` is their sample count, since a judged connection
+/// that failed to connect has none. The merge is additive on
+/// `(stream_id, bucket_start, source)`, as for routes.
+///
+/// New tables only: 1.10.6 opening this database after a rollback never
+/// names them.
+fn migrate_stream_sla(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS stream_sla_configs (
+            stream_id              TEXT PRIMARY KEY REFERENCES streams(id) ON DELETE CASCADE,
+            target_pct             REAL NOT NULL DEFAULT 99.9,
+            max_connect_latency_ms INTEGER NOT NULL DEFAULT 500,
+            created_at             TEXT NOT NULL,
+            updated_at             TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS stream_sla_buckets (
+            id                         INTEGER PRIMARY KEY AUTOINCREMENT,
+            stream_id                  TEXT NOT NULL,
+            bucket_start               TEXT NOT NULL,
+            source                     TEXT NOT NULL DEFAULT 'passive',
+            judged_count               INTEGER NOT NULL DEFAULT 0,
+            success_count              INTEGER NOT NULL DEFAULT 0,
+            failure_count              INTEGER NOT NULL DEFAULT 0,
+            connected_count            INTEGER NOT NULL DEFAULT 0,
+            connect_latency_sum_ms     INTEGER,
+            connect_latency_min_ms     INTEGER,
+            connect_latency_max_ms     INTEGER,
+            connect_latency_p50_ms     INTEGER,
+            connect_latency_p95_ms     INTEGER,
+            connect_latency_p99_ms     INTEGER,
+            cfg_target_pct             REAL NOT NULL DEFAULT 99.9,
+            cfg_max_connect_latency_ms INTEGER NOT NULL DEFAULT 500,
+            UNIQUE(stream_id, bucket_start, source)
+        );
+        CREATE INDEX IF NOT EXISTS idx_stream_sla_buckets_stream_time
+            ON stream_sla_buckets(stream_id, bucket_start);
+        CREATE INDEX IF NOT EXISTS idx_stream_sla_buckets_time
+            ON stream_sla_buckets(bucket_start);",
+    )
+}
+
+/// The alert types Story 12.9 introduced, as migration 80 subscribes
+/// existing channels to them. Frozen for the reason given on
+/// `LOG_STORE_ALERT_TYPES`.
+const STREAM_OBSERVABILITY_ALERT_TYPES: [&str; 2] =
+    ["stream_backend_down", "stream_udp_ceiling_reached"];
+
+/// Subscribe every notification channel saved with an explicit
+/// alert-type list to the stream backend-down and UDP ceiling alerts,
+/// for the reason migration 63 gave: a channel saved before the types
+/// existed never had the box to tick, and a stream whose backend stopped
+/// answering would page nobody.
+fn migrate_subscribe_stream_observability_alerts(conn: &Connection) -> rusqlite::Result<()> {
+    subscribe_explicit_channels(conn, &STREAM_OBSERVABILITY_ALERT_TYPES)
+}
+
+/// The route compression settings (backlog #98): the encodings a route
+/// may answer with, most preferred first, and a level per encoding.
+/// Every existing row takes what the proxy did before they were
+/// settings: gzip, then Brotli, then zstd, each at level 6. The values
+/// are written out rather than read from the model's defaults, so the
+/// migration stays what it was if a default moves; a test holds the two
+/// equal until then. Appended at the end of the table, as
+/// `migrate_route_waf_body_scan_cap` explains, because `row_to_route`
+/// reads the columns positionally.
+fn migrate_route_compression_settings(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(
+        conn,
+        "routes",
+        "compression_encodings",
+        r#"TEXT NOT NULL DEFAULT '["gzip","br","zstd"]'"#,
+    )?;
+    for column in [
+        "compression_gzip_level",
+        "compression_brotli_level",
+        "compression_zstd_level",
+    ] {
+        add_column_if_absent(conn, "routes", column, "INTEGER NOT NULL DEFAULT 6")?;
     }
     Ok(())
 }
@@ -2370,6 +2740,34 @@ impl ConfigStore {
         Ok(out)
     }
 
+    /// Run `f` inside a SQLite savepoint: its writes are kept when it
+    /// returns `Ok` and undone when it returns `Err`.
+    ///
+    /// A savepoint rather than a transaction because a checked write
+    /// (one that writes, then verifies a rule over the resulting rows)
+    /// is also called from inside [`ConfigStore::in_transaction`], and
+    /// SQLite refuses a `BEGIN` inside a `BEGIN` but nests savepoints.
+    pub(crate) fn within_savepoint<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("SAVEPOINT lorica_checked_write")?;
+        match f() {
+            Ok(value) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT lorica_checked_write")?;
+                Ok(value)
+            }
+            Err(e) => {
+                // The rollback's own failure would hide the refusal the
+                // caller needs to see, and the savepoint is released
+                // either way.
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT lorica_checked_write; \
+                     RELEASE SAVEPOINT lorica_checked_write",
+                );
+                Err(e)
+            }
+        }
+    }
+
     /// Clear all importable data before applying a TOML import.
     ///
     /// "Importable" here means : every table whose rows are part of
@@ -2414,7 +2812,9 @@ impl ConfigStore {
     /// expects the provider list to round-trip.
     pub fn clear_all(&self) -> Result<()> {
         self.conn.execute_batch(
-            "DELETE FROM route_backends;
+            "DELETE FROM stream_backends;
+             DELETE FROM streams;
+             DELETE FROM route_backends;
              DELETE FROM routes;
              DELETE FROM backends;
              DELETE FROM certificates;
@@ -2608,6 +3008,449 @@ mod migration_tests {
             version_after_first,
             "a second run must not advance or regress the version"
         );
+    }
+
+    // ---- 1.11.0: migrations 71 to 74 ----
+
+    /// The last migration the `v1.10.6` tag carries
+    /// (`git show v1.10.6:lorica-config/src/store/mod.rs`, whose
+    /// migrations 1 to 70 are unchanged since). A 1.10.6 binary rolled
+    /// back onto a database this release migrated must still open it.
+    const LAST_1_10_6_MIGRATION: i64 = 70;
+
+    #[test]
+    fn each_1_11_0_migration_is_a_no_op_the_second_time() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        let schema = |conn: &Connection| -> Vec<(String, String)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+                     WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .expect("sqlite_master query");
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("sqlite_master rows")
+                .collect::<rusqlite::Result<_>>()
+                .expect("sqlite_master read")
+        };
+        let before = schema(&store.conn);
+        for &(version, migrate) in MIGRATIONS {
+            if version > LAST_1_10_6_MIGRATION {
+                migrate(&store.conn)
+                    .unwrap_or_else(|e| panic!("migration {version} on its own output: {e}"));
+                assert_eq!(
+                    schema(&store.conn),
+                    before,
+                    "migration {version} changed the schema on a second run"
+                );
+            }
+        }
+    }
+
+    /// Migration 74 subscribes explicit channels to `stream_bind_failed`
+    /// once: a second run adds nothing, and the channels that already
+    /// receive every type are left alone.
+    #[test]
+    fn the_stream_alert_subscription_is_idempotent() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .conn
+            .execute_batch(
+                r#"
+                INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+                VALUES ('explicit', 'webhook', 1, '{"url":"https://hooks.example.com/a"}',
+                        '["backend_down"]');
+                INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+                VALUES ('everything', 'webhook', 1, '{"url":"https://hooks.example.com/b"}', '[]');
+                INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+                VALUES ('wildcard', 'slack', 1, '{"url":"https://hooks.example.com/c"}', '["*"]');
+                "#,
+            )
+            .expect("test setup: channels");
+        let stored = |id: &str| -> String {
+            store
+                .conn
+                .query_row(
+                    "SELECT alert_types FROM notification_configs WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .expect("test setup: alert_types reads")
+        };
+        for _ in 0..2 {
+            migrate_subscribe_stream_alerts(&store.conn).expect("migration 74 runs");
+            assert_eq!(
+                stored("explicit"),
+                r#"["backend_down","stream_bind_failed"]"#
+            );
+            assert_eq!(stored("everything"), "[]");
+            assert_eq!(stored("wildcard"), r#"["*"]"#);
+        }
+    }
+
+    /// Migration 80 subscribes an explicit channel to the Story 12.9
+    /// types once, after what it already holds.
+    #[test]
+    fn the_stream_observability_alert_subscription_is_idempotent() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .conn
+            .execute_batch(
+                r#"
+                INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+                VALUES ('explicit', 'webhook', 1, '{"url":"https://hooks.example.com/a"}',
+                        '["stream_bind_failed"]');
+                "#,
+            )
+            .expect("test setup: channel");
+        for _ in 0..2 {
+            migrate_subscribe_stream_observability_alerts(&store.conn).expect("migration 80 runs");
+            let stored: String = store
+                .conn
+                .query_row(
+                    "SELECT alert_types FROM notification_configs WHERE id = 'explicit'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("test setup: alert_types reads");
+            let expected: Vec<&str> = std::iter::once("stream_bind_failed")
+                .chain(STREAM_OBSERVABILITY_ALERT_TYPES)
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Vec<String>>(&stored).expect("a JSON list"),
+                expected
+            );
+        }
+    }
+
+    /// A stream and a link written with the 12.1 columns only read back,
+    /// once migration 75 has run (twice), as `Stream::new` builds them:
+    /// the column defaults are the model's.
+    #[test]
+    fn a_stream_stored_before_migration_75_reads_with_the_model_defaults() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for (column, _) in STREAM_ENGINE_COLUMNS {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE streams DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 12.1 shape");
+        }
+        store
+            .conn
+            .execute("ALTER TABLE stream_backends DROP COLUMN backup", [])
+            .expect("test setup: back to the 12.1 shape");
+        let id = crate::models::sample_stream_id("s-1");
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO backends (id, address, created_at, updated_at)
+                 VALUES ('b-1', '192.0.2.10:25', '2026-11-14T00:00:00Z', '2026-11-14T00:00:00Z');
+                 INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at)
+                 VALUES ('{id}', 'smtp', '', 'tcp', 1, '0.0.0.0', 25, 25, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00');
+                 INSERT INTO stream_backends (stream_id, backend_id) VALUES ('{id}', 'b-1');"
+            ))
+            .expect("test setup: a 12.1 row");
+        for _ in 0..2 {
+            migrate_stream_engine_settings(&store.conn).expect("migration 75 runs");
+        }
+        let read = store.get_stream(&id).expect("reads").expect("kept");
+        assert_eq!(
+            read,
+            crate::models::sample_stream("s-1", "smtp", crate::models::StreamProtocol::Tcp, 25)
+        );
+        let links = store.list_stream_backends().expect("links read");
+        assert_eq!(links.len(), 1);
+        assert!(!links[0].backup);
+    }
+
+    /// A stream and a link written before migration 77 read back, once
+    /// it has run (twice), as `Stream::new` builds them: no TLS, and a
+    /// link serving no rule.
+    #[test]
+    fn a_stream_stored_before_migration_77_reads_with_the_tls_defaults() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for (column, _) in STREAM_TLS_COLUMNS {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE streams DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 12.5 shape");
+        }
+        store
+            .conn
+            .execute("ALTER TABLE stream_backends DROP COLUMN rule", [])
+            .expect("test setup: back to the 12.5 shape");
+        let id = crate::models::sample_stream_id("s-1");
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO backends (id, address, created_at, updated_at)
+                 VALUES ('b-1', '192.0.2.10:443', '2026-11-14T00:00:00Z', '2026-11-14T00:00:00Z');
+                 INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at)
+                 VALUES ('{id}', 'tls', '', 'tcp', 1, '0.0.0.0', 443, 443, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00');
+                 INSERT INTO stream_backends (stream_id, backend_id, backup)
+                 VALUES ('{id}', 'b-1', 1);"
+            ))
+            .expect("test setup: a 12.5 row");
+        for _ in 0..2 {
+            migrate_stream_tls(&store.conn).expect("migration 77 runs");
+        }
+        let read = store.get_stream(&id).expect("reads").expect("kept");
+        assert_eq!(
+            read,
+            crate::models::sample_stream("s-1", "tls", crate::models::StreamProtocol::Tcp, 443)
+        );
+        assert!(!read.drains_on_upgrade());
+        let links = store.list_stream_backends().expect("links read");
+        assert_eq!(links.len(), 1);
+        assert!(links[0].backup, "the 12.3 column is kept");
+        assert_eq!(links[0].rule, None);
+    }
+
+    /// A stream and a link written before migration 78 read back, once
+    /// it has run (twice), as `Stream::new` builds them: no source
+    /// control, the default pending cap, and an uncapped link.
+    #[test]
+    fn a_stream_stored_before_migration_78_reads_with_the_protection_defaults() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for (column, _) in STREAM_PROTECTION_COLUMNS {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE streams DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 12.4 shape");
+        }
+        store
+            .conn
+            .execute("ALTER TABLE stream_backends DROP COLUMN max_active", [])
+            .expect("test setup: back to the 12.4 shape");
+        let id = crate::models::sample_stream_id("s-1");
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO backends (id, address, created_at, updated_at)
+                 VALUES ('b-1', '192.0.2.10:5432', '2026-11-14T00:00:00Z', '2026-11-14T00:00:00Z');
+                 INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at)
+                 VALUES ('{id}', 'pg', '', 'tcp', 1, '0.0.0.0', 5432, 5432, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00');
+                 INSERT INTO stream_backends (stream_id, backend_id, backup)
+                 VALUES ('{id}', 'b-1', 1);"
+            ))
+            .expect("test setup: a 12.4 row");
+        for _ in 0..2 {
+            migrate_stream_protection(&store.conn).expect("migration 78 runs");
+        }
+        let read = store.get_stream(&id).expect("reads").expect("kept");
+        assert_eq!(
+            read,
+            crate::models::sample_stream("s-1", "pg", crate::models::StreamProtocol::Tcp, 5432)
+        );
+        assert!(!read.has_source_allowlist());
+        let links = store.list_stream_backends().expect("links read");
+        assert_eq!(links.len(), 1);
+        assert!(links[0].backup, "the 12.3 column is kept");
+        assert_eq!(links[0].max_active, None);
+    }
+
+    /// A UDP stream written before migration 76, with every Story 12.3
+    /// default (the TCP idle timeout included, which 12.3 required of a
+    /// UDP stream), reads back once 76 has run (twice) as `Stream::new`
+    /// builds a UDP stream; a TCP row keeps no UDP setting.
+    #[test]
+    fn a_udp_stream_stored_before_migration_76_reads_with_the_udp_defaults() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for column in STREAM_UDP_COLUMNS {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE streams DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 12.3 shape");
+        }
+        let udp_id = crate::models::sample_stream_id("s-1");
+        let tcp_id = crate::models::sample_stream_id("s-2");
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at)
+                 VALUES ('{udp_id}', 'dns', '', 'udp', 1, '10.0.0.53', 53, 53, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00');
+                 INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at)
+                 VALUES ('{tcp_id}', 'smtp', '', 'tcp', 1, '0.0.0.0', 25, 25, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00');"
+            ))
+            .expect("test setup: 12.3 rows");
+        for _ in 0..2 {
+            migrate_stream_udp_settings(&store.conn).expect("migration 76 runs");
+        }
+        let mut expected =
+            crate::models::sample_stream("s-1", "dns", crate::models::StreamProtocol::Udp, 53);
+        expected.listen_address = "10.0.0.53".parse().expect("test setup: address");
+        expected.udp = crate::models::Stream::default_udp_settings(expected.protocol);
+        let read = store.get_stream(&udp_id).expect("reads").expect("kept");
+        assert_eq!(read, expected);
+        assert_eq!(read.idle_timeout_s, 10);
+        assert_eq!(
+            store.get_stream(&tcp_id).expect("reads").expect("kept"),
+            crate::models::sample_stream("s-2", "smtp", crate::models::StreamProtocol::Tcp, 25)
+        );
+
+        // A UDP row whose idle timeout an operator moved off the TCP
+        // default keeps it.
+        store
+            .conn
+            .execute(
+                "UPDATE streams SET udp_max_sessions = NULL, idle_timeout_s = 45 WHERE id = ?1",
+                params![udp_id],
+            )
+            .expect("test setup: unfilled again");
+        migrate_stream_udp_settings(&store.conn).expect("migration 76 runs");
+        assert_eq!(
+            store
+                .get_stream(&udp_id)
+                .expect("reads")
+                .expect("kept")
+                .idle_timeout_s,
+            45
+        );
+    }
+
+    /// One column as `pragma_table_info` reports it: (type, notnull,
+    /// default, pk).
+    type ColumnShape = (String, i64, Option<String>, i64);
+
+    /// Every column of every table, by (table, column).
+    fn columns(conn: &Connection) -> std::collections::BTreeMap<(String, String), ColumnShape> {
+        let mut out = std::collections::BTreeMap::new();
+        let tables: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' \
+                     AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .expect("tables query");
+            stmt.query_map([], |row| row.get(0))
+                .expect("tables rows")
+                .collect::<rusqlite::Result<_>>()
+                .expect("tables read")
+        };
+        for table in tables {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)",
+                )
+                .expect("pragma_table_info query");
+            let rows = stmt
+                .query_map(params![table], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ),
+                    ))
+                })
+                .expect("pragma_table_info rows");
+            for row in rows {
+                let (column, shape) = row.expect("pragma_table_info read");
+                out.insert((table.clone(), column), shape);
+            }
+        }
+        out
+    }
+
+    /// Every `UNIQUE` index and trigger, by (table, name).
+    fn unique_indexes_and_triggers(
+        conn: &Connection,
+    ) -> std::collections::BTreeSet<(String, String)> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.name, il.name FROM sqlite_master m, pragma_index_list(m.name) il \
+                 WHERE m.type = 'table' AND il.\"unique\" = 1",
+            )
+            .expect("index list query");
+        for row in stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .expect("index list rows")
+        {
+            out.insert(row.expect("index list read"));
+        }
+        let mut stmt = conn
+            .prepare("SELECT tbl_name, name FROM sqlite_master WHERE type = 'trigger'")
+            .expect("trigger query");
+        for row in stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .expect("trigger rows")
+        {
+            out.insert(row.expect("trigger read"));
+        }
+        out
+    }
+
+    #[test]
+    fn migrations_after_1_10_6_are_additive() {
+        let conn = Connection::open_in_memory().expect("raw connection");
+        conn.execute_batch("PRAGMA foreign_keys=ON;")
+            .expect("foreign keys");
+        for &(version, migrate) in MIGRATIONS {
+            if version <= LAST_1_10_6_MIGRATION {
+                migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
+            }
+        }
+        let old_columns = columns(&conn);
+        let old_tables: std::collections::BTreeSet<String> =
+            old_columns.keys().map(|(table, _)| table.clone()).collect();
+        let old_constraints = unique_indexes_and_triggers(&conn);
+
+        for &(version, migrate) in MIGRATIONS {
+            if version > LAST_1_10_6_MIGRATION {
+                migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
+            }
+        }
+        let new_columns = columns(&conn);
+
+        for (key, shape) in &old_columns {
+            assert_eq!(
+                new_columns.get(key),
+                Some(shape),
+                "1.10.6 column {}.{} changed or disappeared",
+                key.0,
+                key.1
+            );
+        }
+        for (key @ (table, column), (_, notnull, default, _)) in &new_columns {
+            if old_tables.contains(table) && !old_columns.contains_key(key) {
+                assert!(
+                    *notnull == 0 || default.is_some(),
+                    "{table}.{column} was added to a 1.10.6 table as NOT NULL without a \
+                     default; a 1.10.6 insert would fail on it"
+                );
+            }
+        }
+        for added in unique_indexes_and_triggers(&conn).difference(&old_constraints) {
+            assert!(
+                !old_tables.contains(&added.0),
+                "{} on 1.10.6 table {} is a UNIQUE index or a trigger a 1.10.6 write could \
+                 trip on",
+                added.1,
+                added.0
+            );
+        }
+        // The guard saw the 1.11.0 additions, so it is not vacuous.
+        assert!(
+            new_columns.contains_key(&("backends".to_string(), "health_check_json".to_string()))
+        );
+        assert!(new_columns.contains_key(&("streams".to_string(), "port_first".to_string())));
     }
 
     // ---- Migration 53: unique cluster node names ----

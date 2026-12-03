@@ -25,7 +25,7 @@
     selfSignedError = '';
 
     const body: GenerateSelfSignedRequest = {
-      domain: selfSignedDomain,
+      domain: selfSignedDomain.trim(),
     };
     const res = await api.generateSelfSigned(body);
     if (res.error) {

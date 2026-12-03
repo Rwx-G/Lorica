@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 use crate::error::{json_data, ApiError};
 use crate::server::AppState;
 
+/// Upper bound of `forward_auth.timeout_ms`: a longer subrequest
+/// timeout stalls the request pipeline. The dashboard's route form
+/// reads this value from this file in a test, so the two cannot drift.
+pub const FORWARD_AUTH_TIMEOUT_CEILING_MS: u32 = 60_000;
+
+/// Upper bound of `forward_auth.verdict_cache_ttl_ms`. A cached "Allow"
+/// verdict survives a session revocation for up to its TTL, so anything
+/// longer turns the cache into an authentication bypass after logout.
+/// 0 disables the cache (the strict zero-trust default). The dashboard's
+/// route form reads this value from this file in a test.
+pub const FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS: u32 = 60_000;
+
 /// Forward-auth subrequest configuration (address, timeout, propagated headers, verdict cache TTL).
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ForwardAuthConfigRequest {
@@ -94,10 +106,10 @@ pub(super) fn build_forward_auth(
             "forward_auth.timeout_ms must be > 0".into(),
         ));
     }
-    if body.timeout_ms > 60_000 {
-        return Err(ApiError::BadRequest(
-            "forward_auth.timeout_ms must be <= 60000 (60 seconds); longer timeouts stall the request pipeline".into(),
-        ));
+    if body.timeout_ms > FORWARD_AUTH_TIMEOUT_CEILING_MS {
+        return Err(ApiError::BadRequest(format!(
+            "forward_auth.timeout_ms must be <= {FORWARD_AUTH_TIMEOUT_CEILING_MS} (60 seconds); longer timeouts stall the request pipeline"
+        )));
     }
     for name in &body.response_headers {
         if name.trim().is_empty() {
@@ -106,15 +118,9 @@ pub(super) fn build_forward_auth(
             ));
         }
     }
-    // Verdict cache TTL cap. 60s is a hard ceiling because cached
-    // "Allow" verdicts survive session revocation for up to TTL;
-    // anything beyond 60s would turn the feature into an unbounded
-    // authentication bypass on session logout. 0 disables the cache
-    // entirely (strict zero-trust default).
-    const VERDICT_CACHE_TTL_CEILING_MS: u32 = 60_000;
-    if body.verdict_cache_ttl_ms > VERDICT_CACHE_TTL_CEILING_MS {
+    if body.verdict_cache_ttl_ms > FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS {
         return Err(ApiError::BadRequest(format!(
-            "forward_auth.verdict_cache_ttl_ms must be <= {VERDICT_CACHE_TTL_CEILING_MS} (60s); longer TTLs delay session-revocation too much. Use 0 to disable caching."
+            "forward_auth.verdict_cache_ttl_ms must be <= {FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS} (60s); longer TTLs delay session-revocation too much. Use 0 to disable caching."
         )));
     }
     Ok(lorica_config::models::ForwardAuthConfig {

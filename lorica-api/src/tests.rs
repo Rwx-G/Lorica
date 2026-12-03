@@ -41,6 +41,14 @@ pub(crate) async fn test_state() -> (AppState, SessionStore, RateLimiter) {
         data_dir: std::path::PathBuf::from("/var/lib/lorica"),
         http_port: 8080,
         https_port: 8443,
+        reserved_ports: lorica_config::listen_ports::ReservedPorts {
+            management: 9443,
+            http: 8080,
+            https: 8443,
+            cluster: None,
+            enrollment: None,
+            automation: None,
+        },
         config_reload_tx: None,
         mode: Mode::Test,
         waf_event_buffer: None,
@@ -49,6 +57,7 @@ pub(crate) async fn test_state() -> (AppState, SessionStore, RateLimiter) {
         acme_challenge_store: None,
         pending_dns_challenges: std::sync::Arc::new(dashmap::DashMap::new()),
         sla_collector: None,
+        stream_sla_collector: None,
         load_test_engine: None,
         notification_history: None,
         log_store: None,
@@ -60,6 +69,7 @@ pub(crate) async fn test_state() -> (AppState, SessionStore, RateLimiter) {
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
         adcs: crate::adcs::AdcsRuntime::new(None),
+        stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
     let session_store = SessionStore::new(store).await;
     let rate_limiter = RateLimiter::new();
@@ -88,6 +98,27 @@ fn extract_session_cookie(response: &http::Response<Body>) -> Option<String> {
     None
 }
 
+/// The first-run admin, with the forced password change already made,
+/// as an operator leaves the account after the first sign-in. Returns
+/// its password.
+///
+/// A first-run session may do nothing but change its password (the
+/// authorize layer's `password_change_admits`), and the tests that use
+/// this exercise everything else. The tests of the first-run path call
+/// `ensure_admin_user` themselves.
+pub(crate) fn bootstrap_admin(store: &lorica_config::ConfigStore) -> String {
+    let password = ensure_admin_user(store)
+        .expect("test setup: admin bootstrap")
+        .expect("test setup: a fresh store has no admin yet");
+    let mut admin = store
+        .get_user_by_username("admin")
+        .expect("test setup: admin read")
+        .expect("test setup: admin exists");
+    admin.must_change_password = false;
+    store.update_user(&admin).expect("test setup: admin update");
+    password
+}
+
 /// Helper: create admin user and login, returning session cookie string.
 pub(crate) async fn setup_admin_and_login(
     state: &AppState,
@@ -96,9 +127,7 @@ pub(crate) async fn setup_admin_and_login(
 ) -> String {
     let password = {
         let store = state.store.lock().await;
-        ensure_admin_user(&store)
-            .expect("test setup")
-            .expect("test setup")
+        bootstrap_admin(&store)
     };
 
     let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
@@ -496,6 +525,131 @@ async fn test_auth_me_returns_identity_and_role() {
     assert_eq!(json["data"]["username"], "admin");
     assert_eq!(json["data"]["role"], "super_admin");
     assert!(json["data"]["session_expires_at"].is_string());
+}
+
+#[tokio::test]
+async fn test_a_first_run_session_may_only_change_its_password() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let password = {
+        let store = state.store.lock().await;
+        ensure_admin_user(&store)
+            .expect("test setup")
+            .expect("test setup")
+    };
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"username": "admin", "password": password}).to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = format!(
+        "lorica_session={}",
+        extract_session_cookie(&response).expect("test setup")
+    );
+
+    // Anything but the change and `me` is refused, reads included, with
+    // a code of its own: a client that skips the change screen (or a
+    // page refresh that used to) gets nothing.
+    for (method, path) in [
+        ("GET", "/api/v1/routes"),
+        ("GET", "/api/v1/settings"),
+        ("POST", "/api/v1/backends"),
+    ] {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            method,
+            path,
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(
+            body_json(resp).await["error"]["code"],
+            crate::middleware::authorize::PASSWORD_CHANGE_REQUIRED,
+            "{method} {path}"
+        );
+    }
+
+    // `me` says so, and carries the policy the change must meet.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let me = body_json(resp).await;
+    assert_eq!(me["data"]["must_change_password"], true);
+    let defaults = lorica_config::models::GlobalSettings::default();
+    assert_eq!(
+        me["data"]["password_policy"]["min_length"],
+        defaults.password_min_length
+    );
+    assert_eq!(
+        me["data"]["password_policy"]["require_complexity"],
+        defaults.password_require_complexity
+    );
+    assert_eq!(
+        me["data"]["password_policy"]["max_length_bytes"],
+        lorica_config::models::GlobalSettings::PASSWORD_MAX_LENGTH
+    );
+
+    // The same session changes the password, and the session it gets
+    // back reaches everything its role allows.
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/auth/password")
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .body(Body::from(
+            serde_json::json!({
+                "current_password": password,
+                "new_password": "Rotated-first-run-42!"
+            })
+            .to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let rotated = format!(
+        "lorica_session={}",
+        extract_session_cookie(&response).expect("a fresh session")
+    );
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/routes",
+        &rotated,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &rotated,
+        None,
+    )
+    .await;
+    assert_eq!(body_json(resp).await["data"]["must_change_password"], false);
 }
 
 #[tokio::test]
@@ -1801,6 +1955,153 @@ async fn test_certificates_crud() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// `PUT /certificates/{id}` refuses what renewal could not use (G4): an
+/// empty domain, ACME settings on a non-ACME certificate, an unknown
+/// method, a DNS-01 method without a provider of its type. And an
+/// auto-renew toggle leaves the bot cookie secret alone: only a new
+/// pair rotates it.
+#[tokio::test]
+async fn test_certificate_update_validates_and_rotates_only_on_a_new_pair() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+
+    let (status, created) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/certificates",
+        &cookie,
+        Some(serde_json::json!({
+            "domain": "  example.com  ",
+            "cert_pem": TEST_CERT_RSA_PEM,
+            "key_pem": TEST_KEY_RSA_PEM,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created["data"]["domain"], "example.com",
+        "the domain is trimmed"
+    );
+    let manual_id = created["data"]["id"].as_str().expect("id").to_string();
+
+    let put = |id: &str, body: serde_json::Value| {
+        let uri = format!("/api/v1/certificates/{id}");
+        let router = router.clone();
+        let cookie = cookie.clone();
+        async move { json_call(router, "PUT", &uri, &cookie, Some(body)).await }
+    };
+    let (status, _) = put(&manual_id, serde_json::json!({"domain": "   "})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = put(&manual_id, serde_json::json!({"acme_method": "http01"})).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "ACME settings on a manual cert"
+    );
+
+    let acme_id = {
+        let store = state.store.lock().await;
+        let mut acme = store
+            .get_certificate(&manual_id)
+            .expect("read")
+            .expect("row");
+        acme.id = "acme-cert".into();
+        acme.is_acme = true;
+        acme.acme_method = Some("http01".into());
+        store
+            .create_certificate(&acme)
+            .expect("test setup: ACME row");
+        store
+            .create_dns_provider(&lorica_config::models::DnsProvider {
+                id: "dns-ovh".into(),
+                name: "ovh".into(),
+                provider_type: "ovh".into(),
+                config: "{}".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .expect("test setup: provider");
+        acme.id
+    };
+    for refused in [
+        serde_json::json!({"acme_method": "carrier-pigeon"}),
+        serde_json::json!({"acme_method": "dns01-cloudflare"}),
+        serde_json::json!({"acme_method": "dns01-cloudflare", "acme_dns_provider_id": "dns-ovh"}),
+        serde_json::json!({"acme_method": "dns01-ovh", "acme_dns_provider_id": "missing"}),
+    ] {
+        let (status, _) = put(&acme_id, refused.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    let (status, _) = put(
+        &acme_id,
+        serde_json::json!({"acme_method": "dns01-ovh", "acme_dns_provider_id": "dns-ovh"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let secret = |state: &AppState| {
+        let store = Arc::clone(&state.store);
+        async move {
+            store
+                .lock()
+                .await
+                .get_global_settings()
+                .expect("settings")
+                .bot_hmac_secret_hex
+        }
+    };
+    let before = secret(&state).await;
+    let (status, _) = put(&acme_id, serde_json::json!({"acme_auto_renew": false})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        secret(&state).await,
+        before,
+        "a toggle keeps every bot cookie valid"
+    );
+}
+
+/// The manual DNS-01 flow renews a manual DNS-01 certificate in place
+/// when given its id, and refuses any other certificate before an order
+/// is placed (L5).
+#[tokio::test]
+async fn test_manual_dns01_renewal_names_a_manual_certificate() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+    let (status, created) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/certificates",
+        &cookie,
+        Some(serde_json::json!({
+            "domain": "example.com",
+            "cert_pem": TEST_CERT_RSA_PEM,
+            "key_pem": TEST_KEY_RSA_PEM,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let manual_id = created["data"]["id"].as_str().expect("id").to_string();
+
+    for (certificate_id, expected) in [
+        (manual_id.as_str(), StatusCode::BAD_REQUEST),
+        ("no-such-certificate", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = json_call(
+            router.clone(),
+            "POST",
+            "/api/v1/acme/provision-dns-manual",
+            &cookie,
+            Some(serde_json::json!({
+                "domain": "example.com",
+                "certificate_id": certificate_id,
+            })),
+        )
+        .await;
+        assert_eq!(status, expected, "{certificate_id}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn test_certificate_delete_blocked_by_route() {
     let (state, session_store, rate_limiter) = test_state().await;
@@ -2892,6 +3193,198 @@ async fn test_update_settings() {
     assert_eq!(json["data"]["log_level"], "debug");
     assert_eq!(json["data"]["default_health_check_interval_s"], 30);
     assert_eq!(json["data"]["management_port"], 9443);
+}
+
+// ---- PROXY protocol settings (Story 12.8) ----
+
+/// `PUT /api/v1/settings` with `body`, answering the status and the raw
+/// response body.
+async fn put_settings(
+    state: &AppState,
+    session_store: &SessionStore,
+    rate_limiter: &RateLimiter,
+    cookie: &str,
+    body: serde_json::Value,
+) -> (StatusCode, String) {
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/settings")
+        .header("Content-Type", "application/json")
+        .header("Cookie", cookie)
+        .body(Body::from(body.to_string()))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("test setup");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn test_proxy_protocol_settings_default_off_on_get() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state, session_store, rate_limiter);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/settings")
+        .header("Cookie", &cookie)
+        .body(Body::empty())
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("test setup");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("test setup");
+    assert_eq!(json["data"]["proxy_protocol_http"], "off");
+    assert_eq!(json["data"]["proxy_protocol_https"], "off");
+    assert_eq!(
+        json["data"]["proxy_protocol_trusted_cidrs"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn test_proxy_protocol_settings_are_written_together_and_read_back() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    let (status, body) = put_settings(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        serde_json::json!({
+            "proxy_protocol_http": "optional",
+            "proxy_protocol_https": "required",
+            "proxy_protocol_trusted_cidrs": ["10.0.0.0/24", "192.0.2.10"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).expect("test setup");
+    assert_eq!(json["data"]["proxy_protocol_http"], "optional");
+    assert_eq!(json["data"]["proxy_protocol_https"], "required");
+
+    let stored = state
+        .store
+        .lock()
+        .await
+        .get_global_settings()
+        .expect("test setup");
+    assert_eq!(
+        stored.proxy_protocol_http,
+        lorica_config::models::ProxyProtocolMode::Optional
+    );
+    assert_eq!(
+        stored.proxy_protocol_https,
+        lorica_config::models::ProxyProtocolMode::Required
+    );
+    assert_eq!(
+        stored.proxy_protocol_trusted_cidrs,
+        ["10.0.0.0/24", "192.0.2.10"]
+    );
+}
+
+#[tokio::test]
+async fn test_proxy_protocol_trust_list_refuses_a_slash_zero_of_either_family() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    for slash_zero in ["0.0.0.0/0", "::/0"] {
+        let (status, body) = put_settings(
+            &state,
+            &session_store,
+            &rate_limiter,
+            &cookie,
+            serde_json::json!({ "proxy_protocol_trusted_cidrs": ["192.0.2.10", slash_zero] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{slash_zero}: {body}");
+        assert!(body.contains("proxy_protocol_trusted_cidrs"), "{body}");
+    }
+    let stored = state
+        .store
+        .lock()
+        .await
+        .get_global_settings()
+        .expect("test setup");
+    assert!(stored.proxy_protocol_trusted_cidrs.is_empty());
+}
+
+#[tokio::test]
+async fn test_proxy_protocol_mode_on_with_no_trusted_peer_is_refused() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let put = |body: serde_json::Value| {
+        let (state, session_store, rate_limiter, cookie) = (
+            state.clone(),
+            session_store.clone(),
+            rate_limiter.clone(),
+            cookie.clone(),
+        );
+        async move { put_settings(&state, &session_store, &rate_limiter, &cookie, body).await }
+    };
+
+    // In one request: a mode on, the list left empty.
+    for field in ["proxy_protocol_http", "proxy_protocol_https"] {
+        for mode in ["required", "optional"] {
+            let (status, body) = put(serde_json::json!({ field: mode })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={mode}: {body}");
+            assert!(body.contains("proxy_protocol_trusted_cidrs"), "{body}");
+            assert!(body.contains(field), "{body}");
+        }
+    }
+    // In one request, a mode on with a list that holds only blanks.
+    let (status, _) = put(serde_json::json!({
+        "proxy_protocol_https": "required",
+        "proxy_protocol_trusted_cidrs": ["  "],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Across two requests: the list first, then the mode, is accepted.
+    let (status, body) =
+        put(serde_json::json!({ "proxy_protocol_trusted_cidrs": ["10.0.0.0/24"] })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = put(serde_json::json!({ "proxy_protocol_https": "required" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Clearing the list while a mode is on is refused, and nothing moves.
+    let (status, body) = put(serde_json::json!({ "proxy_protocol_trusted_cidrs": [] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let stored = state
+        .store
+        .lock()
+        .await
+        .get_global_settings()
+        .expect("test setup");
+    assert_eq!(stored.proxy_protocol_trusted_cidrs, ["10.0.0.0/24"]);
+
+    // Turning the mode off and clearing the list in one request is fine.
+    let (status, body) = put(serde_json::json!({
+        "proxy_protocol_https": "off",
+        "proxy_protocol_trusted_cidrs": [],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn test_proxy_protocol_mode_outside_the_enum_is_refused() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let (status, body) = put_settings(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        serde_json::json!({ "proxy_protocol_http": "sometimes" }),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}: {body}");
 }
 
 #[tokio::test]
@@ -4242,6 +4735,7 @@ async fn test_session_purge_expired() {
                 role: lorica_config::models::Role::SuperAdmin,
                 created_at: chrono::Utc::now() - chrono::Duration::hours(2),
                 expires_at: chrono::Utc::now() - chrono::Duration::hours(1),
+                must_change_password: false,
             },
         );
     }
@@ -4372,6 +4866,87 @@ async fn test_create_backend_empty_address_returns_400() {
 
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Store `interval_s` as `default_health_check_interval_s`.
+pub(crate) async fn set_default_health_check_interval(state: &AppState, interval_s: i32) {
+    let store = state.store.lock().await;
+    let mut settings = store
+        .get_global_settings()
+        .expect("test setup: settings read");
+    settings.default_health_check_interval_s = interval_s;
+    store
+        .update_global_settings(&settings)
+        .expect("test setup: settings stored");
+}
+
+/// Every stored backend's `health_check_interval_s`, by address.
+async fn stored_intervals_by_address(state: &AppState) -> std::collections::HashMap<String, i32> {
+    let store = state.store.lock().await;
+    store
+        .list_backends()
+        .expect("test setup: backends read")
+        .into_iter()
+        .map(|backend| (backend.address, backend.health_check_interval_s))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_a_backend_created_without_an_interval_gets_the_default_setting() {
+    let f = crate::automation::test_support::a_node_with_something_to_write().await;
+    // The fixture's backend was created at the setting's default.
+    let before = stored_intervals_by_address(&f.state).await;
+    assert_eq!(before.len(), 1);
+    let (seeded_address, seeded_interval) = before
+        .into_iter()
+        .next()
+        .expect("test setup: the fixture's backend");
+    assert_eq!(
+        seeded_interval,
+        lorica_config::models::GlobalSettings::default().default_health_check_interval_s
+    );
+
+    set_default_health_check_interval(&f.state, 30).await;
+    for (address, interval) in [("10.0.0.21:8080", None), ("10.0.0.22:8080", Some(15))] {
+        let mut body = serde_json::json!({ "address": address });
+        if let Some(interval) = interval {
+            body["health_check_interval_s"] = interval.into();
+        }
+        let created = send(
+            &f.state,
+            &f.session_store,
+            &f.rate_limiter,
+            "POST",
+            "/api/v1/backends",
+            &f.admin,
+            Some(body),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED, "{address}");
+        assert_eq!(
+            parse_data(created).await["health_check_interval_s"],
+            interval.unwrap_or(30),
+            "{address}"
+        );
+    }
+    let created = crate::automation::test_support::automation_call(
+        &f.state,
+        "POST",
+        "/automation/v1/backends",
+        &f.bearer,
+        Some(serde_json::json!({ "address": "10.0.0.23:8080" })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    // The setting is read at create only: changing it moves no stored
+    // backend.
+    set_default_health_check_interval(&f.state, 45).await;
+    let stored = stored_intervals_by_address(&f.state).await;
+    assert_eq!(stored[&seeded_address], seeded_interval);
+    assert_eq!(stored["10.0.0.21:8080"], 30);
+    assert_eq!(stored["10.0.0.22:8080"], 15);
+    assert_eq!(stored["10.0.0.23:8080"], 30, "the automation create");
 }
 
 #[tokio::test]
@@ -4614,7 +5189,7 @@ async fn test_change_password_too_short_returns_400() {
 }
 
 #[tokio::test]
-async fn test_change_password_wrong_current_returns_401() {
+async fn test_change_password_wrong_current_returns_400_and_keeps_the_session() {
     let (state, session_store, rate_limiter) = test_state().await;
     let known_password = "test_password_123";
 
@@ -4648,7 +5223,7 @@ async fn test_change_password_wrong_current_returns_401() {
         extract_session_cookie(&response).expect("test setup")
     );
 
-    let router = app(state, session_store, rate_limiter);
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
     let body = serde_json::json!({
         "current_password": "wrong_password",
         "new_password": "New_secure_password_456"
@@ -4658,14 +5233,31 @@ async fn test_change_password_wrong_current_returns_401() {
         .method("PUT")
         .uri("/api/v1/auth/password")
         .header("Content-Type", "application/json")
-        .header("Cookie", cookie)
+        .header("Cookie", &cookie)
         .body(Body::from(
             serde_json::to_string(&body).expect("test setup"),
         ))
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // A 400, not a 401: the dashboard reads 401 as a session that ended
+    // and would sign the user out for a typo.
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/auth/me",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the session survives a wrong current password"
+    );
 }
 
 #[tokio::test]
@@ -5441,6 +6033,14 @@ async fn test_state_with_waf() -> (AppState, SessionStore, RateLimiter) {
         data_dir: std::path::PathBuf::from("/var/lib/lorica"),
         http_port: 8080,
         https_port: 8443,
+        reserved_ports: lorica_config::listen_ports::ReservedPorts {
+            management: 9443,
+            http: 8080,
+            https: 8443,
+            cluster: None,
+            enrollment: None,
+            automation: None,
+        },
         config_reload_tx: None,
         mode: Mode::Test,
         waf_event_buffer: Some(event_buffer),
@@ -5449,6 +6049,7 @@ async fn test_state_with_waf() -> (AppState, SessionStore, RateLimiter) {
         acme_challenge_store: None,
         pending_dns_challenges: std::sync::Arc::new(dashmap::DashMap::new()),
         sla_collector: None,
+        stream_sla_collector: None,
         load_test_engine: None,
         notification_history: None,
         log_store: None,
@@ -5460,6 +6061,7 @@ async fn test_state_with_waf() -> (AppState, SessionStore, RateLimiter) {
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
         adcs: crate::adcs::AdcsRuntime::new(None),
+        stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
     let session_store = SessionStore::new(store).await;
     let rate_limiter = RateLimiter::new();
@@ -5478,15 +6080,28 @@ async fn test_state_with_workers() -> (AppState, SessionStore, RateLimiter) {
         data_dir: std::path::PathBuf::from("/var/lib/lorica"),
         http_port: 8080,
         https_port: 8443,
+        reserved_ports: lorica_config::listen_ports::ReservedPorts {
+            management: 9443,
+            http: 8080,
+            https: 8443,
+            cluster: None,
+            enrollment: None,
+            automation: None,
+        },
         config_reload_tx: None,
         mode: Mode::Supervisor {
             worker_metrics: Arc::new(WorkerMetrics::new()),
             aggregated_metrics: Arc::new(crate::workers::AggregatedMetrics::new()),
             metrics_refresher: None,
+            worker_telemetry_clearer: None,
             // No test drives an upgrade through this state; the trigger
             // exists only to satisfy the Supervisor variant, and its
             // receiver is dropped at once (nothing sends on it).
             upgrade_trigger: tokio::sync::mpsc::channel(1).0,
+            worker_directives: tokio::sync::broadcast::channel(
+                crate::workers::WORKER_DIRECTIVE_CAPACITY,
+            )
+            .0,
         },
         waf_event_buffer: None,
         waf_engine: None,
@@ -5494,6 +6109,7 @@ async fn test_state_with_workers() -> (AppState, SessionStore, RateLimiter) {
         acme_challenge_store: None,
         pending_dns_challenges: std::sync::Arc::new(dashmap::DashMap::new()),
         sla_collector: None,
+        stream_sla_collector: None,
         load_test_engine: None,
         notification_history: None,
         log_store: None,
@@ -5505,6 +6121,7 @@ async fn test_state_with_workers() -> (AppState, SessionStore, RateLimiter) {
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
         adcs: crate::adcs::AdcsRuntime::new(None),
+        stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
     let session_store = SessionStore::new(store).await;
     let rate_limiter = RateLimiter::new();
@@ -5698,6 +6315,205 @@ async fn test_waf_rules_not_found() {
 
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+async fn json_call(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    cookie: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Cookie", cookie);
+    let body = match body {
+        Some(json) => {
+            req = req.header("Content-Type", "application/json");
+            Body::from(serde_json::to_string(&json).expect("test setup"))
+        }
+        None => Body::empty(),
+    };
+    let response = router
+        .oneshot(req.body(body).expect("test setup"))
+        .await
+        .expect("test setup");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("test setup");
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+/// A custom rule is stored under the canonical category name, a second
+/// rule under the same id is refused instead of shadowing the first in
+/// the engine, `ip_blocklist` is refused as a rule category, and the
+/// listing publishes the categories a rule can take (G6).
+#[tokio::test]
+async fn test_waf_custom_rules_are_validated_and_publish_their_categories() {
+    let (state, session_store, rate_limiter) = test_state_with_waf().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+    let rule = |id: u32, category: &str| {
+        serde_json::json!({
+            "id": id,
+            "description": "probe",
+            "category": category,
+            "pattern": "evil-probe",
+            "severity": 4,
+        })
+    };
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_001, "ssrf")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stored = state
+        .store
+        .lock()
+        .await
+        .load_waf_custom_rules()
+        .expect("load");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].2, "SSRF", "stored under the canonical name");
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_001, "xss")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let engine = state.waf_engine.as_ref().expect("engine");
+    assert_eq!(engine.list_custom_rules().len(), 1);
+
+    let (status, _) = json_call(
+        router.clone(),
+        "POST",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        Some(rule(90_002, "ip_blocklist")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, listed) = json_call(
+        router.clone(),
+        "GET",
+        "/api/v1/waf/rules/custom",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["data"]["rules"][0]["category"], "SSRF");
+    let categories: Vec<String> = listed["data"]["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .map(|c| c.as_str().expect("string").to_string())
+        .collect();
+    let expected: Vec<String> = lorica_waf::RuleCategory::ALL
+        .iter()
+        .filter(|c| **c != lorica_waf::RuleCategory::IpBlocklist)
+        .map(|c| c.as_str().to_string())
+        .collect();
+    assert_eq!(categories, expected);
+
+    let (status, _) = json_call(
+        router.clone(),
+        "DELETE",
+        "/api/v1/waf/rules/custom/90001",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state
+        .store
+        .lock()
+        .await
+        .load_waf_custom_rules()
+        .expect("load")
+        .is_empty());
+    let (status, _) = json_call(
+        router,
+        "DELETE",
+        "/api/v1/waf/rules/custom/90001",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The sync every reload runs: a WAF change another process wrote to
+/// the store (the API under `--workers`, replication on a follower)
+/// reaches this engine, and the blocklist turning on is reported once
+/// so the caller fetches the list (B5, B6).
+#[tokio::test]
+async fn test_apply_waf_state_follows_the_store() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+    let engine = lorica_waf::WafEngine::new();
+    store.save_waf_disabled_rules(&[942100]).expect("save");
+    store
+        .save_waf_custom_rule(7, "probe", "XXE", "evil-probe", 4, true)
+        .expect("save");
+    let mut settings = store.get_global_settings().expect("settings");
+    settings.ip_blocklist_enabled = true;
+    store.update_global_settings(&settings).expect("settings");
+
+    let applied = crate::waf::apply_waf_state(&store, &engine);
+    assert!(applied.blocklist_turned_on);
+    assert!(engine.ip_blocklist().is_enabled());
+    assert_eq!(engine.disabled_rule_ids(), vec![942100]);
+    let custom = engine.list_custom_rules();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0].category, lorica_waf::RuleCategory::XXE);
+
+    assert!(
+        !crate::waf::apply_waf_state(&store, &engine).blocklist_turned_on,
+        "already on: nothing to fetch"
+    );
+
+    store.save_waf_disabled_rules(&[]).expect("save");
+    store.delete_waf_custom_rule(7).expect("delete");
+    crate::waf::apply_waf_state(&store, &engine);
+    assert!(engine.disabled_rule_ids().is_empty());
+    assert!(engine.list_custom_rules().is_empty());
+}
+
+/// The Settings page classifies a User-Agent without naming a route; the
+/// endpoint required `route_id` and answered 400 to every test (B8).
+#[tokio::test]
+async fn test_ai_crawler_classification_needs_no_route() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state, session_store, rate_limiter);
+    let (status, body) = json_call(
+        router,
+        "GET",
+        "/api/v1/ai-crawlers/test?ua=Mozilla%2F5.0%20(compatible%3B%20GPTBot%2F1.0)",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["matched_crawler"], "GPTBot");
+    assert_eq!(body["data"]["would_apply_policy"], "off");
+    assert!(!body["data"]["note"]
+        .as_str()
+        .expect("note")
+        .contains("route policy"));
 }
 
 #[tokio::test]
@@ -6390,6 +7206,72 @@ async fn list_bans_includes_reason() {
     assert_eq!(body["data"]["bans"][0]["reason"], "waf_flood");
 }
 
+/// Supervisor mode holds no ban map: the unban reaches every worker as a
+/// directive, and the listing drops the IP without waiting for the
+/// workers' next report. Before, it answered 404 "ban list not
+/// available" while the listing showed the ban.
+#[tokio::test]
+async fn test_unban_in_worker_mode_reaches_every_worker() {
+    let (state, session_store, rate_limiter) = test_state_with_workers().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let mut directives = state
+        .worker_directives()
+        .expect("supervisor mode")
+        .subscribe();
+    let agg = Arc::clone(state.aggregated_metrics().expect("supervisor mode"));
+    agg.update_worker(
+        1,
+        0,
+        0,
+        0,
+        vec![(
+            "192.0.2.10".to_string(),
+            300,
+            600,
+            crate::ban::BanReason::WafCriticalRule,
+        )],
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        crate::workers::CaptureGauges::default(),
+        0,
+    )
+    .await;
+
+    let router = app(state, session_store, rate_limiter);
+    let delete = |ip: &str| {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/bans/{ip}"))
+            .header("Cookie", &cookie)
+            .body(Body::empty())
+            .expect("test setup")
+    };
+    let response = router
+        .clone()
+        .oneshot(delete("192.0.2.10"))
+        .await
+        .expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        directives
+            .try_recv()
+            .expect("a directive went to the workers"),
+        crate::workers::WorkerDirective::Unban("192.0.2.10".to_string())
+    );
+    assert!(
+        agg.merged_ban_list().await.is_empty(),
+        "the listing forgets the ban at once"
+    );
+
+    let response = router
+        .oneshot(delete("192.0.2.10"))
+        .await
+        .expect("test setup");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 // ---- Hot binary upgrade (Story 8.4) ----
 
 /// Read the live value of `lorica_hot_upgrade_total{outcome=...}` from
@@ -6411,6 +7293,121 @@ fn hot_upgrade_counter(outcome: &str) -> u64 {
         }
     }
     0
+}
+
+/// Read `lorica_hot_upgrade_stream_connections_total{stream_id,outcome}`
+/// as the registry renders it, or `None` when the series does not exist.
+fn hot_upgrade_stream_connections_counter(stream_id: &str, outcome: &str) -> Option<u64> {
+    lorica_metrics::gather()
+        .iter()
+        .filter(|mf| mf.name() == "lorica_hot_upgrade_stream_connections_total")
+        .flat_map(|mf| mf.get_metric())
+        .find(|m| {
+            let has = |name: &str, value: &str| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == name && l.value() == value)
+            };
+            has("stream_id", stream_id) && has("outcome", outcome)
+        })
+        .map(|m| m.get_counter().value() as u64)
+}
+
+#[test]
+fn hot_upgrade_stream_connections_count_each_outcome_per_stream() {
+    use crate::metrics::{record_hot_upgrade_stream_connections, HotUpgradeStreamOutcome};
+    let stream_id = "s1211c-counts";
+    for (i, outcome) in HotUpgradeStreamOutcome::ALL.into_iter().enumerate() {
+        let first = 3 + i as u64;
+        record_hot_upgrade_stream_connections(stream_id, outcome, first);
+        record_hot_upgrade_stream_connections(stream_id, outcome, 10);
+        assert_eq!(
+            hot_upgrade_stream_connections_counter(stream_id, outcome.as_str()),
+            Some(first + 10),
+            "{outcome:?} adds what each report says"
+        );
+        assert_eq!(
+            crate::metrics::hot_upgrade_stream_connections_value(stream_id, outcome),
+            Some(first + 10)
+        );
+    }
+    // A zero still renders the series: both outcomes of a drained stream
+    // exist even when nothing finished on its own.
+    record_hot_upgrade_stream_connections("s1211c-zero", HotUpgradeStreamOutcome::Finished, 0);
+    assert_eq!(
+        hot_upgrade_stream_connections_counter("s1211c-zero", "finished"),
+        Some(0)
+    );
+}
+
+#[test]
+fn hot_upgrade_stream_connections_series_go_with_their_stream() {
+    use crate::metrics::{
+        record_hot_upgrade_stream_connections, retain_hot_upgrade_stream_connections,
+        HotUpgradeStreamOutcome,
+    };
+    for outcome in HotUpgradeStreamOutcome::ALL {
+        record_hot_upgrade_stream_connections("s1211c-kept", outcome, 1);
+        record_hot_upgrade_stream_connections("s1211c-deleted", outcome, 1);
+    }
+
+    // Other tests record in the same registry: keep every stream but the
+    // deleted one, as a table holding them would.
+    retain_hot_upgrade_stream_connections(|id| id != "s1211c-deleted");
+
+    for outcome in HotUpgradeStreamOutcome::ALL {
+        assert_eq!(
+            hot_upgrade_stream_connections_counter("s1211c-deleted", outcome.as_str()),
+            None
+        );
+        assert_eq!(
+            hot_upgrade_stream_connections_counter("s1211c-kept", outcome.as_str()),
+            Some(1)
+        );
+    }
+}
+
+#[test]
+fn hot_upgrade_total_keeps_its_one_outcome_label_and_its_declared_outcomes() {
+    // The outcomes `lorica_hot_upgrade_total` declares are the ones its
+    // help names; the per-stream connection counts live on their own
+    // family and never add a label here (Story 12.11 Resolved 1).
+    crate::metrics::record_hot_upgrade_stream_connections(
+        "s1211c-total",
+        crate::metrics::HotUpgradeStreamOutcome::Drained,
+        1,
+    );
+    let family = |name: &str| {
+        lorica_metrics::gather()
+            .into_iter()
+            .find(|mf| mf.name() == name)
+    };
+    let declared: Vec<String> = {
+        crate::metrics::record_hot_upgrade("completed");
+        let help = family("lorica_hot_upgrade_total")
+            .expect("the family renders once recorded")
+            .help()
+            .to_string();
+        let list = help
+            .split_once("outcome=")
+            .and_then(|(_, rest)| rest.split(')').next())
+            .expect("the help declares the outcomes");
+        list.split('|').map(str::to_string).collect()
+    };
+    for outcome in &declared {
+        crate::metrics::record_hot_upgrade(outcome);
+    }
+    let rendered = family("lorica_hot_upgrade_total").expect("the family renders");
+    let mut seen: Vec<String> = Vec::new();
+    for m in rendered.get_metric() {
+        let names: Vec<&str> = m.get_label().iter().map(|l| l.name()).collect();
+        assert_eq!(names, vec!["outcome"]);
+        seen.push(m.get_label()[0].value().to_string());
+    }
+    seen.sort();
+    let mut expected = declared.clone();
+    expected.sort();
+    assert_eq!(seen, expected);
 }
 
 /// Build a `multipart/form-data` body with a `binary` part (raw bytes)
@@ -6583,6 +7580,350 @@ async fn upgrade_endpoint_missing_signing_key_400s() {
     assert_eq!(
         json["error"]["message"], "bad request: no upgrade signing key configured",
         "an unconfigured signing key must produce the documented 400 message"
+    );
+}
+
+// ---- Upgrade preview (Story 12.11 D-f) ----
+
+const UPGRADE_PREVIEW: &str = "/api/v1/system/upgrade/preview";
+
+/// A stream named `name` of `protocol` on `port`, listening on a private
+/// address so a UDP one needs no source allowlist.
+fn preview_model(
+    name: &str,
+    protocol: lorica_config::models::StreamProtocol,
+    port: u16,
+) -> lorica_config::models::Stream {
+    lorica_config::models::Stream::new(
+        uuid::Uuid::new_v4().to_string(),
+        name.to_string(),
+        protocol,
+        "10.0.0.10".parse().expect("test setup: an address"),
+        port,
+        port,
+        chrono::Utc::now(),
+    )
+}
+
+/// [`preview_model`], stored, and bound on this node when `states` is
+/// given.
+async fn preview_stream(
+    state: &AppState,
+    states: Option<&lorica_stream::StreamBindStates>,
+    name: &str,
+    protocol: lorica_config::models::StreamProtocol,
+    port: u16,
+) -> lorica_config::models::Stream {
+    let stream = preview_model(name, protocol, port);
+    store_preview_stream(state, states, &stream).await;
+    stream
+}
+
+async fn store_preview_stream(
+    state: &AppState,
+    states: Option<&lorica_stream::StreamBindStates>,
+    stream: &lorica_config::models::Stream,
+) {
+    state
+        .store
+        .lock()
+        .await
+        .create_stream(stream)
+        .expect("test setup: stream");
+    if let Some(states) = states {
+        states.set_bound(&stream.id, 2, 2);
+    }
+}
+
+/// A node whose stream plane reads `states`.
+async fn preview_node(
+    states: &lorica_stream::StreamBindStates,
+) -> (AppState, SessionStore, RateLimiter) {
+    let (mut state, sessions, limiter) = test_state().await;
+    state.stream_plane = crate::stream_budget::StreamPlaneState::new(states.clone(), 65_536, 2);
+    (state, sessions, limiter)
+}
+
+async fn set_drain_timeout(state: &AppState, seconds: u32) {
+    let store = state.store.lock().await;
+    let mut settings = store.get_global_settings().expect("test setup: settings");
+    settings.worker_drain_timeout_s = seconds;
+    store
+        .update_global_settings(&settings)
+        .expect("test setup: settings");
+}
+
+async fn preview_as(
+    state: &AppState,
+    sessions: &SessionStore,
+    limiter: &RateLimiter,
+    cookie: &str,
+) -> (StatusCode, serde_json::Value) {
+    let response = send(
+        state,
+        sessions,
+        limiter,
+        "GET",
+        UPGRADE_PREVIEW,
+        cookie,
+        None,
+    )
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, serde_json::from_slice(&body).expect("json"))
+}
+
+#[tokio::test]
+async fn the_upgrade_preview_is_refused_below_the_uploads_role() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let operator = create_user_and_login(
+        &state,
+        &sessions,
+        &limiter,
+        "operator01",
+        lorica_config::models::Role::Operator,
+    )
+    .await;
+
+    let (status, answer) = preview_as(&state, &sessions, &limiter, &operator).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    let (status, answer) = preview_as(&state, &sessions, &limiter, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+#[tokio::test]
+async fn a_single_process_node_previews_no_handoff_and_the_stored_drain() {
+    let states = lorica_stream::StreamBindStates::new();
+    let (mut state, sessions, limiter) = preview_node(&states).await;
+    state.mode = Mode::SingleProcess {
+        cache_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        ban_list: Arc::new(crate::ban::BanMap::new()),
+        ewma_scores: Arc::new(dashmap::DashMap::new()),
+        backend_connections: Arc::new(crate::connections::BackendConnections::new()),
+        cache_backend: Box::leak(Box::new(lorica_cache::MemCache::new())),
+    };
+    set_drain_timeout(&state, 120).await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+
+    let (status, answer) = preview_as(&state, &sessions, &limiter, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["handoff_available"], false);
+    assert_eq!(answer["data"]["drain_timeout_s"], 120);
+    assert_eq!(answer["data"]["streams"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_supervisor_previews_a_handoff_with_the_workers_counters_pulled_first() {
+    use crate::stream_metrics::stream_metrics;
+
+    // A worker id no other test reports under, since the collector the
+    // handler reads is the process's.
+    const WORKER: u32 = 12_011;
+    let states = lorica_stream::StreamBindStates::new();
+    let (mut state, sessions, limiter) = preview_node(&states).await;
+    let pg = preview_stream(
+        &state,
+        Some(&states),
+        "pg",
+        lorica_config::models::StreamProtocol::Tcp,
+        5432,
+    )
+    .await;
+    let counters = Arc::new(lorica_stream::StreamCounters::new());
+    let _open = counters.stream(&pg.id).accept();
+    let pulled = Arc::clone(&counters);
+    let refresher: crate::server::MetricsRefresher =
+        Arc::new(move || -> futures_util::future::BoxFuture<'static, ()> {
+            let counters = Arc::clone(&pulled);
+            Box::pin(async move {
+                stream_metrics().apply_worker(WORKER, &counters.snapshot());
+            })
+        });
+    let (upgrade_trigger, _staged) = tokio::sync::mpsc::channel(1);
+    state.mode = Mode::Supervisor {
+        worker_metrics: Arc::new(WorkerMetrics::new()),
+        aggregated_metrics: Arc::new(crate::workers::AggregatedMetrics::new()),
+        metrics_refresher: Some(refresher),
+        worker_telemetry_clearer: None,
+        upgrade_trigger,
+        worker_directives: tokio::sync::broadcast::channel(
+            crate::workers::WORKER_DIRECTIVE_CAPACITY,
+        )
+        .0,
+    };
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+
+    let (status, answer) = preview_as(&state, &sessions, &limiter, &admin).await;
+    stream_metrics().forget_worker(WORKER);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["handoff_available"], true);
+    let streams = answer["data"]["streams"].as_array().expect("streams");
+    assert_eq!(streams.len(), 1, "{answer}");
+    assert_eq!(streams[0]["stream_id"], pg.id.as_str());
+    assert_eq!(
+        streams[0]["established"], 1,
+        "the connection the refresher pulled: {answer}"
+    );
+}
+
+#[tokio::test]
+async fn each_bound_stream_previews_what_the_upgrade_does_to_it_and_its_open_count() {
+    use lorica_config::models::{StreamProtocol, UpgradePolicy};
+
+    let states = lorica_stream::StreamBindStates::new();
+    let (state, _, _) = preview_node(&states).await;
+    let tcp = preview_stream(&state, Some(&states), "a-tcp", StreamProtocol::Tcp, 5432).await;
+    let bounded = preview_stream(&state, Some(&states), "b-dns", StreamProtocol::Udp, 53).await;
+    let mut unbounded = preview_model("c-media", StreamProtocol::Udp, 5004);
+    unbounded
+        .udp
+        .as_mut()
+        .expect("a UDP stream has UDP settings")
+        .unbounded_responses = true;
+    store_preview_stream(&state, Some(&states), &unbounded).await;
+    preview_stream(&state, None, "d-unbound", StreamProtocol::Tcp, 2525).await;
+
+    // Two workers: the aggregate is their sum.
+    let first = lorica_stream::StreamCounters::new();
+    let second = lorica_stream::StreamCounters::new();
+    let _open = [
+        first.stream(&tcp.id).accept(),
+        first.stream(&tcp.id).accept(),
+        second.stream(&tcp.id).accept(),
+        second.stream(&bounded.id).accept(),
+    ];
+    let collector = crate::stream_metrics::StreamMetricsCollector::new();
+    collector.apply_worker(1, &first.snapshot());
+    collector.apply_worker(2, &second.snapshot());
+
+    let preview = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    let seen: Vec<(&str, u64, UpgradePolicy)> = preview
+        .streams
+        .iter()
+        .map(|s| (s.stream_id.as_str(), s.established, s.on_upgrade))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (tcp.id.as_str(), 3, UpgradePolicy::Drain),
+            (bounded.id.as_str(), 1, UpgradePolicy::RelayInFlight),
+            (unbounded.id.as_str(), 0, UpgradePolicy::Close),
+        ],
+        "every bound stream, its policy and its open count; the unbound one is absent"
+    );
+    assert!(preview.streams.iter().all(|s| !s.drains_on_upgrade));
+}
+
+#[tokio::test]
+async fn the_preview_names_a_previous_generation_still_draining() {
+    let states = lorica_stream::StreamBindStates::new();
+    let (state, _, _) = preview_node(&states).await;
+    let collector = crate::stream_metrics::StreamMetricsCollector::new();
+
+    crate::upgrade::set_previous_generation(Some(4242));
+    let draining = crate::upgrade::upgrade_preview(&state, &collector).await;
+    crate::upgrade::set_previous_generation(None);
+    let done = crate::upgrade::upgrade_preview(&state, &collector).await;
+
+    assert_eq!(
+        draining.expect("a preview").previous_generation,
+        Some(crate::upgrade::PreviousGeneration { pid: 4242 })
+    );
+    assert_eq!(done.expect("a preview").previous_generation, None);
+}
+
+/// The lines of the component schema `name` in `openapi.yaml`, its
+/// header excluded.
+fn openapi_schema(name: &str) -> Vec<&'static str> {
+    const OPENAPI: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.yaml"));
+    let header = format!("    {name}:");
+    let mut lines = OPENAPI.lines().skip_while(|l| l.trim_end() != header);
+    assert!(lines.next().is_some(), "openapi.yaml has no schema {name}");
+    lines
+        .take_while(|l| l.trim().is_empty() || l.starts_with("     "))
+        .collect()
+}
+
+/// The `[a, b]` list of the first `key:` line of `lines` at `indent`.
+fn openapi_list(lines: &[&str], indent: &str, key: &str) -> std::collections::BTreeSet<String> {
+    let prefix = format!("{indent}{key}: [");
+    let list = lines
+        .iter()
+        .find_map(|l| l.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no {key} list at that depth"));
+    list.trim_end_matches(']')
+        .split(',')
+        .map(|word| word.trim().to_string())
+        .collect()
+}
+
+/// The property names of a schema's lines, at the top level.
+fn openapi_properties(lines: &[&str]) -> std::collections::BTreeSet<String> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let key = line.strip_prefix("        ")?.strip_suffix(':')?;
+            key.chars()
+                .all(|c| c.is_ascii_lowercase() || c == '_')
+                .then(|| key.to_string())
+        })
+        .collect()
+}
+
+fn json_keys(value: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn the_published_upgrade_preview_names_exactly_the_fields_it_answers() {
+    use lorica_config::models::UpgradePolicy;
+    use strum::VariantArray;
+
+    let states = lorica_stream::StreamBindStates::new();
+    let (state, _, _) = preview_node(&states).await;
+    preview_stream(
+        &state,
+        Some(&states),
+        "pg",
+        lorica_config::models::StreamProtocol::Tcp,
+        5432,
+    )
+    .await;
+    let collector = crate::stream_metrics::StreamMetricsCollector::new();
+    let preview = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    let answer = serde_json::to_value(&preview).expect("serialises");
+
+    let top = openapi_schema("UpgradePreview");
+    assert_eq!(openapi_properties(&top), json_keys(&answer));
+    assert_eq!(openapi_list(&top, "      ", "required"), json_keys(&answer));
+    let entry = openapi_schema("UpgradePreviewStream");
+    let fields = json_keys(&answer["streams"][0]);
+    assert_eq!(openapi_properties(&entry), fields);
+    assert_eq!(openapi_list(&entry, "      ", "required"), fields);
+    let words: std::collections::BTreeSet<String> = UpgradePolicy::VARIANTS
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    assert_eq!(openapi_list(&entry, "          ", "enum"), words);
+    let pid =
+        serde_json::to_value(crate::upgrade::PreviousGeneration { pid: 1 }).expect("serialises");
+    assert_eq!(
+        openapi_list(&top, "          ", "required"),
+        json_keys(&pid)
     );
 }
 
@@ -6760,17 +8101,20 @@ pub(crate) fn test_control_plane() -> (
         std::sync::Arc::new(config),
     ));
     let (liveness_tx, liveness_rx) = tokio::sync::watch::channel(0u32);
-    let control = std::sync::Arc::new(lorica_cluster::ControlPlane::new(
-        ca,
-        &leaf_cert,
-        &leaf_key,
-        acceptor,
-        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        liveness_tx,
-        false,
-        "cp.internal",
-        "test",
-    ));
+    let control = std::sync::Arc::new(
+        lorica_cluster::ControlPlane::new(
+            ca,
+            &leaf_cert,
+            &leaf_key,
+            acceptor,
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            liveness_tx,
+            false,
+            "cp.internal",
+            "test",
+        )
+        .with_join_endpoints(lorica_cluster::JoinEndpoints::of("cp.internal", 9444, 9445)),
+    );
     (
         std::sync::Arc::new(crate::cluster::ControlPlaneRuntime::new(control)),
         liveness_rx,
@@ -6989,6 +8333,7 @@ async fn test_cluster_tokens_and_nodes_on_a_control_plane() {
                 applied_config_hash: String::new(),
                 cert_not_after: now + chrono::Duration::days(90),
                 revoked_at: None,
+                reserved_ports: None,
             })
             .expect("test setup");
     }
@@ -7124,6 +8469,10 @@ async fn test_cluster_tokens_and_nodes_on_a_control_plane() {
     let status = body_json(resp).await;
     assert_eq!(status["data"]["role"], "control_plane");
     assert_eq!(status["data"]["fleet"][0]["status"], "revoked");
+    // The address a joining node dials, for the dashboard's join
+    // command; the enrollment port is the derived one, so not named.
+    assert_eq!(status["data"]["control_plane"], "cp.internal:9444");
+    assert!(status["data"]["enrollment"].is_null());
 }
 
 // ---- Story 9.4: replication, drift, break-glass, follower read-only ----
@@ -7269,7 +8618,7 @@ async fn test_follower_read_only_gate_and_break_glass_window() {
     assert_eq!(body_json(resp).await["data"]["active"], false);
 
     // The duration is bounded on both ends.
-    for duration in [0u64, crate::cluster::runtime::MAX_BREAK_GLASS_SECS + 1] {
+    for duration in [0u64, lorica_fleet::runtime::MAX_BREAK_GLASS_SECS + 1] {
         let resp = send(
             &state,
             &session_store,
@@ -7372,6 +8721,115 @@ async fn test_follower_read_only_gate_and_break_glass_window() {
         .await;
         assert_eq!(resp.status(), StatusCode::CONFLICT, "{path}");
     }
+}
+
+#[tokio::test]
+async fn test_cluster_reads_do_not_spend_the_mutation_bucket() {
+    let (mut state, session_store, rate_limiter) = test_state().await;
+    state.cluster = crate::cluster::ClusterRuntime::Follower(test_follower_runtime());
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    // Past the mutation bucket's ceiling: a read in that bucket would
+    // answer 429 before the loop ends.
+    for i in 0..=crate::server::RL_CLUSTER {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "GET",
+            "/api/v1/cluster/break-glass",
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "read {i}");
+    }
+}
+
+#[tokio::test]
+async fn test_leaving_the_fleet_makes_the_node_standalone_without_a_restart() {
+    let (mut state, session_store, rate_limiter) = test_state().await;
+    let follower = test_follower_runtime();
+    state.cluster = crate::cluster::ClusterRuntime::Follower(std::sync::Arc::clone(&follower));
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let (reload_tx, reload_rx) = tokio::sync::watch::channel(0u64);
+    state.config_reload_tx = Some(reload_tx);
+
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &admin,
+        Some(a_valid_route("before-leave.example.com")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "still a follower");
+
+    // No live session: the control plane cannot be told, the node
+    // leaves anyway.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/cluster/leave",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await["data"]["control_plane_notified"],
+        false
+    );
+    assert!(follower.has_left());
+    assert!(
+        *reload_rx.borrow() > 0,
+        "the leave starts a reload pass, so the stream plane re-binds for its new role"
+    );
+
+    // The same process, the same boot-time state: the write is accepted
+    // right after the leave.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &admin,
+        Some(a_valid_route("after-leave.example.com")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/api/v1/cluster/status",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let status = body_json(resp).await;
+    assert_eq!(status["data"]["role"], "standalone");
+    assert!(status["data"]["control_plane"].is_null());
+
+    // A node that left has nothing left to leave.
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/cluster/leave",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
 }
 
 // ---------------------------------------------------------------------------
@@ -8243,6 +9701,7 @@ pub(crate) fn enrolled_node(
         applied_config_hash: String::new(),
         cert_not_after: now + chrono::Duration::days(90),
         revoked_at: None,
+        reserved_ports: None,
     }
 }
 
@@ -9440,4 +10899,425 @@ async fn test_route_waf_body_scan_max_bytes_over_the_api() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+// ---- Route write contract fixes (1.11.0 end-to-end audit) ----
+
+/// `PUT /api/v1/routes/{id}` with `body`, answering the status and the
+/// stored route as the API reads it back.
+async fn put_route_and_read(
+    state: &AppState,
+    session_store: &SessionStore,
+    rate_limiter: &RateLimiter,
+    cookie: &str,
+    id: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let uri = format!("/api/v1/routes/{id}");
+    let response = send(
+        state,
+        session_store,
+        rate_limiter,
+        "PUT",
+        &uri,
+        cookie,
+        Some(body),
+    )
+    .await;
+    let status = response.status();
+    let read = send(
+        state,
+        session_store,
+        rate_limiter,
+        "GET",
+        &uri,
+        cookie,
+        None,
+    )
+    .await;
+    (status, parse_data(read).await)
+}
+
+#[tokio::test]
+async fn test_update_route_zero_retries_and_max_age_are_values_and_null_clears() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "retry-zero.example.com",
+    )
+    .await;
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": 3, "cors_max_age_s": 600 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 3);
+    assert_eq!(route["cors_max_age_s"], 600);
+
+    // 0 is "never retry" and "preflight not cached": stored as 0, not
+    // read as the clear sentinel the other numeric fields use.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": 0, "cors_max_age_s": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 0);
+    assert_eq!(route["cors_max_age_s"], 0);
+
+    // Absent leaves both alone.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "read_timeout_s": 30 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["retry_attempts"], 0);
+    assert_eq!(route["cors_max_age_s"], 0);
+
+    // `null` clears.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "retry_attempts": null, "cors_max_age_s": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["retry_attempts"].is_null(), "{route}");
+    assert!(route["cors_max_age_s"].is_null(), "{route}");
+}
+
+#[tokio::test]
+async fn test_route_basic_auth_username_needs_a_password() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    // Create: a username alone would be stored and never enforced.
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &cookie,
+        Some(serde_json::json!({
+            "hostname": "basic-alone.example.com",
+            "basic_auth_username": "alice",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "basic-pair.example.com",
+    )
+    .await;
+    // Update: the same, and an empty password does not count.
+    for body in [
+        serde_json::json!({ "basic_auth_username": "alice" }),
+        serde_json::json!({ "basic_auth_username": "alice", "basic_auth_password": "" }),
+    ] {
+        let (status, route) =
+            put_route_and_read(&state, &session_store, &rate_limiter, &cookie, &id, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(route["basic_auth_username"].is_null(), "{route}");
+    }
+
+    // With a password it is stored, and a later username change keeps
+    // the stored password.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "alice", "basic_auth_password": "s3cret-pass" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["basic_auth_username"], "alice");
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "bob" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["basic_auth_username"], "bob");
+
+    // Clearing the username and the password turns it off.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "basic_auth_username": "", "basic_auth_password": "" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["basic_auth_username"].is_null(), "{route}");
+}
+
+#[tokio::test]
+async fn test_route_ip_lists_refuse_an_entry_that_is_not_an_address() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    for field in ["ip_allowlist", "ip_denylist"] {
+        let response = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "POST",
+            "/api/v1/routes",
+            &cookie,
+            Some(serde_json::json!({
+                "hostname": format!("{}.example.com", field.replace('_', "-")),
+                field: ["10.0.0.0/8", "192.0.2.300"],
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "ip-lists.example.com",
+    )
+    .await;
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ip_denylist": ["198.51.100.7", "not-an-ip"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(route["ip_denylist"], serde_json::json!([]));
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({
+            "ip_allowlist": ["10.0.0.0/8", "2001:db8::/32"],
+            "ip_denylist": ["198.51.100.7"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        route["ip_allowlist"],
+        serde_json::json!(["10.0.0.0/8", "2001:db8::/32"])
+    );
+    assert_eq!(route["ip_denylist"], serde_json::json!(["198.51.100.7"]));
+}
+
+#[tokio::test]
+async fn test_route_security_headers_must_name_a_preset() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &cookie,
+        Some(serde_json::json!({
+            "hostname": "preset-typo.example.com",
+            "security_headers": "stirct",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "preset.example.com",
+    )
+    .await;
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "security_headers": "does-not-exist" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(route["security_headers"], "moderate");
+
+    // Every built-in preset is accepted, read from the one list.
+    for preset in lorica_config::models::builtin_security_presets() {
+        let (status, route) = put_route_and_read(
+            &state,
+            &session_store,
+            &rate_limiter,
+            &cookie,
+            &id,
+            serde_json::json!({ "security_headers": preset.name }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", preset.name);
+        assert_eq!(route["security_headers"], preset.name);
+    }
+
+    // A custom preset from the settings is accepted too.
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "PUT",
+        "/api/v1/settings",
+        &cookie,
+        Some(serde_json::json!({
+            "custom_security_presets": [
+                { "name": "house", "headers": { "X-Frame-Options": "DENY" } }
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "security_headers": "house" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["security_headers"], "house");
+}
+
+#[tokio::test]
+async fn test_route_cache_purge_is_refused_where_there_is_no_cache_to_purge() {
+    // Single process: the purge clears the shared cache and says so.
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "DELETE",
+        "/api/v1/cache/routes/r1",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Under --workers the supervisor holds no cache: refusing beats a
+    // 200 that cleared nothing.
+    let (state, session_store, rate_limiter) = test_state_with_workers().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let response = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "DELETE",
+        "/api/v1/cache/routes/r1",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn test_route_spoofed_ai_fallback_round_trips_and_inherits_again() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let id = create_plain_route(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        "spoofed.example.com",
+    )
+    .await;
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ai_bot_policy": "deny", "ai_bot_spoofed_fallback": "log" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["ai_bot_spoofed_fallback"], "log");
+
+    // `null` alone leaves the override in place: the dashboard has to
+    // send the inherit flag, which is what it now does.
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({ "ai_bot_spoofed_fallback": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["ai_bot_spoofed_fallback"], "log");
+
+    let (status, route) = put_route_and_read(
+        &state,
+        &session_store,
+        &rate_limiter,
+        &cookie,
+        &id,
+        serde_json::json!({
+            "ai_bot_spoofed_fallback": null,
+            "ai_bot_spoofed_fallback_inherit": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(route["ai_bot_spoofed_fallback"].is_null(), "{route}");
 }

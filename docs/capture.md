@@ -82,7 +82,11 @@ Between the two phases the bodies are copied, never altered. A request
 being captured reaches the upstream byte for byte; a body that exceeds
 its cap keeps the prefix and lets the rest through untouched. Response
 bodies whose content type is stream-by-design (SSE, multipart push,
-gRPC) are never buffered, because such a stream has no end. The buffers
+gRPC) are never buffered, because such a stream has no end. On a route
+with `compression_enabled`, the recorded response body is the encoded
+one the client receives, except where the route's response-body rewrite
+rewrites the response: compression then runs after the rewrite, and the
+recorded body is the upstream's, unencoded. The buffers
 are released at `logging` however that hook returns; there is no path
 that holds a body past the request.
 
@@ -499,7 +503,9 @@ The ring is per process. Under `--workers` every capture is emitted in a
 worker, into that worker's ring, and the management API runs in the
 supervisor, whose ring stays empty for the life of the process. Rather
 than show an empty ring on a node that is capturing normally,
-`GET /api/v1/capture/recent` answers `503` on a `--workers` node, with a
+`GET /api/v1/capture/recent` and the single-record download
+`GET /api/v1/capture/recent/{request_id}` answer `503` on a `--workers`
+node, with a
 message naming the outputs that do carry the records: the `lorica::capture`
 log target, the syslog or OTLP lane, and the rule's `output.dir`. The
 rule list and its counters are unaffected: they are read from the store,

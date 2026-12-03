@@ -157,6 +157,10 @@ pub struct CertificateDetailResponse {
     /// ACME method when `is_acme`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acme_method: Option<String>,
+    /// The DNS provider a DNS-01 renewal reads, as in the list view;
+    /// without one an automated DNS-01 certificate cannot renew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme_dns_provider_id: Option<String>,
     /// The leaf's subject as issued, an RFC 4514 string, RDNs last to first
     /// as the RFC writes them; empty when the stored PEM cannot be read.
     pub subject: String,
@@ -434,33 +438,45 @@ pub(crate) fn validate_certificate_bundle(cert_pem: &str, key_pem: &str) -> Resu
 /// Parse X.509 metadata from a PEM certificate string.
 /// Falls back to defaults if parsing fails (so uploads always succeed).
 pub(crate) fn parse_cert_pem(cert_pem: &str) -> ParsedCertInfo {
-    let defaults = || ParsedCertInfo {
+    try_parse_cert_pem(cert_pem).unwrap_or_else(|| ParsedCertInfo {
         issuer: "unknown".to_string(),
         not_before: chrono::Utc::now(),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         san_domains: Vec::new(),
         fingerprint: compute_fingerprint_from_pem(cert_pem),
-    };
+    })
+}
 
+/// Overwrite the metadata a certificate row derives from its PEM (the
+/// issuer, the validity window, the SAN names and the fingerprint) with
+/// what the leaf of `cert.cert_pem` says. A PEM whose leaf does not
+/// parse leaves the row as it was.
+///
+/// For a path that replaces the PEM of an existing row without the
+/// metadata that came with it, such as a follower installing a key the
+/// control plane sent: the row must not keep describing the previous
+/// certificate.
+pub fn refresh_derived_metadata(cert: &mut lorica_config::models::Certificate) {
+    if let Some(parsed) = try_parse_cert_pem(&cert.cert_pem) {
+        cert.issuer = parsed.issuer;
+        cert.not_before = parsed.not_before;
+        cert.not_after = parsed.not_after;
+        cert.san_domains = parsed.san_domains;
+        cert.fingerprint = parsed.fingerprint;
+    }
+}
+
+/// [`parse_cert_pem`] without the defaults: `None` when the first PEM
+/// block is not an X.509 certificate.
+fn try_parse_cert_pem(cert_pem: &str) -> Option<ParsedCertInfo> {
     let pem_block = match pem::parse(cert_pem) {
         Ok(p) => p,
-        Err(_) => {
-            // Try parsing first block from multi-block PEM (cert chain)
-            match pem::parse_many(cert_pem) {
-                Ok(blocks) if !blocks.is_empty() => blocks
-                    .into_iter()
-                    .next()
-                    .expect("guard `!blocks.is_empty()` guarantees at least one block"),
-                _ => return defaults(),
-            }
-        }
+        // A chain: the leaf is the first block.
+        Err(_) => pem::parse_many(cert_pem).ok()?.into_iter().next()?,
     };
 
     let der = pem_block.contents();
-    let cert = match x509_parser::parse_x509_certificate(der) {
-        Ok((_, cert)) => cert,
-        Err(_) => return defaults(),
-    };
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
 
     // Issuer: extract Organization + Common Name
     let issuer = {
@@ -499,13 +515,13 @@ pub(crate) fn parse_cert_pem(cert_pem: &str) -> ParsedCertInfo {
     // Fingerprint from DER bytes (matches browser display)
     let fingerprint = compute_fingerprint_from_der(der);
 
-    ParsedCertInfo {
+    Some(ParsedCertInfo {
         issuer,
         not_before,
         not_after,
         san_domains,
         fingerprint,
-    }
+    })
 }
 
 fn asn1_to_chrono(t: x509_parser::prelude::ASN1Time) -> chrono::DateTime<chrono::Utc> {
@@ -572,8 +588,9 @@ pub async fn create_certificate(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateCertificateRequest>,
+    Json(mut body): Json<CreateCertificateRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    body.domain = body.domain.trim().to_string();
     if body.domain.is_empty() {
         return Err(ApiError::BadRequest("domain is required".into()));
     }
@@ -678,6 +695,7 @@ pub async fn get_certificate(
         created_at: cert.created_at.to_rfc3339(),
         associated_routes,
         acme_method: cert.acme_method.clone(),
+        acme_dns_provider_id: cert.acme_dns_provider_id.clone(),
         subject: leaf.subject,
         source: cert.source(),
         adcs: AdcsCertificateFields::of(&cert),
@@ -711,6 +729,14 @@ pub async fn update_certificate(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let replaces_material: bool =
         body.domain.is_some() || body.cert_pem.is_some() || body.key_pem.is_some();
+    // The served pair changes: the bot cookie secret rotates, the export
+    // zone and the followers holding the key receive the new one.
+    let replaces_pair: bool = body.cert_pem.is_some() || body.key_pem.is_some();
+    let domain = match body.domain.as_deref().map(str::trim) {
+        Some("") => return Err(ApiError::BadRequest("domain must not be empty".into())),
+        Some(domain) => Some(domain.to_string()),
+        None => None,
+    };
     let updated = db_blocking(&state.store, move |store| {
         let mut cert = store
             .get_certificate(&id)?
@@ -720,7 +746,7 @@ pub async fn update_certificate(
         }
         let before_cert = cert.clone();
 
-        if let Some(domain) = body.domain {
+        if let Some(domain) = domain {
             cert.domain = domain;
         }
         // If either PEM is being replaced, re-validate the full bundle
@@ -744,6 +770,12 @@ pub async fn update_certificate(
         if let Some(key_pem) = body.key_pem {
             cert.key_pem = key_pem;
         }
+        let touches_acme = body.acme_method.is_some() || body.acme_dns_provider_id.is_some();
+        if touches_acme && cert.source() != CertificateSource::Acme {
+            return Err(ApiError::BadRequest(
+                "acme_method and acme_dns_provider_id apply to ACME certificates only".into(),
+            ));
+        }
         if let Some(method) = body.acme_method {
             cert.acme_method = if method.is_empty() {
                 None
@@ -758,22 +790,39 @@ pub async fn update_certificate(
                 Some(provider_id)
             };
         }
+        if touches_acme {
+            check_acme_renewal_settings(store, &cert)?;
+        }
         if let Some(auto_renew) = body.acme_auto_renew {
             cert.acme_auto_renew = auto_renew;
         }
 
         store.update_certificate(&cert)?;
-        Ok::<_, ApiError>(Some((before_cert, cert)))
+        let export_snapshot = if replaces_pair {
+            crate::cert_export::snapshot_export_inputs(&*store)
+        } else {
+            None
+        };
+        Ok::<_, ApiError>(Some((before_cert, cert, export_snapshot)))
     })
     .await?;
-    let Some((before_cert, cert)) = updated else {
+    let Some((before_cert, cert, export_snapshot)) = updated else {
         return Err(crate::adcs::CERTIFICATE_MANAGED.error(
             "this certificate is issued and renewed by the AD CS authority: its PEM, key and \
              domain cannot be replaced. Revert it to manual first, then upload the replacement",
         ));
     };
-    state.rotate_bot_hmac_on_cert_event().await;
-    state.notify_config_changed();
+    if let Some((settings, acls)) = export_snapshot {
+        crate::cert_export::export_after_release(settings, acls, cert.clone()).await;
+    }
+    if replaces_pair {
+        // The issuance tail: rotate, reload, and push the key to the
+        // followers entitled to it, whose replicated row otherwise
+        // keeps the previous pair.
+        crate::acme::after_certificate_issued(&state, &cert.id).await;
+    } else {
+        state.notify_config_changed();
+    }
 
     let response = cert_to_response(&cert);
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
@@ -794,7 +843,49 @@ pub async fn update_certificate(
     Ok(json_data(response))
 }
 
-/// DELETE /api/v1/certificates/:id - delete a certificate, refusing if any route still references it.
+/// Refuse an ACME method or DNS provider that renewal could not use:
+/// a method other than `http01`, `dns01-manual` and `dns01-<provider>`,
+/// a `dns01-<provider>` method with no DNS provider, a provider id that
+/// names no row, or one whose type is not the method's provider.
+///
+/// # Errors
+///
+/// `BadRequest` naming what is wrong.
+fn check_acme_renewal_settings(
+    store: &lorica_config::ConfigStore,
+    cert: &lorica_config::models::Certificate,
+) -> Result<(), ApiError> {
+    let method = cert.acme_method.as_deref().unwrap_or("http01");
+    let provider =
+        match &cert.acme_dns_provider_id {
+            Some(id) => Some(store.get_dns_provider(id)?.ok_or_else(|| {
+                ApiError::BadRequest(format!("DNS provider {id} does not exist"))
+            })?),
+            None => None,
+        };
+    match method {
+        "http01" | "dns01-manual" => Ok(()),
+        m => {
+            let provider_type = m.strip_prefix("dns01-").ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "unknown acme_method {m:?}; expected http01, dns01-manual or dns01-<provider>"
+                ))
+            })?;
+            let provider = provider.ok_or_else(|| {
+                ApiError::BadRequest(format!("acme_method {m:?} needs an acme_dns_provider_id"))
+            })?;
+            if provider.provider_type != provider_type {
+                return Err(ApiError::BadRequest(format!(
+                    "DNS provider {} is a {} provider, not {provider_type}",
+                    provider.id, provider.provider_type
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// DELETE /api/v1/certificates/:id - delete a certificate, refusing if any route or stream still references it.
 pub async fn delete_certificate(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -815,6 +906,22 @@ pub async fn delete_certificate(
         if !referencing.is_empty() {
             return Err(ApiError::Conflict(format!(
                 "certificate is referenced by routes: {}",
+                referencing.join(", ")
+            )));
+        }
+
+        // A stream names a certificate it terminates with or presents
+        // to its backends (Story 12.4 D-k); no foreign key holds either
+        // reference, so this is the guard.
+        let streams = store.list_streams()?;
+        let referencing: Vec<&str> = streams
+            .iter()
+            .filter(|s| s.certificate_references().contains(&id.as_str()))
+            .map(|s| s.name.as_str())
+            .collect();
+        if !referencing.is_empty() {
+            return Err(ApiError::Conflict(format!(
+                "certificate is referenced by streams: {}",
                 referencing.join(", ")
             )));
         }
@@ -847,8 +954,9 @@ pub async fn generate_self_signed(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<GenerateSelfSignedRequest>,
+    Json(mut body): Json<GenerateSelfSignedRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    body.domain = body.domain.trim().to_string();
     if body.domain.is_empty() {
         return Err(ApiError::BadRequest("domain is required".into()));
     }
@@ -1007,7 +1115,7 @@ pub async fn download_certificate(
         ));
     }
     let (body, suffix) = match part {
-        "cert" => (cert.cert_pem.clone(), "cert"),
+        "cert" => (leaf_pem(&cert.cert_pem), "cert"),
         "key" => (cert.key_pem.clone(), "key"),
         "chain" => (cert.cert_pem.clone(), "chain"),
         "bundle" => {
@@ -1055,6 +1163,23 @@ pub async fn download_certificate(
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
     Ok(resp)
+}
+
+/// The first PEM block of `cert_pem`, the leaf, newline-terminated; the
+/// whole text when it holds no complete block.
+fn leaf_pem(cert_pem: &str) -> String {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+    const DASHES: &str = "-----";
+    let block = cert_pem.find(BEGIN).and_then(|start| {
+        let end = start + cert_pem[start..].find(END)? + END.len();
+        let close = end + cert_pem[end..].find(DASHES)? + DASHES.len();
+        Some(&cert_pem[start..close])
+    });
+    match block {
+        Some(block) => format!("{block}\n"),
+        None => cert_pem.to_string(),
+    }
 }
 
 /// Sanitize a cert domain into a safe filename component. Returns
@@ -1189,6 +1314,60 @@ mod download_tests {
             parse_leaf_view(&pem).san_ips,
             vec!["::ffff:192.0.2.10".to_string()]
         );
+    }
+
+    /// `part=cert` is the leaf alone, as documented; it served the whole
+    /// chain, the same body as `part=chain` (B4).
+    #[test]
+    fn the_cert_part_is_the_leaf_alone() {
+        let leaf = "-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----";
+        let chain = format!(
+            "{leaf}\n-----BEGIN CERTIFICATE-----\nINTERMEDIATE\n-----END CERTIFICATE-----\n"
+        );
+        assert_eq!(leaf_pem(&chain), format!("{leaf}\n"));
+        assert_eq!(leaf_pem(leaf), format!("{leaf}\n"));
+        assert_eq!(leaf_pem("not a pem"), "not a pem");
+    }
+
+    /// A PEM replaced without its metadata gets the metadata of the new
+    /// leaf; one that does not parse leaves the row as it was.
+    #[test]
+    fn refresh_derived_metadata_follows_the_leaf() {
+        let params = rcgen::CertificateParams::new(vec!["fresh.example.com".to_string()])
+            .expect("test setup: params");
+        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let pem = params.self_signed(&key).expect("test setup: cert").pem();
+        let now = Utc::now();
+        let mut row = lorica_config::models::Certificate {
+            id: "c1".into(),
+            domain: "fresh.example.com".into(),
+            san_domains: Vec::new(),
+            fingerprint: "stale".into(),
+            cert_pem: pem.clone(),
+            key_pem: String::new(),
+            issuer: "stale".into(),
+            not_before: now,
+            not_after: now,
+            is_acme: false,
+            acme_auto_renew: false,
+            created_at: now,
+            acme_method: None,
+            acme_dns_provider_id: None,
+            adcs_authority_id: None,
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+        };
+        refresh_derived_metadata(&mut row);
+        let parsed = parse_cert_pem(&pem);
+        assert_eq!(row.fingerprint, parsed.fingerprint);
+        assert_eq!(row.not_after, parsed.not_after);
+        assert_eq!(row.san_domains, vec!["fresh.example.com".to_string()]);
+
+        row.cert_pem = "garbage".into();
+        let before = row.fingerprint.clone();
+        refresh_derived_metadata(&mut row);
+        assert_eq!(row.fingerprint, before);
     }
 
     #[test]

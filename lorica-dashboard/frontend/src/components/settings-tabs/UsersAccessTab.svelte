@@ -4,17 +4,69 @@
   // error doubles as the access notice; the Settings page only
   // mounts it for SuperAdmin anyway.
   import { onMount } from 'svelte';
-  import { api, type UserResponse, type Role } from '../../lib/api';
+  import { api, type UserResponse, type Role, type SettingsFieldBounds } from '../../lib/api';
+  import { integerInRange, settingsBound } from '../../lib/validators';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
   import { auth } from '../../lib/auth';
   import { showToast } from '../../lib/toast';
+  import { formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
+
+  /** The policy the server applies where a password is set. */
+  interface PasswordPolicy {
+    minLength: number;
+    requireComplexity: boolean;
+  }
+
+  /** The two global settings this section edits beside the accounts. */
+  interface PasswordPolicyForm {
+    password_min_length: number;
+    password_require_complexity: boolean;
+  }
 
   interface Props {
     expanded: boolean;
     toggleSection: () => void;
+    /**
+     * The saved policy, which a new password is checked against before
+     * it is sent; null while the settings are not loaded, and then the
+     * server's answer is the only check.
+     */
+    passwordPolicy?: PasswordPolicy | null;
+    /** The settings form, or null while the settings are not loaded. */
+    settingsForm?: PasswordPolicyForm | null;
+    schema?: SettingsFieldBounds;
+    settingsSaving?: boolean;
+    settingsError?: string;
+    dirty?: boolean;
+    onSave?: () => void | Promise<void>;
   }
 
-  let { expanded, toggleSection }: Props = $props();
+  let {
+    expanded,
+    toggleSection,
+    passwordPolicy = null,
+    settingsForm = $bindable(null),
+    schema = {},
+    settingsSaving = false,
+    settingsError = '',
+    dirty = false,
+    onSave = () => {},
+  }: Props = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
+
+  // The server's ceiling is a fixed 128 bytes (`password_policy.rs`);
+  // the floor is the schema's, with a UI fallback before it loads.
+  const PASSWORD_MAX_BYTES = 128;
+  const minLengthBound = $derived(settingsBound(schema, 'password_min_length', 1, PASSWORD_MAX_BYTES));
+  const minLengthErr = $derived(
+    settingsForm ? integerInRange(settingsForm.password_min_length, minLengthBound) : null,
+  );
 
   let users: UserResponse[] = $state([]);
   let loadError = $state('');
@@ -60,18 +112,33 @@
 
   onMount(load);
 
+  /**
+   * The saved policy's verdict on `pw`, the way `validate_password` in
+   * `lorica-api/src/password_policy.rs` reads it: a length in
+   * characters, a ceiling in bytes, and Unicode letter classes.
+   */
   function validatePassword(pw: string): string {
-    if ([...pw].length < 14) return 'Password must be at least 14 characters';
+    if (passwordPolicy === null) return '';
+    if ([...pw].length < passwordPolicy.minLength) {
+      return `Password must be at least ${passwordPolicy.minLength} characters`;
+    }
+    if (new TextEncoder().encode(pw).length > PASSWORD_MAX_BYTES) {
+      return `Password must not exceed ${PASSWORD_MAX_BYTES} bytes`;
+    }
     if (
-      !/[A-Z]/.test(pw) ||
-      !/[a-z]/.test(pw) ||
-      !/[0-9]/.test(pw) ||
-      !/[^a-zA-Z0-9]/.test(pw)
+      passwordPolicy.requireComplexity &&
+      !(/\p{Lu}/u.test(pw) && /\p{Ll}/u.test(pw) && /[0-9]/.test(pw) && /[^\p{L}\p{N}]/u.test(pw))
     ) {
       return 'Password must contain an uppercase letter, a lowercase letter, a digit, and a symbol';
     }
     return '';
   }
+
+  const passwordRule = $derived(
+    passwordPolicy === null
+      ? 'The password policy could not be read; the server checks the password.'
+      : `At least ${passwordPolicy.minLength} characters${passwordPolicy.requireComplexity ? ', with an uppercase and a lowercase letter, a digit and a symbol' : ''}.`,
+  );
 
   async function submitCreate(e: Event) {
     e.preventDefault();
@@ -97,9 +164,24 @@
     await load();
   }
 
-  async function changeRole(user: UserResponse, e: Event) {
+  // A role change takes effect on the account's next request, so it is
+  // confirmed first; until it is, the select shows the stored role.
+  let pendingRole: { user: UserResponse; role: Role; select: HTMLSelectElement } | null = $state(null);
+
+  function requestRoleChange(user: UserResponse, e: Event) {
     const select = e.currentTarget as HTMLSelectElement;
-    const role = select.value as Role;
+    pendingRole = { user, role: select.value as Role, select };
+  }
+
+  function cancelRoleChange() {
+    if (pendingRole) pendingRole.select.value = pendingRole.user.role;
+    pendingRole = null;
+  }
+
+  async function confirmRoleChange() {
+    if (pendingRole === null) return;
+    const { user, role, select } = pendingRole;
+    pendingRole = null;
     const res = await api.updateUser(user.id, { role });
     if (res.error) {
       showToast(res.error.message, 'error');
@@ -149,10 +231,6 @@
     await load();
   }
 
-  function formatDate(iso: string | null): string {
-    if (iso === null) return 'never';
-    return new Date(iso).toLocaleString();
-  }
 </script>
 
 <section class="settings-section">
@@ -162,7 +240,7 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="section-hint">
+      <p class="settings-hint">
         Team accounts with role-based access. Super admins manage
         everything including users and settings; operators have full
         control over routes, backends, certificates and protections;
@@ -174,8 +252,8 @@
       {:else if !loaded}
         <p class="hint">Loading...</p>
       {:else}
-        <div class="users-table-wrap">
-          <table class="users-table">
+        <div class="settings-table-wrap users-table-wrap">
+          <table class="settings-table settings-table-wide">
             <thead>
               <tr>
                 <th>Username</th>
@@ -190,34 +268,40 @@
                 <tr class:disabled-row={user.disabled}>
                   <td>
                     {user.username}
-                    {#if user.username === ownUsername}<span class="you-badge">you</span>{/if}
+                    {#if user.username === ownUsername}<span class="badge badge-blue you-badge">you</span>{/if}
                   </td>
                   <td>
+                    <!--
+                      Your own role is not changed from here: a super admin
+                      demoting themselves loses this page on the next request.
+                    -->
                     <select
                       value={user.role}
-                      onchange={(e) => changeRole(user, e)}
+                      onchange={(e) => requestRoleChange(user, e)}
                       aria-label={`Role of ${user.username}`}
+                      disabled={user.username === ownUsername}
+                      title={user.username === ownUsername ? 'You cannot change your own role' : undefined}
                     >
                       <option value="super_admin">Super admin</option>
                       <option value="operator">Operator</option>
                       <option value="viewer">Viewer</option>
                     </select>
                   </td>
-                  <td>{formatDate(user.last_login_at)}</td>
+                  <td>{formatDateTime(user.last_login_at)}</td>
                   <td>
-                    <span class="status-pill" class:pill-disabled={user.disabled}>
+                    <span class="badge {user.disabled ? 'badge-gray' : 'badge-green'}">
                       {user.disabled ? 'Disabled' : 'Active'}
                     </span>
                   </td>
                   <td class="actions-cell">
-                    <button class="btn btn-small" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
+                    <button class="settings-btn-action settings-btn-edit" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
                       Reset password
                     </button>
-                    <button class="btn btn-small" onclick={() => toggleDisabled(user)}>
+                    <button class="settings-btn-action settings-btn-edit" onclick={() => toggleDisabled(user)}>
                       {user.disabled ? 'Enable' : 'Disable'}
                     </button>
                     {#if user.username !== ownUsername}
-                      <button class="btn btn-small btn-danger" onclick={() => (deleteTarget = user)}>
+                      <button class="settings-btn-action settings-btn-delete" onclick={() => (deleteTarget = user)}>
                         Delete
                       </button>
                     {/if}
@@ -253,10 +337,10 @@
                 type="password"
                 bind:value={newPassword}
                 required
-                minlength="14"
+                minlength={passwordPolicy?.minLength}
                 autocomplete="new-password"
               />
-              <span class="hint">Min 14 chars with upper, lower, digit and symbol.</span>
+              <span class="hint">{passwordRule}</span>
             </div>
             <div class="settings-form-row">
               <label for="new-user-role">Role</label>
@@ -269,12 +353,12 @@
             {#if createError}
               <div class="settings-form-error">{createError}</div>
             {/if}
-            <div class="form-actions">
+            <div class="settings-dialog-actions">
+              <button type="button" class="btn btn-cancel" onclick={() => { creating = false; createError = ''; }}>
+                Cancel
+              </button>
               <button type="submit" class="btn btn-primary" disabled={submitting}>
                 {submitting ? 'Creating...' : 'Create user'}
-              </button>
-              <button type="button" class="btn" onclick={() => { creating = false; createError = ''; }}>
-                Cancel
               </button>
             </div>
           </form>
@@ -282,14 +366,62 @@
           <button class="btn btn-primary" onclick={() => (creating = true)}>Add user</button>
         {/if}
       {/if}
+
+      {#if settingsForm}
+        <h3 class="settings-subheading">Password policy</h3>
+        <p class="hint">
+          Applied wherever a password is set: a new account, a reset and a
+          password change. Existing passwords keep working until they are next
+          changed.
+        </p>
+        {#if $settingsReadOnlyReason}
+          <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+        {/if}
+        <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+          <legend class="sr-only">Password policy</legend>
+        <div class="settings-form-row">
+          <div class="settings-field-head">
+            <label for="password-min-length">Minimum length (characters)</label>
+            <ScopeBadge field="password_min_length" />
+          </div>
+          <input
+            id="password-min-length"
+            type="number"
+            bind:value={settingsForm.password_min_length}
+            min={minLengthBound.min}
+            max={minLengthBound.max}
+          />
+          {#if minLengthErr}<span class="field-error" role="alert">{minLengthErr}</span>{/if}
+        </div>
+        <div class="settings-form-row">
+          <div class="settings-field-head">
+            <label class="settings-toggle" for="password-complexity">
+              <input id="password-complexity" type="checkbox" bind:checked={settingsForm.password_require_complexity} />
+              Require an uppercase and a lowercase letter, a digit and a symbol
+            </label>
+            <ScopeBadge field="password_require_complexity" />
+          </div>
+        </div>
+        </fieldset>
+        <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={minLengthErr !== null} {onSave} />
+      {/if}
     </div>
   {/if}
 </section>
 
 {#if resetTarget !== null}
-  <div class="overlay">
-    <form class="dialog reset-dialog" onsubmit={submitReset}>
-      <h3>Reset password for {resetTarget.username}</h3>
+  <div
+    class="settings-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby={dialogTitleId}
+    tabindex="-1"
+    onclick={(e) => { if (e.target === e.currentTarget) resetTarget = null; }}
+    onkeydown={(e) => { if (e.key === 'Escape') resetTarget = null; }}
+    {@attach modalFocus}
+  >
+    <form class="settings-dialog" onsubmit={submitReset}>
+      <h3 id={dialogTitleId}>Reset password for {resetTarget.username}</h3>
       <p class="hint">
         They will be forced to choose a new password on their next
         login, and every active session of theirs is logged out now.
@@ -301,19 +433,31 @@
           type="password"
           bind:value={resetPassword}
           required
-          minlength="14"
+          minlength={passwordPolicy?.minLength}
           autocomplete="new-password"
         />
+        <span class="hint">{passwordRule}</span>
       </div>
       {#if resetError}
         <div class="settings-form-error">{resetError}</div>
       {/if}
-      <div class="form-actions">
+      <div class="settings-dialog-actions">
+        <button type="button" class="btn btn-cancel" onclick={() => (resetTarget = null)}>Cancel</button>
         <button type="submit" class="btn btn-primary">Reset password</button>
-        <button type="button" class="btn" onclick={() => (resetTarget = null)}>Cancel</button>
       </div>
     </form>
   </div>
+{/if}
+
+{#if pendingRole !== null}
+  <ConfirmDialog
+    title={`Change the role of ${pendingRole.user.username}?`}
+    message={`${pendingRole.user.username} becomes ${roleLabels[pendingRole.role]} (was ${roleLabels[pendingRole.user.role]}). The change applies to their next request.`}
+    confirmLabel="Change role"
+    confirmStyle="primary"
+    onconfirm={confirmRoleChange}
+    oncancel={cancelRoleChange}
+  />
 {/if}
 
 {#if deleteTarget !== null}
@@ -328,26 +472,7 @@
 
 <style>
   .users-table-wrap {
-    overflow-x: auto;
     margin-bottom: 1rem;
-  }
-
-  .users-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.875rem;
-  }
-
-  .users-table th,
-  .users-table td {
-    text-align: left;
-    padding: 0.5rem 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-  }
-
-  .users-table th {
-    color: var(--color-text-muted);
-    font-weight: 500;
   }
 
   .disabled-row td {
@@ -356,36 +481,15 @@
 
   .you-badge {
     margin-left: 0.375rem;
-    font-size: 0.6875rem;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 999px;
-    background: var(--color-primary);
-    color: #fff;
-  }
-
-  .status-pill {
-    font-size: 0.75rem;
-    padding: 0.125rem 0.5rem;
-    border-radius: 999px;
-    background: var(--color-success, #16a34a);
-    color: #fff;
-  }
-
-  .pill-disabled {
-    background: var(--color-text-muted);
+    font-size: var(--text-xs);
   }
 
   .actions-cell {
     white-space: nowrap;
   }
 
-  .actions-cell .btn {
+  .actions-cell .settings-btn-action {
     margin-right: 0.375rem;
-  }
-
-  .btn-small {
-    font-size: 0.75rem;
-    padding: 0.25rem 0.5rem;
   }
 
   .create-form {
@@ -394,28 +498,4 @@
     border-top: 1px solid var(--color-border);
   }
 
-  .form-actions {
-    display: flex;
-    gap: 0.5rem;
-    margin-top: 0.75rem;
-  }
-
-  .overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-  }
-
-  .reset-dialog {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-radius: 0.75rem;
-    padding: 1.5rem;
-    width: 100%;
-    max-width: 420px;
-  }
 </style>

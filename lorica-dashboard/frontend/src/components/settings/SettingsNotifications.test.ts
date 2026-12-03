@@ -1,9 +1,12 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../../lib/auth';
 import { clusterStatus } from '../../lib/cluster';
+import { get } from 'svelte/store';
+
 import { api, type NotificationConfigResponse } from '../../lib/api';
+import { toasts } from '../../lib/toast';
 import SettingsNotifications from './SettingsNotifications.svelte';
 
 function channel(alertTypes: string[]): NotificationConfigResponse {
@@ -27,6 +30,7 @@ function props(notifications: NotificationConfigResponse[]) {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  toasts.set([]);
   auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
   clusterStatus.set(null);
 });
@@ -124,5 +128,45 @@ describe('SettingsNotifications keeps every subscription on edit', () => {
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     expect(update.mock.calls[0][1].alert_types).toEqual([]);
+  });
+});
+
+describe('SettingsNotifications outcomes', () => {
+  it('reports a refused delete and keeps the list as it is', async () => {
+    vi.spyOn(api, 'deleteNotification').mockResolvedValue({
+      error: { code: 'forbidden', message: 'read-only node' },
+    });
+    const p = props([channel([])]);
+    render(SettingsNotifications, { props: p });
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() =>
+      expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('read-only node'))).toBe(true),
+    );
+    expect(p.onReload).not.toHaveBeenCalled();
+  });
+
+  it('confirms a deleted channel and reloads the list', async () => {
+    vi.spyOn(api, 'deleteNotification').mockResolvedValue({ data: { message: 'deleted' } });
+    const p = props([channel([])]);
+    render(SettingsNotifications, { props: p });
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(p.onReload).toHaveBeenCalledOnce());
+    expect(get(toasts).some((t) => t.type === 'success')).toBe(true);
+  });
+
+  it('reports a refused update in a toast as well as in the dialog', async () => {
+    vi.spyOn(api, 'updateNotification').mockResolvedValue({
+      error: { code: 'bad_request', message: 'url must be https' },
+    });
+    render(SettingsNotifications, { props: props([channel([])]) });
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText('url must be https')).toBeInTheDocument();
+    expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('url must be https'))).toBe(true);
   });
 });

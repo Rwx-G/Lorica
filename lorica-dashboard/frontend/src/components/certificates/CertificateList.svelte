@@ -1,13 +1,22 @@
 <script lang="ts">
-  import type { CertificateDownloadPart, CertificateResponse, RouteResponse } from '../../lib/api';
+  import type { CertificateDownloadPart, CertificateResponse, RouteResponse, StreamResponse } from '../../lib/api';
   import CertExpiryBadge from '../CertExpiryBadge.svelte';
-  import { canWrite } from '../../lib/auth';
+  import { canWrite, canWriteRole } from '../../lib/auth';
+  import {
+    acmeAutoRenews,
+    acmeRenewable,
+    certificateUsers,
+    daysLeftTier,
+    usageSummary,
+  } from '../../lib/cert-usage';
   import { downloadPartRefusal } from '../../lib/adcs-issuance';
   import { CERTIFICATE_SOURCE_LABELS } from '../../lib/adcs.generated';
 
   interface Props {
     certificates: CertificateResponse[];
     routes: RouteResponse[];
+    /** Streams name certificates too: the usage column counts them. */
+    streams: StreamResponse[];
     warningDays: number;
     criticalDays: number;
     renewingId: string;
@@ -32,6 +41,7 @@
   let {
     certificates,
     routes,
+    streams,
     warningDays,
     criticalDays,
     renewingId,
@@ -53,10 +63,12 @@
     openMenuId = openMenuId === id ? null : id;
   }
 
+  // The bundle carries the private key, so it is as sensitive as the
+  // key alone and takes the same confirmation.
   const DOWNLOAD_CHOICES: { part: CertificateDownloadPart; label: string; sensitive: boolean }[] = [
-    { part: 'bundle', label: 'Bundle (cert + key)', sensitive: false },
     { part: 'cert', label: 'Certificate only', sensitive: false },
     { part: 'chain', label: 'Certificate + chain', sensitive: false },
+    { part: 'bundle', label: 'Bundle (cert + key, sensitive)', sensitive: true },
     { part: 'key', label: 'Private key (sensitive)', sensitive: true },
   ];
 
@@ -76,9 +88,11 @@
     });
   }
 
-  function getRoutesForCert(certId: string): RouteResponse[] {
-    return routes.filter((r) => r.certificate_id === certId);
-  }
+  const TIER_COLOURS = {
+    critical: 'var(--color-red)',
+    warning: 'var(--color-orange, #fb923c)',
+    ok: 'var(--color-green)',
+  } as const;
 
   const eyeIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
   const editIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
@@ -110,7 +124,7 @@
               <span class="san-count" title={cert.san_domains.join(', ')}>+{cert.san_domains.length} SAN</span>
             {/if}
             {#if cert.source === 'acme'}
-              <span class="cert-source-badge acme" title={cert.acme_method || 'http01'}>{CERTIFICATE_SOURCE_LABELS.acme}{#if cert.acme_method && cert.acme_method !== 'http01'} ({cert.acme_method.replace('dns01-', '')}){/if}{#if cert.acme_auto_renew} &#x21bb;{/if}</span>
+              <span class="cert-source-badge acme" title={cert.acme_method || 'http01'}>{CERTIFICATE_SOURCE_LABELS.acme}{#if cert.acme_method && cert.acme_method !== 'http01'} ({cert.acme_method.replace('dns01-', '')}){/if}{#if acmeAutoRenews(cert)} <span title="Renewed automatically">&#x21bb;</span>{/if}</span>
             {:else if cert.source === 'adcs'}
               <span class="cert-source-badge adcs" title={cert.adcs_template ? `Template ${cert.adcs_template}` : CERTIFICATE_SOURCE_LABELS.adcs}>{CERTIFICATE_SOURCE_LABELS.adcs}{#if cert.acme_auto_renew} &#x21bb;{/if}</span>
             {:else}
@@ -122,17 +136,20 @@
           <td>
             {#if true}
               {@const daysLeft = Math.floor((new Date(cert.not_after).getTime() - Date.now()) / (1000 * 60 * 60 * 24))}
-              <span class="days-left" style="color: {daysLeft < 7 ? 'var(--color-red)' : daysLeft <= 30 ? 'var(--color-orange, #fb923c)' : 'var(--color-green)'}; font-weight: 700; font-size: 1rem;">
+              <span class="days-left" data-testid="days-left" style="color: {TIER_COLOURS[daysLeftTier(daysLeft, warningDays, criticalDays)]}; font-weight: 700; font-size: 1rem;">
                 {daysLeft}d
               </span>
             {/if}
           </td>
           <td><CertExpiryBadge notAfter={cert.not_after} {warningDays} {criticalDays} /></td>
           <td>
-            {#if getRoutesForCert(cert.id).length === 0}
-              <span class="text-muted">None</span>
-            {:else}
-              <span class="route-count">{getRoutesForCert(cert.id).length} route{getRoutesForCert(cert.id).length > 1 ? 's' : ''}</span>
+            {#if true}
+              {@const usage = usageSummary(certificateUsers(cert.id, routes, streams))}
+              {#if usage === null}
+                <span class="text-muted">None</span>
+              {:else}
+                <span class="route-count" data-testid="cert-usage">{usage}</span>
+              {/if}
             {/if}
           </td>
           <td class="actions">
@@ -146,7 +163,14 @@
                 {@html editIcon}
               </button>
               {#if cert.is_acme}
-                <button class="btn-icon" title="Renew" aria-label="Renew certificate" onclick={() => onRenew(cert)} disabled={renewingId === cert.id}>
+                <!-- A manual DNS-01 certificate renews by running the manual flow again, in place. -->
+                <button
+                  class="btn-icon"
+                  title={acmeRenewable(cert) ? 'Renew' : 'Renew via manual DNS-01'}
+                  aria-label={acmeRenewable(cert) ? 'Renew certificate' : 'Renew certificate via manual DNS-01'}
+                  onclick={() => onRenew(cert)}
+                  disabled={renewingId === cert.id}
+                >
                   <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                   {@html renewIcon}
                 </button>
@@ -162,6 +186,13 @@
                   {@html revertIcon}
                 </button>
               {/if}
+            {/if}
+            <!--
+              Downloading is a read the server serves to an Operator on a
+              follower too (`follower_local_request` admits every GET), so
+              it follows the role rather than the node's read-only mode.
+            -->
+            {#if $canWriteRole}
               <div class="download-menu-wrap">
                 <button
                   class="btn-icon"
@@ -193,6 +224,8 @@
                   </div>
                 {/if}
               </div>
+            {/if}
+            {#if $canWrite}
               <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete" onclick={() => onDelete(cert)}>
                 <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                 {@html trashIcon}
@@ -224,17 +257,17 @@
 
   .cert-source-badge.acme {
     background: rgba(34, 197, 94, 0.15);
-    color: var(--color-green);
+    color: var(--color-green-text);
   }
 
   .cert-source-badge.adcs {
     background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
   }
 
   .cert-source-badge.manual {
     background: rgba(148, 163, 184, 0.15);
-    color: var(--color-text-muted);
+    color: var(--color-text);
   }
 
   .san-count {

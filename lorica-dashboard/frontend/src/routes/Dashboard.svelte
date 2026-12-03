@@ -25,6 +25,7 @@
   import Placeholder from './Placeholder.svelte';
   import { currentPath } from '../lib/router';
   import { isDynamicImportError } from '../lib/chunk-reload';
+  import { visibleInterval } from '../lib/visible-interval';
 
   // Lazy-load each route component so Vite emits a separate chunk per
   // page. The login flow no longer pays for the admin code, and a
@@ -34,6 +35,7 @@
   const routeLoaders: Record<string, () => Promise<{ default: Component }>> = {
     '/':            () => import('./Overview.svelte'),
     '/routes':      () => import('./Routes.svelte'),
+    '/streams':     () => import('./Streams.svelte'),
     '/backends':    () => import('./Backends.svelte'),
     '/certificates':() => import('./Certificates.svelte'),
     '/security':    () => import('./Security.svelte'),
@@ -67,7 +69,14 @@
     path = v;
   });
 
+  /** The path the page on screen was loaded for, so a second call for it loads nothing. */
+  let loadedPath: string | null = null;
+
   async function loadRoute(p: string) {
+    // Called from the mount and from the path effect, which both run
+    // on the first render: one load, not two.
+    if (p === loadedPath) return;
+    loadedPath = p;
     const loader = routeLoaders[p];
     if (!loader) {
       CurrentRoute = null;
@@ -91,6 +100,8 @@
       }
       loadError = message;
       CurrentRoute = null;
+      // A failed load may be retried by navigating back to the path.
+      loadedPath = null;
     }
   }
 
@@ -117,11 +128,11 @@
     void loadRoute(path);
     void refreshCluster();
     void refreshLogStore();
-    const timer = setInterval(() => void refreshCluster(), CLUSTER_POLL_MS);
-    const logStoreTimer = setInterval(() => void refreshLogStore(), LOG_STORE_POLL_MS);
+    const stopCluster = visibleInterval(() => void refreshCluster(), CLUSTER_POLL_MS);
+    const stopLogStore = visibleInterval(() => void refreshLogStore(), LOG_STORE_POLL_MS);
     return () => {
-      clearInterval(timer);
-      clearInterval(logStoreTimer);
+      stopCluster();
+      stopLogStore();
     };
   });
 
@@ -156,11 +167,14 @@
     </div>
   {/if}
   {#if loadError}
-    <Placeholder title={`Failed to load: ${loadError}`} />
+    <Placeholder
+      title="This page could not be loaded"
+      message={`${loadError}. Reload the dashboard; if it persists, the build on the server may not match this tab.`}
+    />
   {:else if CurrentRoute}
     <CurrentRoute />
   {:else if !routeLoaders[path]}
-    <Placeholder title="Not Found" />
+    <Placeholder title="Not Found" message="No dashboard page has this address. Pick one in the sidebar." />
   {/if}
 </main>
 

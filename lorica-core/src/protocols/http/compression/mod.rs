@@ -83,6 +83,9 @@ enum CtxInner {
         preserve_etag: [bool; Algorithm::COUNT],
         // Optional dictionary for dcz compression (RFC 9842).
         dictionary: Option<DictionaryData>,
+        // Lorica: compress with a flushing compressor
+        // (`adjust_flush_each_chunk`).
+        flush_each_chunk: bool,
     },
     BodyPhase(Option<Box<dyn Encode + Send + Sync>>),
 }
@@ -100,6 +103,7 @@ impl ResponseCompressionCtx {
             decompress_enable: [decompress_enable; Algorithm::COUNT],
             preserve_etag: [preserve_etag; Algorithm::COUNT],
             dictionary: None,
+            flush_each_chunk: false,
         })
     }
 
@@ -242,6 +246,44 @@ impl ResponseCompressionCtx {
         }
     }
 
+    /// Lorica: compress each body chunk to output a decoder can already
+    /// read, rather than holding data until the encoder fills a block or
+    /// the body ends. For a body that may be a stream (a long poll, a log
+    /// tail), which the default would stall. Off by default.
+    /// # Panic
+    /// This function will panic if it has already started encoding the response body.
+    pub fn adjust_flush_each_chunk(&mut self, enabled: bool) {
+        match &mut self.0 {
+            CtxInner::HeaderPhase {
+                flush_each_chunk, ..
+            } => {
+                *flush_each_chunk = enabled;
+            }
+            CtxInner::BodyPhase(_) => panic!("Wrong phase: BodyPhase"),
+        }
+    }
+
+    /// Lorica: the encoding the application negotiated for this response,
+    /// in place of the list [`Self::request_filter`] read from the
+    /// client's `Accept-Encoding`. `Some` compresses with that algorithm,
+    /// at its level, whatever order the client listed its codings in;
+    /// `None` compresses nothing, and an enabled context still marks a
+    /// compressible response `Vary: Accept-Encoding`, as it does for a
+    /// client that accepts no coding it knows.
+    /// # Panic
+    /// This function will panic if it has already started encoding the response body.
+    pub fn negotiated_encoding(&mut self, encoding: Option<Algorithm>) {
+        match &mut self.0 {
+            CtxInner::HeaderPhase {
+                accept_encoding, ..
+            } => {
+                accept_encoding.clear();
+                accept_encoding.extend(encoding);
+            }
+            CtxInner::BodyPhase(_) => panic!("Wrong phase: BodyPhase"),
+        }
+    }
+
     /// Feed the request header into this ctx.
     pub fn request_filter(&mut self, req: &RequestHeader) {
         if !self.is_enabled() {
@@ -270,6 +312,7 @@ impl ResponseCompressionCtx {
                 accept_encoding,
                 encoding_levels: levels,
                 dictionary,
+                flush_each_chunk,
             } => {
                 if resp.status.is_informational() {
                     if resp.status == http::status::StatusCode::SWITCHING_PROTOCOLS {
@@ -306,6 +349,7 @@ impl ResponseCompressionCtx {
                             Algorithm::Dcz => dictionary.as_ref().and_then(|d| {
                                 algorithm.maybe_compressor_with_dictionary(levels[idx], d)
                             }),
+                            _ if *flush_each_chunk => algorithm.flushing_compressor(levels[idx]),
                             _ => algorithm.compressor(levels[idx]),
                         };
                         (compressor, preserve_etag[idx])
@@ -416,6 +460,21 @@ impl Algorithm {
                 Self::Gzip => Some(Box::new(gzip::Compressor::new(level))),
                 Self::Brotli => Some(Box::new(brotli::Compressor::new(level))),
                 Self::Zstd => Some(Box::new(zstd::Compressor::new(level))),
+                _ => None, // not implemented
+            }
+        }
+    }
+
+    /// Lorica: [`Self::compressor`], flushing after every chunk
+    /// (`ResponseCompressionCtx::adjust_flush_each_chunk`).
+    pub fn flushing_compressor(&self, level: u32) -> Option<Box<dyn Encode + Send + Sync>> {
+        if level == 0 {
+            None
+        } else {
+            match self {
+                Self::Gzip => Some(Box::new(gzip::Compressor::flushing(level))),
+                Self::Brotli => Some(Box::new(brotli::Compressor::flushing(level))),
+                Self::Zstd => Some(Box::new(zstd::Compressor::flushing(level))),
                 _ => None, // not implemented
             }
         }
@@ -1165,5 +1224,100 @@ mod tests_dictionary_compression {
         assert_eq!(name, "dcz");
         assert_eq!(total_in, chunk1.len() + chunk2.len());
         assert!(total_out > 0);
+    }
+}
+
+/// Lorica: the encoding an application negotiates replaces the client's
+/// list (`negotiated_encoding`).
+#[cfg(test)]
+mod tests_negotiated_encoding {
+    use super::*;
+
+    fn negotiated(accept_encoding: &str, encoding: Option<Algorithm>) -> ResponseHeader {
+        let mut ctx = ResponseCompressionCtx::new(6, false, false);
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("accept-encoding", accept_encoding)
+            .unwrap();
+        ctx.request_filter(&req);
+        ctx.negotiated_encoding(encoding);
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", "text/html").unwrap();
+        resp.insert_header("content-length", "1000").unwrap();
+        ctx.response_header_filter(&mut resp, false);
+        resp
+    }
+
+    #[test]
+    fn the_negotiated_encoding_wins_over_the_order_the_client_lists() {
+        let resp = negotiated("br, gzip", Some(Algorithm::Gzip));
+        assert_eq!(
+            resp.headers.get("content-encoding").unwrap().as_bytes(),
+            b"gzip"
+        );
+    }
+
+    #[test]
+    fn no_negotiated_encoding_leaves_the_body_alone_and_still_varies() {
+        let resp = negotiated("gzip", None);
+        assert!(resp.headers.get("content-encoding").is_none());
+        assert_eq!(
+            resp.headers.get("content-length").unwrap().as_bytes(),
+            b"1000"
+        );
+        assert!(resp
+            .headers
+            .get("vary")
+            .unwrap()
+            .as_bytes()
+            .eq_ignore_ascii_case(b"accept-encoding"));
+    }
+}
+
+/// Lorica: a context told to flush hands over each chunk as it comes.
+#[cfg(test)]
+mod tests_flush_each_chunk {
+    use super::*;
+
+    #[test]
+    fn a_flushing_context_emits_every_chunk_and_a_default_one_holds_it() {
+        for (flush, emits) in [(true, true), (false, false)] {
+            let mut ctx = ResponseCompressionCtx::new(6, false, false);
+            ctx.negotiated_encoding(Some(Algorithm::Zstd));
+            ctx.adjust_flush_each_chunk(flush);
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "text/plain").unwrap();
+            ctx.response_header_filter(&mut resp, false);
+            assert_eq!(
+                resp.headers.get("content-encoding").unwrap().as_bytes(),
+                b"zstd"
+            );
+            let chunk = Bytes::from_static(b"one line of a log tail\n");
+            let out = ctx.response_body_filter(Some(&chunk), false).unwrap();
+            assert_eq!(!out.is_empty(), emits, "flush = {flush}");
+        }
+    }
+
+    /// The encoders' own `tests_flushing` prove a flushing compressor's
+    /// output decodes chunk by chunk; this proves a flushing context
+    /// compresses with one, whatever the algorithm.
+    #[test]
+    fn a_flushing_context_compresses_with_the_flushing_compressor_of_each_algorithm() {
+        for algorithm in [Algorithm::Gzip, Algorithm::Brotli, Algorithm::Zstd] {
+            let mut ctx = ResponseCompressionCtx::new(6, false, false);
+            ctx.negotiated_encoding(Some(algorithm));
+            ctx.adjust_flush_each_chunk(true);
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "text/plain").unwrap();
+            ctx.response_header_filter(&mut resp, false);
+            let chunk = Bytes::from_static(b"one line of a log tail\n");
+            let out = ctx.response_body_filter(Some(&chunk), false).unwrap();
+            let mut flushing = algorithm.flushing_compressor(6).unwrap();
+            assert_eq!(
+                out,
+                flushing.encode(&chunk, false).unwrap(),
+                "{}",
+                algorithm.as_str()
+            );
+        }
     }
 }

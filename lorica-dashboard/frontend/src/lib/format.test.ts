@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatBytes } from './format';
+import { formatBytes, formatDate, formatDateTime } from './format';
 
 describe('formatBytes', () => {
   it('returns "0 B" for zero', () => {
@@ -53,5 +53,30 @@ describe('formatBytes', () => {
     expect(formatBytes(1500000)).toBe('1.4 MiB');
     expect(formatBytes(1500000, { units: 'decimal' })).toBe('1.4 MB');
     expect(formatBytes(1500000, { units: 'decimal', precision: 2 })).toBe('1.43 MB');
+  });
+});
+
+describe('formatDateTime', () => {
+  it('shows a timestamp in the viewer locale', () => {
+    const iso = '2026-03-04T05:06:07Z';
+    expect(formatDateTime(iso)).toBe(new Date(iso).toLocaleString());
+  });
+
+  it('reads a missing timestamp as the given word', () => {
+    expect(formatDateTime(null)).toBe('never');
+    expect(formatDateTime('', '-')).toBe('-');
+  });
+
+  it('shows an unparseable value as sent, not as Invalid Date', () => {
+    expect(formatDateTime('not-a-date')).toBe('not-a-date');
+    expect(formatDate('not-a-date')).toBe('not-a-date');
+  });
+});
+
+describe('formatDate', () => {
+  it('shows the date alone', () => {
+    const iso = '2026-03-04T05:06:07Z';
+    expect(formatDate(iso)).toBe(new Date(iso).toLocaleDateString());
+    expect(formatDate(undefined)).toBe('-');
   });
 });

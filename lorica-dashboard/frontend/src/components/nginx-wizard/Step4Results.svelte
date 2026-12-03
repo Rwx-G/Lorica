@@ -41,6 +41,9 @@
         {#if result.error}
           <span class="result-error">{result.error}</span>
         {/if}
+        {#if result.warning}
+          <span class="result-warning">{result.warning}</span>
+        {/if}
       </div>
     {/each}
   </div>
@@ -55,7 +58,7 @@
   {#if importRoutes.some((r) => r._backendTlsSkipVerify)}
     <div class="cert-notice">
       <strong>Backend TLS skip verify configured</strong>
-      <p>Some backends use HTTPS upstream (proxy_pass https://). The <code>tls_skip_verify</code> flag has been {backendChecks.some(c => c.exists && tlsSkipVerifyAddressesPreview.has(c.address)) ? 'enabled on existing backends and ' : ''}set on newly created backends. Verify this setting in the Backends page if needed.</p>
+      <p>Some backends use HTTPS upstream (proxy_pass https://) or turn <code>proxy_ssl_verify</code> off. Those reached over HTTPS are set to TLS, and, as nginx does not check an upstream certificate unless told to, the <code>tls_skip_verify</code> flag has been {backendChecks.some(c => c.exists && tlsSkipVerifyAddressesPreview.has(c.address)) ? 'enabled on existing backends and ' : ''}set on newly created backends. Verify these settings in the Backends page if needed.</p>
     </div>
   {/if}
 

@@ -31,7 +31,6 @@ pub mod capture_ring;
 pub mod cert_export;
 pub mod certificates;
 pub mod cluster;
-pub mod cluster_telemetry_store;
 pub mod config;
 pub mod connections;
 pub mod db;
@@ -54,8 +53,15 @@ pub mod routes;
 /// Axum router + shared `AppState` construction.
 pub mod server;
 pub mod settings;
+pub mod shutdown;
 pub mod sla;
 pub mod status;
+/// The stream plane as the API reads it: bind states, the fd budget
+/// check of stream writes and its view (Story 12.2).
+pub mod stream_budget;
+pub mod stream_logs;
+pub mod stream_metrics;
+pub mod streams;
 pub mod system;
 pub mod target;
 /// Hot binary-upgrade verification + staging (Story 8.4).

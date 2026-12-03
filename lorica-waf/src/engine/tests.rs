@@ -1237,6 +1237,18 @@ fn test_header_scoped_disable_takes_effect() {
     assert!(matches!(verdict2, WafVerdict::Blocked(_)));
 }
 
+/// A disabled header-scoped rule survives the bulk set every restart and
+/// every reload applies from the store. It used to be dropped there, so
+/// the reload re-enabled it.
+#[test]
+fn test_set_disabled_rules_keeps_header_scoped_ids() {
+    let e = engine();
+    assert!(e.disable_rule(920140));
+    let persisted = e.disabled_rule_ids();
+    e.set_disabled_rules(&persisted);
+    assert_eq!(e.disabled_rule_ids(), vec![920140]);
+}
+
 #[test]
 fn test_list_rules_includes_header_scoped() {
     let e = engine();

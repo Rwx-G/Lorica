@@ -15,7 +15,10 @@ RUN pnpm run build
 FROM rust:1-bookworm AS builder
 RUN apt-get update && apt-get install -y cmake pkg-config libssl-dev libkrb5-dev libclang-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
+# The toolchain the release builds with (Story 12.12 D-g), not whatever
+# stable rust:1-bookworm carries: rustup reads this file at the first
+# cargo call and installs the pinned version.
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY lorica/ lorica/
 COPY lorica-acme/ lorica-acme/
 COPY lorica-api/ lorica-api/
@@ -49,6 +52,8 @@ COPY lorica-challenge/ lorica-challenge/
 COPY lorica-mcp/ lorica-mcp/
 COPY lorica-automation-policy/ lorica-automation-policy/
 COPY lorica-adcs/ lorica-adcs/
+COPY lorica-fleet/ lorica-fleet/
+COPY lorica-stream/ lorica-stream/
 COPY tinyufo/ tinyufo/
 
 # Copy pre-built frontend into the dashboard crate
@@ -93,8 +98,11 @@ COPY tests-e2e-docker/entrypoint-cluster-follower.sh /entrypoint-cluster-followe
 COPY tests-e2e-docker/entrypoint-capture.sh /entrypoint-capture.sh
 COPY tests-e2e-docker/entrypoint-capture-workers.sh /entrypoint-capture-workers.sh
 COPY tests-e2e-docker/entrypoint-mcp.sh /entrypoint-mcp.sh
+COPY tests-e2e-docker/entrypoint-streams.sh /entrypoint-streams.sh
+COPY tests-e2e-docker/entrypoint-streams-single.sh /entrypoint-streams-single.sh
 COPY tests-e2e-docker/seed-automation-allowlist.sh /seed-automation-allowlist.sh
-RUN chmod +x /entrypoint.sh /entrypoint-workers.sh /entrypoint-geoip.sh /entrypoint-otel.sh /entrypoint-otel-workers.sh /entrypoint-rdns.sh /entrypoint-hot-upgrade.sh /entrypoint-log-sinks.sh /entrypoint-log-sinks-workers.sh /entrypoint-acme.sh /entrypoint-cluster-cp.sh /entrypoint-cluster-follower.sh /entrypoint-capture.sh /entrypoint-capture-workers.sh /entrypoint-mcp.sh
+COPY tests-e2e-docker/rotate-bootstrap-password.sh /rotate-bootstrap-password.sh
+RUN chmod +x /entrypoint.sh /entrypoint-workers.sh /entrypoint-geoip.sh /entrypoint-otel.sh /entrypoint-otel-workers.sh /entrypoint-rdns.sh /entrypoint-hot-upgrade.sh /entrypoint-log-sinks.sh /entrypoint-log-sinks-workers.sh /entrypoint-acme.sh /entrypoint-cluster-cp.sh /entrypoint-cluster-follower.sh /entrypoint-capture.sh /entrypoint-capture-workers.sh /entrypoint-mcp.sh /entrypoint-streams.sh /entrypoint-streams-single.sh
 
 # Pre-create the `/shared` mount point owned by the non-root lorica
 # user so the entrypoint can write `/shared/admin_password` after the

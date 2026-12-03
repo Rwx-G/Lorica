@@ -26,6 +26,7 @@ use lorica::proxy_wiring::{LoricaProxy, ProxyConfig};
 use lorica::reload::reload_proxy_config;
 
 use crate::startup;
+use crate::startup::stream_plane::StoreStreamTable;
 use crate::startup::try_init_otel_from_settings;
 
 // ---------------------------------------------------------------------------
@@ -38,10 +39,12 @@ pub(crate) fn run_worker(
     data_dir: &str,
     https_port: u16,
     upstream_crl_file: Option<&str>,
+    reserved_ports: Option<lorica_config::listen_ports::ReservedPorts>,
 ) {
     use lorica_command::{Command, CommandChannel, CommandType, Response};
     use lorica_core::server::Fds;
     use lorica_worker::fd_passing;
+    use std::os::fd::{FromRawFd, OwnedFd};
 
     info!(worker_id = id, cmd_fd = cmd_fd, "worker starting");
 
@@ -60,6 +63,7 @@ pub(crate) fn run_worker(
     let mut listener_addrs: Vec<String> = Vec::new();
     let mut shmem_region: Option<&'static lorica_shmem::SharedRegion> = None;
     let mut rpc_fd: Option<i32> = None;
+    let mut stream_ctl_fd: Option<OwnedFd> = None;
     let mut listener_count = 0usize;
     for entry in entries {
         match entry.kind {
@@ -85,6 +89,29 @@ pub(crate) fn run_worker(
                 rpc_fd = Some(entry.fd);
                 info!(worker_id = id, fd = entry.fd, "adopted RPC channel FD");
             }
+            fd_passing::FdKind::StreamCtl => {
+                // SAFETY: `recv_worker_fds` hands each received FD over
+                // with exclusive ownership; nothing else refers to it.
+                stream_ctl_fd = Some(unsafe { OwnedFd::from_raw_fd(entry.fd) });
+                info!(worker_id = id, fd = entry.fd, "adopted stream control FD");
+            }
+            fd_passing::FdKind::StreamSocket { proto, addr, .. } => {
+                // Stream sockets only travel over the stream control
+                // channel; one in the fork bundle is closed, not served.
+                // SAFETY: as above, the FD is exclusively ours.
+                drop(unsafe { OwnedFd::from_raw_fd(entry.fd) });
+                warn!(worker_id = id, %proto, %addr, "closed a stream socket sent in the fork bundle");
+            }
+            fd_passing::FdKind::StreamCaps { caps_gen } => {
+                // Caps regions only travel over the stream control
+                // channel, like stream sockets.
+                // SAFETY: as above, the FD is exclusively ours.
+                drop(unsafe { OwnedFd::from_raw_fd(entry.fd) });
+                warn!(
+                    worker_id = id,
+                    caps_gen, "closed a stream caps region sent in the fork bundle"
+                );
+            }
         }
     }
 
@@ -93,6 +120,7 @@ pub(crate) fn run_worker(
         listener_count,
         shmem = shmem_region.is_some(),
         rpc = rpc_fd.is_some(),
+        stream_ctl = stream_ctl_fd.is_some(),
         "received worker FDs"
     );
 
@@ -111,7 +139,7 @@ pub(crate) fn run_worker(
         }
     };
     let db_path = data_dir.join("lorica.db");
-    let store = match ConfigStore::open(&db_path, encryption_key) {
+    let store = match ConfigStore::open(&db_path, encryption_key.clone()) {
         Ok(s) => s,
         Err(e) => {
             error!(error = %e, "worker failed to open database");
@@ -119,9 +147,15 @@ pub(crate) fn run_worker(
         }
     };
 
+    // The certificate resolver for TLS termination, filled before the
+    // stream runtime starts: the HTTPS listener and the terminating
+    // streams answer from this one instance, which every reload swaps
+    // (Story 12.4 D-f), so a stream attached early never handshakes
+    // against an empty resolver.
+    let cert_resolver = Arc::new(lorica_tls::cert_resolver::CertResolver::new());
+    worker_load_certs_into_resolver(&store, &cert_resolver, id);
+
     let store = Arc::new(Mutex::new(store));
-    let log_buffer = Arc::new(LogBuffer::new(10_000));
-    let active_connections = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let proxy_config = Arc::new(ArcSwap::from_pointee(ProxyConfig::default()));
     // Listener-level connection filter with hot-reloadable CIDR policy.
     // The supervisor broadcasts settings changes via the command channel; the
@@ -149,11 +183,122 @@ pub(crate) fn run_worker(
         // a malformed custom row is dropped, logged, and counted, never
         // blanking the live registry. Scoped to the registry (rather than
         // the full `apply_per_process_reload_state` bundle) because worker
-        // boot already applies OTel above and GeoIP/ASN below through
+        // boot applies OTel and GeoIP/ASN below through
         // mode-specific code; routing the whole bundle here would re-init
         // OTel and race the not-yet-registered resolver handles.
         lorica::reload::rebuild_merged_crawlers(&store).await;
     });
+
+    // Create shared WAF engine for worker (must be before command channel setup)
+    let waf_engine = Arc::new(lorica_waf::WafEngine::new());
+    // Every event must reach the supervisor, which alerts and bans:
+    // number them from the first request on.
+    waf_engine.enable_forwarding();
+    worker_restore_waf_state(&store, &waf_engine);
+
+    // GeoIP: the DB from `GlobalSettings.geoip_db_path`, so lookups can
+    // resolve client IPs to country codes. Each worker keeps its own copy
+    // (the DB is small - ~3 MiB for DB-IP Lite Country). The proxy and the
+    // stream engines read this one resolver, which the config-reload path
+    // hot-swaps through the per-worker `lorica::geoip` static registered
+    // below. Silent no-op when the path is unset.
+    let geoip_resolver = Arc::new(lorica_geoip::GeoIpResolver::empty());
+    worker_load_geoip(&store, &geoip_resolver);
+
+    // The stream runtime (Story 12.2 D-b), started once the store, the
+    // proxy configuration and the source controls above are loaded, so
+    // the first stream accept is judged as the first HTTP request is, and
+    // still early enough for the supervisor's first `attach` to be
+    // answered inside its ack timeout. The handle lives as long as the
+    // worker: dropping it stops the runtime.
+    let Some(stream_ctl_fd) = stream_ctl_fd else {
+        error!(worker_id = id, "worker received no stream control FD");
+        std::process::exit(1);
+    };
+    let stream_source = match StoreStreamTable::open(&db_path, encryption_key) {
+        Ok(source) => Arc::new(source),
+        Err(e) => {
+            error!(error = %e, "worker failed to open the stream table");
+            std::process::exit(1);
+        }
+    };
+    // The TCP engine (Story 12.3) and the UDP engine (Story 12.5), over
+    // one selector and one resolver cache. Their breaker gate admits
+    // until the RPC endpoint, created well after this, installs the
+    // supervisor's registry below (D-g). The UDP engine opens no session
+    // on a stream before the supervisor's `caps` hands it the stream's
+    // region, which it sends ahead of every `attach`. The TCP engine
+    // terminates TLS on the resolver above and verifies upstream TLS on
+    // this worker's public roots (Story 12.4). Both judge sources by the
+    // connection filter, IP blocklist, WAF whitelist and GeoIP resolver
+    // the proxy service below reads (Story 12.6).
+    if reserved_ports.is_none() {
+        warn!(
+            worker_id = id,
+            "started without --reserved-ports; stream connects refuse only the stream listen ports"
+        );
+    }
+    // Admissions read the circuit states the supervisor publishes in the
+    // shared region, and ask it only to arbitrate a probe (Story 12.3
+    // D-g, amended 2026-11-24).
+    let stream_breaker = Arc::new(match shmem_region {
+        Some(region) => lorica::stream_engine::StreamBreakerGate::new().reading_published(region),
+        None => lorica::stream_engine::StreamBreakerGate::new(),
+    });
+    // Open a LogStore so the worker can persist access logs, WAF events
+    // and stream rows directly (with route_hostname and action stamped).
+    // SQLite WAL mode allows concurrent writes from multiple worker
+    // processes. Writes go through the per-worker background log writer
+    // (backlog #24). A store that will not open is retried below and
+    // reported to the supervisor, which alerts: see
+    // `startup::log_store_health`. Opened before the stream runtime, whose
+    // observer writes through the same writer (Story 12.9).
+    let worker_log_store = crate::startup::log_store_health::open_log_store(
+        &data_dir,
+        crate::startup::log_store_health::LogStoreRole::Worker,
+    );
+    // The stream SLA of this worker's connections (Story 12.9 D-g),
+    // flushed by the background runtime below and reloaded with every
+    // configuration change; the supervisor evaluates the targets.
+    let stream_sla_collector = Arc::new(lorica_bench::StreamSlaCollector::new());
+    stream_sla_collector.load_configs(&store.blocking_lock());
+    lorica::reload::register_stream_sla_collector(Arc::clone(&stream_sla_collector));
+    let stream_engines = lorica::stream_engine::stream_engines(
+        Arc::clone(&stream_breaker),
+        Arc::new(lorica::stream_engine::HickoryResolve::from_system_conf()),
+        reserved_ports,
+        lorica::stream_engine::stream_tls_parts(Arc::clone(&cert_resolver)),
+        Arc::new(lorica::stream_engine::StreamSourceGate::new(
+            Arc::clone(&connection_filter),
+            Arc::clone(&waf_engine),
+            Arc::clone(&proxy_config),
+            Arc::clone(&geoip_resolver),
+        )),
+        Arc::new(lorica::stream_log::StreamLogObserver::new(
+            worker_log_store.clone(),
+            Arc::clone(&stream_sla_collector),
+        )),
+    );
+    // Every metrics report carries these counters to the supervisor.
+    lorica::stream_report::install_worker_counters(Arc::clone(&stream_engines.counters));
+    let stream_runtime = match lorica_stream::StreamRuntime::spawn(
+        lorica_stream::ControlTransport::Seqpacket(stream_ctl_fd),
+        stream_engines,
+        Arc::clone(&stream_source) as Arc<dyn lorica_stream::StreamTableSource>,
+    ) {
+        Ok(handle) => Arc::new(handle),
+        Err(e) => {
+            error!(worker_id = id, error = %e, "worker failed to start the stream runtime");
+            std::process::exit(1);
+        }
+    };
+    match lorica_worker::stream_sockets::process_fd_limit() {
+        Ok(limit) => info!(worker_id = id, fd_limit = limit, "process fd limit"),
+        Err(e) => warn!(worker_id = id, error = %e, "process fd limit unreadable"),
+    }
+
+    let log_buffer = Arc::new(LogBuffer::new(10_000));
+    let active_connections = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     // Initialise the OTel exporter in this worker's runtime. Must run
     // *after* fork and *inside* the worker's runtime so the batch
@@ -170,10 +315,6 @@ pub(crate) fn run_worker(
     // and the legacy fallback.
     rt.block_on(lorica::reload::apply_log_sinks_from_store(&store));
 
-    // Build CertResolver for TLS termination in worker
-    let cert_resolver = Arc::new(lorica_tls::cert_resolver::CertResolver::new());
-    rt.block_on(worker_load_certs_into_resolver(&store, &cert_resolver, id));
-
     // Pre-create metric Arcs so the command thread can read them
     let worker_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let worker_cache_misses = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -184,13 +325,6 @@ pub(crate) fn run_worker(
         Arc::new(dashmap::DashMap::new());
     let worker_waf_counts: Arc<dashmap::DashMap<(String, String), std::sync::atomic::AtomicU64>> =
         Arc::new(dashmap::DashMap::new());
-
-    // Create shared WAF engine for worker (must be before command channel setup)
-    let waf_engine = Arc::new(lorica_waf::WafEngine::new());
-    // Every event must reach the supervisor, which alerts and bans:
-    // number them from the first request on.
-    waf_engine.enable_forwarding();
-    worker_restore_waf_state(&store, &waf_engine);
 
     // Start the command channel listener in a background thread
     // (the proxy server's run_forever blocks the main thread)
@@ -238,37 +372,9 @@ pub(crate) fn run_worker(
                 match cmd.typed_command() {
                     CommandType::ConfigReload => {
                         info!(worker_id = id, seq = cmd.sequence, "applying config reload");
-                        // Sync WAF state from persisted settings/DB
-                        {
-                            let s = cmd_store.lock().await;
-                            if let Ok(settings) = s.get_global_settings() {
-                                cmd_waf_engine
-                                    .ip_blocklist()
-                                    .set_enabled(settings.ip_blocklist_enabled);
-                            }
-                            // Reload disabled rules
-                            if let Ok(disabled_ids) = s.load_waf_disabled_rules() {
-                                cmd_waf_engine.set_disabled_rules(&disabled_ids);
-                            }
-                            // Reload custom rules
-                            cmd_waf_engine.clear_custom_rules();
-                            if let Ok(custom_rules) = s.load_waf_custom_rules() {
-                                for (rule_id, desc, cat, pattern, severity, _enabled) in
-                                    &custom_rules
-                                {
-                                    let category = cat
-                                        .parse()
-                                        .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-                                    let _ = cmd_waf_engine.add_custom_rule(
-                                        *rule_id,
-                                        desc.clone(),
-                                        category,
-                                        pattern,
-                                        *severity,
-                                    );
-                                }
-                            }
-                        }
+                        // The WAF state is re-read by
+                        // `apply_per_process_reload_state` below, the
+                        // same bundle the two-phase commit runs.
                         match reload_proxy_config(
                             &cmd_store,
                             &cmd_config,
@@ -372,21 +478,7 @@ pub(crate) fn run_worker(
                     CommandType::BanIp => {
                         let ip = cmd.ban_ip.clone();
                         let duration_s = cmd.ban_duration_s;
-                        // The supervisor only broadcasts WAF critical-rule
-                        // auto-bans today; an unrecognized wire value
-                        // (e.g. a future reason from a newer supervisor)
-                        // falls back to that rather than mislabeling.
-                        let reason = lorica_api::ban::BanReason::from_i32(cmd.ban_reason)
-                            .unwrap_or(lorica_api::ban::BanReason::WafCriticalRule);
-                        if !ip.is_empty() {
-                            cmd_ban_list.insert(
-                                ip.clone(),
-                                lorica_api::ban::BanRecord {
-                                    banned_at: Instant::now(),
-                                    duration_s,
-                                    reason,
-                                },
-                            );
+                        if apply_ban_ip(&cmd_ban_list, &ip, duration_s, cmd.ban_reason) {
                             info!(
                                 worker_id = id,
                                 ip = %ip,
@@ -397,6 +489,32 @@ pub(crate) fn run_worker(
                         let resp = Response::ok(cmd.sequence);
                         if let Err(e) = channel.send(&resp).await {
                             warn!(error = %e, "failed to send BanIp response");
+                        }
+                    }
+                    CommandType::UnbanIp => {
+                        if cmd_ban_list.remove(&cmd.ban_ip).is_some() {
+                            info!(worker_id = id, ip = %cmd.ban_ip, "lifted a ban on the supervisor's order");
+                        }
+                        let resp = Response::ok(cmd.sequence);
+                        if let Err(e) = channel.send(&resp).await {
+                            warn!(error = %e, "failed to send UnbanIp response");
+                        }
+                    }
+                    CommandType::BlocklistRefresh => {
+                        // The fetch takes seconds; the channel answers
+                        // now and the list is swapped in when it lands.
+                        if cmd_waf_engine.ip_blocklist().is_enabled() {
+                            let engine = Arc::clone(&cmd_waf_engine);
+                            tokio::spawn(async move {
+                                match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist()).await {
+                                    Ok(count) => info!(worker_id = id, count, "IP blocklist refetched on request"),
+                                    Err(e) => warn!(worker_id = id, error = %e, "IP blocklist refetch failed, keeping the previous list"),
+                                }
+                            });
+                        }
+                        let resp = Response::ok(cmd.sequence);
+                        if let Err(e) = channel.send(&resp).await {
+                            warn!(error = %e, "failed to send BlocklistRefresh response");
                         }
                     }
                     CommandType::Unspecified => {
@@ -417,7 +535,8 @@ pub(crate) fn run_worker(
                     | CommandType::BreakerReport
                     | CommandType::ConfigReloadPrepare
                     | CommandType::ConfigReloadCommit
-                    | CommandType::ConfigReloadAbort => {
+                    | CommandType::ConfigReloadAbort
+                    | CommandType::TelemetryClear => {
                         warn!(
                             worker_id = id,
                             command_type = ?cmd.typed_command(),
@@ -436,24 +555,36 @@ pub(crate) fn run_worker(
         });
     });
 
-    // Create SLA collector and load configs
+    // Create SLA collector and load configs; every reload re-reads them.
     let sla_collector = Arc::new(lorica_bench::SlaCollector::new());
     rt.block_on(async {
         let s = store.lock().await;
         sla_collector.load_configs(&s);
     });
+    lorica::reload::register_route_sla_collector(Arc::clone(&sla_collector));
 
     // Worker background tasks: log forwarding + WAF event forwarding via UDS + SLA flush to DB
     let log_fwd_buffer = Arc::clone(&log_buffer);
     let sla_flush_collector = Arc::clone(&sla_collector);
+    let stream_sla_flush_collector = Arc::clone(&stream_sla_collector);
     let sla_flush_store = Arc::clone(&store);
     let log_sock_path = PathBuf::from(&data_dir).join("log.sock");
     let waf_fwd_engine = Arc::clone(&waf_engine);
     let waf_sock_path_worker = PathBuf::from(&data_dir).join("waf.sock");
+    // Filled by the proxy's rate-limit stage, drained by the forwarder.
+    let rate_limit_bans = Arc::new(lorica::proxy_wiring::RateLimitBanQueue::default());
+    let fwd_rate_limit_bans = Arc::clone(&rate_limit_bans);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("worker background runtime");
         rt.block_on(async move {
-            sla_flush_collector.start_flush_task(sla_flush_store, None);
+            // A worker's last minute is flushed by its exit
+            // (`flush_sla_at_exit`), not by a stop of these loops.
+            stream_sla_flush_collector.start_flush_task(
+                Arc::clone(&sla_flush_store),
+                None,
+                std::future::pending(),
+            );
+            sla_flush_collector.start_flush_task(sla_flush_store, None, std::future::pending());
 
             // IP blocklist: initial load + periodic refresh (every 6h)
             if waf_fwd_engine.ip_blocklist().is_enabled() {
@@ -476,10 +607,11 @@ pub(crate) fn run_worker(
                 &worker_blocklist_tracker,
             );
 
-            // Forward WAF events to supervisor. A write error reconnects:
-            // forwarding is what alerts and auto-bans run on, so it must
-            // not stop for the life of the worker. The batch being
-            // written when the socket broke is lost, and logged.
+            // Forward WAF events and rate-limit bans to supervisor. A
+            // write error reconnects: forwarding is what alerts and
+            // auto-bans run on, so it must not stop for the life of the
+            // worker. The batch being written when the socket broke is
+            // lost, and logged; a ban in it holds on this worker only.
             tokio::spawn(async move {
                 let mut cursor = super::waf_forward::WafForwardCursor::new();
                 loop {
@@ -493,7 +625,8 @@ pub(crate) fn run_worker(
                     let mut interval = tokio::time::interval(super::waf_forward::FORWARD_INTERVAL);
                     'forward: loop {
                         interval.tick().await;
-                        let batch = cursor.take_batch(&waf_fwd_engine);
+                        let mut batch = cursor.take_batch(&waf_fwd_engine);
+                        batch.bans = fwd_rate_limit_bans.take();
                         if batch.is_empty() {
                             continue;
                         }
@@ -568,6 +701,11 @@ pub(crate) fn run_worker(
     lorica_proxy.request_counts = worker_request_counts;
     lorica_proxy.waf_counts = worker_waf_counts;
     lorica_proxy.waf_engine = waf_engine;
+    // Set before the RPC listener is spawned below: it takes its own
+    // clone of this slot, and a listener holding the default empty slot
+    // answered every TelemetryClear without draining the writer, so a
+    // Logs Clear was undone by the rows this worker still had queued.
+    lorica_proxy.log_store = worker_log_store.clone();
     // Worker mode needs the SQLite-backed bot-protection stash so
     // a challenge stashed here is visible to the POST handler on
     // a sibling worker. The in-memory default would stash only
@@ -575,18 +713,17 @@ pub(crate) fn run_worker(
     // 403 "challenge expired or unknown".
     lorica_proxy.bot_engine = Arc::new(lorica::bot::BotEngine::with_sqlite(Arc::clone(&store)));
     lorica_proxy.shmem = shmem_region;
+    lorica_proxy.rate_limit_bans = rate_limit_bans;
     // Worker mode: rate-limit engine runs as a local cache synced with
     // the supervisor via the pipelined RPC channel every 100 ms. See
     // `spawn_rate_limit_sync` below and design doc § 6.
     lorica_proxy.rate_limit_buckets = lorica::proxy_wiring::RateLimitEngine::local();
-    // GeoIP: load the DB from `GlobalSettings.geoip_db_path` so worker
-    // lookups can resolve client IPs to country codes. Each worker
-    // keeps its own copy (the DB is small - ~3 MiB for DB-IP Lite
-    // Country). The resolver handle is stashed in the per-worker
-    // `lorica::geoip` static so the config-reload path can hot-swap
-    // the DB on setting change, and a periodic 24-hour reload task
-    // below picks up updater-written files on disk. Silent no-op
-    // when the path is unset.
+    // The GeoIP resolver loaded before the stream runtime started, which
+    // the stream engines read too. Its handle is stashed in the
+    // per-worker `lorica::geoip` static so the config-reload path can
+    // hot-swap the DB on setting change, and a periodic 24-hour reload
+    // task below picks up updater-written files on disk.
+    lorica_proxy.geoip_resolver = geoip_resolver;
     // Handle registration + rDNS init are shared across all three
     // modes (audit H-9, see `startup::init_geo_resolver_handles`).
     // The rDNS resolver (v1.4.0 follow-up) must be built inside the
@@ -604,18 +741,6 @@ pub(crate) fn run_worker(
     {
         let s = store.blocking_lock();
         if let Ok(settings) = s.get_global_settings() {
-            if let Some(ref path) = settings.geoip_db_path {
-                if !path.trim().is_empty() {
-                    match lorica_proxy.geoip_resolver.load_from_path(path) {
-                        Ok(()) => info!(path = %path, "worker: GeoIP database loaded"),
-                        Err(e) => warn!(
-                            path = %path,
-                            error = %e,
-                            "worker: GeoIP database load failed; lookups will return None"
-                        ),
-                    }
-                }
-            }
             if let Some(ref path) = settings.asn_db_path {
                 if !path.trim().is_empty() {
                     match lorica_proxy.asn_resolver.load_from_path(path) {
@@ -686,6 +811,9 @@ pub(crate) fn run_worker(
                     endpoint.clone(),
                     Duration::from_millis(500),
                 );
+                // The stream engine's breaker is the same registry,
+                // keyed `stream:<id>` (Story 12.3 D-g).
+                stream_breaker.install(lorica_proxy.circuit_breaker_engine.clone());
                 let _rpc_listener = lorica_proxy.spawn_worker_rpc_listener(
                     &worker_auth_prune_tracker,
                     incoming,
@@ -720,6 +848,9 @@ pub(crate) fn run_worker(
                     error = %e,
                     "failed to create worker RpcEndpoint; rate-limit sync disabled"
                 );
+                // Streams fall back with HTTP to this process's local
+                // breaker rather than to none.
+                stream_breaker.install(lorica_proxy.circuit_breaker_engine.clone());
             }
         }
     } else if shmem_region.is_some() {
@@ -731,18 +862,30 @@ pub(crate) fn run_worker(
             "worker started with shmem but no RPC FD; rate-limit sync disabled"
         );
     }
+    if rpc_fd.is_none() {
+        stream_breaker.install(lorica_proxy.circuit_breaker_engine.clone());
+    }
     drop(_rt_guard);
-    // Open a LogStore so the worker can persist access logs and WAF
-    // events directly (with route_hostname and action stamped). SQLite
-    // WAL mode allows concurrent writes from multiple worker processes.
-    // Writes go through the per-worker background log writer (backlog
-    // #24). A store that will not open is retried here and reported to
-    // the supervisor, which alerts: see `startup::log_store_health`.
-    let worker_log_store = crate::startup::log_store_health::open_log_store(
-        &data_dir,
-        crate::startup::log_store_health::LogStoreRole::Worker,
+    let exit_log_store = worker_log_store.clone();
+    let served_log_store = worker_log_store.clone();
+    let exit_sla = (
+        Arc::clone(&store),
+        Arc::clone(&sla_collector),
+        Arc::clone(&stream_sla_collector),
     );
-    lorica_proxy.log_store = worker_log_store.clone();
+    let served_sla = exit_sla.clone();
+    // A dead stream loop or thread is fatal to the worker (Story 12.2
+    // D-b): the supervisor respawns it and replays its streams.
+    let died_log_store = worker_log_store.clone();
+    let died_sla = exit_sla.clone();
+    if let Err(e) = exit_when_stream_runtime_dies(stream_runtime.died(), move || {
+        lorica::stream_log::flush_rows_at_exit_blocking(&died_log_store);
+        flush_sla_at_exit(&died_sla.0, &died_sla.1, &died_sla.2);
+        lorica::otel::shutdown();
+    }) {
+        error!(worker_id = id, error = %e, "stream runtime watcher not started");
+        std::process::exit(1);
+    }
     // The capture self-disable writer. Capture admission happens in
     // this process, so the queue it drains is this process's; without
     // the task a rule that spent its total keeps its stored `enabled`
@@ -782,11 +925,16 @@ pub(crate) fn run_worker(
         lorica::proxy_wiring::compute_pool_size(backend_count)
     };
     info!(pool_size, "upstream keepalive pool size");
-    let server_conf = Arc::new(lorica_core::server::configuration::ServerConf {
-        upstream_crl_file: upstream_crl_file.map(|s| s.to_string()),
-        upstream_keepalive_pool_size: pool_size,
-        ..Default::default()
-    });
+    // One configuration for the proxy service and the `Server` that runs
+    // it, so Pingora's shutdown waits are Lorica's (Story 12.2 D-f).
+    let lorica_server_conf = || {
+        startup::drain::pingora_server_conf(lorica_core::server::configuration::ServerConf {
+            upstream_crl_file: upstream_crl_file.map(|s| s.to_string()),
+            upstream_keepalive_pool_size: pool_size,
+            ..lorica_core::server::configuration::ServerConf::new()
+        })
+    };
+    let server_conf = Arc::new(lorica_server_conf());
     let mut proxy_service = lorica_proxy::http_proxy_service(&server_conf, lorica_proxy);
     // Install the TCP-level pre-filter. Held by Arc inside the listener, so
     // subsequent reloads take effect without rebuilding endpoints.
@@ -813,9 +961,15 @@ pub(crate) fn run_worker(
     // fingerprint slot is wired here - the supervisor side carries
     // the drift-detection responsibility for the entire worker pool.
 
-    // Register listeners - TCP for HTTP, TLS for HTTPS
+    // Register listeners - TCP for HTTP, TLS for HTTPS. Both carry their
+    // PROXY protocol policy (Story 12.8) whatever the stored mode: the
+    // mode is read on every accept, so a settings change applies without
+    // re-registering, and with the mode off the endpoint behaves as one
+    // registered without a policy.
     let https_suffix = format!(":{https_port}");
+    let proxy_protocol = connection_filter.proxy_protocol();
     for addr in &listener_addrs {
+        let l4 = lorica_core::listeners::ServerAddress::Tcp(addr.clone(), None);
         if https_port > 0 && addr.ends_with(&https_suffix) {
             let mut tls_settings =
                 lorica_core::listeners::tls::TlsSettings::with_resolver(cert_resolver.clone());
@@ -823,10 +977,18 @@ pub(crate) fn run_worker(
             if let Some(ref v) = mtls_verifier {
                 tls_settings.set_client_cert_verifier(v.clone());
             }
-            proxy_service.add_tls_with_settings(addr, None, tls_settings);
+            proxy_service.endpoints().add_endpoint_with_proxy_protocol(
+                l4,
+                Some(tls_settings),
+                proxy_protocol.policy(lorica::connection_filter::HttpListener::Https),
+            );
             info!(worker_id = id, addr = %addr, "registered TLS listener");
         } else {
-            proxy_service.add_tcp(addr);
+            proxy_service.endpoints().add_endpoint_with_proxy_protocol(
+                l4,
+                None,
+                proxy_protocol.policy(lorica::connection_filter::HttpListener::Http),
+            );
             info!(worker_id = id, addr = %addr, "registered TCP listener");
         }
     }
@@ -843,25 +1005,121 @@ pub(crate) fn run_worker(
     // AFTER the worker finishes serving and BEFORE the process
     // exits, so a SIGTERM mid-export does not lose the last N
     // seconds of spans.
-    let mut server = lorica_core::server::Server::new(None).expect("failed to create proxy server");
+    let mut server = lorica_core::server::Server::new_with_opt_and_conf(None, lorica_server_conf());
     server.set_listen_fds(fds);
     server.add_service(proxy_service);
+    // The drain watcher ends this worker as soon as a stop or a hot
+    // upgrade has no traffic left, long before Pingora's grace (the
+    // setting's hard maximum) would: armed by the supervisor's
+    // `quiesce`, which says which of the two it is, or by Pingora's
+    // graceful-terminate phase with the stored setting when a SIGTERM
+    // arrives without one. On an upgrade it has sent this worker's drain
+    // report to the supervisor before `exit` runs.
+    let drain_source = Arc::clone(&stream_source);
+    if let Err(e) = startup::drain::arm_worker_drain(
+        Arc::clone(&stream_runtime),
+        server.watch_execution_phase(),
+        Arc::clone(&active_connections),
+        move || drain_source.drain_timeout(),
+        move |end| {
+            info!(
+                worker_id = id,
+                ?end,
+                "drain finished; flushing logs and OTel spans and exiting"
+            );
+            // The drain's rows, those it ended with `node_shutdown` or
+            // `drained_by_upgrade` included, reach the store and then the
+            // sinks before the process goes (Story 12.9 D-k).
+            lorica::stream_log::flush_rows_at_exit_blocking(&exit_log_store);
+            flush_sla_at_exit(&exit_sla.0, &exit_sla.1, &exit_sla.2);
+            lorica::otel::shutdown();
+            std::process::exit(0);
+        },
+    ) {
+        warn!(worker_id = id, error = %e, "drain watcher not started; Pingora's grace bounds the stop");
+    }
     server.run(lorica_core::server::RunArgs::default());
-    info!(worker_id = id, "proxy engine drained; flushing OTel spans");
+    info!(
+        worker_id = id,
+        "proxy engine drained; flushing logs and OTel spans"
+    );
+    lorica::stream_log::flush_rows_at_exit_blocking(&served_log_store);
+    flush_sla_at_exit(&served_sla.0, &served_sla.1, &served_sla.2);
     lorica::otel::shutdown();
     std::process::exit(0);
+}
+
+/// The exit status of a process whose stream runtime died
+/// (`EX_SOFTWARE`): non-zero, so the supervisor respawns a worker and
+/// systemd restarts a single-process node.
+pub(crate) const STREAM_RUNTIME_DIED_EXIT: i32 = 70;
+
+/// Exit the process with [`STREAM_RUNTIME_DIED_EXIT`] as soon as `died`
+/// reports the stream runtime dead (Story 12.2 D-b, amended 2026-11-21),
+/// after logging the cause once at error level and running `flush`.
+/// Nothing restarts a dead loop or control thread in place, and a
+/// process left running would keep serving HTTP while a stream port
+/// accepts nothing, or a UDP slot drops what the kernel hashes to it. A
+/// runtime that stops on its own terms ends the watch without an exit.
+pub(crate) fn exit_when_stream_runtime_dies(
+    mut died: tokio::sync::watch::Receiver<Option<lorica_stream::StreamDeath>>,
+    flush: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("lorica-stream-watch".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    error!(error = %e, "stream runtime watcher has no runtime; a dead stream loop will not restart the process");
+                    return;
+                }
+            };
+            let death = rt.block_on(async {
+                died.wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|death| death.clone())
+            });
+            drop(rt);
+            let Some(death) = death else {
+                return;
+            };
+            error!(
+                %death,
+                exit_status = STREAM_RUNTIME_DIED_EXIT,
+                "the stream runtime died; exiting so the process restarts with its streams"
+            );
+            flush();
+            std::process::exit(STREAM_RUNTIME_DIED_EXIT);
+        })
+}
+
+/// Merge every SLA minute this worker holds, the open one included,
+/// before it exits: its flush loops run every minute, so without this a
+/// stop or a hot upgrade loses up to a minute of the worker's SLA, which
+/// the new generation's reports then lack. Blocking: called off the
+/// runtime, on the exit path.
+pub(crate) fn flush_sla_at_exit(
+    store: &Arc<Mutex<ConfigStore>>,
+    sla: &lorica_bench::SlaCollector,
+    stream_sla: &lorica_bench::StreamSlaCollector,
+) {
+    let store = store.blocking_lock();
+    let routes = sla.flush_all(&store);
+    let streams = stream_sla.flush_all(&store);
+    info!(routes, streams, "SLA buckets flushed at exit");
 }
 
 /// Load persisted certificates into the worker's SNI resolver at boot.
 /// Mirrors single-process cert loading; OCSP staples are attached later
 /// by the reload path, so each `CertData` starts with `ocsp_response: None`.
-async fn worker_load_certs_into_resolver(
-    store: &Arc<Mutex<ConfigStore>>,
+fn worker_load_certs_into_resolver(
+    store: &ConfigStore,
     cert_resolver: &Arc<lorica_tls::cert_resolver::CertResolver>,
     id: u32,
 ) {
-    let db_certs = store.lock().await;
-    let certs = db_certs.list_certificates().unwrap_or_default();
+    let certs = store.list_certificates().unwrap_or_default();
     if certs.is_empty() {
         return;
     }
@@ -886,6 +1144,57 @@ async fn worker_load_certs_into_resolver(
     }
 }
 
+/// Apply a `BanIp` the supervisor broadcast to this worker's ban list.
+/// Returns `false` for an empty address, which bans nothing.
+///
+/// The supervisor broadcasts WAF and rate-limit auto-bans and operator
+/// bans, each with its reason. A reason this binary does not know (from
+/// a newer supervisor) is read as a WAF critical-rule ban rather than
+/// mislabelled as something it is not.
+pub(crate) fn apply_ban_ip(
+    ban_list: &lorica_api::ban::BanMap,
+    ip: &str,
+    duration_s: u64,
+    reason: i32,
+) -> bool {
+    if ip.is_empty() {
+        return false;
+    }
+    let reason = lorica_api::ban::BanReason::from_i32(reason)
+        .unwrap_or(lorica_api::ban::BanReason::WafCriticalRule);
+    ban_list.insert(
+        ip.to_string(),
+        lorica_api::ban::BanRecord {
+            banned_at: Instant::now(),
+            duration_s,
+            reason,
+        },
+    );
+    true
+}
+
+/// Load the GeoIP database `GlobalSettings.geoip_db_path` names into
+/// `resolver`; a failure is logged and leaves every lookup unknown.
+/// Synchronous - called outside a runtime, so it takes the store's
+/// blocking lock.
+fn worker_load_geoip(store: &Arc<Mutex<ConfigStore>>, resolver: &Arc<lorica_geoip::GeoIpResolver>) {
+    let path = match store.blocking_lock().get_global_settings() {
+        Ok(settings) => settings.geoip_db_path,
+        Err(_) => None,
+    };
+    let Some(path) = path.filter(|path| !path.trim().is_empty()) else {
+        return;
+    };
+    match resolver.load_from_path(&path) {
+        Ok(()) => info!(path = %path, "worker: GeoIP database loaded"),
+        Err(e) => warn!(
+            path = %path,
+            error = %e,
+            "worker: GeoIP database load failed; lookups will return None"
+        ),
+    }
+}
+
 /// Restore WAF runtime state for a worker from persisted settings: the IP
 /// blocklist enable flag (workers inherit the flag only; single-process /
 /// supervisor owns the Data-Shield fetch), the disabled-rule set, and any
@@ -895,34 +1204,11 @@ fn worker_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let s = store.blocking_lock();
-    if let Ok(settings) = s.get_global_settings() {
-        if settings.ip_blocklist_enabled {
-            waf_engine.ip_blocklist().set_enabled(true);
-            info!("worker: IP blocklist restored as enabled");
-        }
-    }
-    if let Ok(disabled_ids) = s.load_waf_disabled_rules() {
-        if !disabled_ids.is_empty() {
-            waf_engine.set_disabled_rules(&disabled_ids);
-            info!(
-                count = disabled_ids.len(),
-                "worker: WAF disabled rules restored"
-            );
-        }
-    }
-    if let Ok(custom_rules) = s.load_waf_custom_rules() {
-        for (id, desc, cat, pattern, severity, _enabled) in &custom_rules {
-            let category = cat
-                .parse()
-                .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-            let _ = waf_engine.add_custom_rule(*id, desc.clone(), category, pattern, *severity);
-        }
-        if !custom_rules.is_empty() {
-            info!(
-                count = custom_rules.len(),
-                "worker: WAF custom rules restored"
-            );
-        }
-    }
+    // The blocklist itself is fetched by the background thread once the
+    // runtime runs, when the flag restored here says so.
+    lorica_api::waf::apply_waf_state(&store.blocking_lock(), waf_engine);
+    // From here both reload paths (two-phase commit and the legacy
+    // ConfigReload) re-read the WAF state through the per-process
+    // bundle; the two-phase path used to skip it entirely.
+    lorica::reload::register_waf_engine(Arc::clone(waf_engine));
 }

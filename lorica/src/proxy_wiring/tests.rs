@@ -40,6 +40,10 @@ pub(super) fn make_route(id: &str, hostname: &str, path: &str, enabled: bool) ->
         cors_allowed_methods: Vec::new(),
         cors_max_age_s: None,
         compression_enabled: false,
+        compression_encodings: lorica_config::models::default_compression_encodings(),
+        compression_gzip_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_brotli_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_zstd_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
         retry_attempts: None,
         cache_enabled: false,
         cache_ttl_s: 300,
@@ -93,6 +97,7 @@ fn make_backend(id: &str, addr: &str) -> Backend {
         health_check_enabled: true,
         health_check_interval_s: 10,
         health_check_path: None,
+        health_check: lorica_config::models::HealthCheck::TcpConnect,
         lifecycle_state: LifecycleState::Normal,
         active_connections: 0,
         tls_upstream: false,
@@ -541,12 +546,36 @@ fn test_pick_consistent_hash_returns_none_without_client_ip() {
     assert!(pick_consistent_hash(&backends, Some("")).is_none());
 }
 
+/// A pool of backends named by hostname used to fall back to round
+/// robin: no address parsed as a socket address, so the ring was empty.
 #[test]
-fn test_pick_consistent_hash_returns_none_for_uds_only_pool() {
-    // UDS addresses do not parse as `SocketAddr`; the helper signals the
-    // caller (via `None`) that it must fall back to weighted round-robin.
-    let backends: [(&str, i32); 2] = [("unix:/run/a.sock", 1), ("unix:/run/b.sock", 1)];
-    assert!(pick_consistent_hash(&backends, Some("203.0.113.5")).is_none());
+fn test_pick_consistent_hash_keys_a_hostname_pool_by_name() {
+    let backends: [(&str, i32); 3] = [
+        ("app-1.internal.example.org:8080", 1),
+        ("app-2.internal.example.org:8080", 1),
+        ("app-3.internal.example.org:8080", 1),
+    ];
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for i in 0..100u32 {
+        let ip: String = format!("203.0.113.{}", i % 254 + 1);
+        let first = pick_consistent_hash(&backends, Some(&ip)).expect("hashed by name");
+        assert_eq!(
+            pick_consistent_hash(&backends, Some(&ip)),
+            Some(first),
+            "the same client sticks to the same backend"
+        );
+        seen.insert(first);
+    }
+    assert!(seen.len() >= 2, "the ring holds every name: {seen:?}");
+
+    // A mixed pool keeps every member on the ring.
+    let mixed: [(&str, i32); 2] = [("10.0.0.1:8080", 1), ("app.internal.example.org:8080", 1)];
+    let mut hit: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for i in 0..100u32 {
+        let ip: String = format!("198.51.100.{}", i % 254 + 1);
+        hit.insert(pick_consistent_hash(&mixed, Some(&ip)).expect("hashed"));
+    }
+    assert_eq!(hit.len(), 2, "both members are reachable: {hit:?}");
 }
 
 #[test]
@@ -1460,66 +1489,20 @@ fn test_global_rate_tracks_requests() {
 }
 
 #[test]
-fn test_flood_threshold_halves_effective_limit() {
-    // When flood_threshold_rps > 0 and global RPS exceeds it,
-    // the effective per-IP rate limit should be halved.
-    let config = ProxyConfig::from_store(
-        vec![],
-        vec![],
-        vec![],
-        vec![],
-        ProxyConfigGlobals {
-            flood_threshold_rps: 100,
-            ..Default::default()
-        },
-    );
-    assert_eq!(config.flood_threshold_rps, 100);
-
-    // Simulate: route has rate_limit_rps=50, burst=10 -> effective=60
-    // Under flood (global > 100), effective should become 30
-    let base_limit: f64 = (50 + 10) as f64;
-    let threshold = config.flood_threshold_rps;
-
-    // Normal conditions: global RPS below threshold
-    let global_rps_normal = 80.0;
-    let mut effective = base_limit;
-    if threshold > 0 && global_rps_normal > threshold as f64 {
-        effective *= 0.5;
-    }
-    assert_eq!(effective, 60.0, "No halving when below threshold");
-
-    // Flood conditions: global RPS above threshold
-    let global_rps_flood = 150.0;
-    let mut effective = base_limit;
-    if threshold > 0 && global_rps_flood > threshold as f64 {
-        effective *= 0.5;
-    }
-    assert_eq!(effective, 30.0, "Limit halved during flood");
-}
-
-#[test]
 fn test_flood_threshold_zero_disables_defense() {
-    // When flood_threshold_rps is 0, adaptive defense is disabled
-    let config = ProxyConfig::from_store(
-        vec![],
-        vec![],
-        vec![],
-        vec![],
-        ProxyConfigGlobals::default(),
-    );
-    assert_eq!(config.flood_threshold_rps, 0);
-
-    let base_limit: f64 = 100.0;
-    let threshold = config.flood_threshold_rps;
-    let global_rps = 999999.0;
-    let mut effective = base_limit;
-    if threshold > 0 && global_rps > threshold as f64 {
-        effective *= 0.5;
+    // 120 requests per second on the shared counter, counted while the
+    // defence was on, then the threshold set to 0: no request costs
+    // more than one token, however high the proxy-wide rate.
+    let (region, _fd) = lorica_shmem::SharedRegion::create_supervisor().expect("region");
+    let worker = flood_proxy(Some(region));
+    let second = 9_200_000 * SECOND_NS;
+    for n in 0..120u64 {
+        worker.count_request_for_flood_defence(100, second + n * 8_000_000);
     }
-    assert_eq!(
-        effective, 100.0,
-        "No halving when threshold is 0 (disabled)"
-    );
+    let next = second + SECOND_NS;
+    assert_eq!(worker.proxy_wide_rps(next), 120.0);
+    assert_eq!(worker.flood_cost(&flood_config(100), next), 2);
+    assert_eq!(worker.flood_cost(&flood_config(0), next), 1);
 }
 
 #[test]
@@ -1537,6 +1520,99 @@ fn test_global_rate_decays_to_zero() {
         rate, 0.0,
         "Rate should decay to 0 after 2 intervals of silence"
     );
+}
+
+fn flood_config(threshold_rps: u32) -> ProxyConfig {
+    ProxyConfig::from_store(
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        ProxyConfigGlobals {
+            flood_threshold_rps: threshold_rps,
+            ..Default::default()
+        },
+    )
+}
+
+/// A proxy as `run_worker` builds one (`shmem` set), or as single-process
+/// mode does (`None`).
+fn flood_proxy(shmem: Option<&'static lorica_shmem::SharedRegion>) -> LoricaProxy {
+    let mut proxy = LoricaProxy::new(
+        Arc::new(arc_swap::ArcSwap::from_pointee(ProxyConfig::default())),
+        Arc::new(lorica_api::logs::LogBuffer::new(8)),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        Arc::new(lorica_bench::passive_sla::SlaCollector::new()),
+    );
+    proxy.shmem = shmem;
+    proxy
+}
+
+const SECOND_NS: u64 = 1_000_000_000;
+
+#[test]
+fn the_flood_threshold_is_crossed_by_every_worker_together() {
+    // flood_threshold_rps = 100 with the default strict rate (50): a
+    // per-IP request costs 2 tokens while the proxy takes more than 100
+    // requests per second. Four workers taking 30 each are such a proxy;
+    // counted per worker, as before 1.11.0, none of them ever was.
+    let (region, _fd) = lorica_shmem::SharedRegion::create_supervisor().expect("region");
+    let workers: Vec<LoricaProxy> = (0..4).map(|_| flood_proxy(Some(region))).collect();
+    let config = flood_config(100);
+    let second = 9_000_000 * SECOND_NS;
+    for (i, worker) in workers.iter().enumerate() {
+        for n in 0..30u64 {
+            worker.count_request_for_flood_defence(100, second + (n * 4 + i as u64) * 8_000_000);
+        }
+    }
+    let next = second + SECOND_NS;
+    for worker in &workers {
+        assert_eq!(worker.proxy_wide_rps(next), 120.0);
+        assert_eq!(worker.flood_cost(&config, next), 2);
+    }
+
+    // 96 requests in a second stay under the threshold.
+    let later = next + SECOND_NS;
+    for worker in &workers {
+        for n in 0..24u64 {
+            worker.count_request_for_flood_defence(100, later + n * 10_000_000);
+        }
+    }
+    for worker in &workers {
+        assert_eq!(worker.flood_cost(&config, later + SECOND_NS), 1);
+    }
+}
+
+#[test]
+fn workers_count_no_request_while_the_flood_defence_is_off() {
+    let (region, _fd) = lorica_shmem::SharedRegion::create_supervisor().expect("region");
+    let worker = flood_proxy(Some(region));
+    let second = 9_100_000 * SECOND_NS;
+    for _ in 0..500 {
+        worker.count_request_for_flood_defence(0, second);
+    }
+    assert_eq!(worker.proxy_wide_rps(second + SECOND_NS), 0.0);
+    assert_eq!(worker.flood_cost(&flood_config(0), second + SECOND_NS), 1);
+}
+
+#[test]
+fn single_process_mode_weighs_its_own_requests_over_the_last_second() {
+    // Unchanged by 1.11.0: `global_rate`, on the process's own clock,
+    // counted whatever the threshold.
+    let proxy = flood_proxy(None);
+    for _ in 0..150 {
+        proxy.count_request_for_flood_defence(0, 0);
+    }
+    assert_eq!(
+        proxy.flood_cost(&flood_config(100), 0),
+        1,
+        "no completed second yet"
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(proxy.proxy_wide_rps(0) >= 140.0);
+    assert_eq!(proxy.flood_cost(&flood_config(100), 0), 2);
+    assert_eq!(proxy.flood_cost(&flood_config(0), 0), 1, "defence off");
+    assert_eq!(proxy.flood_cost(&flood_config(200), 0), 1);
 }
 
 // ---- Catch-all Hostname ----
@@ -1839,13 +1915,15 @@ fn the_upstream_forwarded_for_keeps_every_line_then_the_peer() {
     );
 }
 
+/// The scheme a direct connection from `peer` reports, read under the
+/// rule `resolve_client_ip` applies (`forwarded_for_trusted_from`).
 fn forwarded_proto_from(peer: &str, lines: &[&[u8]]) -> Option<&'static str> {
     let trusted: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
-    forwarded_proto(
-        peer.parse().unwrap(),
-        &request_with("X-Forwarded-Proto", lines),
-        &trusted,
-    )
+    let peer: std::net::IpAddr = peer.parse().unwrap();
+    if !super::filters::forwarded_for_trusted_from(Some(peer), false, &trusted) {
+        return None;
+    }
+    forwarded_proto(&request_with("X-Forwarded-Proto", lines))
 }
 
 #[test]
@@ -2233,39 +2311,33 @@ fn test_basic_auth_cache_key_changes_on_password() {
 // ---- Retry on methods filtering ----
 
 #[test]
-fn test_retry_on_methods_empty_allows_all() {
+fn a_route_without_retry_attempts_leaves_the_proxy_fail_safe() {
     let route = make_route("r1", "example.com", "/", true);
-    // retry_on_methods is empty by default - all methods eligible
-    assert!(route.retry_on_methods.is_empty());
-    // With retry_attempts set, max_request_retries should return Some
-    let mut r = route;
-    r.retry_attempts = Some(3);
-    assert_eq!(r.retry_attempts, Some(3));
+    assert_eq!(route_upstream_attempts(&route, "GET"), None);
 }
 
 #[test]
-fn test_retry_on_methods_filters_post() {
+fn retry_attempts_counts_retries_after_the_first_attempt() {
+    let mut route = make_route("r1", "example.com", "/", true);
+    // 0 is "never retry": one attempt, not the proxy's default.
+    route.retry_attempts = Some(0);
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(1));
+    // N retries are N + 1 attempts.
+    route.retry_attempts = Some(2);
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(3));
+    // An empty method list lists every method.
+    assert_eq!(route_upstream_attempts(&route, "POST"), Some(3));
+}
+
+#[test]
+fn a_method_the_route_does_not_list_is_never_retried() {
     let mut route = make_route("r1", "example.com", "/", true);
     route.retry_attempts = Some(2);
-    route.retry_on_methods = vec!["GET".to_string(), "HEAD".to_string()];
-
-    // POST is not in the list - should be filtered out
-    let method = "POST";
-    let eligible = route.retry_on_methods.is_empty()
-        || route
-            .retry_on_methods
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(method));
-    assert!(!eligible, "POST should not be eligible for retry");
-
-    // GET is in the list - should be eligible
-    let method = "GET";
-    let eligible = route.retry_on_methods.is_empty()
-        || route
-            .retry_on_methods
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(method));
-    assert!(eligible, "GET should be eligible for retry");
+    route.retry_on_methods = vec!["GET".to_string(), "head".to_string()];
+    // Not listed: one attempt, not the proxy's default.
+    assert_eq!(route_upstream_attempts(&route, "POST"), Some(1));
+    assert_eq!(route_upstream_attempts(&route, "GET"), Some(3));
+    assert_eq!(route_upstream_attempts(&route, "HEAD"), Some(3));
 }
 
 // ---- Stale cache config per route ----
@@ -4353,4 +4425,729 @@ fn the_body_hold_is_bounded_per_read_and_in_total_whatever_is_stored() {
         (Duration::from_secs(1), Duration::from_secs(1))
     );
     assert_eq!(body_hold_bounds(30, -5).1, Duration::from_secs(1));
+}
+
+// ---- select_index (Story 12.3 Lot D1) ----
+
+/// The selection block `upstream_peer` held before Lot D1, verbatim but
+/// for its inputs, kept as the reference `select_index` must agree
+/// with.
+fn former_inline_selection(
+    algorithm: &LoadBalancing,
+    healthy_backends: &[&Backend],
+    client_ip: Option<&str>,
+    start_time: &Instant,
+    wrr_state: &SmoothWrrState,
+    ewma_tracker: &EwmaTracker,
+    backend_connections: &BackendConnections,
+) -> usize {
+    match algorithm {
+        LoadBalancing::PeakEwma => ewma_tracker.select_best(healthy_backends),
+        LoadBalancing::Random => {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            start_time.hash(&mut hasher);
+            (hasher.finish() as usize) % healthy_backends.len()
+        }
+        LoadBalancing::LeastConn => healthy_backends
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| backend_connections.get(&b.address))
+            .map(|(i, _)| i)
+            .unwrap_or(0),
+        LoadBalancing::ConsistentHash => {
+            let pairs: Vec<(&str, i32)> = healthy_backends
+                .iter()
+                .map(|b| (b.address.as_str(), b.weight))
+                .collect();
+            pick_consistent_hash(&pairs, client_ip).unwrap_or_else(|| {
+                let bw: Vec<(&str, i64)> = healthy_backends
+                    .iter()
+                    .map(|b| (b.address.as_str(), b.weight.max(1) as i64))
+                    .collect();
+                wrr_state.next(&bw)
+            })
+        }
+        _ => {
+            let bw: Vec<(&str, i64)> = healthy_backends
+                .iter()
+                .map(|b| (b.address.as_str(), b.weight.max(1) as i64))
+                .collect();
+            wrr_state.next(&bw)
+        }
+    }
+}
+
+fn weighted(id: &str, addr: &str, weight: i32) -> Backend {
+    Backend {
+        weight,
+        ..make_backend(id, addr)
+    }
+}
+
+/// Run both paths over `rounds` selections, each with its own copy of
+/// the mutable state, and return the shared sequence.
+fn both_paths(
+    algorithm: LoadBalancing,
+    backends: &[Backend],
+    client_ip: Option<&str>,
+    connections: &BackendConnections,
+    rounds: usize,
+) -> Vec<usize> {
+    let refs: Vec<&Backend> = backends.iter().collect();
+    let (wrr_before, wrr_after) = (SmoothWrrState::new(0), SmoothWrrState::new(0));
+    let (ewma_before, ewma_after) = (EwmaTracker::new(), EwmaTracker::new());
+    for (i, b) in backends.iter().enumerate() {
+        if i > 0 {
+            let latency = 1_000.0 * (i as f64 + 1.0);
+            ewma_before.record(&b.address, latency);
+            ewma_after.record(&b.address, latency);
+        }
+    }
+    let start = Instant::now();
+    (0..rounds)
+        .map(|round| {
+            let at = start + Duration::from_millis(round as u64);
+            let before = former_inline_selection(
+                &algorithm,
+                &refs,
+                client_ip,
+                &at,
+                &wrr_before,
+                &ewma_before,
+                connections,
+            );
+            let after = lb::select_index(
+                &algorithm,
+                &refs,
+                None,
+                client_ip,
+                lb::random_seed(&at),
+                lb::SelectionState {
+                    wrr: &wrr_after,
+                    ewma: &ewma_after,
+                    connections,
+                },
+            );
+            assert_eq!(after, before, "{algorithm:?}, round {round}");
+            after
+        })
+        .collect()
+}
+
+#[test]
+fn select_index_round_robin_matches_the_former_block_for_weights_5_1_1() {
+    let backends = [
+        weighted("b1", "10.0.0.1:80", 5),
+        weighted("b2", "10.0.0.2:80", 1),
+        weighted("b3", "10.0.0.3:80", 1),
+    ];
+    let picks = both_paths(
+        LoadBalancing::RoundRobin,
+        &backends,
+        None,
+        &BackendConnections::new(),
+        14,
+    );
+    let mut counts = [0usize; 3];
+    for &pick in &picks {
+        counts[pick] += 1;
+    }
+    assert_eq!(counts, [10, 2, 2]);
+}
+
+#[test]
+fn select_index_consistent_hash_matches_the_former_block() {
+    let backends = [
+        make_backend("b1", "10.0.0.1:80"),
+        make_backend("b2", "10.0.0.2:80"),
+        make_backend("b3", "10.0.0.3:80"),
+    ];
+    let picks = both_paths(
+        LoadBalancing::ConsistentHash,
+        &backends,
+        Some("203.0.113.5"),
+        &BackendConnections::new(),
+        8,
+    );
+    assert!(picks.windows(2).all(|w| w[0] == w[1]), "sticky: {picks:?}");
+    // Without a client IP both fall back to the same round robin.
+    both_paths(
+        LoadBalancing::ConsistentHash,
+        &backends,
+        None,
+        &BackendConnections::new(),
+        8,
+    );
+    // A stream's resolved ring reaches the same backend as the
+    // configured addresses when they are the same text.
+    let refs: Vec<&Backend> = backends.iter().collect();
+    let ring: Vec<&str> = backends.iter().map(|b| b.address.as_str()).collect();
+    let wrr = SmoothWrrState::new(0);
+    let ewma = EwmaTracker::new();
+    let connections = BackendConnections::new();
+    let state = || lb::SelectionState {
+        wrr: &wrr,
+        ewma: &ewma,
+        connections: &connections,
+    };
+    assert_eq!(
+        lb::select_index(
+            &LoadBalancing::ConsistentHash,
+            &refs,
+            Some(&ring),
+            Some("203.0.113.5"),
+            0,
+            state()
+        ),
+        picks[0]
+    );
+}
+
+#[test]
+fn select_index_least_conn_matches_the_former_block_on_a_tie() {
+    let backends = [
+        make_backend("b1", "10.0.0.1:80"),
+        make_backend("b2", "10.0.0.2:80"),
+        make_backend("b3", "10.0.0.3:80"),
+    ];
+    let connections = BackendConnections::new();
+    connections.increment("10.0.0.1:80");
+    // b2 and b3 tie at zero: the first of them.
+    assert_eq!(
+        both_paths(LoadBalancing::LeastConn, &backends, None, &connections, 3),
+        vec![1, 1, 1]
+    );
+}
+
+#[test]
+fn select_index_random_matches_the_former_block_for_a_seed() {
+    let backends = [
+        make_backend("b1", "10.0.0.1:80"),
+        make_backend("b2", "10.0.0.2:80"),
+        make_backend("b3", "10.0.0.3:80"),
+    ];
+    both_paths(
+        LoadBalancing::Random,
+        &backends,
+        None,
+        &BackendConnections::new(),
+        64,
+    );
+    let refs: Vec<&Backend> = backends.iter().collect();
+    let wrr = SmoothWrrState::new(0);
+    let ewma = EwmaTracker::new();
+    let connections = BackendConnections::new();
+    assert_eq!(
+        lb::select_index(
+            &LoadBalancing::Random,
+            &refs,
+            None,
+            None,
+            7,
+            lb::SelectionState {
+                wrr: &wrr,
+                ewma: &ewma,
+                connections: &connections,
+            },
+        ),
+        7 % 3
+    );
+}
+
+#[test]
+fn select_index_peak_ewma_matches_the_former_block_when_exploiting() {
+    // b1 unscored, b2 and b3 scored: b2 is the lowest. Both paths take
+    // the same explore ticket schedule.
+    let backends = [
+        make_backend("b1", "10.0.0.1:80"),
+        make_backend("b2", "10.0.0.2:80"),
+        make_backend("b3", "10.0.0.3:80"),
+    ];
+    let picks = both_paths(
+        LoadBalancing::PeakEwma,
+        &backends,
+        None,
+        &BackendConnections::new(),
+        20,
+    );
+    assert_eq!(picks.iter().filter(|&&p| p == 1).count(), 18, "{picks:?}");
+}
+
+// ---- Story 12.8: the client address of a PROXY-protocol connection ----
+
+mod proxy_protocol_client_address {
+    use super::super::filters::forwarded_for_trusted_from;
+    use super::*;
+    use lorica_core::protocols::l4::stream::Stream as L4Stream;
+    use lorica_core::protocols::{GetSocketDigest, ProxiedFrom, SocketDigest};
+    use std::net::{IpAddr, SocketAddr};
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+
+    /// The address a balancer's header carries in these tests.
+    const CARRIED: &str = "203.0.113.7";
+    /// What the client writes in its own `X-Forwarded-For`.
+    const FORGED: &str = "198.51.100.9";
+
+    /// An HTTP/1 session over a real loopback socket, whose digest is
+    /// the one the PROXY accept path would have installed: proxied from
+    /// the loopback peer with `carried` as the client, or the plain
+    /// socket digest when `carried` is `None`. The client half is
+    /// returned so the socket stays open.
+    async fn session(carried: Option<&str>, request: &str) -> (Session, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: bind");
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("test setup: connect");
+        let (server, peer) = listener.accept().await.expect("test setup: accept");
+        let mut stream = L4Stream::from(server);
+        if let Some(carried) = carried {
+            let source = SocketAddr::new(carried.parse().expect("literal"), 40000);
+            let destination: SocketAddr = "192.0.2.1:443".parse().expect("literal");
+            let from = ProxiedFrom {
+                peer,
+                local: None,
+                version: lorica_core::protocols::proxy_protocol::Version::V2,
+            };
+            let digest = SocketDigest::proxied(stream.as_raw_fd(), source, destination, from);
+            stream.set_socket_digest(digest);
+        } else {
+            let digest = SocketDigest::from_raw_fd(stream.as_raw_fd());
+            stream.set_socket_digest(digest);
+        }
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("test setup: write");
+        let mut session = Session::new_h1(Box::new(stream));
+        assert!(session
+            .downstream_session
+            .read_request()
+            .await
+            .expect("test setup: a request"));
+        (session, client)
+    }
+
+    fn get_with_forged_xff() -> String {
+        format!("GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: {FORGED}\r\n\r\n")
+    }
+
+    fn proxy(trusted_proxies: &[&str]) -> (LoricaProxy, ProxyConfig) {
+        let config = ProxyConfig::from_store(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            ProxyConfigGlobals {
+                trusted_proxy_cidrs: trusted_proxies.iter().map(|e| (*e).to_string()).collect(),
+                ..ProxyConfigGlobals::default()
+            },
+        );
+        let proxy = LoricaProxy::new(
+            Arc::new(ArcSwap::from_pointee(config.clone())),
+            Arc::new(LogBuffer::new(8)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(SlaCollector::new()),
+        );
+        (proxy, config)
+    }
+
+    fn nets(entries: &[&str]) -> Vec<ipnet::IpNet> {
+        entries
+            .iter()
+            .map(|e| e.parse().expect("literal"))
+            .collect()
+    }
+
+    #[test]
+    fn the_forwarded_for_rule_never_reads_the_header_on_a_proxied_connection() {
+        let loopback: IpAddr = "127.0.0.1".parse().expect("literal");
+        let carried: IpAddr = CARRIED.parse().expect("literal");
+        let trusted = nets(&["127.0.0.0/8", "203.0.113.0/24"]);
+        // Direct: today's rule on the socket peer.
+        assert!(forwarded_for_trusted_from(Some(loopback), false, &trusted));
+        assert!(!forwarded_for_trusted_from(Some(loopback), false, &[]));
+        assert!(!forwarded_for_trusted_from(None, false, &trusted));
+        // Proxied: never, even when the carried address is itself trusted.
+        assert!(!forwarded_for_trusted_from(Some(carried), true, &trusted));
+        // An IPv4-mapped peer is the IPv4 address it carries.
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().expect("literal");
+        assert!(forwarded_for_trusted_from(Some(mapped), false, &trusted));
+        assert!(!forwarded_for_trusted_from(Some(mapped), true, &trusted));
+    }
+
+    fn get_with_forged_xff_and_proto() -> String {
+        format!(
+            "GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: {FORGED}\r\n\
+             X-Forwarded-Proto: https\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_proxied_connection_ignores_forwarded_for_and_forwarded_proto() {
+        // Both headers go through the one rule: with the balancer and
+        // the carried address both in `trusted_proxies`, neither the
+        // forged client nor the claimed scheme is believed.
+        let (proxy, config) = proxy(&["127.0.0.0/8", "203.0.113.0/24"]);
+        let (session, _client) = session(Some(CARRIED), &get_with_forged_xff_and_proto()).await;
+        let mut ctx = proxy.new_ctx();
+        let resolved = proxy.resolve_client_ip(&session, &mut ctx, &config);
+        assert_eq!(resolved.as_deref(), Some(CARRIED));
+        assert!(!ctx.is_xff);
+        assert_eq!(ctx.forwarded_proto, None);
+    }
+
+    #[tokio::test]
+    async fn a_direct_trusted_peer_reports_the_client_and_the_scheme() {
+        // The same request on a direct connection from the trusted
+        // loopback peer: both headers are read, the client from the
+        // right of `X-Forwarded-For`.
+        let (proxy, config) = proxy(&["127.0.0.0/8"]);
+        let (session, _client) = session(None, &get_with_forged_xff_and_proto()).await;
+        let mut ctx = proxy.new_ctx();
+        let resolved = proxy.resolve_client_ip(&session, &mut ctx, &config);
+        assert_eq!(resolved.as_deref(), Some(FORGED));
+        assert!(ctx.is_xff);
+        assert_eq!(ctx.forwarded_proto, Some("https"));
+    }
+
+    #[tokio::test]
+    async fn a_proxied_plain_http_request_reaches_the_backend_as_http() {
+        // The scheme a client claims on a PROXY connection is not sent
+        // upstream: the connection is plain HTTP, and so is the header.
+        let (proxy, config) = proxy(&["127.0.0.0/8", "203.0.113.0/24"]);
+        let (mut session, _client) = session(Some(CARRIED), &get_with_forged_xff_and_proto()).await;
+        let mut ctx = proxy.new_ctx();
+        proxy.resolve_client_ip(&session, &mut ctx, &config);
+        ctx.route_snapshot = Some(Arc::new(make_route("r-pp", "example.com", "/", true)));
+        let mut upstream =
+            lorica_http::RequestHeader::build("GET", b"/", None).expect("test setup: header");
+        proxy
+            .upstream_request_filter(&mut session, &mut upstream, &mut ctx)
+            .await
+            .expect("the filter runs");
+        let header = |name: &str| {
+            upstream
+                .headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        assert_eq!(header("x-forwarded-proto").as_deref(), Some("http"));
+        assert_eq!(header("x-real-ip").as_deref(), Some(CARRIED));
+    }
+
+    #[tokio::test]
+    async fn a_proxied_client_is_resolved_from_the_header_and_its_forwarded_for_is_ignored() {
+        // AC #3 and IV2's second half: the carried address is in
+        // `trusted_proxies`, and the balancer's loopback address too;
+        // the client's forged header still names nobody.
+        let (proxy, config) = proxy(&["127.0.0.0/8", "203.0.113.0/24"]);
+        let (session, _client) = session(Some(CARRIED), &get_with_forged_xff()).await;
+        let mut ctx = proxy.new_ctx();
+        let resolved = proxy.resolve_client_ip(&session, &mut ctx, &config);
+        assert_eq!(resolved.as_deref(), Some(CARRIED));
+        assert_eq!(ctx.client_ip.as_deref(), Some(CARRIED));
+        assert_eq!(ctx.client_ip_addr, Some(CARRIED.parse().expect("literal")));
+        assert!(!ctx.is_xff);
+        assert_eq!(ctx.xff_proxy_ip, None);
+    }
+
+    #[tokio::test]
+    async fn a_trusted_socket_peer_without_a_carried_address_keeps_todays_forwarded_for_rule() {
+        // A balancer's `LOCAL` header, or none under `optional`, leaves
+        // the plain socket digest: the loopback peer is in
+        // `trusted_proxies`, so its header is read as before.
+        let (proxy, config) = proxy(&["127.0.0.0/8"]);
+        let (session, _client) = session(None, &get_with_forged_xff()).await;
+        let mut ctx = proxy.new_ctx();
+        let resolved = proxy.resolve_client_ip(&session, &mut ctx, &config);
+        assert_eq!(resolved.as_deref(), Some(FORGED));
+        assert!(ctx.is_xff);
+        assert_eq!(ctx.xff_proxy_ip.as_deref(), Some("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn upstream_headers_name_the_carried_client_after_what_the_client_sent() {
+        // D-g, Resolved 4: `X-Real-IP` is the client address and Lorica
+        // appends it to the client's own `X-Forwarded-For`, as on a
+        // direct connection; the entry Lorica vouches for is the last.
+        let (proxy, _config) = proxy(&["127.0.0.0/8"]);
+        let (mut session, _client) = session(Some(CARRIED), &get_with_forged_xff()).await;
+        let mut ctx = proxy.new_ctx();
+        ctx.route_snapshot = Some(Arc::new(make_route("r-pp", "example.com", "/", true)));
+        let mut upstream =
+            lorica_http::RequestHeader::build("GET", b"/", None).expect("test setup: header");
+        proxy
+            .upstream_request_filter(&mut session, &mut upstream, &mut ctx)
+            .await
+            .expect("the filter runs");
+        let header = |name: &str| {
+            upstream
+                .headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        assert_eq!(header("x-real-ip").as_deref(), Some(CARRIED));
+        assert_eq!(
+            header("x-forwarded-for"),
+            Some(format!("{FORGED}, {CARRIED}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_is_refused_for_a_proxied_client_behind_a_loopback_peer() {
+        // `is_purge` judges the client address: the balancer on
+        // loopback, in `trusted_proxies` too, does not lend its standing
+        // to the client it carries. The same loopback peer without a
+        // carried address still may purge.
+        let (proxy, _config) = proxy(&["127.0.0.0/8"]);
+        let purge = "PURGE /cached HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let (proxied, _client) = session(Some(CARRIED), purge).await;
+        let ctx = proxy.new_ctx();
+        assert!(!proxy.is_purge(&proxied, &ctx));
+        let (direct, _client) = session(None, purge).await;
+        assert!(proxy.is_purge(&direct, &ctx));
+    }
+}
+
+/// Route stages driven through the `ProxyHttp` hooks on a real HTTP/1
+/// session, for the decisions a pure helper cannot show on its own:
+/// where the mirror is set up in `request_filter`, the headers
+/// `response_filter` writes, and what the retry hooks hand the proxy.
+mod route_stage_hooks {
+    use super::*;
+    use lorica_core::protocols::l4::stream::Stream as L4Stream;
+    use lorica_core::protocols::{GetSocketDigest, SocketDigest};
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+
+    /// An HTTP/1 session reading `request` over a loopback socket. The
+    /// client half is returned so the socket stays open.
+    async fn open_session(request: &str) -> (Session, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: bind");
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("test setup: connect");
+        let (server, _peer) = listener.accept().await.expect("test setup: accept");
+        let mut stream = L4Stream::from(server);
+        let digest = SocketDigest::from_raw_fd(stream.as_raw_fd());
+        stream.set_socket_digest(digest);
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("test setup: write");
+        let mut session = Session::new_h1(Box::new(stream));
+        assert!(session
+            .downstream_session
+            .read_request()
+            .await
+            .expect("test setup: a request"));
+        (session, client)
+    }
+
+    /// A proxy serving `routes`, each linked to the first of `backends`.
+    fn proxy(routes: Vec<Route>, backends: Vec<Backend>) -> LoricaProxy {
+        let links = match backends.first() {
+            Some(first) => routes
+                .iter()
+                .map(|r| (r.id.clone(), first.id.clone()))
+                .collect(),
+            None => vec![],
+        };
+        let config = ProxyConfig::from_store(
+            routes,
+            backends,
+            vec![],
+            links,
+            ProxyConfigGlobals::default(),
+        );
+        LoricaProxy::new(
+            Arc::new(ArcSwap::from_pointee(config)),
+            Arc::new(LogBuffer::new(8)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(SlaCollector::new()),
+        )
+    }
+
+    fn mirrored_route(ip_denylist: &[&str]) -> Route {
+        let mut route = make_route("r-mirror", "mirror.example.com", "/", true);
+        route.mirror = Some(MirrorConfig {
+            backend_ids: vec!["b-shadow".into()],
+            sample_percent: 100,
+            timeout_ms: 1_000,
+            max_body_bytes: 1_024,
+        });
+        route.ip_denylist = ip_denylist.iter().map(|e| (*e).to_string()).collect();
+        route
+    }
+
+    const POST_WITH_BODY: &str =
+        "POST /submit HTTP/1.1\r\nHost: mirror.example.com\r\nContent-Length: 5\r\n\r\nhello";
+
+    #[tokio::test]
+    async fn a_request_the_route_refuses_sets_no_mirror_up() {
+        // Control: the same request on a route that lets it through
+        // has its mirror armed, so the assertion below is not vacuous.
+        let backends = vec![
+            make_backend("b-primary", "127.0.0.1:1"),
+            make_backend("b-shadow", "127.0.0.1:2"),
+        ];
+        let open = proxy(vec![mirrored_route(&[])], backends.clone());
+        let (mut session, _client) = open_session(POST_WITH_BODY).await;
+        let mut ctx = open.new_ctx();
+        let answered = open
+            .request_filter(&mut session, &mut ctx)
+            .await
+            .expect("the filter runs");
+        assert!(!answered, "an allowed request is proxied");
+        assert!(ctx.mirror_pending.is_some(), "its mirror is armed");
+
+        // The IP denylist refuses every client: no mirror copy.
+        let denied = proxy(vec![mirrored_route(&["0.0.0.0/0", "::/0"])], backends);
+        let (mut session, _client) = open_session(POST_WITH_BODY).await;
+        let mut ctx = denied.new_ctx();
+        let answered = denied
+            .request_filter(&mut session, &mut ctx)
+            .await
+            .expect("the filter runs");
+        assert!(answered, "the denylist answers the request");
+        assert!(
+            ctx.mirror_pending.is_none(),
+            "a refused request must not arm the mirror"
+        );
+    }
+
+    async fn response_headers(
+        allowed_origins: &[&str],
+        request_origin: Option<&str>,
+        upstream_vary: Option<&str>,
+    ) -> lorica_http::ResponseHeader {
+        let origin = request_origin
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        let request = format!("GET / HTTP/1.1\r\nHost: cors.example.com\r\n{origin}\r\n");
+        let (mut session, _client) = open_session(&request).await;
+        let mut route = make_route("r-cors", "cors.example.com", "/", true);
+        route.security_headers = "none".into();
+        route.cors_allowed_origins = allowed_origins.iter().map(|o| (*o).to_string()).collect();
+        let proxy = proxy(vec![], vec![]);
+        let mut ctx = proxy.new_ctx();
+        ctx.route_snapshot = Some(Arc::new(route));
+        let mut response =
+            lorica_http::ResponseHeader::build(200, None).expect("test setup: header");
+        if let Some(vary) = upstream_vary {
+            response
+                .insert_header("Vary", vary)
+                .expect("test setup: vary");
+        }
+        proxy
+            .response_filter(&mut session, &mut response, &mut ctx)
+            .await
+            .expect("the filter runs");
+        response
+    }
+
+    fn header_values(response: &lorica_http::ResponseHeader, name: &str) -> Vec<String> {
+        response
+            .headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cors_echoes_the_listed_origin_and_varies_on_it() {
+        let allowed = ["https://a.example.com", "https://b.example.com"];
+        let response = response_headers(&allowed, Some("https://b.example.com"), None).await;
+        assert_eq!(
+            header_values(&response, "access-control-allow-origin"),
+            vec!["https://b.example.com"],
+            "one origin, the request's own, never the list"
+        );
+        assert_eq!(header_values(&response, "vary"), vec!["Origin"]);
+    }
+
+    #[tokio::test]
+    async fn cors_answers_an_unlisted_origin_with_no_allow_origin() {
+        let allowed = ["https://a.example.com", "https://b.example.com"];
+        let response = response_headers(&allowed, Some("https://evil.example.net"), None).await;
+        assert!(header_values(&response, "access-control-allow-origin").is_empty());
+        assert_eq!(header_values(&response, "vary"), vec!["Origin"]);
+        let response = response_headers(&allowed, None, None).await;
+        assert!(header_values(&response, "access-control-allow-origin").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cors_wildcard_answers_star_without_varying() {
+        let response = response_headers(&["*"], Some("https://any.example.com"), None).await;
+        assert_eq!(
+            header_values(&response, "access-control-allow-origin"),
+            vec!["*"]
+        );
+        assert!(header_values(&response, "vary").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cors_adds_origin_to_the_upstream_vary_once() {
+        let allowed = ["https://a.example.com"];
+        let response = response_headers(
+            &allowed,
+            Some("https://a.example.com"),
+            Some("Accept-Encoding"),
+        )
+        .await;
+        assert_eq!(
+            header_values(&response, "vary"),
+            vec!["Accept-Encoding", "Origin"]
+        );
+        let response =
+            response_headers(&allowed, Some("https://a.example.com"), Some("origin")).await;
+        assert_eq!(header_values(&response, "vary"), vec!["origin"]);
+    }
+
+    #[tokio::test]
+    async fn the_retry_hooks_follow_the_route_budget() {
+        let mut route = make_route("r-retry", "retry.example.com", "/", true);
+        route.retry_on_methods = vec!["GET".into()];
+        let proxy = proxy(vec![], vec![]);
+        let peer = HttpPeer::new("127.0.0.1:1", false, String::new()).expect("literal");
+
+        for (retries, method, attempts, connect_retried) in [
+            // 0: one attempt, and a failed connect is final.
+            (Some(0), "GET", Some(1), false),
+            // 2 retries on a listed method: three attempts, connect retried.
+            (Some(2), "GET", Some(3), true),
+            // An unlisted method: one attempt, connect final.
+            (Some(2), "POST", Some(1), false),
+            // Unset: the proxy's own default, connect final as before.
+            (None, "GET", None, false),
+        ] {
+            route.retry_attempts = retries;
+            let request = format!("{method} / HTTP/1.1\r\nHost: retry.example.com\r\n\r\n");
+            let (mut session, _client) = open_session(&request).await;
+            let mut ctx = proxy.new_ctx();
+            ctx.route_snapshot = Some(Arc::new(route.clone()));
+            assert_eq!(
+                proxy.max_request_retries(&session, &ctx),
+                attempts,
+                "{retries:?} retries, {method}"
+            );
+            let e = proxy.fail_to_connect(
+                &mut session,
+                &peer,
+                &mut ctx,
+                Error::new(ErrorType::ConnectRefused),
+            );
+            assert_eq!(e.retry(), connect_retried, "{retries:?} retries, {method}");
+        }
+    }
 }

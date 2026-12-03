@@ -122,6 +122,8 @@ fn heartbeat() -> Heartbeat {
         applied_hash: "sha256:ab12".to_string(),
         break_glass: true,
         resources: Some(resources()),
+        reserved_ports: None,
+        stream_plane: None,
     }
 }
 
@@ -203,6 +205,8 @@ fn telemetry_push() -> TelemetryPush {
         dropped_since_last: 3,
         audit: vec![audit_row()],
         audit_cursor: 41,
+        stream: Vec::new(),
+        stream_cursor: 0,
     }
 }
 
@@ -402,6 +406,8 @@ fn corpus() -> Vec<Entry> {
                 waf_cursor: 77,
                 accepted_audit: 1,
                 audit_cursor: 41,
+                accepted_stream: 0,
+                stream_cursor: 0,
             },
         ),
         entry(
@@ -421,6 +427,8 @@ fn corpus() -> Vec<Entry> {
                 from: "2026-09-09T09:00:00Z".to_string(),
                 to: "2026-09-09T10:00:00Z".to_string(),
                 buckets: true,
+                streams: false,
+                stream_id: String::new(),
             },
         ),
         entry("SlaSummaryRow", sla_summary()),
@@ -430,6 +438,9 @@ fn corpus() -> Vec<Entry> {
             SlaPullAck {
                 summaries: vec![sla_summary()],
                 buckets: vec![sla_bucket()],
+                stream_summaries: Vec::new(),
+                stream_buckets: Vec::new(),
+                streams: false,
             },
         ),
         entry(

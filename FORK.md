@@ -85,6 +85,8 @@ These crates do not exist in upstream Pingora:
 | `lorica-mcp` | Management MCP server: a scope-gated tool surface over the automation plane, spoken over stdio or over a path on the automation listener |
 | `lorica-automation-policy` | The automation plane's policy as data: scope vocabulary, MCP tier table, admin settings allowlist, one-way protections |
 | `lorica-adcs` | AD CS enrollment client: CSR to issued certificate through CES, WS-Trust over HTTPS with Kerberos SPNEGO bound to the TLS channel |
+| `lorica-fleet` | Fleet runtime: the control-plane and follower runtimes, the cluster telemetry store and the ingest policy, between the transport crate and the management API |
+| `lorica-stream` | Stream data plane: layer-4 TCP and UDP listeners served outside Pingora's, their engines, layer-4 TLS, the connection tracker and the fd budget |
 
 ## Comparing with Upstream
 
@@ -139,7 +141,13 @@ lives in.
   gets an end-of-body `request_body_filter` call and the upstream
   request hangs. The WAF's Blocking-mode body hold (`WafBodyHold` in
   `lorica/src/proxy_wiring.rs`) hands the held body over through that
-  call.
+  call. On HTTP/2 that send handles a failed write as upstream's
+  retry-buffer send does since `394ae317` (1.11.0 row below): when the
+  upstream ended the stream, an early answer and a reset, the downstream
+  stops being read and the response is still delivered, rather than the
+  attempt failing. The held-body cases of
+  `upstream_reset_of_body_sent_before_loop_still_delivers_response` and
+  its HTTP/2 client twin in `proxy_h2.rs` pin it.
 - **`lorica-core` and `lorica-proxy`, the downstream idle timeout
   (v1.9.0, backlog #82).** Sites: `lorica-core/src/apps/mod.rs`
   (`HttpServerApp::downstream_idle_timeout`, a new defaulted method,
@@ -301,7 +309,10 @@ lives in.
   calls `Parser::new(..).parse::<List>()` and reads tokens through
   `as_str`). `openssl-probe` left `lorica-core` altogether: its one call
   site was the never-compiled OpenSSL connector, deleted with the other
-  backends (see Removed Components). The `x509-parser`, `strum`, `blake2`,
+  backends (see Removed Components). `arc-swap` is optional in
+  `lorica-core` and turned on by its `rustls` feature, the only
+  connector that uses it, since cargo's `unused_dependencies` lint
+  flags it in the default build and CI denies warnings (1.11.0). The `x509-parser`, `strum`, `blake2`,
   `brotli`, `daggy`, `float-cmp`, `hashbrown`, `i_key_sort`, `rstest` and
   `quick_cache` moves needed none; `lorica-lru` takes `hashbrown` with
   only the `default-hasher` and `inline-more` features. On an upstream
@@ -505,23 +516,140 @@ lives in.
   with worker CPU per GiB never more than 4.7 % worse. On an upstream
   sync, keep both constants at 64 KiB; taking `L4BufferSettings` makes
   the read-ahead a setting whose Lorica default is 64 KiB.
-- **`lorica-proxy`, a compression level chosen per response (v0.1.2,
-  repaired in v1.10.8).** Sites: `lorica-proxy/src/proxy_trait.rs`
-  (`ProxyHttp::response_compression_level`, defaulted to `0`) and
-  `lorica-proxy/src/lib.rs` (`apply_response_compression_level`, called
-  before `upstream_compression.response_filter` in `proxy_h1.rs`,
-  `proxy_h2.rs` and `proxy_custom.rs`, and `enable_response_compression`).
-  Upstream's own response-time hook, `adjust_upstream_modules` (feature
+- **`lorica-core`, the PROXY protocol parser and encoder (v1.11.0,
+  Stories 12.8 and 12.3).**
+  Site: `lorica-core/src/protocols/proxy_protocol.rs`, an additive
+  Lorica-only file declared by one `pub mod` line in
+  `protocols/mod.rs`. Upstream has no PROXY protocol parser at the fork's
+  last sync point (`4aa2e5ab`). The module is a sans-IO parser for v1 and
+  v2 (`parse`, `classify_prefix`) with the bounds both of Lorica's planes
+  apply (`MAX_HEADER_LEN`, `HEADER_READ_TIMEOUT`), and, since Story
+  12.3, the encoder the stream engine sends to backends with
+  (`encode_v1`, `encode_v2`, `encode_v2_dgram`, `encode_v1_unknown`,
+  `encode_v2_unspec`; no TLV), and, since the v1.11.0 audit (finding
+  C22), `accept_vectors`: the connections and outcomes both accept
+  paths are held to, replayed by the unit tests of this crate's
+  `listeners/proxy_protocol.rs` and by
+  `lorica-stream/tests/proxy_vectors.rs`. It does no I/O, is std only
+  and sits behind no feature, so `lorica-stream` reaches it without
+  `connection_filter`. An upstream sync leaves the file alone and keeps
+  the `pub mod` line. Its fuzz target is
+  `fuzz/fuzz_targets/fuzz_proxy_protocol.rs`, which also round-trips
+  every encoder through the parser.
+- **`lorica-core`, PROXY protocol accept and the reordered connection
+  filter (v1.11.0, Story 12.8).** Upstream runs the connection filter on
+  the socket peer in the accept loop and has no PROXY protocol accept
+  (checked at `4aa2e5ab`): its only PROXY surface is `PreTlsProcess`, a
+  hook through which the application reads the header itself
+  (`600c5c0d`, ruled out in the 1.7.0 row below).
+  An endpoint registered with
+  `Listeners::add_endpoint_with_proxy_protocol` holds a
+  `ProxyProtocolPolicy` whose mode it reads on every accept. With the
+  mode off, or on any endpoint registered the upstream way, the path is
+  upstream's. Otherwise a peer the policy trusts skips the filter at
+  accept; its connection task reads the header before `set_buffer`
+  (bounded by the parser's `MAX_HEADER_LEN` and `HEADER_READ_TIMEOUT`),
+  rewinds the bytes read past it, installs the carried addresses in a
+  new socket digest, and only then runs the filter, with its per-IP
+  permit, on the carried client address. Any other peer is filtered at
+  accept as upstream does, and its first bytes are sniffed: a PROXY
+  signature closes the connection. The sniff is bounded by
+  `HEADER_READ_TIMEOUT` from accept too (audit finding C19): a peer
+  whose first bytes have not told it apart by then goes on to the
+  handshake as a direct client, its bytes rewound, so a silent plaintext
+  client is handed to the HTTP read as upstream hands it, instead of
+  waiting out the 60 s handshake timeout. Sites, each marked `Lorica:`:
+  `listeners/proxy_protocol.rs` (new, additive: the policy trait, the
+  mode, the outcome enum, the header read and the sniff),
+  `listeners/l4.rs` (`ListenerEndpoint::accept_staged` beside an
+  unchanged-signature `accept`, the filter verdict moved into
+  `filter_on_socket_peer` and `proxy_protocol::apply_verdict`, the
+  builder's `proxy_protocol`), `listeners/mod.rs` (the policy on
+  `TransportStackBuilder`, `TransportStack::accept` through the staged
+  accept, the pending read on `UninitializedStream`, run first in
+  `handshake`, and `add_endpoint_with_proxy_protocol`),
+  `protocols/digest.rs` (`SocketDigest::proxied`, `proxied_from` and
+  `ProxiedFrom`, re-exported from `protocols/mod.rs`) and
+  `services/listening.rs` (`run_endpoint` logs a refusal the policy or
+  the filter already reported at debug level, not as a handshake
+  error). Everything but the digest field sits behind the existing
+  `connection_filter` feature. On an upstream sync, keep the staged
+  accept in `ListenerEndpoint`, the header read before `set_buffer` in
+  `UninitializedStream::handshake`, and the extra `SocketDigest` field.
+  Upstream `5104a3e0` (accept limits per endpoint, deferred in the
+  1.10.5 row and ruled out for these listeners by Story 12.2) lands on
+  this same accept path, so any later upstream commit building on it
+  conflicts here first. Tests: `lorica-core/tests/proxy_protocol.rs` and
+  the unit tests of `listeners/proxy_protocol.rs`, which replay
+  `accept_vectors`, both run by the rustls line of CI.
+- **`lorica-timeout`, the timer manager tests assert no wall-clock
+  ceiling (v1.11.0, tests only).** Sites: `test_timer_manager` and
+  `test_timer_manager_pause` in `lorica-timeout/src/timer.rs`, with
+  `TRUNCATION_ALLOWANCE` beside them. Upstream asserts elapsed whole
+  seconds on both sides (`as_secs() == 1`, `== 0`, `== 2`), so a stall
+  of a second in the test or its clock thread fails them: injected
+  1.2 s stalls failed 23 of 120 runs (`left: 2, right: 1` and
+  `left: 3, right: 2`), and both failed this way under load in full gate
+  runs. The fork asserts the timers instead: the two shared registrations
+  are one timer (retried until both provably fall in one 10 ms slot) and
+  the second is fired once the first returns; the pause test starts its
+  clock already paused, checks that a timer past its deadline does not
+  fire before the unpause, and that a later one still waits for its own
+  deadline. Elapsed time is bounded from below only, less 1 ms, because
+  a deadline is truncated to whole milliseconds before it is rounded up
+  to a slot (a probe of 7,200 timers saw 36 fire early, by up to
+  0.9 ms). With the same stalls on four contended cores: 0 failures in
+  480 runs of the two tests and in 720 runs of the whole crate. Upstream `main` still has the old tests (checked at
+  `4aa2e5ab`). On an upstream sync, keep these two tests.
+- **`lorica-proxy` and `lorica-core`, the compression of a response
+  chosen per response (v0.1.2, repaired in v1.10.8, negotiated in
+  v1.11.0).** Sites: `lorica-proxy/src/proxy_trait.rs`
+  (`ProxyHttp::response_compression`, defaulted to `None`, and the
+  `ResponseCompression` it answers, re-exported from the crate root,
+  whose `configure` sets a context up, the session's or one Lorica runs
+  itself after a body rewrite), `lorica-proxy/src/lib.rs`
+  (`apply_response_compression`, called before
+  `upstream_compression.response_filter` in `proxy_h1.rs`, `proxy_h2.rs`
+  and `proxy_custom.rs`) and `lorica-core/src/protocols/http/compression/mod.rs`
+  (`ResponseCompressionCtx::negotiated_encoding`). Upstream's own
+  response-time hook, `adjust_upstream_modules` (feature
   `upstream_modules`, `21fa5929` and `6ac51b38`), is not ported, so this
-  is the only place the level is set. Lorica asks for it on the final
-  response header, so the route's `compression_enabled` decides.
-  The context is created disabled and a disabled context does not record
-  the request's `Accept-Encoding`, so `enable_response_compression` feeds
-  the client's request header again after raising the level; until
-  1.10.8 it did not, and no response was ever compressed (#59).
-  `raising_the_level_alone_compresses_nothing` pins the context
-  behaviour this works around: if an upstream sync makes it fail, the
-  second `request_filter` call can go.
+  is the only place compression is set. Lorica asks for it on the final
+  response header, so the route's settings decide. Upstream's context
+  compresses with the first coding the client lists and ignores quality
+  values, so `gzip;q=0` gets gzip; Lorica negotiates the coding itself,
+  by the route's order among the codings the client accepts with a
+  quality above zero, and `negotiated_encoding` replaces the context's
+  list with that one coding, or with none, which leaves the body as it
+  is and still marks `Vary: Accept-Encoding`. The context is created
+  disabled and a disabled context does not record the request's
+  `Accept-Encoding`; until 1.10.8 nothing compensated and no response
+  was ever compressed (#59), from 1.10.8 to 1.11.0 a second
+  `request_filter` call did. On an upstream sync, keep
+  `negotiated_encoding` and the hook; a sync that teaches the context
+  quality values and a server preference could replace both.
+- **`lorica-core`, compressors that flush after every chunk (v1.11.0).**
+  Sites: `lorica-core/src/protocols/http/compression/gzip.rs`,
+  `brotli.rs` and `zstd.rs` (`Compressor::flushing` and the
+  `flush_each_write` flag `encode` reads), and `mod.rs`
+  (`Algorithm::flushing_compressor`,
+  `ResponseCompressionCtx::adjust_flush_each_chunk` and the
+  `flush_each_chunk` field of the header phase, which
+  `response_header_filter` reads to pick the compressor). Upstream's
+  compressors return nothing until the encoder has filled a block or the
+  body ends, which `compress_zstd_data` pins, so a compressed long poll
+  or log tail stalls; Lorica compressed no body without
+  `Content-Length` for that reason until 1.11.0. A flushing compressor
+  sync-flushes (gzip), flushes (Brotli) or ends the block (zstd) after
+  every non-empty input that is not the last, so each chunk reaches the
+  client decodable; the stream stays one valid gzip, Brotli or zstd
+  stream. Off by default, so every upstream path compresses as upstream
+  does; Lorica turns it on for a body of undeclared length
+  (`ResponseCompression::flush_each_chunk`). Tests: the
+  `tests_flushing` module of each encoder and `tests_flush_each_chunk`
+  in `mod.rs`. On an upstream sync, keep the flag and the flush in each
+  `encode`, and keep `response_header_filter` choosing the compressor by
+  it.
 
 ## Upstream sync record
 
@@ -532,11 +660,12 @@ commit; the `[1.7.0]` CHANGELOG entries describe the user-visible effect.
 
 | Cycle | Upstream range | Ported | Not ported (deliberate) |
 |-------|----------------|--------|-------------------------|
-| 1.10.5 (2026-11-12) | `1adcb381`..`3f87e92c` | `0358ae7f` (rand 0.10 calls; its test keeps a file of its own, as upstream's), `790916e1` (moves `thread_local` from a dependency of `lorica-runtime` to a dev-dependency, as upstream does), `47613cc8`, `b44baef4` + `c261234c` (by hand: the fork already had the fallible constructor as the Lorica-only `HttpPeer::try_new`, with `new` panicking on it; `try_new` is folded into `new`, which keeps its stricter refusal of an address that yields no socket address, where upstream still panics, so the `# Panics` section of `c261234c` is not carried; the docs/ and example hunks touch files the fork does not carry), `f8ecae90` (by hand: its `body.rs` hunks sit on the buffer handling of `bd054bad`, HTTP/1 pipelining without copies, which no pass took since it serves the pipelining feature `4a9a34c5` ruled out in the 1.7.0 row; the port brings the part of `bd054bad` the commit needs, a `BytesMut` holding only the bytes read and filled by `read_buf`, the partial chunk head compacted with its offsets committed before the await, the tail after the last chunk split off rather than copied, and leaves out its owned-preread init variants and overread hand-off, so upstream's tests run their borrowed-preread half; `stream.rs` has no `L4BufferSettings`, so `set_buffer` keeps its fixed sizes through a new `set_buffer_capacity`; recorded as a divergence above), `f2fca311` (by hand: borrowed prereads only, the L4 transport through `set_buffer_capacity`, rand 0.10, so its seeds do not replay upstream's cases), `8b91e00c` (it rewrites `FixedBuffer` whole and so also brings `b1572eee`, the release of a truncated retry buffer, an earlier upstream commit no pass recorded) | Deferred to Epic 12: `5104a3e0` (opt-in accept limits per listening endpoint: handshake timeout, open-connection and pending-handshake caps, closing peers that already left) and `4a9d66d8` (a listener `Tracer` reporting downstream connection lifetime from accept). Both act on Pingora's listeners, which here serve HTTP only, and have no consumer today; Epic 12's stream accept loop runs outside them (`docs/prd/epic-12-v1.11.0.md`, Architecture), but its connection budgets and fd reserve for HTTP are where caps on the HTTP listeners get decided, beside the fork's own per-IP accept permit (Story 8.9). `5104a3e0` also lands on `listeners/tls/rustls/mod.rs` and `l4/stream.rs`. `33a9e210` (abandon unfinished custom upstream responses): it extends the custom-session abandonment of the cache-fill opt-in `989ed973`, ruled out in the 1.10.0 row, so `proxy_custom.rs` here has nothing to extend, and Lorica does not wire the custom-protocol path; the same reason as `7de472d2` there. `2578e3a2` + `9c7b63ce` (`WrappedX509::parse` and its refusal of trailing bytes): additive API, and nothing in the workspace builds a `WrappedX509` outside `utils/tls`. `4f203931` (despite its title, wires `upgrade_sock_connect_accept_max_retries` into Pingora's own graceful upgrade): Lorica never sets the field (`ServerConf::new` leaves it `None`), with `None` the wired path behaves as it does now, and Lorica's hot upgrade calls `Fds::send_to_sock` and `get_from_sock` directly. CI only: `3f87e92c` (cargo nextest), `b5592940` (a soak step for the body reader fuzz in upstream's CI; the soak is ported as the ignored `body_reader_fuzz_soak`) |
+| 1.11.0 (2026-11-30) | `3f87e92c`..`4aa2e5ab` | `394ae317` + `0720194b` (by hand: upstream writes the fix on code the fork does not carry, the terminal `Errored` of the proxy task API family (`8683056e`, backlog #83) and the `H2BodySendError` that the cache-fill abandonment opt-in `989ed973` introduced (ruled out in the 1.10.0 row), all generic over `ProxyHttp<DS>` (`6dad9c44`, not taken); the port brings `ReadingStopped` onto the fork's state machine, where `maybe_finished` and `reset` leave it alone and `Errored` keeps the fork's semantics, an `H2BodySendError` carrying `upstream_write_failed` only, and the same handling in the transport loop and in the send before it, which in the fork also carries a body a request filter held (the initial body send divergence above); the `proxy_h1.rs` hunk keeps the upload error and adds the response read error as context, its test on a no-op test proxy in place of `AbandonmentSignalProxy`; the unit tests are upstream's on the fork's `bidirection_down_to_up` signature, with a `MemCache` in place of `WRITER_DEMAND_CACHE`, a caching test proxy in place of `AbandonmentSignalProxy`, a held-body case beside each retry-buffer case, and none for `early_body_buffer`, a feature the fork lacks (`da2af11e`, 1.10.2 row); the `test_upstream.rs` and `server_utils.rs` hunks land in suites the fork removed in 1.10.2), `66c1364c`, `18cf8ddb` (upstream PR #983, carried from its head `12fc297b` earlier in this cycle: the code and test were already identical, so only the `Lorica:` markers and the divergence entry go), `40e1d170` (the `lorica-core` and `lorica-pool` hunks; `pingora-foundations` is not in the fork, `lorica-cache/src/trace.rs` no longer names the `cf_rustracing` items it linked, and the `subrequest/pipe.rs` doc sits on `snapshot_for_error`, from the subrequest outcome API `c4beff8f`, one of the April commits under #83) | Deferred: `adf99468` (`ServerSession::downstream_gone`, a one-time check that the client has left): a new API with a public trait break, since every `IO` type must implement the new `GetTransportState`; its HTTP/1 close rule rests on `abort_on_close`, one of the April commits under #83, and its change to the idle read of `read_body_or_idle` (keep the early byte as overread, refuse reuse) sits on the pipelining overread the fork does not take (`4a9a34c5`, 1.7.0 row). The fork's idle read still returns `ConnectError` on early data, and the proxy then fails the downstream, so the byte it drops never reaches a reused connection. `5825456f` (the failover guide pattern that calls it from `upstream_peer` to stop retries, its test proxy, and a subrequest pipe disconnect test on a test module the fork does not carry) goes with it. Revisit both when Lorica wants its retries to stop for a client that already left. CI only: `4aa2e5ab` (upstream's stable job to Rust 1.99.1, which `rust-toolchain.toml` already pins). No commit in the range touches the response compression modules, so none is held for the compression rework (backlog #98) |
+| 1.10.5 (2026-11-12) | `1adcb381`..`3f87e92c` | `0358ae7f` (rand 0.10 calls; its test keeps a file of its own, as upstream's), `790916e1` (moves `thread_local` from a dependency of `lorica-runtime` to a dev-dependency, as upstream does), `47613cc8`, `b44baef4` + `c261234c` (by hand: the fork already had the fallible constructor as the Lorica-only `HttpPeer::try_new`, with `new` panicking on it; `try_new` is folded into `new`, which keeps its stricter refusal of an address that yields no socket address, where upstream still panics, so the `# Panics` section of `c261234c` is not carried; the docs/ and example hunks touch files the fork does not carry), `f8ecae90` (by hand: its `body.rs` hunks sit on the buffer handling of `bd054bad`, HTTP/1 pipelining without copies, which no pass took since it serves the pipelining feature `4a9a34c5` ruled out in the 1.7.0 row; the port brings the part of `bd054bad` the commit needs, a `BytesMut` holding only the bytes read and filled by `read_buf`, the partial chunk head compacted with its offsets committed before the await, the tail after the last chunk split off rather than copied, and leaves out its owned-preread init variants and overread hand-off, so upstream's tests run their borrowed-preread half; `stream.rs` has no `L4BufferSettings`, so `set_buffer` keeps its fixed sizes through a new `set_buffer_capacity`; recorded as a divergence above), `f2fca311` (by hand: borrowed prereads only, the L4 transport through `set_buffer_capacity`, rand 0.10, so its seeds do not replay upstream's cases), `8b91e00c` (it rewrites `FixedBuffer` whole and so also brings `b1572eee`, the release of a truncated retry buffer, an earlier upstream commit no pass recorded) | Deferred to Epic 12 by this pass, then ruled out in 1.11.0 (Story 12.2 D-l): `5104a3e0` (opt-in accept limits per listening endpoint: handshake timeout, open-connection and pending-handshake caps, closing peers that already left), because the HTTP listeners already bound what it bounds, with the fork's per-IP accept permit (Story 8.9) charged at accept and held through the handshake, and a second cap per endpoint and per process would refuse apart from the one operators configure; the HTTP fd reserve of Story 12.2 is subtracted from what streams may use and needs no cap on HTTP itself. Any later upstream commit building on it is ruled out with it. `4a9d66d8` (a listener `Tracer` reporting downstream connection lifetime from accept), because no HTTP consumer exists and the stream plane measures connection lifetime in its own accept loop, outside Pingora's listeners (Story 12.9's rows carry duration from accept); port it the day per-connection HTTP lifetime is wanted. `5104a3e0` also lands on `listeners/tls/rustls/mod.rs` and `l4/stream.rs`. `33a9e210` (abandon unfinished custom upstream responses): it extends the custom-session abandonment of the cache-fill opt-in `989ed973`, ruled out in the 1.10.0 row, so `proxy_custom.rs` here has nothing to extend, and Lorica does not wire the custom-protocol path; the same reason as `7de472d2` there. `2578e3a2` + `9c7b63ce` (`WrappedX509::parse` and its refusal of trailing bytes): additive API, and nothing in the workspace builds a `WrappedX509` outside `utils/tls`. `4f203931` (despite its title, wires `upgrade_sock_connect_accept_max_retries` into Pingora's own graceful upgrade): Lorica never sets the field (`ServerConf::new` leaves it `None`), with `None` the wired path behaves as it does now, and Lorica's hot upgrade calls `Fds::send_to_sock` and `get_from_sock` directly. CI only: `3f87e92c` (cargo nextest), `b5592940` (a soak step for the body reader fuzz in upstream's CI; the soak is ported as the ignored `body_reader_fuzz_soak`) |
 | 1.10.2 (2026-11-04) | `84f21ee9`..`1adcb381` | `80b68c34` + `56965c34` (by hand: neither connector hunk applied, the fork's `reused_stream` calls `matches_fd` without the `cfg(unix)` and its imports differ; the `idle_poll` signature change in `lorica-pool` came over as upstream wrote it, the `RwLock` pool itself is untouched; the hand-off race test sits in its own `reuse_race_tests` module rather than upstream's `any_tls`-gated `tests`, so that it also runs in the forked-crate test job's default-feature build; the gated module itself runs in that job's rustls step since the same cycle), `b5dea5a6` (with its strict round-trip tests), `1adcb381`, `a7106806` | early request body buffering before peer selection `da2af11e`, `23d43604`, `9836342e`, `7b709f12` (a new opt-in feature, its phase docs, and a fix to its `body_routing` example, an example binary the fork does not carry); it lands on exactly the sites of the initial body send divergence in `proxy_h1.rs`, `proxy_h2.rs` and `proxy_custom.rs`, which the WAF body hold depends on. `cb16c871` (TLS verify callback for upstream connections) and `b0c6e442` (vectored TLS write coalescing), both OpenSSL/BoringSSL-only; the fork is rustls-only. `95857fe8` (illumos and Solaris builds; Linux-only project). `e479d66c` (docs.rs metadata). `6502a633` (audit ignore for `crypto-bigint` 0.5.5, absent from Lorica's lockfile). `8d1adda2` (zstd 0.14.3, which Lorica's lockfile already resolves) |
 | 1.10.0 (2026-10-27) | `4487f7b2`..`84f21ee9` | `b62452fc` (by hand: the completion sync lands in the inlined upstream task branch, no `PipeState` assertions in its tests), `81463f8a` (by hand: `read_body_or_idle` stays an `async_trait` method on the dyn custom session, `custom_session_tests.rs` adapted), `10a83456` (the `do_write_chunked_body` hunk and its unit test; the body-task hunk patches the proxy task API path the fork lacks, and the `test_basic.rs` test needs the upstream `HttpOrigin` utilities), `c1c4a0da`, `a554e713` (with `read_response_header_non_utf8`, not the HEAD-response tests that rode along in the conflicting hunk), `5b30d71d` (by hand: no `L4BufferSettings` here, so a stream-level zero-capacity test replaces the listener one) | `7de472d2` (custom upload failure handling): its fix is written against `PipeState` and the producer/delivery split of `ResponseStateMachine` from `7142ad46`, part of the proxy task API family deferred in the 1.7.0 row (backlog #83), and its tests sit on the `989ed973` cache-fill abandonment harness and `tokio` `test-util`; Lorica does not wire the custom-protocol path it fixes. Features: `5641e50c` (configurable HTTP/1 response parser; this fork already normalises obsolete line folding since 1.7.0 and keeps its lenient defaults), `5dc98c41` (runtime groups shared across services; Lorica runs one proxy service per worker), `62b3227e` (Dial9 profiling runtime options, no Dial9 here), `42df06a3` (downstream fd in the TLS certificate callback, an OpenSSL/BoringSSL-only change; the fork is rustls-only). Cache opt-ins `989ed973`, `0741cf08`, `565ec1ef`, `ac7cf04e` (downstream abandonment of a cache fill, early cancellation, client watch during a stalled hit or a subrequest pipe: new opt-in APIs, defaults unchanged). LRU and storage `9c589336`, `11b9eb3c`, `327cc69c` (new conditional and paired LRU mutations, eviction-accounting hooks for out-of-band storage, a data-peek helper), `27e90f93`, `1f59e578` (an `unwrap` on a write into a `Vec` turned into an error, and its message). CI and test-only: `84f21ee9`, `1b0a4b97`, `d316bab1`, `9b88c0ff`, `623e163d`, `3e204141`, `952b5caa`, `a884c5b3`, `962a6b63`, `7010f0d5`, `3658dafb` |
 | 1.9.2 (2026-10-14) | commits deferred by the `4487f7b2` pass | `b01edce5` (sharded shutdown `Notify`, which also closes a lost wakeup: a request that started waiting for its header after `http_cleanup()` had fired waited out the grace period; both tests in `lorica-proxy/src/lib.rs`, not the `benches/shutdown_signal.rs` benchmark, which mirrors private types) | the request-target chain, upstream order `ffab8302` -> `1e551289` -> `baf4fe5c` -> `ee78ceb6`. Only the authority checks of `ffab8302` were ported (1.7.2); its absolute-form and CONNECT classifier, its H2 egress rewrite and the three commits after it were not. Together they make absolute-form, authority-form CONNECT and non-UTF-8 targets parse, then fix how they are stored, fragment-stripped and forwarded. None of those shapes reach a header here, whatever the method (`non_origin_form_targets_do_not_reach_the_header` in `lorica-core/src/protocols/http/v1/server.rs`, which sends authority-form as both `GET` and `CONNECT`, and `absolute_form_targets_do_not_survive_header_parsing` in `authority.rs`), so for this fork the chain is a feature: RFC 9112 absolute-form acceptance |
-| 1.7.0 (2026-09-09) | fork baseline to `09696b51` (2026-08-25) | `aece9932`, `6e2158d5` (re-implemented on the `RwLock` pool), `d5ade3a2`, `e21646be`, `f486cd84`, `b8aacad8`, `28c18e6b` + `ca23f166` (source, not the integration tests), `ff6693b7`, `d248583f` (source), `0c081493`, `7166d81e`, `6dcc236a`, `5bec4059`, `915590a9`, `3e657e2f` + `3dd51643` | proxy task API family `d7728cac`, `5a822047`, `8683056e`, `7142ad46`, `9c16af9c`, `17325ff4`, `b90d4203` and the six April feature commits it sits on (backlog #83); feature commits `21140569`, `4a9a34c5`, `600c5c0d`, `402acae5` |
+| 1.7.0 (2026-09-09) | fork baseline to `09696b51` (2026-08-25) | `aece9932`, `6e2158d5` (re-implemented on the `RwLock` pool), `d5ade3a2`, `e21646be`, `f486cd84`, `b8aacad8`, `28c18e6b` + `ca23f166` (source, not the integration tests), `ff6693b7`, `d248583f` (source), `0c081493`, `7166d81e`, `6dcc236a`, `5bec4059`, `915590a9`, `3e657e2f` + `3dd51643`, `7fa8d390` (missed by this pass, ported in 1.11.0: `fast_timeout` hands a timeout above 15 minutes to Tokio's timer, which frees it when the wait ends, with its four tests; `ServerConf` takes `fast_timeout_to_tokio_threshold_seconds` with its default and no YAML key, so upstream's two YAML parsing tests are not carried and the defaults test pins the field instead) | proxy task API family `d7728cac`, `5a822047`, `8683056e`, `7142ad46`, `9c16af9c`, `17325ff4`, `b90d4203` and the six April feature commits it sits on (backlog #83); feature commits `21140569`, `4a9a34c5`, `600c5c0d`, `402acae5` |
 | 1.5.8 (2026-06-05) | `0.8.1` | bounded HTTP/2 server limits (`default_h2_options`) | - |
 
 How a commit is ported: `git format-patch -1 <sha>`, rename the paths and

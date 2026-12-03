@@ -11,7 +11,9 @@ mod capture;
 mod cert_export_acl;
 mod certificate;
 mod cluster;
+mod compression;
 mod enums;
+mod health_check;
 mod hostname_pattern;
 mod loadtest;
 mod notification;
@@ -22,6 +24,7 @@ mod route;
 mod route_protection_record;
 mod settings;
 mod sla;
+mod stream;
 
 #[cfg(test)]
 mod tests;
@@ -52,7 +55,11 @@ pub use automation_token::{
     AUTOMATION_TOKEN_MAX_TTL_SECONDS_CAP, AUTOMATION_TOKEN_PUBLIC_ID_LEN,
     AUTOMATION_TOKEN_SECRET_LEN, AUTOMATION_TOKEN_SUBJECT,
 };
-pub use backend::{Backend, RouteBackend};
+pub use backend::{
+    backend_address_host, backend_address_port, Backend, RouteBackend,
+    BACKEND_HEALTH_CHECK_INTERVAL_S_MAX, BACKEND_HEALTH_CHECK_INTERVAL_S_MIN, BACKEND_WEIGHT_MAX,
+    BACKEND_WEIGHT_MIN,
+};
 pub use capture::{
     CaptureEmit, CaptureLimits, CaptureMatch, CaptureOutput, CaptureRedaction, CaptureRule,
     CaptureScope, HeaderMatch, StatusMatch, CAPTURE_BODY_MAX_BYTES_CAP,
@@ -66,14 +73,26 @@ pub use certificate::{
     CertificateSource, DnsProvider,
 };
 pub use cluster::{ClusterIdentity, ClusterNode, JoinToken, NodeStatus, RevokedSerial, TokenState};
+pub use compression::{
+    default_compression_encodings, default_compression_level, validate_compression_settings,
+    CompressionEncoding, DEFAULT_COMPRESSION_LEVEL,
+};
 pub use enums::{
     HeaderMatchType, HealthStatus, LifecycleState, LoadBalancing, NotificationChannel,
-    PathMatchType, PreferenceValue, Role, WafMode,
+    PathMatchType, PreferenceValue, ProxyProtocolMode, Role, WafMode,
+};
+pub use health_check::{
+    default_probe_timeout_ms, Exchange, Expectation, HealthCheck, MatchAnchor, Payload,
+    TcpCheckTemplateName, EXPECT_MAX_ALTERNATIVES, EXPECT_MAX_BYTES, PROBE_READ_MAX_BYTES,
+    PROBE_TIMEOUT_MS_DEFAULT, PROBE_TIMEOUT_MS_MAX, PROBE_TIMEOUT_MS_MIN, SEND_MAX_BYTES,
 };
 pub use hostname_pattern::{matches_any_depth, matches_one_label, specificity};
 pub use loadtest::{
-    LoadTestComparison, LoadTestConfig, LoadTestResult, SAFE_LIMIT_CONCURRENCY,
-    SAFE_LIMIT_DURATION_S, SAFE_LIMIT_RPS,
+    LoadTestComparison, LoadTestConfig, LoadTestResult, LOAD_TEST_CONCURRENCY_MAX,
+    LOAD_TEST_CONCURRENCY_MIN, LOAD_TEST_DURATION_S_MAX, LOAD_TEST_DURATION_S_MIN,
+    LOAD_TEST_ERROR_THRESHOLD_PCT_MAX, LOAD_TEST_ERROR_THRESHOLD_PCT_MIN, LOAD_TEST_METHODS,
+    LOAD_TEST_RPS_MAX, LOAD_TEST_RPS_MIN, SAFE_LIMIT_CONCURRENCY, SAFE_LIMIT_DURATION_S,
+    SAFE_LIMIT_RPS,
 };
 pub use notification::NotificationConfig;
 pub use oidc_issuer::{
@@ -81,17 +100,41 @@ pub use oidc_issuer::{
     OIDC_BOUND_CLAIM_NAMES, OIDC_BOUND_CLAIM_VALUE_MAX_LEN, OIDC_BOUND_CLAIM_WITH_GLOB,
     OIDC_ISSUER_DEFAULT_JWKS_PATH, OIDC_ISSUER_URL_MAX_LEN, OIDC_OWNERSHIP_BOUND_CLAIMS,
 };
-pub use preferences::{User, UserPreference};
-pub use probes::{ProbeConfig, ProbeResultRow};
+pub use preferences::{User, UserPreference, CREATABLE_PREFERENCE_KEYS};
+pub use probes::{
+    ProbeConfig, ProbeResultRow, PROBE_EXPECTED_STATUS_MAX, PROBE_EXPECTED_STATUS_MIN,
+    PROBE_INTERVAL_S_MAX, PROBE_INTERVAL_S_MIN, PROBE_METHODS, PROBE_PATH_MAX_BYTES,
+    PROBE_REQUEST_TIMEOUT_MS_MAX, PROBE_REQUEST_TIMEOUT_MS_MIN,
+};
 pub use route::{
-    validate_node_selector_names, AiBotPolicy, BotBypassRules, BotProtectionConfig,
-    BotProtectionMode, ForwardAuthConfig, GeoIpConfig, GeoIpMode, HeaderRule, MirrorConfig,
-    MtlsConfig, PathRule, RateLimit, RateLimitScope, ResponseRewriteConfig, ResponseRewriteRule,
-    Route, SpoofedFallback, TrafficSplit, NODE_SELECTOR_MAX_ENTRIES,
+    organizations_admitted, validate_node_selector_names, AiBotPolicy, BotBypassRules,
+    BotProtectionConfig, BotProtectionMode, ForwardAuthConfig, GeoIpConfig, GeoIpMode, HeaderRule,
+    MirrorConfig, MtlsConfig, PathRule, RateLimit, RateLimitScope, ResponseRewriteConfig,
+    ResponseRewriteRule, Route, SpoofedFallback, TrafficSplit, NODE_SELECTOR_MAX_ENTRIES,
 };
 pub use route_protection_record::RouteProtectionRecord;
 pub use settings::{
     builtin_security_presets, resolve_security_preset, GlobalSettings, SecurityHeaderPreset,
     DEFAULT_DOWNSTREAM_IDLE_TIMEOUT_S, DEFAULT_HEADER_TIMEOUT_S, MAX_HEADER_TIMEOUT_S,
 };
-pub use sla::{SlaBucket, SlaConfig, SlaSummary};
+pub use sla::{
+    SlaBucket, SlaConfig, SlaSummary, StreamSlaBucket, StreamSlaConfig, StreamSlaSummary,
+};
+#[cfg(test)]
+pub(crate) use stream::sample_tls_stream;
+#[cfg(test)]
+pub(crate) use stream::tests::{
+    backend as sample_stream_backend,
+    every_engine_setting_off_default as sample_stream_off_default, stream as sample_stream,
+    stream_id as sample_stream_id,
+};
+pub use stream::{
+    binds_here, binds_here_when_enabled, canonical_server_name, check_backend_attachments,
+    is_canonical_stream_id, is_unexposed_udp_listen_address, udp_exposure_check,
+    AttachmentConflict, AttachmentRule, AttachmentSnapshot, DatagramDropReason, NodeRole, OnUdp,
+    Stream, StreamBackend, StreamEndKind, StreamEndReason, StreamMatchRule, StreamMatcher,
+    StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode, StreamTlsTerminate,
+    StreamUpstreamTls, TcpEngineField, UdpSettings, UpgradePolicy, UpstreamServerName,
+    STREAM_ID_LEN, STREAM_NAME_MAX_LEN, STREAM_PORT_RANGE_MAX, TCP_ENGINE_FIELDS,
+    UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
+};

@@ -356,8 +356,8 @@ the authority's defaults for this certificate, plus its auto-renew
 setting.
 
 A certificate issued here is **not bound to any route**. The renewal
-loop only renews certificates a route uses, so it is renewed once a
-route uses it; the form says so.
+loop only renews certificates a route or a stream uses, so it is
+renewed once one uses it; the form says so.
 
 ### From the route form
 
@@ -492,11 +492,12 @@ when all of these hold:
 - it is an AD CS certificate (issued by Lorica, or adopted);
 - its **Auto-renew** setting is on;
 - it has 30 days or less left;
-- **a route uses it.** An unbound certificate is never renewed, since
-  it is never served.
+- **a route or a stream uses it** (a stream it terminates with, or one
+  presenting it to its backends). An unbound certificate is never
+  renewed, since it is never served.
 
 A renewal is an issuance at the authority, and it is **in place**: the
-certificate keeps its id and its route bindings, and the new one
+certificate keeps its id and its route and stream bindings, and the new one
 replaces it when it is stored. Each renewal generates a **new key and a
 new CSR** (keys are never reused), requests the current certificate's
 names and subject again, and uses **the template recorded on the
@@ -596,7 +597,7 @@ Adopt certificates one by one or select them all (Operator and above).
 **Adoption issues nothing.** It marks the certificate as managed by the
 authority, with the authority's template recorded for its renewals. The
 certificate stays in service as it is, and is renewed in the normal
-window once a route uses it, or at once with "Renew now". The CSR kept
+window once a route or a stream uses it, or at once with "Renew now". The CSR kept
 from a manual issuance is not needed: a renewal generates a new key and
 a new CSR.
 
@@ -754,7 +755,7 @@ instead.
   bot-protection HMAC, which invalidates every visitor's verdict cookie:
   visitors on routes with bot protection solve the challenge again.
 - **Unbound AD CS certificates are neither renewed nor purged.** The
-  loop only renews certificates a route uses, and the cleanup of
+  loop only renews certificates a route or a stream uses, and the cleanup of
   superseded unbound certificates only applies to ACME certificates. An
   AD CS certificate issued from the certificate page and never bound, or
   left behind by a cancelled route, stays on the certificate page until

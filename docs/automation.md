@@ -272,7 +272,8 @@ when it was last presented.
 enum in `lorica-api/openapi.yaml` and offered by the mint form: the two
 environment grants, `routes:read` and `certificates:read`, the read
 grants the management MCP server's read tier is built on (`logs:read`,
-`waf:read`, `sla:read`, `cluster:read`, `backends:read`), the three
+`waf:read`, `sla:read`, `cluster:read`, `backends:read`, and since
+1.11.0 `streams:read`), the three
 write grants its config tier is built on (`routes:write`,
 `backends:write`, `certificates:write`), and `settings:write`, the one
 grant its admin tier is built on. An unknown scope string fails
@@ -498,7 +499,10 @@ prefix, WAF flag, HTTPS flag and certificate are the request's and
 whose every other setting is the route API's own default, so an
 environment's route behaves like one an operator created with the same
 four settings. One `Backend` row per entry, named `<name>-<index>`,
-health-checked every 10 seconds, exclusively owned. The route-to-backend
+probed by TCP connect at the `default_health_check_interval_s` the node
+holds when the `PUT` runs, exclusively owned. The request takes no
+health-check field, so an environment's backend never carries a custom
+health-check payload (a `health_check` key is a 422). The route-to-backend
 joins. And one `automation_environments` row: the name, the route id,
 the owner, the certificate mode, the labels, `expires_at`, `created_at`,
 `updated_at`, the last pipeline id, and for an ID token the job
@@ -743,11 +747,11 @@ The reaper runs on a standalone node or a control plane and never on a
 follower, for the reason the listener does not: a follower's
 configuration is replaced by replication, a delete performed locally
 would be undone on the next round, and the control plane's sweep
-removes the rows for the whole fleet. The gate is checked twice, at
-spawn on the role the process started with and at every tick on the
-stored identity, so a node that joins a fleet after boot stops sweeping
-without a restart. A tick that cannot read the identity skips the
-sweep rather than guessing.
+removes the rows for the whole fleet. The reaper runs on every node and
+checks the stored identity at every tick, so a node that joins a fleet
+after boot stops sweeping without a restart, and since 1.11.0 a
+follower that leaves its fleet starts sweeping without one. A tick that
+cannot read the identity skips the sweep rather than guessing.
 
 **Set `ttl_seconds` strictly greater than GitLab's `auto_stop_in`.**
 GitLab stops a review environment by running the `on_stop` job, which
@@ -812,10 +816,43 @@ nothing else:
 | `/automation/v1/waf/stats` | `waf:read` | Totals, the 24 h and 1 h counts, the loaded rule count, the count per category over all events held and over the last hour, with `stored_in` saying where the events held are (the retained table, or without a log store the in-memory ring), up to `WAF_STATS_MAX_AGE` old. |
 | `/automation/v1/sla/overview` | `sla:read` | The 1 h and 24 h passive windows for every route. |
 | `/automation/v1/sla/routes/{id}` | `sla:read` | One route's passive windows (1 h, 24 h, 7 d, 30 d). |
+| `/automation/v1/sla/streams` | `sla:read` | The 1 h and 24 h passive windows for every stream with an SLA target or recorded data, each row naming its stream by id only. |
+| `/automation/v1/sla/streams/{id}` | `sla:read` | One stream's passive windows (1 h, 24 h, 7 d, 30 d): connections judged, successes, and for TCP the connect latency. It names the stream by its id only. |
 | `/automation/v1/cluster/status` | `cluster:read` | This node's role, build, applied generation and hash. |
 | `/automation/v1/backends` | `backends:read` | Every backend with its health, connections and EWMA score. |
 | `/automation/v1/routes` | `routes:read` | Every route with its linked backend ids, optionally one group. |
 | `/automation/v1/certificates` | `certificates:read` | Certificate metadata: domain, SANs, fingerprint, issuer, validity, ACME settings. |
+| `/automation/v1/streams` | `streams:read` | Every stream (v1.11.0) as the management list answers it: its listen address and ports, protocol, backends, every setting, and this node's bind state. Filters `?group=`, `?protocol=tcp\|udp`, `?name=` (exact). |
+| `/automation/v1/streams/status` | `streams:read` | Every stream's bind state on this node, on a control plane its state on every active node that binds it, named, and this node's live counters. Same filters. |
+| `/automation/v1/stream-logs` | `streams:read` and `logs:read` | Stream log rows (one per connection or UDP session, and the refusal rows), newest first, with the management read's filters; `before_id` walks back by keyset as on `/logs`. |
+
+**Streams are read here and written nowhere on this plane (v1.11.0).**
+`streams:read` is the read tier's scope for them; there is no stream
+write scope, and no method but `GET` is declared on those paths, so
+any other method falls on the scope gate's fail-closed default and
+answers `403` (`no_declared_scope`) to a token holding every scope. The reason is the PRD's D9: a stream opens a port, which is a
+perimeter change, and a token has no axis that could confine a listen
+address or a port the way `allowed_hostnames` confines a route. What it
+gives up is creating streams from CI. What to know about the reads:
+
+- **Nothing in a stream is withheld.** Its source CIDR lists, its PROXY
+  trust list and its `allow_local_backend` flag are what a reviewer of
+  a stream must see, and its two PEM fields are public CA certificates,
+  as a route's `mtls.ca_cert_pem` is.
+- **`streams:read` reveals node names.** The status read names the
+  nodes that bind each stream without `cluster:read`, because a bind
+  state per node means nothing without the node.
+- **A credential with grants reads no stream.** A stream has no hostname
+  and no backend address of its own to weigh against a grant, so a
+  principal carrying a grant-bounded scope gets an empty page on all
+  three paths. The MCP tier rule keeps `streams:read` off a config-tier
+  token anyway.
+- **Stream rows need both scopes**, `logs:read` because they are
+  access-log rows and `streams:read` because each one names a stream.
+
+`streams:read` is new in 1.11.0: a read token minted before carries
+none, and none is added to it. Re-mint a read token that should see
+streams.
 
 **Each one is the management API's own answer, not a second
 implementation of it.** The handler on this listener calls the
@@ -860,7 +897,7 @@ actually has.
 
 **The access log pages by keyset.** An `offset` has the store read
 and discard every row above the window, so a deep one costs the whole
-prefix on every call. `/logs` therefore answers a `page.next_cursor`
+prefix on every call. `/logs` and `/stream-logs` therefore answer a `page.next_cursor`
 beside `has_more`: the id of the last row returned, or `null` on the
 last window. Send it back as `?before_id=` with the same filters and
 the next window is read directly, however deep it lies; `offset` is
@@ -869,7 +906,8 @@ below `before_id`. `offset` still works as before for a caller that
 wants a few windows and no cursor, with the refusal below. The cursor
 also survives a log that is still growing, where an offset shifts by
 every row recorded between two calls; `after_id` bounds the other end,
-for a caller tailing new rows. `next_cursor` appears on `/logs` alone.
+for a caller tailing new rows. `next_cursor` appears on those two
+reads alone (`/stream-logs` since 1.11.0).
 
 **The WAF counters are not recomputed on every call.** `/waf/stats` counts
 the whole retained table (aggregate passes under the log store's
@@ -905,8 +943,13 @@ dashboard's sake, this plane withholds, replacing each value with
 (where an upstream credential goes), each of its `header_rules`' match
 `value` (where a secret shared between a client and its canary goes),
 the userinfo and query values of a
-route's `forward_auth` address, the query values of a backend's
-`health_check_path`, and the query values and fragment of an access-log
+route's `forward_auth` address, the query values of a backend's probe
+path in both of the shapes it is answered in (the typed
+`health_check.path` and the deprecated `health_check_path`, which carry
+the same string), the whole `send` of a backend's custom send/expect
+check, answered as `{"text": "[redacted]"}` so the row still decodes
+(its `expect` and a template's name are shown: they are what the
+backend answers, or bytes the release ships), and the query values and fragment of an access-log
 row's `path` (the proxy records the path without its query string, so
 that last one is a guard for rows from any other producer). The same
 holds on every write answer and preview (`lorica-api/src/automation/redact.rs`),
@@ -1061,6 +1104,45 @@ behind the write scope beside it:
 | `DELETE /automation/v1/backends/{id}` | `backends:write` | Delete one backend, with the graceful drain. |
 | `POST /automation/v1/certificates/{id}/renew` | `certificates:write` | Renew one ACME certificate in place. |
 
+A backend's active check is `health_check` since v1.11.0, as on the
+management API: `{"kind": "http", "path": "/healthz"}`,
+`{"kind": "tcp_connect"}`, or a protocol template the release ships,
+`{"kind": "tcp_template", "template": "redis_ping"}` with an optional
+`timeout_ms`, replaced whole by an update (`docs/health-checks.md` has
+the templates and what each kind does). The older
+`health_check_path` is deprecated and still accepted: alone, a path is
+an `http` check and the empty string a `tcp_connect`; beside
+`health_check`, it must be the same path (empty for `tcp_connect`) or
+the write is a `400` naming both fields. Every backend answer carries
+both. An unknown `kind` or template, an `http` check without a path, or
+a key the kind does not have is a `422`, and so is a `timeout_ms`
+outside its bounds or a template check on a backend with `tls_upstream`
+on. A custom send/expect check (`tcp_send_expect`) is the dashboard's:
+see "A custom health-check payload is set in the dashboard" below.
+
+**A token does not reach a stream through its backends (v1.11.0).**
+Streams are read on this plane (`streams:read`, above) and never
+written, and two backend writes would otherwise write one:
+
+- **Deleting a backend a stream uses is a `409`**, preview included:
+  the delete would unlink it from the stream, and a stream's backend
+  set is a stream field. Unlink it in the dashboard first; a backend no
+  stream uses is the token's to delete as before.
+- **Changing the address of a backend any stream uses is a `403`**,
+  preview included, whether or not the stream sets
+  `allow_local_backend`: a stream forwards raw bytes to its backends'
+  addresses, so moving one, port included, changes what the stream
+  forwards to as much as the delete does. Every other field of the
+  backend stays the token's, and a backend no stream uses is the
+  token's to move as before. A dashboard session or the management API
+  moves it.
+
+Both refusals name the streams **only to a token holding
+`streams:read`**; any other token, which is every config-tier token,
+reads their ids and that it lacks `streams:read` to read the names. The
+refusal does not hand out what the reads withhold. Neither names the
+address.
+
 **Each one is the management handler itself, run as the token.** The
 management handlers were split into the axum wrapper that reads the
 session and a body that takes an actor; the automation handler calls
@@ -1144,11 +1226,17 @@ test one header; the match type is in the identity because the value is
 validated against it. A marker no stored rule answers to (a create, a
 rule added, moved, renamed or retyped) is a `400` naming the rule by
 its position, and nothing is written: send the value itself. A real
-value is stored as sent. A backend's `health_check_path` follows the
-same rule: sent back exactly as it was read, with `[redacted]` query
-values, it keeps the stored path; a marker in any other path, or on a
-create, is a `400`, so a probe credential is never replaced by the
-marker. The dashboard reads the values and is not subject to any of
+value is stored as sent. A backend's probe path follows the same rule,
+in either shape: an `http` `health_check` whose `path`, or a
+`health_check_path`, is sent back exactly as it was read, with
+`[redacted]` query values, keeps the stored path, and both fields are
+put back to it; a marker in any other path, or on a create, is a `400`
+naming both fields, so a probe credential is never replaced by the
+marker. A custom check's `send`, read as `{"text": "[redacted]"}`,
+follows it too: a `tcp_send_expect` check sent back exactly as it was
+read, `expect` and `timeout_ms` included, keeps the stored check; the
+marker with anything else changed, or on a create, is a `400` naming
+`health_check.send`, and the marker is never stored. The dashboard reads the values and is not subject to any of
 this.
 
 **Access control and upstream trust move one way.** The controls of
@@ -1162,6 +1250,26 @@ verification and its SNI on a backend, a create included. The other
 direction is a 403 naming the field and the rule. `docs/mcp.md`
 ("Protections move one way") holds the rule for each, pinned to the
 constants by a test, and what is deliberately outside it.
+
+**A custom health-check payload is set in the dashboard.** A
+`tcp_send_expect` check makes the node send bytes an operator chose to
+the backend's address on every probe (PRD D9), so a token never authors
+one: a backend create carrying one, and an update that would create one
+or change a stored one, is a 403 naming `health_check` and the rule,
+preview included, and nothing is written. A token may set
+`tcp_connect`, `http` or `tcp_template` freely, which also moves a
+backend away from a custom check, and a stored custom check survives a
+token's patch of other fields, or the check sent back as read (above),
+on the address it was written for: a patch that moves the backend to
+another address while the custom check stays is a 403 too, since it
+would send the operator's bytes to a host the token chose. The same
+move with the check turned into a template in the same write is the
+token's to make.
+The guard compares the check after the patch with the stored one and
+never matches a kind of its own: the rule is
+`HEALTH_CHECK_PAYLOAD` in `lorica-automation-policy/src/protections.rs`,
+and the CIDR grant bounds where a template check may point as it bounds
+every backend address.
 
 **The scopes bound each other.** A route write naming
 `certificate_id`, the empty string included, needs `certificates:write`
@@ -1640,7 +1748,7 @@ translating:
 | `environments:write` | The path writes environments and the credential does not carry the scope. |
 | `routes:read` | Same, for the routes an environment resolves to. |
 | `certificates:read` | Same, for certificate metadata. |
-| `logs:read`, `waf:read`, `sla:read`, `cluster:read`, `backends:read` | Same, for the read views the MCP server's read tier is built on. On `POST /automation/v1/mcp`, the scope the tool the call named needed and the credential does not carry. |
+| `logs:read`, `waf:read`, `sla:read`, `cluster:read`, `backends:read`, `streams:read` | Same, for the read views the MCP server's read tier is built on. On `POST /automation/v1/mcp`, the scope the tool the call named needed and the credential does not carry. The stream log needs both `logs:read` and `streams:read`. |
 | `routes:write`, `backends:write`, `certificates:write` | Same, for the write surface the MCP server's config tier is built on. |
 | `settings:write` | Same, for the settings write the MCP server's admin tier is built on. |
 | `no_declared_scope` | The path has no entry in the scope matrix, so no token can reach it. A bug in Lorica, not in the caller: the scope gate also logs it at ERROR. |

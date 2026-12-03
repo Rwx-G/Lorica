@@ -1,6 +1,6 @@
 [package]
 name = "lorica-challenge"
-version = "1.10.10"
+version = "1.11.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Bot-protection challenges (cookie + PoW + captcha) for Lorica"
@@ -42,15 +42,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 lodepng = "3"
 # Parses the embedded `font_default.json` glyph table.
 serde_json = "1"
-# Timestamp handling for cookie expiry; matches the rest of the
-# workspace on 0.4.
-chrono = { version = "0.4", features = ["serde"] }
 # Typed errors at the public boundary so callers can distinguish
 # a bad-solution reject from a genuinely-corrupt cookie.
 thiserror = "2"
-# Tracing for rare anomalies (HMAC rotation, cookie decode errors).
-# Hot path stays event-free.
-tracing = "0.1"
 # Arc-swap for the hot-reloadable HMAC secret - same pattern as
 # `lorica-geoip::GeoIpResolver`'s inner state.
 arc-swap = "1"

@@ -383,7 +383,7 @@ impl LogExportQuery {
 /// apostrophe itself is consumed by the spreadsheet parser, so a
 /// human-readable export still shows `=...` in the rendered cell.
 /// v1.5.2 audit M-2.
-fn csv_escape(s: &str) -> String {
+pub(crate) fn csv_escape(s: &str) -> String {
     let needs_formula_guard = s
         .as_bytes()
         .first()
@@ -398,7 +398,7 @@ fn csv_escape(s: &str) -> String {
 }
 
 /// Maximum number of entries for a single export request.
-const EXPORT_MAX_ENTRIES: usize = 100_000;
+pub(crate) const EXPORT_MAX_ENTRIES: usize = 100_000;
 
 /// GET /api/v1/logs/export - download matching access logs as CSV (default) or JSON.
 pub async fn export_logs(
@@ -543,10 +543,20 @@ pub async fn clear_logs(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state.log_buffer.clear();
     if let Some(ref store) = state.log_store {
-        // Drain the background log writer first: rows still queued at
+        // Drain the background log writers first: rows still queued at
         // wipe time would otherwise be persisted right after the
         // DELETE and "resurrect" pre-wipe traffic (backlog #24
-        // barrier). A gone writer means nothing left to flush.
+        // barrier). Under `--workers` the writers are the workers', so
+        // they are asked over the command channel; in one process it
+        // is this one's. A gone writer means nothing left to flush.
+        crate::workers::clear_worker_telemetry(
+            &state,
+            crate::workers::WorkerTelemetryClear {
+                access_logs: true,
+                ..Default::default()
+            },
+        )
+        .await;
         if let Some(ref writer) = state.log_writer {
             let _ = writer.flush().await;
         }
@@ -571,7 +581,7 @@ pub async fn logs_ws(
     Extension(state): Extension<AppState>,
 ) -> impl IntoResponse {
     let rx = state.log_buffer.subscribe();
-    ws.on_upgrade(move |socket| handle_log_stream(socket, rx))
+    ws.on_upgrade(move |socket| handle_log_stream(socket, rx, crate::shutdown::token()))
 }
 
 /// Hard ceiling on cumulative per-connection log drops before we
@@ -580,7 +590,13 @@ pub async fn logs_ws(
 /// that never reads cannot hold on to a broadcast slot forever.
 const LOG_WS_CLOSE_ON_DROPS: u64 = 1000;
 
-async fn handle_log_stream(socket: WebSocket, mut rx: broadcast::Receiver<LogEntry>) {
+/// Stream `rx` to `socket` until the client goes, or until `shutdown`
+/// is cancelled, when the client is sent a going-away close frame.
+pub(crate) async fn handle_log_stream(
+    socket: WebSocket,
+    mut rx: broadcast::Receiver<LogEntry>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
     use axum::extract::ws::CloseCode;
     use axum::extract::ws::CloseFrame;
     let (mut sender, mut receiver) = socket.split();
@@ -597,7 +613,15 @@ async fn handle_log_stream(socket: WebSocket, mut rx: broadcast::Receiver<LogEnt
     let send_task = tokio::spawn(async move {
         let mut drops: u64 = 0;
         loop {
-            match rx.recv().await {
+            let received = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    let _ = sender.send(crate::shutdown::going_away()).await;
+                    break;
+                }
+                received = rx.recv() => received,
+            };
+            match received {
                 Ok(entry) => {
                     if let Ok(json) = serde_json::to_string(&entry) {
                         if sender.send(Message::Text(json.into())).await.is_err() {

@@ -384,8 +384,41 @@ message TelemetryAuditRow {
   string chain_hash = 13;
 }
 
-// A batch of telemetry. At most 512 access rows and 512 WAF events
-// per push; a longer batch is a PROTOCOL_VIOLATION.
+// One stream access-log row (Story 12.9 D-i). Mirrors the local
+// `stream_access_logs` columns minus the rowid; the words stay strings,
+// so a row a newer follower wrote with a word this build does not know
+// is stored rather than refused.
+message TelemetryStreamRow {
+  string timestamp = 1;              // RFC 3339, the end
+  string entry = 2;                  // "ended" or "refusals_suppressed"
+  string stream_id = 3;
+  string stream_name = 4;
+  string protocol = 5;               // "tcp" or "udp"
+  uint32 listen_port = 6;
+  string client_ip = 7;
+  uint32 client_port = 8;
+  string proxied_from = 9;
+  string backend_id = 10;
+  string backend_address = 11;
+  uint32 attempts = 12;
+  uint64 bytes_upload = 13;
+  uint64 bytes_download = 14;
+  optional uint64 datagrams_upload = 15;    // Absent on TCP
+  optional uint64 datagrams_download = 16;  // Absent on TCP
+  uint64 duration_ms = 17;
+  optional uint64 connect_ms = 18;          // Absent when nothing connected
+  string tls_mode = 19;
+  string sni = 20;
+  string alpn = 21;
+  optional string client_cert = 22;         // Absent when the stream does not verify
+  optional string detected_protocol = 23;
+  string end_reason = 24;
+  string refusal_reason = 25;
+  uint64 suppressed = 26;
+}
+
+// A batch of telemetry. At most 512 access rows, 512 WAF events and
+// 512 stream rows per push; a longer batch is a PROTOCOL_VIOLATION.
 //
 // The cursors are the sender's local rowids for the last row in each
 // list. The control plane echoes them back so the follower knows what
@@ -404,6 +437,12 @@ message TelemetryPush {
   // entire purpose is that the record exists.
   repeated TelemetryAuditRow audit = 7;
   uint64 audit_cursor = 8;
+  // Story 12.9. Admitted as access rows are: charged against the quota
+  // and shed by it and by the storage watermark. A control plane before
+  // 1.11.0 skips the field and answers accepted_stream = 0, so the
+  // follower's stream cursor stays put.
+  repeated TelemetryStreamRow stream = 9;
+  uint64 stream_cursor = 10;
 }
 
 // What the control plane stored. `accepted_*` may be lower than what
@@ -418,6 +457,8 @@ message TelemetryPushAck {
   uint64 waf_cursor = 6;
   uint64 accepted_audit = 7;  // Story 9.9: equals what was sent, or the push failed
   uint64 audit_cursor = 8;
+  uint64 accepted_stream = 9; // Story 12.9
+  uint64 stream_cursor = 10;
 }
 
 // A fleet-wide ban issued by an operator on the control plane
@@ -445,6 +486,50 @@ message SlaPull {
   string from = 3;           // RFC 3339, buckets only; empty = now - 24h
   string to = 4;             // RFC 3339, buckets only; empty = now
   bool buckets = 5;          // Raw minute buckets instead of summaries
+  // Story 12.9: the pull is about streams; route_id must be empty and
+  // stream_id names one stream, empty for the stream overview. A
+  // follower before 1.11.0 skips both and reads the route overview;
+  // its answer then lacks SlaPullAck.streams.
+  bool streams = 6;
+  string stream_id = 7;
+}
+
+// One stream SLA summary (Story 12.9, mirrors the API's
+// `StreamSlaSummary`). The latencies are absent where nothing
+// connected, which is every UDP stream.
+message StreamSlaSummaryRow {
+  string stream_id = 1;
+  string window = 2;
+  int64 judged_count = 3;
+  int64 success_count = 4;
+  int64 failure_count = 5;
+  double sla_pct = 6;
+  optional double avg_connect_latency_ms = 7;
+  optional int64 p50_connect_latency_ms = 8;
+  optional int64 p95_connect_latency_ms = 9;
+  optional int64 p99_connect_latency_ms = 10;
+  double target_pct = 11;
+  bool meets_target = 12;
+}
+
+// One raw stream minute bucket (Story 12.9, mirrors the API's
+// `StreamSlaBucket` minus the follower's row id).
+message StreamSlaBucketRow {
+  string stream_id = 1;
+  string bucket_start = 2;   // RFC 3339
+  string source = 3;
+  int64 judged_count = 4;
+  int64 success_count = 5;
+  int64 failure_count = 6;
+  int64 connected_count = 7;
+  optional int64 connect_latency_sum_ms = 8;
+  optional int64 connect_latency_min_ms = 9;
+  optional int64 connect_latency_max_ms = 10;
+  optional int64 connect_latency_p50_ms = 11;
+  optional int64 connect_latency_p95_ms = 12;
+  optional int64 connect_latency_p99_ms = 13;
+  double cfg_target_pct = 14;
+  int64 cfg_max_connect_latency_ms = 15;
 }
 
 // One SLA summary as the follower computed it (mirrors the API's
@@ -483,10 +568,14 @@ message SlaBucketRow {
   double cfg_target_pct = 16;
 }
 
-// Exactly one of the two lists is populated, by `SlaPull.buckets`.
+// Exactly one of the lists is populated, by `SlaPull.streams` and
+// `SlaPull.buckets`.
 message SlaPullAck {
   repeated SlaSummaryRow summaries = 1;
   repeated SlaBucketRow buckets = 2;
+  repeated StreamSlaSummaryRow stream_summaries = 3;   // Story 12.9
+  repeated StreamSlaBucketRow stream_buckets = 4;
+  bool streams = 5;          // Set by a follower that answered a stream pull
 }
 
 message BanPushAck {
@@ -574,12 +663,80 @@ message NodeResources {
   uint64 disk_total_bytes = 5;
 }
 
+// The ports a follower's own listeners hold (Story 12.1, D-4), so the
+// control plane refuses a stream that would collide with them on that
+// node. A node fact, persisted by the control plane, unlike the gauges
+// above. uint32 because protobuf has no 16-bit integer: a value of 0
+// or above 65535 is no port, and the control plane drops the whole
+// report over one, treating the node as not reported. A listener that
+// is off is an absent optional field, never 0.
+message ReservedPortsReport {
+  uint32 management = 1;
+  uint32 http = 2;
+  uint32 https = 3;
+  optional uint32 cluster = 4;     // Cluster plane, operational
+  optional uint32 enrollment = 5;  // Cluster plane, enrollment
+  optional uint32 automation = 6;
+}
+
+// The state of a stream binding a node lists as not bound (Story 12.2
+// D-i). A bound binding is never listed. A value the receiver does not
+// know reads as UNSPECIFIED, which the control plane shows as unknown.
+enum StreamBindingState {
+  STREAM_BINDING_STATE_UNSPECIFIED = 0;
+  STREAM_BINDING_PENDING = 1;      // Desired, not bound yet
+  STREAM_BINDING_FAILED = 2;       // The last bind attempt failed
+}
+
+// One binding a node holds and has not bound. The failure fields are
+// set for FAILED only. The kind is a string of [a-z_] (at most 32
+// bytes) rather than an enum: the kinds are the stream plane's, and a
+// receiver maps one it does not know to "other". The OS error is at
+// most 256 bytes with no control character; the stream id at most 64
+// bytes of [A-Za-z0-9-]. One malformed binding drops the whole report.
+message StreamBindingReport {
+  string stream_id = 1;
+  int32 state = 2;                 // A StreamBindingState
+  string kind = 3;
+  string os_error = 4;
+  uint32 port = 5;                 // At most 65535, FAILED only
+  uint64 failed_since_ms = 6;      // Unix ms of the entry into FAILED
+}
+
+// A node's stream plane (Story 12.2 D-e, D-i): what the control plane
+// shows per node and checks stream writes against. Session state, like
+// NodeResources. Only the bindings that are not bound are listed, at
+// most 256, so the report does not grow with the stream count; a
+// targeted stream the node does not list is bound while the node is in
+// sync with the control plane, and unknown while it drifts.
+message StreamPlaneReport {
+  uint64 fd_limit = 1;             // Soft RLIMIT_NOFILE, 0 if unreadable
+  uint32 worker_count = 2;         // 1 in single-process mode
+  uint64 listen_sockets_used = 3;  // One per port
+  uint64 worker_fds_committed = 4;
+  uint64 supervisor_fds_committed = 5;
+  uint32 bound_count = 6;
+  repeated StreamBindingReport bindings = 7;
+  bool truncated = 8;              // More were not bound than listed
+  // Story 12.5: usable UDP source ports per source address, at most
+  // 65535; absent when the node cannot read its port range, and from a
+  // node before Story 12.5, either checked on its fds alone.
+  optional uint64 usable_source_ports = 9;
+}
+
 message Heartbeat {
   uint64 timestamp_ms = 1;
   uint64 applied_generation = 2;
   string applied_hash = 3;
   bool break_glass = 4;
   NodeResources resources = 5;    // Absent when the node has no sampler
+  // Story 12.1: absent from a 1.10.x follower, which a 1.11.0 control
+  // plane reads as "not reported"; a 1.10.x control plane skips it.
+  ReservedPortsReport reserved_ports = 6;
+  // Story 12.2: absent from a 1.10.x follower and from a node with no
+  // follower runtime, read as "not reported"; a 1.10.x control plane
+  // skips it.
+  StreamPlaneReport stream_plane = 7;
 }
 
 message HeartbeatAck {

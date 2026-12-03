@@ -28,6 +28,8 @@ export interface ApplyResult {
   label: string;
   success: boolean;
   error?: string;
+  /** Done, but not as the nginx configuration asked. */
+  warning?: string;
   routeId?: string;
 }
 

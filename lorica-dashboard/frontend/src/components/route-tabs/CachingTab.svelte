@@ -4,23 +4,46 @@
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
+  import ConfirmDialog from '../ConfirmDialog.svelte';
   import { validateHttpHeaderNameList } from '../../lib/validators';
+  import { api } from '../../lib/api';
+  import { canWrite } from '../../lib/auth';
+  import { showToast } from '../../lib/toast';
 
   interface Props {
     form: RouteFormState;
     importedFields?: Set<string>;
+    /** The persisted route id, or `null` for a route not saved yet. */
+    routeId?: string | null;
   }
 
-  let { form = $bindable(), importedFields }: Props = $props();
+  let { form = $bindable(), importedFields, routeId = null }: Props = $props();
 
-  function numErr(raw: number | string, min: number, max: number, label: string): string | null {
-    const str = String(raw).trim();
-    if (str === '') return null;
-    const n = Number(str);
-    if (!Number.isInteger(n) || n < min || n > max) {
-      return `${label} must be an integer in ${min}..${max}`;
+  // These fields are number-typed and required: a cleared input binds
+  // `null`, which is no value.
+  function numErr(raw: number | null, min: number, max: number, label: string, integer = true): string | null {
+    if (raw === null || !Number.isFinite(raw)) return `${label} is required`;
+    if ((integer && !Number.isInteger(raw)) || raw < min || raw > max) {
+      return `${label} must be ${integer ? 'an integer' : 'a number'} in ${min}..${max}`;
     }
     return null;
+  }
+
+  let showPurgeConfirm = $state(false);
+  let purging = $state(false);
+
+  async function purgeCache() {
+    showPurgeConfirm = false;
+    if (!routeId) return;
+    purging = true;
+    const res = await api.purgeRouteCache(routeId);
+    purging = false;
+    if (res.error) {
+      showToast(`Cache purge failed: ${res.error.message}`, 'error');
+      return;
+    }
+    const cleared = res.data?.entries_cleared ?? 0;
+    showToast(`Cache purged: ${cleared} ${cleared === 1 ? 'entry' : 'entries'} cleared`, 'success');
   }
   let ttlError = $state<string | null>(null);
   let maxMbError = $state<string | null>(null);
@@ -28,7 +51,7 @@
   let staleErrorError = $state<string | null>(null);
   let varyError = $state<string | null>(null);
   function checkTtl() { ttlError = numErr(form.cache_ttl_s, 0, 31_536_000, 'value'); }
-  function checkMaxMb() { maxMbError = numErr(form.cache_max_mb, 0, 131_072, 'value'); }
+  function checkMaxMb() { maxMbError = numErr(form.cache_max_mb, 0, 131_072, 'value', false); }
   function checkStaleReval() { staleRevalError = numErr(form.stale_while_revalidate_s, 0, 86_400, 'value'); }
   function checkStaleError() { staleErrorError = numErr(form.stale_if_error_s, 0, 86_400, 'value'); }
   function checkVary() { varyError = validateHttpHeaderNameList(form.cache_vary_headers); }
@@ -76,7 +99,8 @@
         <div class="warn-banner" role="note">
           <strong>Caching + response body rewrite are mutually exclusive.</strong>
           This route has response-rewrite rules configured (Transform &rarr; Response body rewrite).
-          With caching on, rewrites are silently skipped so cached bytes do not drift from the active rules.
+          With caching on, rewrites are silently skipped so cached bytes do not drift from the active rules,
+          and with compression on, the responses a rewrite would have edited go out uncompressed.
           Turn caching off or clear the rewrite rules to use either feature.
         </div>
       {/if}
@@ -107,9 +131,9 @@
             <FieldHelpButton fieldLabel="Cache max size" onhelp={() => { activeHelp = 'cache_max_mb'; }} />
           </label>
           {#if isImported('cache_max_mb')}<span class="imported-badge">imported</span>{/if}
-          <input id="cache-max-mb" type="number" min="0" max="131072" bind:value={form.cache_max_mb} placeholder="50" onblur={checkMaxMb} oninput={checkMaxMb} />
+          <input id="cache-max-mb" type="number" min="0" max="131072" step="any" bind:value={form.cache_max_mb} placeholder="50" onblur={checkMaxMb} oninput={checkMaxMb} />
           {#if maxMbError}<span class="field-error" role="alert">{maxMbError}</span>{/if}
-          <span class="hint">Hard cap on total cache footprint for this route.</span>
+          <span class="hint">Largest single response cached; a bigger one is passed through uncached. 0 = no per-response cap.</span>
         </div>
       </div>
 
@@ -156,7 +180,42 @@
       </div>
     </div>
   </section>
+
+  {#if routeId && $canWrite}
+    <!-- ============ Purge ============ -->
+    <section class="subsection">
+      <SubsectionHeader
+        title="Purge"
+        description="Empty the response cache now, so the next requests are fetched from the backend."
+        accent="red"
+      />
+      <div class="subsection-body">
+        <div class="form-group">
+          <button type="button" class="btn btn-danger" disabled={purging} onclick={() => { showPurgeConfirm = true; }}>
+            {purging ? 'Purging...' : 'Purge cache'}
+          </button>
+          <span class="hint">
+            Cache entries are keyed by host, path and query, not by route, so this
+            empties the whole response cache: every route's entries, not only this
+            one's. Not available when Lorica runs with <code>--workers</code>, where
+            each worker holds its own cache.
+          </span>
+        </div>
+      </div>
+    </section>
+  {/if}
 </div>
+
+{#if showPurgeConfirm}
+  <ConfirmDialog
+    title="Purge the response cache?"
+    message="This empties the whole response cache, every route's entries included. The next requests on every cached route go to their backends."
+    confirmLabel="Purge"
+    confirmStyle="danger"
+    onconfirm={purgeCache}
+    oncancel={() => { showPurgeConfirm = false; }}
+  />
+{/if}
 
 {#if activeHelp === 'section:cache_config'}
   <HelpModal title="Cache config" onclose={() => { activeHelp = null; }}>
@@ -255,18 +314,16 @@
 {:else if activeHelp === 'cache_max_mb'}
   <HelpModal title="Cache max size" onclose={() => { activeHelp = null; }}>
     <p>
-      Hard cap on total cached bytes for this route (in megabytes).
-      When the cache fills, Lorica evicts entries LRU-style until
-      there is room.
+      The largest single response this route caches, in megabytes. A
+      response bigger than this is served normally but not stored. It
+      is not a budget for the route's whole footprint: every route
+      shares one in-memory cache, bounded globally and evicted LRU-style.
     </p>
     <p>
-      Size the cap to your working set: too small means thrash
-      (every request pushes out another useful entry); too large
-      means memory pressure. 10-100 MB per route is typical for
-      text-heavy responses; 500-1000 MB for asset-heavy routes.
-      Setting <code>0</code> disables the per-entry size cap
-      entirely - the global in-memory LRU still bounds the whole
-      cache, but individual responses of any size are admitted.
+      Raise it for routes serving large assets you want cached; keep it
+      low so one big download cannot push many small useful entries out.
+      Setting <code>0</code> removes the per-response cap: responses of
+      any size are admitted.
     </p>
   </HelpModal>
 {:else if activeHelp === 'stale_while_revalidate_s'}
@@ -408,7 +465,7 @@
     font-weight: 600;
     text-transform: uppercase;
     background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
     margin-left: 0.375rem;
     vertical-align: middle;
   }

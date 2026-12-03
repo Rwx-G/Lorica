@@ -4,6 +4,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::automation_environment::ManagedBy;
+use super::compression::{
+    default_compression_encodings, default_compression_level, validate_compression_settings,
+    CompressionEncoding,
+};
 use super::enums::{HeaderMatchType, LoadBalancing, PathMatchType, WafMode};
 
 /// Per-path override that layers on top of a [`Route`]. A matching rule
@@ -524,6 +528,30 @@ pub struct MtlsConfig {
     pub allowed_organizations: Vec<String>,
 }
 
+/// Whether a verified client certificate whose subject carries the
+/// `O=` values `presented` passes the allowlist `allowed`: an empty
+/// allowlist admits every verified certificate, otherwise one presented
+/// value must equal one listed value, whole and case-sensitively.
+///
+/// The one predicate a route's mTLS check (`evaluate_mtls` in the binary)
+/// and a terminating stream's client verification (Story 12.4, D-h)
+/// share. Neither applies it to a client that presented no certificate.
+///
+/// ```
+/// use lorica_config::models::organizations_admitted;
+/// let allowed = vec!["Acme".to_string()];
+/// assert!(organizations_admitted(&[], &["Anyone".to_string()]));
+/// assert!(organizations_admitted(&allowed, &["Other".to_string(), "Acme".to_string()]));
+/// assert!(!organizations_admitted(&allowed, &["acme".to_string()]));
+/// assert!(!organizations_admitted(&allowed, &[]));
+/// ```
+pub fn organizations_admitted(allowed: &[String], presented: &[String]) -> bool {
+    allowed.is_empty()
+        || allowed
+            .iter()
+            .any(|listed| presented.iter().any(|value| value == listed))
+}
+
 /// Canary traffic split: send `weight_percent` of a route's requests to
 /// a specific backend group, the rest fall through to the next split or
 /// (if cumulative weights < 100) to the route's default backends.
@@ -723,10 +751,32 @@ pub struct Route {
     /// CORS preflight `Access-Control-Max-Age` in seconds.
     #[serde(default)]
     pub cors_max_age_s: Option<i32>,
-    /// Enables gzip / deflate response compression.
+    /// Compresses eligible responses with one of
+    /// `compression_encodings`, at that encoding's level.
     #[serde(default = "default_compression_enabled")]
     pub compression_enabled: bool,
-    /// Number of upstream retry attempts on idempotent methods.
+    /// The content codings compression may use, most preferred first.
+    /// A response is encoded with the first of them the client accepts
+    /// (a quality above zero in its `Accept-Encoding`), whatever order
+    /// the client lists them in. Never empty, never a coding twice
+    /// ([`validate_compression_settings`]).
+    #[serde(default = "default_compression_encodings")]
+    pub compression_encodings: Vec<CompressionEncoding>,
+    /// The gzip level, within [`CompressionEncoding::levels`].
+    #[serde(default = "default_compression_level")]
+    pub compression_gzip_level: u32,
+    /// The Brotli quality, within [`CompressionEncoding::levels`].
+    #[serde(default = "default_compression_level")]
+    pub compression_brotli_level: u32,
+    /// The zstd level, within [`CompressionEncoding::levels`].
+    #[serde(default = "default_compression_level")]
+    pub compression_zstd_level: u32,
+    /// Retries after a failed upstream attempt: `N` makes up to `N + 1`
+    /// attempts and `0` never retries. A failed connection is retried
+    /// for any listed method; a reused keep-alive connection the backend
+    /// closed before answering, only for an idempotent one. A response,
+    /// 5xx included, and a timeout after the request was sent are never
+    /// retried. `None` leaves the proxy's own fail-safe.
     #[serde(default)]
     pub retry_attempts: Option<u32>,
     /// Enables the in-proxy response cache on this route.
@@ -785,8 +835,8 @@ pub struct Route {
     /// Cache-Control `stale-if-error` window in seconds.
     #[serde(default = "default_stale_if_error_s")]
     pub stale_if_error_s: i32,
-    /// HTTP methods the retry logic is allowed to re-issue. Defaults
-    /// to `GET` / `HEAD` / `OPTIONS` when empty.
+    /// HTTP methods `retry_attempts` applies to; a method not listed
+    /// is never retried. Empty lists every method.
     #[serde(default)]
     pub retry_on_methods: Vec<String>,
     /// When true, the route returns 503 on every request without
@@ -999,6 +1049,66 @@ pub struct GeoIpConfig {
 }
 
 impl GeoIpConfig {
+    /// The most country codes a list holds once normalised: every ISO
+    /// 3166-1 code fits, with room to spare.
+    pub const COUNTRIES_MAX: usize = 300;
+
+    /// The list in the form it is stored and matched in, or why it is
+    /// refused: each code two ASCII letters, uppercased, deduplicated,
+    /// blank entries dropped, at most [`GeoIpConfig::COUNTRIES_MAX`]; an
+    /// allowlist left empty is refused, since it would block every
+    /// client. The one rule the route handlers and `Stream::validate`
+    /// apply, so a GeoIP list reaching the store by import or
+    /// replication is held to what the API holds it to.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, naming `geoip.countries`.
+    ///
+    /// ```rust
+    /// use lorica_config::models::{GeoIpConfig, GeoIpMode};
+    ///
+    /// let raw = GeoIpConfig { mode: GeoIpMode::Denylist, countries: vec![" us ".into(), "US".into(), "fr".into()] };
+    /// assert_eq!(raw.normalised().unwrap().countries, vec!["US", "FR"]);
+    /// let empty = GeoIpConfig { mode: GeoIpMode::Allowlist, countries: Vec::new() };
+    /// assert!(empty.normalised().is_err());
+    /// ```
+    pub fn normalised(&self) -> Result<GeoIpConfig, String> {
+        let mut countries: Vec<String> = Vec::with_capacity(self.countries.len());
+        for raw in &self.countries {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(format!(
+                    "geoip.countries: '{trimmed}' is not a valid ISO 3166-1 alpha-2 code"
+                ));
+            }
+            let upper = trimmed.to_ascii_uppercase();
+            if !countries.contains(&upper) {
+                countries.push(upper);
+            }
+        }
+        if self.mode == GeoIpMode::Allowlist && countries.is_empty() {
+            return Err(
+                "geoip.countries: allowlist mode with empty country list would block every \
+                 request. Use denylist mode or add at least one country"
+                    .to_string(),
+            );
+        }
+        if countries.len() > Self::COUNTRIES_MAX {
+            return Err(format!(
+                "geoip.countries: at most {} entries allowed",
+                Self::COUNTRIES_MAX
+            ));
+        }
+        Ok(GeoIpConfig {
+            mode: self.mode,
+            countries,
+        })
+    }
+
     /// Decide whether a given `country` (ISO 3166-1 alpha-2, any case)
     /// should be blocked by this filter. Pure / side-effect-free so
     /// the request filter can call it directly and unit tests can
@@ -1196,6 +1306,36 @@ pub fn validate_node_selector_names(names: &[String]) -> Result<(), String> {
 }
 
 impl Route {
+    /// The level `encoding` is compressed at on this route, brought into
+    /// [`CompressionEncoding::levels`]. Every writer validates the
+    /// stored value; the clamp is for a row that reached the database
+    /// some other way, so it reaches no encoder out of range.
+    pub fn compression_level(&self, encoding: CompressionEncoding) -> u32 {
+        let levels = encoding.levels();
+        self.stored_compression_level(encoding)
+            .clamp(*levels.start(), *levels.end())
+    }
+
+    /// Applies [`validate_compression_settings`] to this route's
+    /// compression fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule's message for the first field that breaks it.
+    pub fn validate_compression(&self) -> Result<(), String> {
+        validate_compression_settings(&self.compression_encodings, |encoding| {
+            self.stored_compression_level(encoding)
+        })
+    }
+
+    fn stored_compression_level(&self, encoding: CompressionEncoding) -> u32 {
+        match encoding {
+            CompressionEncoding::Gzip => self.compression_gzip_level,
+            CompressionEncoding::Brotli => self.compression_brotli_level,
+            CompressionEncoding::Zstd => self.compression_zstd_level,
+        }
+    }
+
     /// The route as an operator names it: its hostname, followed by its
     /// path prefix unless the route answers on the whole host:
     /// `app.example.com`, `app.example.com/api`.

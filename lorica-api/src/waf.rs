@@ -243,7 +243,8 @@ pub(crate) async fn waf_stats(
     }))
 }
 
-/// GET /api/v1/waf/rules - list all WAF rules with enabled/disabled status
+/// GET /api/v1/waf/rules - list all WAF rules with enabled/disabled status,
+/// and every category an event can carry (what the events filter offers)
 pub async fn get_waf_rules(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -254,10 +255,15 @@ pub async fn get_waf_rules(
     };
     let total = rules.len();
     let enabled = rules.iter().filter(|r| r.enabled).count();
+    let categories: Vec<&str> = lorica_waf::RuleCategory::ALL
+        .iter()
+        .map(lorica_waf::RuleCategory::as_str)
+        .collect();
     Ok(json_data(serde_json::json!({
         "rules": rules,
         "total": total,
         "enabled": enabled,
+        "categories": categories,
     })))
 }
 
@@ -269,6 +275,10 @@ pub struct RuleToggleRequest {
 }
 
 /// PUT /api/v1/waf/rules/:id - enable or disable a specific rule
+///
+/// The store is written first and the engine only once it holds: the
+/// workers, the next restart and a follower all read the store, so a
+/// toggle the store refused must not show as applied here.
 pub async fn toggle_waf_rule(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -282,24 +292,22 @@ pub async fn toggle_waf_rule(
         .as_ref()
         .ok_or_else(|| ApiError::BadRequest("WAF engine not initialized".into()))?;
 
-    let found = if body.enabled {
-        engine.enable_rule(rule_id)
-    } else {
-        engine.disable_rule(rule_id)
-    };
-
-    if !found {
+    if !engine.list_rules().iter().any(|r| r.id == rule_id) {
         return Err(ApiError::NotFound(format!("rule {rule_id} not found")));
     }
-
-    // Persist disabled rules so they survive restarts (best-effort,
-    // as before: a store error does not fail the toggle)
-    {
-        let disabled_ids = engine.disabled_rule_ids();
-        let _ = db_blocking(&state.store, move |store| {
-            store.save_waf_disabled_rules(&disabled_ids)
-        })
-        .await;
+    let mut disabled_ids = engine.disabled_rule_ids();
+    disabled_ids.retain(|id| *id != rule_id);
+    if !body.enabled {
+        disabled_ids.push(rule_id);
+    }
+    db_blocking(&state.store, move |store| {
+        store.save_waf_disabled_rules(&disabled_ids)
+    })
+    .await?;
+    if body.enabled {
+        engine.enable_rule(rule_id);
+    } else {
+        engine.disable_rule(rule_id);
     }
 
     state.notify_config_changed();
@@ -380,7 +388,21 @@ pub struct CreateCustomRuleRequest {
     pub severity: Option<u8>,
 }
 
+/// The categories a custom rule can take: every rule category but the
+/// one blocklist hits are recorded under.
+pub fn custom_rule_categories() -> Vec<&'static str> {
+    lorica_waf::RuleCategory::ALL
+        .iter()
+        .filter(|c| **c != lorica_waf::RuleCategory::IpBlocklist)
+        .map(lorica_waf::RuleCategory::as_str)
+        .collect()
+}
+
 /// POST /api/v1/waf/rules/custom - create a user-defined WAF rule
+///
+/// Validated in full (category, pattern, an id no custom rule holds)
+/// before anything is written, then written to the store before the
+/// engine, for the reason [`toggle_waf_rule`] gives.
 pub async fn create_custom_rule(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -397,41 +419,57 @@ pub async fn create_custom_rule(
         .category
         .parse::<lorica_waf::RuleCategory>()
         .map_err(|e| ApiError::BadRequest(format!("invalid category: {e}")))?;
+    if category == lorica_waf::RuleCategory::IpBlocklist {
+        return Err(ApiError::BadRequest(
+            "invalid category: ip_blocklist is reserved for IP blocklist hits".into(),
+        ));
+    }
+    lorica_waf::WafEngine::compile_custom_pattern(&body.pattern).map_err(ApiError::BadRequest)?;
+    let severity = body.severity.unwrap_or(3);
+    // Stored under the canonical name, whichever spelling was sent.
+    let category_name = category.as_str();
 
-    // Captured before `body` moves into the persistence closure.
     let audit_after = serde_json::json!({
         "id": body.id,
         "description": body.description.clone(),
-        "category": body.category.clone(),
+        "category": category_name,
         "pattern": body.pattern.clone(),
-        "severity": body.severity.unwrap_or(3),
+        "severity": severity,
     });
 
+    let rule_id = body.id;
+    let stored_description = body.description.clone();
+    let stored_pattern = body.pattern.clone();
+    db_blocking(&state.store, move |store| {
+        if store
+            .load_waf_custom_rules()?
+            .iter()
+            .any(|(id, ..)| *id == rule_id)
+        {
+            return Err(ApiError::Conflict(format!(
+                "custom rule {rule_id} already exists"
+            )));
+        }
+        store.save_waf_custom_rule(
+            rule_id,
+            &stored_description,
+            category_name,
+            &stored_pattern,
+            severity,
+            true,
+        )?;
+        Ok(())
+    })
+    .await?;
     engine
         .add_custom_rule(
-            body.id,
+            rule_id,
             body.description.clone(),
             category,
             &body.pattern,
-            body.severity.unwrap_or(3),
+            severity,
         )
         .map_err(ApiError::BadRequest)?;
-
-    // Persist custom rule to DB (best-effort, as before). `body`
-    // moves into the closure; the response fields are kept first.
-    let rule_id = body.id;
-    let description = body.description.clone();
-    let _ = db_blocking(&state.store, move |store| {
-        store.save_waf_custom_rule(
-            body.id,
-            &body.description,
-            &body.category,
-            &body.pattern,
-            body.severity.unwrap_or(3),
-            true,
-        )
-    })
-    .await;
 
     state.notify_config_changed();
 
@@ -448,12 +486,13 @@ pub async fn create_custom_rule(
 
     Ok(json_data(serde_json::json!({
         "id": rule_id,
-        "description": description,
+        "description": body.description,
         "created": true,
     })))
 }
 
-/// GET /api/v1/waf/rules/custom - list user-defined WAF rules
+/// GET /api/v1/waf/rules/custom - list user-defined WAF rules, and the
+/// categories a new one may take.
 pub async fn list_custom_rules(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -466,6 +505,7 @@ pub async fn list_custom_rules(
     Ok(json_data(serde_json::json!({
         "rules": rules,
         "total": total,
+        "categories": custom_rule_categories(),
     })))
 }
 
@@ -482,31 +522,35 @@ pub async fn delete_custom_rule(
         .as_ref()
         .ok_or_else(|| ApiError::BadRequest("WAF engine not initialized".into()))?;
 
-    if engine.remove_custom_rule(rule_id) {
-        // Remove from DB (best-effort, as before)
-        let _ = db_blocking(&state.store, move |store| {
-            store.delete_waf_custom_rule(rule_id)
-        })
-        .await;
-        state.notify_config_changed();
+    db_blocking(&state.store, move |store| {
+        if !store
+            .load_waf_custom_rules()?
+            .iter()
+            .any(|(id, ..)| *id == rule_id)
+        {
+            return Err(ApiError::NotFound(format!("custom rule {rule_id}")));
+        }
+        store.delete_waf_custom_rule(rule_id)?;
+        Ok(())
+    })
+    .await?;
+    engine.remove_custom_rule(rule_id);
+    state.notify_config_changed();
 
-        let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
-        crate::audit::record(
-            &state,
-            &audit_ctx,
-            "waf.custom_rule_delete",
-            ("waf_rule", &rule_id.to_string()),
-            None,
-            None,
-        )
-        .await;
+    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    crate::audit::record(
+        &state,
+        &audit_ctx,
+        "waf.custom_rule_delete",
+        ("waf_rule", &rule_id.to_string()),
+        None,
+        None,
+    )
+    .await;
 
-        Ok(json_data(
-            serde_json::json!({"deleted": true, "id": rule_id}),
-        ))
-    } else {
-        Err(ApiError::NotFound(format!("custom rule {rule_id}")))
-    }
+    Ok(json_data(
+        serde_json::json!({"deleted": true, "id": rule_id}),
+    ))
 }
 
 // ---- IP Blocklist endpoints ----
@@ -536,6 +580,12 @@ pub struct BlocklistToggleRequest {
 }
 
 /// PUT /api/v1/waf/blocklist - enable or disable the IP blocklist
+///
+/// Turning it on fetches the list into this process at once, so the
+/// answer counts what is now enforced; before, the list stayed empty
+/// until the six-hourly refresh. Each worker fetches its own copy when
+/// the reload this signals reaches it ([`apply_waf_state`]). A failed
+/// fetch leaves the blocklist on, empty, and says why in `load_error`.
 pub async fn toggle_blocklist(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -548,28 +598,33 @@ pub async fn toggle_blocklist(
         .as_ref()
         .ok_or_else(|| ApiError::BadRequest("WAF engine not initialized".into()))?;
 
-    engine.ip_blocklist().set_enabled(body.enabled);
-    let count = engine.ip_blocklist().len();
-
-    // Persist blocklist state so it survives restarts (best-effort,
-    // as before: store errors do not fail the toggle)
     let enabled = body.enabled;
-    let _ = db_blocking(&state.store, move |store| {
-        if let Ok(mut settings) = store.get_global_settings() {
-            settings.ip_blocklist_enabled = enabled;
-            let _ = store.update_global_settings(&settings);
-        }
-        Ok::<_, ApiError>(())
+    db_blocking(&state.store, move |store| {
+        let mut settings = store.get_global_settings()?;
+        settings.ip_blocklist_enabled = enabled;
+        store.update_global_settings(&settings)
     })
-    .await;
+    .await?;
+
+    let turned_on = enabled && !engine.ip_blocklist().is_enabled();
+    engine.ip_blocklist().set_enabled(enabled);
+    let load_error = if turned_on {
+        fetch_and_load_blocklist(engine.ip_blocklist()).await.err()
+    } else {
+        None
+    };
+    let count = engine.ip_blocklist().len();
 
     // Notify workers so they apply the new blocklist state
     state.notify_config_changed();
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "enabled": body.enabled,
         "ip_count": count,
     });
+    if let Some(reason) = &load_error {
+        payload["load_error"] = serde_json::Value::String(reason.clone());
+    }
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
         &state,
@@ -582,6 +637,68 @@ pub async fn toggle_blocklist(
     .await;
 
     Ok(json_data(payload))
+}
+
+/// What [`apply_waf_state`] changed that its caller has to act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WafStateApplied {
+    /// The IP blocklist went from off to on: the list itself is not in
+    /// the store and has to be fetched.
+    pub blocklist_turned_on: bool,
+}
+
+/// Bring `engine` in line with the WAF state `store` holds: the IP
+/// blocklist's enable flag, the disabled built-in rules and the custom
+/// rules.
+///
+/// Every process that evaluates requests or answers the WAF API calls
+/// it, at start and on every configuration change, so a change written
+/// by another process (the API in supervisor mode, replication on a
+/// follower) reaches this one's engine. A part the store cannot read
+/// is left as it was, and logged.
+pub fn apply_waf_state(
+    store: &lorica_config::ConfigStore,
+    engine: &lorica_waf::WafEngine,
+) -> WafStateApplied {
+    let mut blocklist_turned_on = false;
+    match store.get_global_settings() {
+        Ok(settings) => {
+            let blocklist = engine.ip_blocklist();
+            blocklist_turned_on = settings.ip_blocklist_enabled && !blocklist.is_enabled();
+            blocklist.set_enabled(settings.ip_blocklist_enabled);
+        }
+        Err(e) => tracing::warn!(error = %e, "WAF state: settings unreadable, blocklist flag kept"),
+    }
+    match store.load_waf_disabled_rules() {
+        Ok(ids) => engine.set_disabled_rules(&ids),
+        Err(e) => tracing::warn!(error = %e, "WAF state: disabled rules unreadable, kept"),
+    }
+    match store.load_waf_custom_rules() {
+        Ok(rows) => {
+            let rules = rows
+                .into_iter()
+                .map(|(id, description, category, pattern, severity, enabled)| {
+                    lorica_waf::CustomRule {
+                        id,
+                        description,
+                        category: category
+                            .parse()
+                            .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation),
+                        pattern,
+                        severity,
+                        enabled,
+                    }
+                })
+                .collect();
+            for (id, reason) in engine.replace_custom_rules(rules) {
+                tracing::warn!(rule_id = id, %reason, "WAF state: custom rule left out");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "WAF state: custom rules unreadable, kept"),
+    }
+    WafStateApplied {
+        blocklist_turned_on,
+    }
 }
 
 /// Fetch and load the blocklist from the remote URL.
@@ -621,7 +738,14 @@ pub async fn fetch_and_load_blocklist(
     Ok(blocklist.load_from_text(&text))
 }
 
+/// The code of a blocklist reload whose fetch failed (502): the reason
+/// names the source's answer, which an operator can act on.
+pub const BLOCKLIST_FETCH_FAILED: &str = "blocklist_fetch_failed";
+
 /// POST /api/v1/waf/blocklist/reload - reload the IP blocklist from the remote URL
+///
+/// Fetched into this process, then, in supervisor mode, into every
+/// worker, each of which enforces its own copy.
 pub async fn reload_blocklist(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -635,7 +759,17 @@ pub async fn reload_blocklist(
 
     let count = fetch_and_load_blocklist(engine.ip_blocklist())
         .await
-        .map_err(ApiError::Internal)?;
+        .map_err(|reason| {
+            ApiError::coded(
+                http::StatusCode::BAD_GATEWAY,
+                BLOCKLIST_FETCH_FAILED,
+                reason,
+            )
+        })?;
+    // Supervisor mode: each worker holds its own copy of the list.
+    if let Some(directives) = state.worker_directives() {
+        let _ = directives.send(crate::workers::WorkerDirective::RefreshBlocklist);
+    }
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
@@ -659,6 +793,7 @@ pub async fn reload_blocklist(
 ///
 /// Default interval: 6 hours (matching the Data-Shield update frequency).
 /// Only fetches if the blocklist is enabled. Failures are logged, never fatal.
+/// Ends when the process's shutdown begins ([`crate::shutdown`]).
 pub fn spawn_blocklist_refresh(
     engine: std::sync::Arc<lorica_waf::WafEngine>,
     interval: std::time::Duration,
@@ -677,9 +812,7 @@ pub fn spawn_blocklist_refresh(
             }
         }
 
-        loop {
-            tokio::time::sleep(interval).await;
-
+        while crate::shutdown::sleep(interval).await {
             if !engine.ip_blocklist().is_enabled() {
                 tracing::debug!("IP blocklist disabled, skipping refresh");
                 continue;

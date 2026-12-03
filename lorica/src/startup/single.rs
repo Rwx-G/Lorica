@@ -30,6 +30,14 @@ use lorica::reload::reload_proxy_config;
 use crate::cli::Cli;
 use crate::startup;
 use crate::startup::log_store_health::LogStoreRole;
+use crate::startup::stream_plane::{
+    InProcessLink, PlaneRole, PlaneWatch, StoreStreamTable, StreamPlane, StreamPlaneHandle,
+    STREAM_CTL_ACK_TIMEOUT,
+};
+
+/// Messages the in-process stream control channel holds each way. The
+/// driver is stop-and-wait, so one is ever in flight; the rest is slack.
+const STREAM_CHANNEL_CAPACITY: usize = 4;
 use crate::startup::{
     persist_initial_password, restrict_key_permissions, shutdown_signal,
     try_init_otel_from_settings,
@@ -77,7 +85,7 @@ pub(crate) fn run_single_process(cli: Cli) {
 
         // Open the configuration database
         let db_path = data_dir.join("lorica.db");
-        let store = match ConfigStore::open(&db_path, Some(encryption_key)) {
+        let store = match ConfigStore::open(&db_path, Some(encryption_key.clone())) {
             Ok(s) => s,
             Err(e) => {
                 error!(error = %e, "failed to open configuration database");
@@ -193,6 +201,7 @@ pub(crate) fn run_single_process(cli: Cli) {
             notification_history,
             probe_scheduler,
             sla_collector,
+            stream_sla_collector,
         } = startup::start_alerting_stack(&store, &alert_sender, log_store.clone()).await;
         let _log_store_retry = startup::log_store_health::spawn_log_store_retry(
             log_store.clone(),
@@ -282,6 +291,13 @@ pub(crate) fn run_single_process(cli: Cli) {
             &single_task_tracker,
             lorica::capture::CAPTURE_DISABLE_INTERVAL,
         );
+        // The stream engine's breaker is HTTP's local one, keyed
+        // `stream:<id>` (Story 12.3 D-g).
+        let stream_breaker_engine = lorica_proxy.circuit_breaker_engine.clone();
+        // The stream engines judge sources against the very instances
+        // the proxy reads: this resolver is the one the settings reload
+        // hot-swaps (Story 12.6 D-d).
+        let stream_geoip_resolver = Arc::clone(&lorica_proxy.geoip_resolver);
         let backend_conns = Arc::clone(&lorica_proxy.backend_connections);
         let health_backend_conns = Arc::clone(&backend_conns);
         let proxy_cache_hits = Arc::clone(&lorica_proxy.cache_hits);
@@ -294,18 +310,36 @@ pub(crate) fn run_single_process(cli: Cli) {
             lorica::proxy_wiring::compute_pool_size(backend_count)
         };
         info!(pool_size, "upstream keepalive pool size");
-        let server_conf = Arc::new(lorica_core::server::configuration::ServerConf {
-            upstream_crl_file: cli.upstream_crl_file.clone(),
-            upstream_keepalive_pool_size: pool_size,
-            ..Default::default()
-        });
+        // One configuration for the proxy service and the `Server` that
+        // runs it, so Pingora's shutdown waits are Lorica's (Story 12.2
+        // D-f).
+        let lorica_server_conf = || {
+            startup::drain::pingora_server_conf(lorica_core::server::configuration::ServerConf {
+                upstream_crl_file: cli.upstream_crl_file.clone(),
+                upstream_keepalive_pool_size: pool_size,
+                ..lorica_core::server::configuration::ServerConf::new()
+            })
+        };
+        let server_conf = Arc::new(lorica_server_conf());
+        let pingora_conf = lorica_server_conf();
         let mut proxy_service = lorica_proxy::http_proxy_service(&server_conf, lorica_proxy);
         proxy_service.set_connection_filter(
             connection_filter.clone() as Arc<dyn lorica_core::listeners::ConnectionFilter>
         );
+        // Both listeners carry their PROXY protocol policy (Story 12.8)
+        // whatever the stored mode: the mode is read on every accept, and
+        // with it off the endpoint behaves as one without a policy.
+        let proxy_protocol = Arc::clone(connection_filter.proxy_protocol());
         let mut tcp_opts = lorica_core::listeners::TcpSocketOptions::default();
         tcp_opts.so_reuseport = Some(true);
-        proxy_service.add_tcp_with_settings(&format!("0.0.0.0:{}", cli.http_port), tcp_opts);
+        proxy_service.endpoints().add_endpoint_with_proxy_protocol(
+            lorica_core::listeners::ServerAddress::Tcp(
+                format!("0.0.0.0:{}", cli.http_port),
+                Some(tcp_opts),
+            ),
+            None,
+            proxy_protocol.policy(lorica::connection_filter::HttpListener::Http),
+        );
 
         info!(port = cli.http_port, "HTTP proxy listener configured");
 
@@ -345,10 +379,13 @@ pub(crate) fn run_single_process(cli: Cli) {
             }
             let mut tls_tcp_opts = lorica_core::listeners::TcpSocketOptions::default();
             tls_tcp_opts.so_reuseport = Some(true);
-            proxy_service.add_tls_with_settings(
-                &format!("0.0.0.0:{https_port}"),
-                Some(tls_tcp_opts),
-                tls_settings,
+            proxy_service.endpoints().add_endpoint_with_proxy_protocol(
+                lorica_core::listeners::ServerAddress::Tcp(
+                    format!("0.0.0.0:{https_port}"),
+                    Some(tls_tcp_opts),
+                ),
+                Some(tls_settings),
+                proxy_protocol.policy(lorica::connection_filter::HttpListener::Https),
             );
             info!(
                 port = https_port,
@@ -399,6 +436,39 @@ pub(crate) fn run_single_process(cli: Cli) {
         // shutdown drain path.
         let api_task_tracker = single_task_tracker.clone();
         let shutdown_task_tracker = single_task_tracker.clone();
+        // The ports this process's listeners hold outside the cluster
+        // plane, described once: a follower reports them, and the
+        // cluster plane's own ports are added below for the API.
+        let listener_ports = crate::cli::ReservedPorts {
+            management: management_port,
+            http: http_port,
+            https: https_port,
+            cluster: None,
+            enrollment: None,
+            automation: cli
+                .automation_listen
+                .as_deref()
+                .and_then(crate::cli::requested_port),
+        };
+        // The stream plane's registry and budget inputs (Story 12.2):
+        // read here, ahead of the cluster runtime, because a follower
+        // reports them in its heartbeat (D-i); the driver that writes
+        // the registry is built further down, once the role is known.
+        let stream_states = lorica_stream::StreamBindStates::new();
+        let fd_limit = match lorica_worker::stream_sockets::process_fd_limit() {
+            Ok(limit) => {
+                info!(fd_limit = limit, "process fd limit");
+                limit
+            }
+            Err(e) => {
+                // A zero budget refuses every stream with `fd_budget` and
+                // the reason, rather than guessing a limit.
+                error!(error = %e, "process fd limit unreadable; no stream can bind");
+                0
+            }
+        };
+        let api_stream_plane =
+            lorica_api::stream_budget::StreamPlaneState::new(stream_states.clone(), fd_limit, 1);
         // The fleet role (control plane, follower or standalone), shared
         // by both startup modes: see `startup::spawn_cluster_runtime`.
         // Spawned BEFORE the API so AppState carries it.
@@ -413,14 +483,12 @@ pub(crate) fn run_single_process(cli: Cli) {
                 advertise: cluster_advertise,
                 listen_any: cluster_listen_any,
                 reserved: crate::cli::ReservedPorts {
-                    management: management_port,
-                    http: http_port,
-                    https: https_port,
-                    // These are the cluster plane's own binds, and the
-                    // automation API is not started yet, so neither
-                    // port exists for them to collide with.
-                    cluster: None,
+                    // The cluster binds are the plane's own, and the
+                    // automation API is not started yet: the automation
+                    // validator refuses that pair once the plane's
+                    // ports are known.
                     automation: None,
+                    ..listener_ports
                 },
                 // Single-process mode never hot-upgrades (it binds the
                 // management port fresh), so there is nothing to adopt.
@@ -431,6 +499,8 @@ pub(crate) fn run_single_process(cli: Cli) {
                 config_reload: config_reload_tx.clone(),
                 data_dir: data_dir.clone(),
             },
+            listener_ports,
+            api_stream_plane.clone(),
             &store,
             // Single-process: a fleet-wide ban writes the shared
             // data-plane map the request path already reads.
@@ -442,15 +512,14 @@ pub(crate) fn run_single_process(cli: Cli) {
         // only a control plane has a fan-in store, and the retention
         // loop below needs it.
         let fleet_telemetry = match &cluster_runtime {
-            lorica_api::cluster::ClusterRuntime::ControlPlane(runtime) => runtime.telemetry.clone(),
+            lorica_fleet::ClusterRuntime::ControlPlane(runtime) => runtime.telemetry.clone(),
             _ => None,
         };
 
         // Story 10.4 AC #7: collect environments past their expiry.
-        // Gated on the fleet role here and on the stored identity at
-        // every tick; a follower never sweeps, replication does.
+        // Gated on the stored identity at every tick; a follower never
+        // sweeps, replication does, and one that leaves starts to.
         let _environment_reaper = startup::environment_reaper::spawn_environment_reaper(
-            &cluster_runtime,
             Arc::clone(&store),
             log_store.clone(),
             config_reload_tx.clone(),
@@ -461,12 +530,138 @@ pub(crate) fn run_single_process(cli: Cli) {
         let automation_listen = cli.automation_listen.clone();
         let automation_listen_any = cli.automation_listen_any;
         let automation_store = Arc::clone(&store);
-        // Read before the plane moves out of scope: the automation
-        // bind must not land on the port the cluster plane just took.
-        let cluster_operational_port: Option<u16> =
-            cluster_plane.as_ref().map(|plane| plane.operational_port());
+        // Read before the plane moves out of scope: the automation bind
+        // must not land on a port the cluster plane just took, and the
+        // API checks streams against every port of this process.
+        let process_reserved_ports = crate::cli::ReservedPorts {
+            cluster: cluster_plane.as_ref().map(|plane| plane.operational_port()),
+            enrollment: cluster_plane.as_ref().map(|plane| plane.enrollment_port()),
+            ..listener_ports
+        };
         let oidc_verifier = build_oidc_verifier();
 
+        // The stream plane, single-process (D-k): the supervisor's
+        // reconcile code driving this process's own stream runtime over
+        // an in-process channel, one worker slot. The registry and the
+        // budget inputs are the ones read above, which the API and the
+        // follower's heartbeat read too.
+        let stream_source = match StoreStreamTable::open(&db_path, Some(encryption_key)) {
+            Ok(source) => Arc::new(source),
+            Err(e) => {
+                error!(error = %e, "failed to open the stream table");
+                std::process::exit(1);
+            }
+        };
+        let (stream_peer, stream_transport) =
+            lorica_stream::ControlTransport::in_process_pair(STREAM_CHANNEL_CAPACITY);
+        // Stream observability (Story 12.9): this process is the whole
+        // node, so it writes the rows, judges the SLA, renders its own
+        // counters at scrape and raises the stream alerts itself.
+        let stream_role = PlaneRole::of(&cluster_runtime);
+        let stream_breaker_threshold = match &stream_breaker_engine {
+            lorica::proxy_wiring::BreakerEngine::Local(breaker) => breaker.threshold(),
+            // Single-process mode builds only its local breaker.
+            lorica::proxy_wiring::BreakerEngine::Rpc { .. } => 0,
+        };
+        let stream_alerts = Arc::new(lorica::stream_alerts::StreamAlerts::new(
+            alert_sender.clone(),
+            stream_role.label(),
+            stream_breaker_threshold,
+        ));
+        let stream_observer = Arc::new(lorica::stream_log::StreamLogObserver::new(
+            log_store.clone(),
+            Arc::clone(&stream_sla_collector),
+        ));
+        // The TCP engine (Story 12.3) and the UDP engine (Story 12.5),
+        // over one selector and one resolver cache. TLS streams terminate
+        // on the resolver the HTTPS listener answers from, which the
+        // reload loop below swaps on every certificate change (Story
+        // 12.4). Sources are judged by the HTTP listeners' connection
+        // filter, IP blocklist, WAF whitelist and GeoIP resolver, every
+        // one loaded above and reloaded in place by the same paths
+        // (Story 12.6).
+        let stream_engines = lorica::stream_engine::stream_engines(
+            Arc::new(
+                lorica::stream_engine::StreamBreakerGate::with_engine(stream_breaker_engine)
+                    .with_alerts(Arc::clone(&stream_alerts)),
+            ),
+            Arc::new(lorica::stream_engine::HickoryResolve::from_system_conf()),
+            Some(process_reserved_ports),
+            lorica::stream_engine::stream_tls_parts(Arc::clone(&cert_resolver)),
+            Arc::new(lorica::stream_engine::StreamSourceGate::new(
+                Arc::clone(&connection_filter),
+                Arc::clone(&waf_engine),
+                Arc::clone(&proxy_config),
+                stream_geoip_resolver,
+            )),
+            stream_observer,
+        );
+        let stream_counters = Arc::clone(&stream_engines.counters);
+        lorica_api::stream_metrics::stream_metrics()
+            .set_local_counters(Arc::clone(&stream_counters));
+        lorica_api::stream_metrics::stream_metrics().set_bind_states(stream_states.clone());
+        let stream_runtime = match lorica_stream::StreamRuntime::spawn(
+            stream_transport,
+            stream_engines,
+            stream_source as Arc<dyn lorica_stream::StreamTableSource>,
+        ) {
+            Ok(handle) => handle,
+            Err(e) => {
+                error!(error = %e, "failed to start the stream runtime");
+                std::process::exit(1);
+            }
+        };
+        let stream_plane = StreamPlaneHandle::new(
+            StreamPlane::new(
+                vec![(0, InProcessLink(stream_peer))],
+                1,
+                lorica_stream::FdBudget::from_limit(fd_limit),
+                process_reserved_ports,
+                stream_states.clone(),
+                STREAM_CTL_ACK_TIMEOUT,
+            ),
+            Arc::clone(&store),
+            stream_role,
+            Some(log_store.clone()),
+            alert_sender.clone(),
+        )
+        .with_fleet_exit(&cluster_runtime)
+        // The process's counters are the node's: a stream's ceiling
+        // edges are its own.
+        .with_watch(PlaneWatch::new(
+            stream_alerts,
+            lorica_api::stream_metrics::stream_metrics().clone(),
+            move |stream_id| {
+                stream_counters
+                    .snapshot()
+                    .streams
+                    .get(stream_id)
+                    .map_or(0, |s| s.ceiling_reached)
+            },
+        ));
+
+        // Flushed at exit, after the drain (see the stop path below).
+        let exit_sla_collector = Arc::clone(&sla_collector);
+        let exit_stream_sla_collector = Arc::clone(&stream_sla_collector);
+        // A dead stream loop or thread is fatal to the process (Story
+        // 12.2 D-b): systemd restarts it with its streams.
+        let died_log_store = log_store.clone();
+        let died_sla = (
+            Arc::clone(&store),
+            Arc::clone(&sla_collector),
+            Arc::clone(&stream_sla_collector),
+        );
+        if let Err(e) = startup::worker::exit_when_stream_runtime_dies(
+            stream_runtime.died(),
+            move || {
+                lorica::stream_log::flush_rows_at_exit_blocking(&died_log_store);
+                startup::worker::flush_sla_at_exit(&died_sla.0, &died_sla.1, &died_sla.2);
+                lorica::otel::shutdown();
+            },
+        ) {
+            error!(error = %e, "stream runtime watcher not started");
+            std::process::exit(1);
+        }
         let api_handle = tokio::spawn(async move {
             let state = AppState {
                 store: api_store.clone(),
@@ -477,6 +672,7 @@ pub(crate) fn run_single_process(cli: Cli) {
                 data_dir: PathBuf::from(&cli.data_dir),
                 http_port: cli.http_port,
                 https_port: cli.https_port,
+                reserved_ports: process_reserved_ports,
                 config_reload_tx: Some(config_reload_tx),
                 // Single-process: the API shares the proxy's in-process
                 // handles directly. No supervisor, so the hot-upgrade
@@ -496,6 +692,7 @@ pub(crate) fn run_single_process(cli: Cli) {
                 acme_challenge_store: Some(acme_challenge_store),
                 pending_dns_challenges: std::sync::Arc::new(dashmap::DashMap::new()),
                 sla_collector: Some(Arc::clone(&sla_collector)),
+                stream_sla_collector: Some(Arc::clone(&stream_sla_collector)),
                 load_test_engine: Some(Arc::clone(&load_test_engine)),
                 notification_history: Some(notification_history),
                 log_store: api_log_store,
@@ -507,6 +704,7 @@ pub(crate) fn run_single_process(cli: Cli) {
                 renewals: Arc::new(lorica_api::acme::RenewalLedger::new()),
                 automation_writes: lorica_api::middleware::rate_limit::RateLimiter::new(),
                 adcs: lorica_api::adcs::AdcsRuntime::new(Some(alert_sender.clone())),
+                stream_plane: api_stream_plane,
             };
 
             // The automation API rides the same `AppState` as the
@@ -520,13 +718,7 @@ pub(crate) fn run_single_process(cli: Cli) {
                 startup::automation::AutomationOptions {
                     automation_listen,
                     listen_any: automation_listen_any,
-                    reserved: crate::cli::ReservedPorts {
-                        management: management_port,
-                        http: http_port,
-                        https: https_port,
-                        cluster: cluster_operational_port,
-                        automation: None,
-                    },
+                    reserved: process_reserved_ports,
                     inherited: Vec::new(),
                     handoff: Arc::new(startup::automation::AutomationHandoff::default()),
                 },
@@ -556,6 +748,7 @@ pub(crate) fn run_single_process(cli: Cli) {
             // Only a control plane holds a fan-in store; every other
             // role passes `None` and the per-node quota is skipped.
             fleet_telemetry,
+            lorica_api::shutdown::token(),
         );
 
 
@@ -572,8 +765,13 @@ pub(crate) fn run_single_process(cli: Cli) {
         let reload_connection_filter = Arc::clone(&connection_filter);
         let reload_mtls_fp = Arc::clone(&mtls_installed_fingerprint);
         let reload_notify_dispatcher = Arc::clone(&notify_dispatcher);
+        let reload_stream_plane = stream_plane.clone();
         let _reload_handle = tokio::spawn(async move {
             while config_reload_rx.changed().await.is_ok() {
+                // D-d around this process's commit: stream bindings no
+                // longer desired are detached before it, new ones bound
+                // after it.
+                reload_stream_plane.before_commit().await;
                 if let Err(e) = lorica::reload::reload_proxy_config_with_mtls(
                     &reload_store,
                     &reload_config,
@@ -588,6 +786,7 @@ pub(crate) fn run_single_process(cli: Cli) {
                 reload_probe_scheduler.reload().await;
                 reload_sla_collector.load_configs(&*reload_store.lock().await);
                 startup::reload_notify_dispatcher(&reload_store, &reload_notify_dispatcher).await;
+                reload_stream_plane.after_commit().await;
             }
         });
 
@@ -595,24 +794,34 @@ pub(crate) fn run_single_process(cli: Cli) {
         // supervisor mode (audit H-9, see
         // `startup::spawn_health_check_loop`). Single-process mode
         // passes direct backend-connection handles for drain
-        // monitoring and has no workers to notify on a status flip.
+        // monitoring and has no workers to notify on a status flip; its
+        // own stream table is refreshed on one (Story 12.3 D-i).
         let health_handle = startup::spawn_health_check_loop(
             &store,
             &proxy_config,
             Some(health_backend_conns),
             health_alert_sender2,
             None,
+            Some(stream_plane.refresh_hook()),
         )
         .await;
 
-        // Run the proxy engine in a dedicated thread
+        // Run the proxy engine in a dedicated thread. `run`, not
+        // `run_forever`: the latter's `exit(0)` at the end of Pingora's
+        // grace would race the stop path below, which owns the exit.
         let _proxy_thread = std::thread::spawn(move || {
-            let mut server =
-                lorica_core::server::Server::new(None).expect("failed to create proxy server");
+            let mut server = lorica_core::server::Server::new_with_opt_and_conf(None, pingora_conf);
             server.bootstrap();
             server.add_service(proxy_service);
-            server.run_forever();
+            server.run(lorica_core::server::RunArgs::default());
         });
+
+        // The first stream reconcile runs before READY (D-a), so a start
+        // returns with the stream ports listening; a bind failure is a
+        // state, never a delay.
+        stream_plane.after_commit().await;
+        let _stream_bind_retry = stream_plane.spawn_retry_loop();
+        let _stream_caps_tick = stream_plane.spawn_caps_tick();
 
         // Tell systemd we are accepting. REQUIRED for `Type=notify` or
         // systemd times the unit out and marks the start failed. No-op
@@ -630,6 +839,11 @@ pub(crate) fn run_single_process(cli: Cli) {
         shutdown_signal().await;
 
         info!("Lorica shutting down gracefully");
+        // First, so systemd's stop timeout never cuts the drain below
+        // short (D-f). It renews until the process exits.
+        let _stop_keepalive = startup::drain::start_stop_keepalive(
+            crate::startup::hot_upgrade::notify_socket(),
+        );
 
         // Stop accepting cluster sessions and tear down the established
         // ones before the rest of the process winds down.
@@ -638,6 +852,40 @@ pub(crate) fn run_single_process(cli: Cli) {
         }
         if let Some(follower) = follower_plane.take() {
             follower.shutdown();
+        }
+
+        // Drain (D-f): Pingora stopped accepting on the same signal and
+        // finishes the requests in flight; the stream runtime stops its
+        // loops and drains with `node_shutdown`. The stop waits for both
+        // to be idle, for the setting as it is now at most.
+        let drain = startup::drain::stored_drain_timeout(&*store.lock().await);
+        stream_plane.quiesce(drain).await;
+        let probe = startup::drain::DrainProbe::new(
+            Arc::clone(&active_connections),
+            stream_runtime.tracker().clone(),
+            lorica_worker::stream_ctl::QuiesceReason::Shutdown,
+        );
+        match tokio::task::spawn_blocking(move || {
+            startup::drain::wait_for_drain(&probe, drain, startup::drain::DRAIN_POLL_INTERVAL)
+        })
+        .await
+        {
+            Ok(end) => info!(?end, "drain finished"),
+            Err(e) => warn!(error = %e, "drain watcher failed; stopping without it"),
+        }
+        // Joins the stream thread: every record of the drain, the
+        // `node_shutdown` ones included, has been observed once it returns.
+        stream_runtime.stop();
+        // Then the rows reach the store, before the sinks drain in
+        // `otel::shutdown` below (Story 12.9 D-k).
+        lorica::stream_log::flush_rows_at_exit(&log_store).await;
+        // The SLA flush loops stopped when the stop began; what the drain
+        // recorded since, the open minute included, is merged here.
+        {
+            let store = store.lock().await;
+            let routes = exit_sla_collector.flush_all(&store);
+            let streams = exit_stream_sla_collector.flush_all(&store);
+            info!(routes, streams, "SLA buckets flushed at exit");
         }
 
         // Drain tracked background tasks and cluster units in flight
@@ -696,31 +944,15 @@ async fn restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let s = store.lock().await;
-    if let Ok(settings) = s.get_global_settings() {
-        if settings.ip_blocklist_enabled {
-            waf_engine.ip_blocklist().set_enabled(true);
-            match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
-                Ok(count) => info!(count, "IP blocklist loaded at startup"),
-                Err(e) => warn!(error = %e, "IP blocklist initial load failed"),
-            }
+    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
+    if applied.blocklist_turned_on {
+        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
+            Ok(count) => info!(count, "IP blocklist loaded at startup"),
+            Err(e) => warn!(error = %e, "IP blocklist initial load failed"),
         }
     }
-    if let Ok(disabled_ids) = s.load_waf_disabled_rules() {
-        if !disabled_ids.is_empty() {
-            waf_engine.set_disabled_rules(&disabled_ids);
-            info!(count = disabled_ids.len(), "WAF disabled rules restored");
-        }
-    }
-    if let Ok(custom_rules) = s.load_waf_custom_rules() {
-        for (id, desc, cat, pattern, severity, _enabled) in &custom_rules {
-            let category = cat
-                .parse()
-                .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-            let _ = waf_engine.add_custom_rule(*id, desc.clone(), category, pattern, *severity);
-        }
-        if !custom_rules.is_empty() {
-            info!(count = custom_rules.len(), "WAF custom rules restored");
-        }
-    }
+    // From here every reload re-reads the WAF state, so a change
+    // replication writes reaches this engine (single-process mode
+    // evaluates with the API's engine).
+    lorica::reload::register_waf_engine(Arc::clone(waf_engine));
 }

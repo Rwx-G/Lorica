@@ -18,6 +18,10 @@ pub struct ConfigDiff {
     pub certificates: EntityDiff,
     /// Per-entity diff for the `route_backends` join table.
     pub route_backends: EntityDiff,
+    /// Per-entity diff for the `streams` table (Story 12.1).
+    pub streams: EntityDiff,
+    /// Per-entity diff for the `stream_backends` join table.
+    pub stream_backends: EntityDiff,
     /// Per-entity diff for `notification_configs`.
     pub notification_configs: EntityDiff,
     /// Per-entity diff for `user_preferences`.
@@ -65,6 +69,8 @@ impl ConfigDiff {
             && self.backends.is_empty()
             && self.certificates.is_empty()
             && self.route_backends.is_empty()
+            && self.streams.is_empty()
+            && self.stream_backends.is_empty()
             && self.notification_configs.is_empty()
             && self.user_preferences.is_empty()
             && self.users.is_empty()
@@ -73,7 +79,8 @@ impl ConfigDiff {
 }
 
 impl EntityDiff {
-    fn is_empty(&self) -> bool {
+    /// Returns true if nothing of this entity type is added, modified or removed.
+    pub(crate) fn is_empty(&self) -> bool {
         self.added.is_empty() && self.modified.is_empty() && self.removed.is_empty()
     }
 }
@@ -104,8 +111,22 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         |c| format!("{} ({})", c.domain, c.id),
     );
 
-    let route_backends =
-        diff_route_backends(&store.list_route_backends()?, &incoming.route_backends);
+    let route_backends = diff_links(
+        &store.list_route_backends()?,
+        &incoming.route_backends,
+        |rb| (rb.route_id.clone(), rb.backend_id.clone()),
+    );
+
+    let streams = diff_by_id(
+        &store.list_streams()?,
+        &incoming.streams,
+        |s| s.id.clone(),
+        stream_eq,
+        |s| format!("{} ({})", s.name, s.id),
+    );
+
+    let stream_backends =
+        diff_stream_links(&store.list_stream_backends()?, &incoming.stream_backends);
 
     let notification_configs = diff_by_id(
         &store.list_notification_configs()?,
@@ -138,6 +159,8 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         backends,
         certificates,
         route_backends,
+        streams,
+        stream_backends,
         notification_configs,
         user_preferences,
         users,
@@ -187,15 +210,14 @@ fn diff_by_id<T>(
     }
 }
 
-fn diff_route_backends(current: &[RouteBackend], incoming: &[RouteBackend]) -> EntityDiff {
-    let current_set: HashSet<(String, String)> = current
-        .iter()
-        .map(|rb| (rb.route_id.clone(), rb.backend_id.clone()))
-        .collect();
-    let incoming_set: HashSet<(String, String)> = incoming
-        .iter()
-        .map(|rb| (rb.route_id.clone(), rb.backend_id.clone()))
-        .collect();
+/// Diff two sets of join rows, each read as its `(owner, backend)` pair.
+fn diff_links<T>(
+    current: &[T],
+    incoming: &[T],
+    pair: impl Fn(&T) -> (String, String),
+) -> EntityDiff {
+    let current_set: HashSet<(String, String)> = current.iter().map(&pair).collect();
+    let incoming_set: HashSet<(String, String)> = incoming.iter().map(&pair).collect();
 
     let added: Vec<String> = incoming_set
         .difference(&current_set)
@@ -211,6 +233,27 @@ fn diff_route_backends(current: &[RouteBackend], incoming: &[RouteBackend]) -> E
         modified: Vec::new(),
         removed,
     }
+}
+
+/// [`diff_links`] for stream links, which also carry the backup flag
+/// (Story 12.3, D-f), the rule they serve (Story 12.4, D-d) and their
+/// cap (Story 12.6, D-h): a pair present on both sides that differs in
+/// any of them is modified.
+fn diff_stream_links(current: &[StreamBackend], incoming: &[StreamBackend]) -> EntityDiff {
+    let pair = |sb: &StreamBackend| (sb.stream_id.clone(), sb.backend_id.clone());
+    let mut diff = diff_links(current, incoming, pair);
+    let current_links: std::collections::HashMap<(String, String), &StreamBackend> =
+        current.iter().map(|sb| (pair(sb), sb)).collect();
+    diff.modified = incoming
+        .iter()
+        .filter(|sb| {
+            current_links
+                .get(&pair(sb))
+                .is_some_and(|stored| *stored != *sb)
+        })
+        .map(|sb| format!("{} -> {}", sb.stream_id, sb.backend_id))
+        .collect();
+    diff
 }
 
 fn diff_settings(current: &GlobalSettings, incoming: &GlobalSettings) -> SettingsDiff {
@@ -302,6 +345,20 @@ fn diff_settings(current: &GlobalSettings, incoming: &GlobalSettings) -> Setting
             new_value: incoming.downstream_idle_timeout_s.to_string(),
         });
     }
+    if current.worker_drain_timeout_s != incoming.worker_drain_timeout_s {
+        changes.push(SettingChange {
+            key: "worker_drain_timeout_s".to_string(),
+            old_value: current.worker_drain_timeout_s.to_string(),
+            new_value: incoming.worker_drain_timeout_s.to_string(),
+        });
+    }
+    if current.stream_listen_socket_cap != incoming.stream_listen_socket_cap {
+        changes.push(SettingChange {
+            key: "stream_listen_socket_cap".to_string(),
+            old_value: current.stream_listen_socket_cap.to_string(),
+            new_value: incoming.stream_listen_socket_cap.to_string(),
+        });
+    }
     SettingsDiff { changes }
 }
 
@@ -323,6 +380,11 @@ fn route_eq(a: &Route, b: &Route) -> bool {
         && a.group_name == b.group_name
         && a.node_selector == b.node_selector
         && a.managed_by == b.managed_by
+        && a.compression_enabled == b.compression_enabled
+        && a.compression_encodings == b.compression_encodings
+        && a.compression_gzip_level == b.compression_gzip_level
+        && a.compression_brotli_level == b.compression_brotli_level
+        && a.compression_zstd_level == b.compression_zstd_level
 }
 
 fn backend_eq(a: &Backend, b: &Backend) -> bool {
@@ -335,6 +397,16 @@ fn backend_eq(a: &Backend, b: &Backend) -> bool {
         && a.tls_upstream == b.tls_upstream
         && a.h2_upstream == b.h2_upstream
         && a.managed_by == b.managed_by
+}
+
+/// Whether an import would leave `a` as `b`: every field but the
+/// timestamps, which an export round trip carries and an edit moves.
+fn stream_eq(a: &Stream, b: &Stream) -> bool {
+    Stream {
+        created_at: b.created_at,
+        updated_at: b.updated_at,
+        ..a.clone()
+    } == *b
 }
 
 fn cert_eq(a: &Certificate, b: &Certificate) -> bool {
@@ -360,4 +432,229 @@ fn user_eq(a: &User, b: &User) -> bool {
         && a.password_hash == b.password_hash
         && a.role == b.role
         && a.disabled_at.is_some() == b.disabled_at.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::export_to_toml;
+    use crate::import::parse_toml_for_preview;
+    use crate::models::{sample_stream, sample_stream_backend, sample_stream_id as sid};
+
+    #[test]
+    fn compute_diff_reports_a_changed_udp_setting() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        store
+            .create_stream(&sample_stream("s-dns", "dns", StreamProtocol::Udp, 53))
+            .expect("test setup: stream");
+        let toml_text = export_to_toml(&store).expect("export");
+        let unchanged = parse_toml_for_preview(&toml_text).expect("preview");
+        assert!(compute_diff(&store, &unchanged)
+            .expect("diff")
+            .streams
+            .is_empty());
+        let mut incoming = parse_toml_for_preview(&toml_text).expect("preview");
+        incoming.streams[0]
+            .udp
+            .as_mut()
+            .expect("test setup: udp")
+            .response_bytes_ratio = 4;
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(
+            diff.streams.modified,
+            vec![format!("dns ({})", sid("s-dns"))]
+        );
+    }
+
+    #[test]
+    fn compute_diff_reports_an_added_a_changed_and_a_removed_stream() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        store
+            .create_backend(&sample_stream_backend("b-1", "192.0.2.10:25"))
+            .expect("test setup: backend");
+        for (id, name, port) in [("s-kept", "smtp", 25), ("s-gone", "submission", 587)] {
+            store
+                .create_stream(&sample_stream(id, name, StreamProtocol::Tcp, port))
+                .expect("test setup: stream");
+        }
+        store
+            .set_stream_backends(&sid("s-kept"), &["b-1".to_string()])
+            .expect("test setup: link");
+        let unchanged = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(
+            compute_diff(&store, &unchanged).expect("diff").is_empty(),
+            "an export diffs as no change against its own store"
+        );
+
+        let mut incoming = unchanged;
+        incoming.streams.retain(|s| s.id != sid("s-gone"));
+        let kept = incoming
+            .streams
+            .iter_mut()
+            .find(|s| s.id == sid("s-kept"))
+            .expect("test setup: the kept stream");
+        kept.enabled = false;
+        kept.updated_at = chrono::Utc::now();
+        incoming
+            .streams
+            .push(sample_stream("s-new", "imap", StreamProtocol::Tcp, 143));
+        incoming.stream_backends.clear();
+
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(diff.streams.added, vec![format!("imap ({})", sid("s-new"))]);
+        assert_eq!(
+            diff.streams.modified,
+            vec![format!("smtp ({})", sid("s-kept"))]
+        );
+        assert_eq!(
+            diff.streams.removed,
+            vec![format!("submission ({})", sid("s-gone"))]
+        );
+        assert_eq!(
+            diff.stream_backends.removed,
+            vec![format!("{} -> b-1", sid("s-kept"))]
+        );
+        assert!(!diff.is_empty());
+    }
+
+    #[test]
+    fn compute_diff_reports_the_stream_plane_settings() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(compute_diff(&store, &incoming).expect("diff").is_empty());
+
+        incoming.global_settings.worker_drain_timeout_s = 120;
+        incoming.global_settings.stream_listen_socket_cap = 64;
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        let changed: Vec<(&str, &str, &str)> = diff
+            .global_settings
+            .changes
+            .iter()
+            .map(|c| (c.key.as_str(), c.old_value.as_str(), c.new_value.as_str()))
+            .collect();
+        let drain_default = GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S.to_string();
+        let cap_default = GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP.to_string();
+        assert_eq!(
+            changed,
+            vec![
+                ("worker_drain_timeout_s", drain_default.as_str(), "120"),
+                ("stream_listen_socket_cap", cap_default.as_str(), "64"),
+            ]
+        );
+    }
+
+    #[test]
+    fn compute_diff_reports_an_engine_setting_and_a_backup_flag() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        for (id, address) in [("b-1", "192.0.2.10:25"), ("b-2", "192.0.2.20:25")] {
+            store
+                .create_backend(&sample_stream_backend(id, address))
+                .expect("test setup: backend");
+        }
+        store
+            .create_stream(&sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25))
+            .expect("test setup: stream");
+        store
+            .set_stream_backends(&sid("s-1"), &["b-1".to_string(), "b-2".to_string()])
+            .expect("test setup: links");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(compute_diff(&store, &incoming).expect("diff").is_empty());
+
+        incoming.streams[0].max_connections = 64;
+        let b2 = incoming
+            .stream_backends
+            .iter_mut()
+            .find(|sb| sb.backend_id == "b-2")
+            .expect("test setup: the b-2 link");
+        b2.backup = true;
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(
+            diff.streams.modified,
+            vec![format!("smtp ({})", sid("s-1"))]
+        );
+        assert_eq!(
+            diff.stream_backends.modified,
+            vec![format!("{} -> b-2", sid("s-1"))]
+        );
+        assert!(diff.stream_backends.added.is_empty());
+        assert!(diff.stream_backends.removed.is_empty());
+    }
+
+    #[test]
+    fn compute_diff_reports_a_link_whose_rule_changed() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        for (id, address) in [("b-1", "192.0.2.10:443"), ("b-2", "192.0.2.20:443")] {
+            store
+                .create_backend(&sample_stream_backend(id, address))
+                .expect("test setup: backend");
+        }
+        store
+            .create_stream(&crate::models::sample_tls_stream("s-1", "tls", 443))
+            .expect("test setup: stream");
+        let rule_link = |backend: &str, rule: &str| StreamBackend {
+            rule: Some(rule.to_string()),
+            ..StreamBackend::primary(&sid("s-1"), backend)
+        };
+        store
+            .set_stream_links(
+                &sid("s-1"),
+                &[rule_link("b-1", "web"), rule_link("b-2", "bare")],
+            )
+            .expect("test setup: links");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(compute_diff(&store, &incoming).expect("diff").is_empty());
+
+        let b2 = incoming
+            .stream_backends
+            .iter_mut()
+            .find(|sb| sb.backend_id == "b-2")
+            .expect("test setup: the b-2 link");
+        b2.rule = Some("web".to_string());
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert!(diff.streams.is_empty());
+        assert_eq!(
+            diff.stream_backends.modified,
+            vec![format!("{} -> b-2", sid("s-1"))]
+        );
+    }
+
+    #[test]
+    fn compute_diff_reports_a_source_control_and_a_link_cap() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        store
+            .create_backend(&sample_stream_backend("b-1", "192.0.2.10:5432"))
+            .expect("test setup: backend");
+        store
+            .create_stream(&sample_stream("s-1", "pg", StreamProtocol::Tcp, 5432))
+            .expect("test setup: stream");
+        store
+            .set_stream_backends(&sid("s-1"), &["b-1".to_string()])
+            .expect("test setup: link");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(compute_diff(&store, &incoming).expect("diff").is_empty());
+
+        incoming.streams[0].source_allow_cidrs = vec!["192.0.2.0/24".to_string()];
+        incoming.stream_backends[0].max_active = Some(50);
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(diff.streams.modified, vec![format!("pg ({})", sid("s-1"))]);
+        assert_eq!(
+            diff.stream_backends.modified,
+            vec![format!("{} -> b-1", sid("s-1"))]
+        );
+    }
+
+    #[test]
+    fn a_stream_differing_only_by_its_timestamps_is_unchanged() {
+        let a = sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25);
+        let mut b = a.clone();
+        b.updated_at = chrono::Utc::now();
+        assert!(stream_eq(&a, &b));
+        b.port_last = 26;
+        assert!(!stream_eq(&a, &b));
+    }
 }

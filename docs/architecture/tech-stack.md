@@ -8,10 +8,11 @@
 > Vite 8.
 >
 > Notable major bumps since the v1.0 baseline: axum 0.8, tower 0.5,
-> tower-http 0.7, rusqlite 0.42, rcgen 0.14, sysinfo 0.40,
-> opentelemetry 0.33, argon2 0.6. `nix` 0.31 in
-> every crate since v1.10.2 (`lorica-core`, `lorica-command` and
-> `lorica-worker` were held on `~0.29` until then). reqwest 0.13 in
+> tower-http 0.7, rusqlite 0.43, rcgen 0.14, sysinfo 0.40,
+> opentelemetry 0.33, argon2 0.6. `nix` 0.32 in every crate since
+> v1.11.0, on one version across the workspace since v1.10.2
+> (`lorica-core`, `lorica-command` and `lorica-worker` were held on
+> `~0.29` until then). reqwest 0.13 in
 > every crate, forks included, since v1.10.2, on its
 > `rustls-no-provider` feature: each client is handed a rustls
 > configuration from `lorica_tls::http_client` (ring, the webpki bundle
@@ -53,7 +54,7 @@
 >
 > Additions after v1.0 that this document never listed:
 >
-> - `jsonwebtoken` 11 in `lorica-api`, new in v1.8.0, on its
+> - `jsonwebtoken` in `lorica-api` (12 since v1.11.0), new in v1.8.0, on its
 >   `aws_lc_rs` backend (the alternative pulls `rsa` and its open
 >   Marvin advisory). It verifies the GitLab ID tokens the automation
 >   listener accepts in place of a static token, and mints a test
@@ -67,7 +68,7 @@
 > **The project declares no workspace MSRV.** This document used to
 > claim "Rust 1.84+ (MSRV)" for the language row; nothing in the tree
 > ever backed that number. There is no `rust-version` key in the
-> workspace `Cargo.toml`. `rust-toolchain.toml` pins `channel = "1.99.1"` and
+> workspace `Cargo.toml`. `rust-toolchain.toml` pins `channel = "1.100.1"` and
 > that single file governs both local development and GitHub Actions
 > CI, which is what actually decides whether a build succeeds. Two
 > forked crates, `lorica-cache` and `lorica-proxy`, carry their own
@@ -78,7 +79,7 @@
 
 | Category | Current Technology | Version | Usage in Enhancement | Notes |
 |----------|-------------------|---------|---------------------|-------|
-| Language | Rust | 1.99.1 pinned | All components | No workspace MSRV; `rust-toolchain.toml` pins the channel for dev and CI alike |
+| Language | Rust | 1.100.1 pinned | All components | No workspace MSRV; `rust-toolchain.toml` pins the channel for dev and CI alike |
 | Async Runtime | tokio | 1.x | Proxy engine, API server | Keep |
 | HTTP/1.1 Parser | httparse | 1.x | Request/response parsing | Keep |
 | HTTP/2 | h2 | >= 0.4.11 | HTTP/2 proxy | Keep |
