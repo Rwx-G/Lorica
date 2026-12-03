@@ -168,6 +168,286 @@ pub struct NodeResources {
     pub disk_total_bytes: u64,
 }
 
+/// The ports a follower's own listeners hold, reported in every
+/// heartbeat so the control plane can refuse a stream that would
+/// collide with them on that node (Story 12.1, D-4).
+///
+/// A node fact rather than a gauge: the control plane persists it,
+/// because it validates writes against it for a node that is offline at
+/// that moment and after its own restart.
+///
+/// `uint32` on the wire because protobuf has no 16-bit integer; a value
+/// of zero or above 65535 is no port, and [`ReservedPortsReport::checked`]
+/// refuses the whole report over one. The optional fields are listeners
+/// that may be off: absent means "not listening", never zero.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct ReservedPortsReport {
+    /// The management API port.
+    #[prost(uint32, tag = "1")]
+    pub management: u32,
+    /// The HTTP proxy listener port.
+    #[prost(uint32, tag = "2")]
+    pub http: u32,
+    /// The HTTPS proxy listener port.
+    #[prost(uint32, tag = "3")]
+    pub https: u32,
+    /// The cluster plane's operational port, when this node runs one.
+    #[prost(uint32, optional, tag = "4")]
+    pub cluster: Option<u32>,
+    /// The cluster plane's enrollment port, when this node runs one.
+    #[prost(uint32, optional, tag = "5")]
+    pub enrollment: Option<u32>,
+    /// The automation API's port, when it is on.
+    #[prost(uint32, optional, tag = "6")]
+    pub automation: Option<u32>,
+}
+
+/// A [`ReservedPortsReport`] whose every port passed the decode-boundary
+/// check: what the control plane records and persists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportedPorts {
+    /// The management API port.
+    pub management: u16,
+    /// The HTTP proxy listener port.
+    pub http: u16,
+    /// The HTTPS proxy listener port.
+    pub https: u16,
+    /// The cluster plane's operational port, when the node runs one.
+    pub cluster: Option<u16>,
+    /// The cluster plane's enrollment port, when the node runs one.
+    pub enrollment: Option<u16>,
+    /// The automation API's port, when it is on.
+    pub automation: Option<u16>,
+}
+
+impl ReservedPortsReport {
+    /// The report as ports, or `None` when any field holding a value
+    /// is zero or above 65535.
+    ///
+    /// All or nothing: a report with one impossible port says nothing
+    /// trustworthy about the others, and a partial report would let a
+    /// stream through on a port the node does hold.
+    pub fn checked(&self) -> Option<ReportedPorts> {
+        fn port(value: u32) -> Option<u16> {
+            u16::try_from(value).ok().filter(|p| *p != 0)
+        }
+        fn optional_port(value: Option<u32>) -> Option<Option<u16>> {
+            value.map_or(Some(None), |v| port(v).map(Some))
+        }
+        let Self {
+            management,
+            http,
+            https,
+            cluster,
+            enrollment,
+            automation,
+        } = *self;
+        Some(ReportedPorts {
+            management: port(management)?,
+            http: port(http)?,
+            https: port(https)?,
+            cluster: optional_port(cluster)?,
+            enrollment: optional_port(enrollment)?,
+            automation: optional_port(automation)?,
+        })
+    }
+}
+
+impl From<ReportedPorts> for ReservedPortsReport {
+    fn from(ports: ReportedPorts) -> Self {
+        let ReportedPorts {
+            management,
+            http,
+            https,
+            cluster,
+            enrollment,
+            automation,
+        } = ports;
+        Self {
+            management: u32::from(management),
+            http: u32::from(http),
+            https: u32::from(https),
+            cluster: cluster.map(u32::from),
+            enrollment: enrollment.map(u32::from),
+            automation: automation.map(u32::from),
+        }
+    }
+}
+
+/// The state of one stream binding a node reports as not bound
+/// (Story 12.2 D-i), on the wire as [`StreamBindingReport::state`].
+///
+/// A binding that is bound is never listed: the report would grow with
+/// the node's stream count. A value this build does not know, which only
+/// a newer peer sends, reads as [`StreamBindingState::Unspecified`], and
+/// the control plane renders it as `unknown` rather than refusing the
+/// report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum StreamBindingState {
+    /// Proto3 default; also any value this build does not know.
+    Unspecified = 0,
+    /// Desired on the node and not bound yet.
+    Pending = 1,
+    /// The node's last bind attempt failed.
+    Failed = 2,
+}
+
+impl StreamBindingState {
+    /// Decode from the wire representation; unknown values collapse to
+    /// [`StreamBindingState::Unspecified`].
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Pending,
+            2 => Self::Failed,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+/// One stream binding a node holds and has not bound (Story 12.2 D-i).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct StreamBindingReport {
+    /// The stream's id, at most [`MAX_STREAM_BINDING_ID_BYTES`].
+    #[prost(string, tag = "1")]
+    pub stream_id: ::prost::alloc::string::String,
+    /// A [`StreamBindingState`].
+    #[prost(int32, tag = "2")]
+    pub state: i32,
+    /// `failed` only: the failure kind's machine name (`address_in_use`,
+    /// ...), at most [`MAX_STREAM_BINDING_KIND_BYTES`] of `[a-z_]`. Kept a
+    /// string on the wire: the node's kinds are the stream plane's, which
+    /// this transport crate does not depend on, and the control plane
+    /// maps a kind it does not know to `other`.
+    #[prost(string, tag = "3")]
+    pub kind: ::prost::alloc::string::String,
+    /// `failed` only: the OS error's text, at most
+    /// [`MAX_STREAM_BINDING_OS_ERROR_BYTES`], no control character.
+    #[prost(string, tag = "4")]
+    pub os_error: ::prost::alloc::string::String,
+    /// `failed` only: the port that failed, at most 65535.
+    #[prost(uint32, tag = "5")]
+    pub port: u32,
+    /// `failed` only: when the binding entered the failed state, unix
+    /// milliseconds.
+    #[prost(uint64, tag = "6")]
+    pub failed_since_ms: u64,
+}
+
+impl StreamBindingReport {
+    /// The binding's state, decoded.
+    pub fn binding_state(&self) -> StreamBindingState {
+        StreamBindingState::from_i32(self.state)
+    }
+}
+
+/// What a node's stream plane holds, reported in every heartbeat so the
+/// control plane can show each stream's bind state per node and check a
+/// stream write against the node's fd budget (Story 12.2 D-e, D-i).
+///
+/// Session state like [`NodeResources`]: a current value the control
+/// plane re-learns within one heartbeat of a reconnect, never persisted.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct StreamPlaneReport {
+    /// The process's soft `RLIMIT_NOFILE`, 0 when unreadable.
+    #[prost(uint64, tag = "1")]
+    pub fd_limit: u64,
+    /// Workers on the node, 1 in single-process mode.
+    #[prost(uint32, tag = "2")]
+    pub worker_count: u32,
+    /// The node's stream listening sockets, one per port.
+    #[prost(uint64, tag = "3")]
+    pub listen_sockets_used: u64,
+    /// What one worker holds with every stream at its ceiling.
+    #[prost(uint64, tag = "4")]
+    pub worker_fds_committed: u64,
+    /// What the supervisor holds: TCP ports plus UDP ports per worker.
+    #[prost(uint64, tag = "5")]
+    pub supervisor_fds_committed: u64,
+    /// Bindings the node holds bound.
+    #[prost(uint32, tag = "6")]
+    pub bound_count: u32,
+    /// Every binding that is not bound, at most
+    /// [`MAX_STREAM_PLANE_BINDINGS`].
+    #[prost(message, repeated, tag = "7")]
+    pub bindings: ::prost::alloc::vec::Vec<StreamBindingReport>,
+    /// More bindings were not bound than `bindings` holds.
+    #[prost(bool, tag = "8")]
+    pub truncated: bool,
+    /// `U`, the usable UDP source ports per source address (Story 12.5
+    /// D-e), at most 65535. Absent from a node that could not read its
+    /// port range and from a node before Story 12.5, either of which the
+    /// control plane checks on its fds alone.
+    #[prost(uint64, optional, tag = "9")]
+    pub usable_source_ports: Option<u64>,
+}
+
+/// Most bindings one [`StreamPlaneReport`] lists. Past it the sender
+/// sets `truncated`: a node with this many streams failing has a problem
+/// one list will not describe better.
+pub const MAX_STREAM_PLANE_BINDINGS: usize = 256;
+
+/// Longest stream id a binding may carry. Ids are UUIDs (36 characters);
+/// the margin is [`MAX_CERT_ID_BYTES`]'s, for the same reason.
+pub const MAX_STREAM_BINDING_ID_BYTES: usize = 64;
+
+/// Longest failure kind a binding may carry.
+pub const MAX_STREAM_BINDING_KIND_BYTES: usize = 32;
+
+/// Longest OS error text a binding may carry.
+pub const MAX_STREAM_BINDING_OS_ERROR_BYTES: usize = 256;
+
+/// Whether a peer-supplied stream plane report is malformed, and how
+/// (Story 12.2 D-i, the decode boundary).
+///
+/// The whole report is judged: one binding the control plane cannot
+/// render says nothing trustworthy about the node's figures either, and
+/// a node reporting nothing is shown as unknown, which misleads nobody.
+pub fn stream_plane_report_defect(report: &StreamPlaneReport) -> Option<&'static str> {
+    if report.bindings.len() > MAX_STREAM_PLANE_BINDINGS {
+        return Some("more bindings than a report may list");
+    }
+    // Ports are 16-bit: a larger figure would let a node vouch for
+    // capacity no host has.
+    if report
+        .usable_source_ports
+        .is_some_and(|usable| usable > u64::from(u16::MAX))
+    {
+        return Some("usable source ports above 65535");
+    }
+    for binding in &report.bindings {
+        let id = &binding.stream_id;
+        if id.is_empty()
+            || id.len() > MAX_STREAM_BINDING_ID_BYTES
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Some("a stream id is empty, over its bound or outside [A-Za-z0-9-]");
+        }
+        if binding.kind.len() > MAX_STREAM_BINDING_KIND_BYTES
+            || !binding
+                .kind
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            return Some("a failure kind is over its bound or outside [a-z_]");
+        }
+        // The text reaches a table an operator reads and, one careless
+        // `warn!` away, a log line.
+        if binding.os_error.len() > MAX_STREAM_BINDING_OS_ERROR_BYTES
+            || binding.os_error.chars().any(char::is_control)
+        {
+            return Some("an OS error is over its bound or carries a control character");
+        }
+        if binding.port > u32::from(u16::MAX) {
+            return Some("a port is above 65535");
+        }
+        if binding.binding_state() == StreamBindingState::Failed && binding.kind.is_empty() {
+            return Some("a failed binding names no kind");
+        }
+    }
+    None
+}
+
 /// Liveness probe, either direction.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Heartbeat {
@@ -189,6 +469,17 @@ pub struct Heartbeat {
     /// must render as unknown rather than as zero.
     #[prost(message, optional, tag = "5")]
     pub resources: Option<NodeResources>,
+    /// The ports the follower's own listeners hold (Story 12.1, D-4).
+    /// Absent from a 1.10.x follower and from a node with no follower
+    /// runtime; a 1.10.x control plane skips the unknown tag.
+    #[prost(message, optional, tag = "6")]
+    pub reserved_ports: Option<ReservedPortsReport>,
+    /// The node's stream plane (Story 12.2 D-i). Absent from a 1.10.x
+    /// follower and from a node with no follower runtime, which the
+    /// control plane reads as "not reported"; a 1.10.x control plane
+    /// skips the unknown tag.
+    #[prost(message, optional, tag = "7")]
+    pub stream_plane: Option<StreamPlaneReport>,
 }
 
 /// Answer to a [`Heartbeat`].
@@ -407,7 +698,8 @@ pub struct CertMaterial {
     pub key_digest: ::prost::alloc::string::String,
 }
 
-/// Longest a telemetry batch may be in either row list.
+/// Longest a telemetry batch may be in any row list: access rows, WAF
+/// events, and stream rows (Story 12.9).
 ///
 /// A follower drains its shared store on a timer, so a batch is one
 /// interval of traffic, not a backlog. The cap bounds the frame well
@@ -653,6 +945,99 @@ pub struct TelemetryAuditRow {
     pub chain_hash: ::prost::alloc::string::String,
 }
 
+/// One stream access-log row on its way to the control plane (Story
+/// 12.9 D-i).
+///
+/// Mirrors the local `stream_access_logs` columns minus the rowid and,
+/// like every fanned-in row, minus any node identity: the control plane
+/// stamps that from the session. The words (`entry`, `protocol`,
+/// `tls_mode`, `end_reason`, `refusal_reason`) are strings, as they are
+/// in the local table, so a row a newer follower wrote with a word this
+/// build does not know is stored rather than refused.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct TelemetryStreamRow {
+    /// RFC 3339 timestamp of the end, as the origin node recorded it.
+    #[prost(string, tag = "1")]
+    pub timestamp: ::prost::alloc::string::String,
+    /// `ended` or `refusals_suppressed`.
+    #[prost(string, tag = "2")]
+    pub entry: ::prost::alloc::string::String,
+    /// The stream's id.
+    #[prost(string, tag = "3")]
+    pub stream_id: ::prost::alloc::string::String,
+    /// The stream's name when the row was written.
+    #[prost(string, tag = "4")]
+    pub stream_name: ::prost::alloc::string::String,
+    /// `tcp` or `udp`.
+    #[prost(string, tag = "5")]
+    pub protocol: ::prost::alloc::string::String,
+    /// The local port the client reached.
+    #[prost(uint32, tag = "6")]
+    pub listen_port: u32,
+    /// The client's address after PROXY protocol where accepted.
+    #[prost(string, tag = "7")]
+    pub client_ip: ::prost::alloc::string::String,
+    /// The client's port.
+    #[prost(uint32, tag = "8")]
+    pub client_port: u32,
+    /// The socket peer when a PROXY header replaced it, else empty.
+    #[prost(string, tag = "9")]
+    pub proxied_from: ::prost::alloc::string::String,
+    /// The backend connected, empty when none was.
+    #[prost(string, tag = "10")]
+    pub backend_id: ::prost::alloc::string::String,
+    /// The address actually connected, empty when none was.
+    #[prost(string, tag = "11")]
+    pub backend_address: ::prost::alloc::string::String,
+    /// Connect attempts made.
+    #[prost(uint32, tag = "12")]
+    pub attempts: u32,
+    /// Client-to-backend bytes forwarded.
+    #[prost(uint64, tag = "13")]
+    pub bytes_upload: u64,
+    /// Backend-to-client bytes forwarded.
+    #[prost(uint64, tag = "14")]
+    pub bytes_download: u64,
+    /// Client datagrams forwarded; absent on TCP.
+    #[prost(uint64, optional, tag = "15")]
+    pub datagrams_upload: ::core::option::Option<u64>,
+    /// Backend datagrams forwarded; absent on TCP.
+    #[prost(uint64, optional, tag = "16")]
+    pub datagrams_download: ::core::option::Option<u64>,
+    /// Accepted to end, in milliseconds.
+    #[prost(uint64, tag = "17")]
+    pub duration_ms: u64,
+    /// Accepted to connected; absent when nothing connected.
+    #[prost(uint64, optional, tag = "18")]
+    pub connect_ms: ::core::option::Option<u64>,
+    /// `none`, `passthrough` or `terminate`; empty on the rows whose
+    /// record carries no TLS mode.
+    #[prost(string, tag = "19")]
+    pub tls_mode: ::prost::alloc::string::String,
+    /// The server name the ClientHello carried.
+    #[prost(string, tag = "20")]
+    pub sni: ::prost::alloc::string::String,
+    /// The ALPN the row shows.
+    #[prost(string, tag = "21")]
+    pub alpn: ::prost::alloc::string::String,
+    /// The client certificate outcome; absent when the stream does not
+    /// verify client certificates.
+    #[prost(string, optional, tag = "22")]
+    pub client_cert: ::core::option::Option<::prost::alloc::string::String>,
+    /// The protocol Phase 2 detection found; absent until Story 12.15.
+    #[prost(string, optional, tag = "23")]
+    pub detected_protocol: ::core::option::Option<::prost::alloc::string::String>,
+    /// The end reason word.
+    #[prost(string, tag = "24")]
+    pub end_reason: ::prost::alloc::string::String,
+    /// The refusal reason word when `end_reason` is `refused`.
+    #[prost(string, tag = "25")]
+    pub refusal_reason: ::prost::alloc::string::String,
+    /// The count on a `refusals_suppressed` row, else 0.
+    #[prost(uint64, tag = "26")]
+    pub suppressed: u64,
+}
+
 /// A batch of telemetry (Story 9.6 AC #5), follower to control plane.
 ///
 /// Upwards only: a control plane sending one is inverting the fan-in
@@ -691,6 +1076,19 @@ pub struct TelemetryPush {
     /// The sender's own rowid for the last audit row in this batch.
     #[prost(uint64, tag = "8")]
     pub audit_cursor: u64,
+    /// Stream access-log rows, at most [`MAX_TELEMETRY_ROWS`] (Story
+    /// 12.9 D-i). Admitted as access rows are: charged against the
+    /// quota, shed by its verdict and by the storage watermark.
+    ///
+    /// A control plane of a release before 1.11.0 skips this field and
+    /// answers `accepted_stream = 0`, so the follower's stream cursor
+    /// stays put and the rows wait in its own store until the control
+    /// plane is upgraded or local retention takes them.
+    #[prost(message, repeated, tag = "9")]
+    pub stream: ::prost::alloc::vec::Vec<TelemetryStreamRow>,
+    /// The sender's own rowid for the last stream row in this batch.
+    #[prost(uint64, tag = "10")]
+    pub stream_cursor: u64,
 }
 
 /// What the control plane stored (Story 9.6).
@@ -725,6 +1123,12 @@ pub struct TelemetryPushAck {
     /// The audit cursor from the request, echoed unmodified.
     #[prost(uint64, tag = "8")]
     pub audit_cursor: u64,
+    /// Stream rows written (Story 12.9).
+    #[prost(uint64, tag = "9")]
+    pub accepted_stream: u64,
+    /// The stream cursor from the request, echoed unmodified.
+    #[prost(uint64, tag = "10")]
+    pub stream_cursor: u64,
 }
 
 /// A fleet-wide ban (Story 9.6 AC #10), control plane to follower.
@@ -778,6 +1182,20 @@ pub struct SlaPull {
     /// Raw minute buckets rather than summaries.
     #[prost(bool, tag = "5")]
     pub buckets: bool,
+    /// The pull is about streams rather than routes (Story 12.9 D-g):
+    /// `stream_id` names one, empty asks for the stream overview (every
+    /// stream the node holds with a target or data, 1h and 24h), and
+    /// `route_id` must be empty.
+    ///
+    /// A follower of a release before 1.11.0 skips this field and reads
+    /// the pull as the route overview; its answer then lacks
+    /// [`SlaPullAck::streams`], which is how the control plane tells it
+    /// apart from a stream answer.
+    #[prost(bool, tag = "6")]
+    pub streams: bool,
+    /// The stream, on a stream pull; empty for the stream overview.
+    #[prost(string, tag = "7")]
+    pub stream_id: ::prost::alloc::string::String,
 }
 
 /// One SLA summary as the follower computed it; mirrors the API's
@@ -872,20 +1290,129 @@ pub struct SlaBucketRow {
     pub cfg_target_pct: f64,
 }
 
-/// The follower's answer to a [`SlaPull`]: exactly one of the two
-/// lists is populated, by `SlaPull.buckets`.
+/// One stream SLA summary as the follower computed it (Story 12.9
+/// D-g); mirrors the API's `StreamSlaSummary` field for field. The
+/// latency fields are absent where nothing connected, which is every
+/// UDP stream.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StreamSlaSummaryRow {
+    /// The stream the summary is for.
+    #[prost(string, tag = "1")]
+    pub stream_id: ::prost::alloc::string::String,
+    /// The window label (`1h`, `24h`, `7d`, `30d`).
+    #[prost(string, tag = "2")]
+    pub window: ::prost::alloc::string::String,
+    /// Connections or sessions judged in the window.
+    #[prost(int64, tag = "3")]
+    pub judged_count: i64,
+    /// Judged ones that met the target.
+    #[prost(int64, tag = "4")]
+    pub success_count: i64,
+    /// Judged ones that did not.
+    #[prost(int64, tag = "5")]
+    pub failure_count: i64,
+    /// Availability over the window, as a percentage.
+    #[prost(double, tag = "6")]
+    pub sla_pct: f64,
+    /// Mean connect latency of the connections that connected.
+    #[prost(double, optional, tag = "7")]
+    pub avg_connect_latency_ms: ::core::option::Option<f64>,
+    /// Highest p50 connect latency of the window's buckets.
+    #[prost(int64, optional, tag = "8")]
+    pub p50_connect_latency_ms: ::core::option::Option<i64>,
+    /// Highest p95 connect latency of the window's buckets.
+    #[prost(int64, optional, tag = "9")]
+    pub p95_connect_latency_ms: ::core::option::Option<i64>,
+    /// Highest p99 connect latency of the window's buckets.
+    #[prost(int64, optional, tag = "10")]
+    pub p99_connect_latency_ms: ::core::option::Option<i64>,
+    /// The stream's SLA target.
+    #[prost(double, tag = "11")]
+    pub target_pct: f64,
+    /// Whether `sla_pct` reaches `target_pct`.
+    #[prost(bool, tag = "12")]
+    pub meets_target: bool,
+}
+
+/// One raw stream minute bucket (Story 12.9 D-g); mirrors the API's
+/// `StreamSlaBucket`, minus the row id, which is the follower's.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StreamSlaBucketRow {
+    /// The stream the bucket is for.
+    #[prost(string, tag = "1")]
+    pub stream_id: ::prost::alloc::string::String,
+    /// RFC 3339.
+    #[prost(string, tag = "2")]
+    pub bucket_start: ::prost::alloc::string::String,
+    /// `passive`, the one source a stream records.
+    #[prost(string, tag = "3")]
+    pub source: ::prost::alloc::string::String,
+    /// Connections or sessions judged in the minute.
+    #[prost(int64, tag = "4")]
+    pub judged_count: i64,
+    /// Judged ones that met the target.
+    #[prost(int64, tag = "5")]
+    pub success_count: i64,
+    /// Judged ones that did not.
+    #[prost(int64, tag = "6")]
+    pub failure_count: i64,
+    /// Judged ones that connected, the latency sample count.
+    #[prost(int64, tag = "7")]
+    pub connected_count: i64,
+    /// Sum of the connect latencies.
+    #[prost(int64, optional, tag = "8")]
+    pub connect_latency_sum_ms: ::core::option::Option<i64>,
+    /// Fastest connect.
+    #[prost(int64, optional, tag = "9")]
+    pub connect_latency_min_ms: ::core::option::Option<i64>,
+    /// Slowest connect.
+    #[prost(int64, optional, tag = "10")]
+    pub connect_latency_max_ms: ::core::option::Option<i64>,
+    /// p50 connect latency.
+    #[prost(int64, optional, tag = "11")]
+    pub connect_latency_p50_ms: ::core::option::Option<i64>,
+    /// p95 connect latency.
+    #[prost(int64, optional, tag = "12")]
+    pub connect_latency_p95_ms: ::core::option::Option<i64>,
+    /// p99 connect latency.
+    #[prost(int64, optional, tag = "13")]
+    pub connect_latency_p99_ms: ::core::option::Option<i64>,
+    /// The SLA target the stream was configured with at the time.
+    #[prost(double, tag = "14")]
+    pub cfg_target_pct: f64,
+    /// The connect latency bound the stream was configured with.
+    #[prost(int64, tag = "15")]
+    pub cfg_max_connect_latency_ms: i64,
+}
+
+/// The follower's answer to a [`SlaPull`]: exactly one of the lists is
+/// populated, by `SlaPull.streams` and `SlaPull.buckets`.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct SlaPullAck {
-    /// Summaries, when `buckets` was false on the pull.
+    /// Summaries, when `buckets` was false on a route pull.
     #[prost(message, repeated, tag = "1")]
     pub summaries: ::prost::alloc::vec::Vec<SlaSummaryRow>,
     /// Raw minute buckets, when it was true.
     #[prost(message, repeated, tag = "2")]
     pub buckets: ::prost::alloc::vec::Vec<SlaBucketRow>,
+    /// Stream summaries, when `buckets` was false on a stream pull
+    /// (Story 12.9).
+    #[prost(message, repeated, tag = "3")]
+    pub stream_summaries: ::prost::alloc::vec::Vec<StreamSlaSummaryRow>,
+    /// Raw stream minute buckets, when it was true.
+    #[prost(message, repeated, tag = "4")]
+    pub stream_buckets: ::prost::alloc::vec::Vec<StreamSlaBucketRow>,
+    /// Set by a follower that answered a stream pull as one. A follower
+    /// before 1.11.0 never sets it: it read the pull as the route
+    /// overview, and the control plane refuses that answer rather than
+    /// serve an empty stream chart.
+    #[prost(bool, tag = "5")]
+    pub streams: bool,
 }
 
-/// Longest `route_id` a [`SlaPull`] may name: the store's ids are
-/// UUIDs, and the follower looks the value up rather than trusting it.
+/// Longest `route_id` or `stream_id` a [`SlaPull`] may name: the
+/// store's ids are UUIDs, and the follower looks the value up rather
+/// than trusting it.
 pub const MAX_SLA_ROUTE_ID_BYTES: usize = 64;
 
 /// Longest `from` / `to` a [`SlaPull`] may carry; an RFC 3339 stamp
@@ -898,6 +1425,18 @@ pub const MAX_SLA_TIME_BYTES: usize = 40;
 /// falls back to its defaults on a value that does not parse.
 pub fn sla_pull_defect(pull: &SlaPull) -> Option<&'static str> {
     if pull.route_id.len() > MAX_SLA_ROUTE_ID_BYTES || pull.route_id.chars().any(char::is_control) {
+        return Some("route_id");
+    }
+    // A stream id is a store id too, bounded like a route's. A pull
+    // names a route or a stream, never both, and a stream id outside a
+    // stream pull would be silently ignored, so it is refused instead.
+    if pull.stream_id.len() > MAX_SLA_ROUTE_ID_BYTES
+        || pull.stream_id.chars().any(char::is_control)
+        || (!pull.streams && !pull.stream_id.is_empty())
+    {
+        return Some("stream_id");
+    }
+    if pull.streams && !pull.route_id.is_empty() {
         return Some("route_id");
     }
     if pull.source != "passive" && pull.source != "active" {
@@ -1893,6 +2432,8 @@ mod tests {
                         disk_used_bytes: 1,
                         disk_total_bytes: 1,
                     }),
+                    reserved_ports: Some(every_reserved_port()),
+                    stream_plane: Some(stream_plane_report()),
                 }
                 .encode_to_vec()
             ),
@@ -1902,6 +2443,63 @@ mod tests {
                 tag("Heartbeat", "applied_hash"),
                 tag("Heartbeat", "break_glass"),
                 tag("Heartbeat", "resources"),
+                tag("Heartbeat", "reserved_ports"),
+                tag("Heartbeat", "stream_plane"),
+            ]
+        );
+        assert_eq!(
+            field_numbers(&stream_plane_report().encode_to_vec()),
+            vec![
+                tag("StreamPlaneReport", "fd_limit"),
+                tag("StreamPlaneReport", "worker_count"),
+                tag("StreamPlaneReport", "listen_sockets_used"),
+                tag("StreamPlaneReport", "worker_fds_committed"),
+                tag("StreamPlaneReport", "supervisor_fds_committed"),
+                tag("StreamPlaneReport", "bound_count"),
+                tag("StreamPlaneReport", "bindings"),
+                tag("StreamPlaneReport", "bindings"),
+                tag("StreamPlaneReport", "truncated"),
+                tag("StreamPlaneReport", "usable_source_ports"),
+            ]
+        );
+        assert_eq!(
+            field_numbers(&failed_binding().encode_to_vec()),
+            vec![
+                tag("StreamBindingReport", "stream_id"),
+                tag("StreamBindingReport", "state"),
+                tag("StreamBindingReport", "kind"),
+                tag("StreamBindingReport", "os_error"),
+                tag("StreamBindingReport", "port"),
+                tag("StreamBindingReport", "failed_since_ms"),
+            ]
+        );
+        assert_eq!(
+            field_numbers(&every_reserved_port().encode_to_vec()),
+            vec![
+                tag("ReservedPortsReport", "management"),
+                tag("ReservedPortsReport", "http"),
+                tag("ReservedPortsReport", "https"),
+                tag("ReservedPortsReport", "cluster"),
+                tag("ReservedPortsReport", "enrollment"),
+                tag("ReservedPortsReport", "automation"),
+            ]
+        );
+        // A listener that is off is an absent field, not a zero: zero
+        // is no port, and the decode boundary refuses it.
+        assert_eq!(
+            field_numbers(
+                &ReservedPortsReport {
+                    cluster: None,
+                    enrollment: None,
+                    automation: None,
+                    ..every_reserved_port()
+                }
+                .encode_to_vec()
+            ),
+            vec![
+                tag("ReservedPortsReport", "management"),
+                tag("ReservedPortsReport", "http"),
+                tag("ReservedPortsReport", "https"),
             ]
         );
         assert_eq!(
@@ -1925,7 +2523,9 @@ mod tests {
         );
         // An absent sampler must encode as an absent field, not as a
         // present message full of zeros: the dashboard distinguishes
-        // "unknown" from "idle" on exactly this.
+        // "unknown" from "idle" on exactly this. The same holds for an
+        // absent ports report, which the control plane reads as "not
+        // reported" and never as a node holding no port.
         assert_eq!(
             field_numbers(
                 &Heartbeat {
@@ -1934,6 +2534,8 @@ mod tests {
                     applied_hash: "ab".to_string(),
                     break_glass: true,
                     resources: None,
+                    reserved_ports: None,
+                    stream_plane: None,
                 }
                 .encode_to_vec()
             ),
@@ -2444,6 +3046,39 @@ mod tests {
     }
 
     #[test]
+    fn binding_state_values_match_the_published_enum() {
+        let tags = proto_tags();
+        let value = |name: &str| -> i32 {
+            *tags
+                .get(&("StreamBindingState".to_string(), name.to_string()))
+                .unwrap_or_else(|| panic!("StreamBindingState.{name} missing from cluster.proto"))
+                as i32
+        };
+        let pairs = [
+            (
+                "STREAM_BINDING_STATE_UNSPECIFIED",
+                StreamBindingState::Unspecified,
+            ),
+            ("STREAM_BINDING_PENDING", StreamBindingState::Pending),
+            ("STREAM_BINDING_FAILED", StreamBindingState::Failed),
+        ];
+        for (name, state) in pairs {
+            assert_eq!(state as i32, value(name), "{name}");
+            assert_eq!(StreamBindingState::from_i32(state as i32), state, "{name}");
+        }
+        let published = tags
+            .keys()
+            .filter(|(b, _)| b == "StreamBindingState")
+            .count();
+        assert_eq!(published, pairs.len());
+        assert_eq!(
+            StreamBindingState::from_i32(3),
+            StreamBindingState::Unspecified,
+            "a newer peer's state is unknown here, never refused"
+        );
+    }
+
+    #[test]
     fn body_kind_invariant_holds_for_constructors_and_flags_mismatches() {
         assert!(ClusterRequest::hello(Hello::default()).body_kind_matches());
         assert!(ClusterRequest::heartbeat(Heartbeat::default()).body_kind_matches());
@@ -2568,5 +3203,924 @@ mod tests {
             "token\r\nInjected: 1"
         ));
         assert!(!challenge_key_authorization_is_valid("<script>"));
+    }
+
+    /// A report with every listener on, each on a distinct port.
+    fn every_reserved_port() -> ReservedPortsReport {
+        ReservedPortsReport {
+            management: 9443,
+            http: 8080,
+            https: 8443,
+            cluster: Some(9444),
+            enrollment: Some(9445),
+            automation: Some(9446),
+        }
+    }
+
+    /// The `Heartbeat` exactly as the v1.10.6 tag declares it
+    /// (`git show v1.10.6:lorica-cluster/src/messages.rs`), frozen here
+    /// as a released artefact: the peer a 1.11.0 node shares a fleet
+    /// with during a rolling upgrade (Story 12.1, D-4; Story 12.2, D-i).
+    mod v1_10_6 {
+        use super::NodeResources;
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        pub struct Heartbeat {
+            #[prost(uint64, tag = "1")]
+            pub timestamp_ms: u64,
+            #[prost(uint64, tag = "2")]
+            pub applied_generation: u64,
+            #[prost(string, tag = "3")]
+            pub applied_hash: ::prost::alloc::string::String,
+            #[prost(bool, tag = "4")]
+            pub break_glass: bool,
+            #[prost(message, optional, tag = "5")]
+            pub resources: Option<NodeResources>,
+        }
+    }
+
+    fn reading() -> NodeResources {
+        NodeResources {
+            cpu_percent: 12,
+            memory_used_bytes: 34,
+            memory_total_bytes: 56,
+            disk_used_bytes: 78,
+            disk_total_bytes: 90,
+        }
+    }
+
+    #[test]
+    fn a_1_10_6_control_plane_decodes_a_heartbeat_carrying_reserved_ports() {
+        let new = Heartbeat {
+            timestamp_ms: 7,
+            applied_generation: 3,
+            applied_hash: "ab".to_string(),
+            break_glass: true,
+            resources: Some(reading()),
+            reserved_ports: Some(every_reserved_port()),
+            stream_plane: None,
+        };
+        let old = v1_10_6::Heartbeat::decode(new.encode_to_vec().as_slice())
+            .expect("an unknown tag is skipped, never refused");
+        assert_eq!(
+            old,
+            v1_10_6::Heartbeat {
+                timestamp_ms: 7,
+                applied_generation: 3,
+                applied_hash: "ab".to_string(),
+                break_glass: true,
+                resources: Some(reading()),
+            },
+            "every field the old peer knows survives the new one"
+        );
+    }
+
+    /// A failed binding with every field set.
+    fn failed_binding() -> StreamBindingReport {
+        StreamBindingReport {
+            stream_id: "0b6f2a4e-6a43-4bd4-9b8e-3c1f8a2d5e70".to_string(),
+            state: StreamBindingState::Failed as i32,
+            kind: "address_in_use".to_string(),
+            os_error: "Address already in use (os error 98)".to_string(),
+            port: 5432,
+            failed_since_ms: 1_763_100_000_000,
+        }
+    }
+
+    /// A report with every scalar non-zero, one failed and one pending
+    /// binding.
+    fn stream_plane_report() -> StreamPlaneReport {
+        StreamPlaneReport {
+            fd_limit: 65_536,
+            worker_count: 4,
+            listen_sockets_used: 3,
+            worker_fds_committed: 3,
+            supervisor_fds_committed: 9,
+            bound_count: 1,
+            bindings: vec![
+                failed_binding(),
+                StreamBindingReport {
+                    stream_id: "5d0c1e7a-2b9f-4c3e-8a61-0f4b7d2e9c18".to_string(),
+                    state: StreamBindingState::Pending as i32,
+                    ..StreamBindingReport::default()
+                },
+            ],
+            truncated: true,
+            usable_source_ports: Some(27_208),
+        }
+    }
+
+    /// The stream plane report as Story 12.2 Lot E2 declared it, before
+    /// Story 12.5 added `usable_source_ports`: what a node of a 1.11.0
+    /// build from before that sends.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct StreamPlaneReportBeforeSourcePorts {
+        #[prost(uint64, tag = "1")]
+        fd_limit: u64,
+        #[prost(uint32, tag = "2")]
+        worker_count: u32,
+        #[prost(uint64, tag = "3")]
+        listen_sockets_used: u64,
+        #[prost(uint64, tag = "4")]
+        worker_fds_committed: u64,
+        #[prost(uint64, tag = "5")]
+        supervisor_fds_committed: u64,
+        #[prost(uint32, tag = "6")]
+        bound_count: u32,
+        #[prost(message, repeated, tag = "7")]
+        bindings: ::prost::alloc::vec::Vec<StreamBindingReport>,
+        #[prost(bool, tag = "8")]
+        truncated: bool,
+    }
+
+    #[test]
+    fn a_report_without_usable_source_ports_decodes_as_not_reported() {
+        let before = StreamPlaneReportBeforeSourcePorts {
+            fd_limit: 65_536,
+            worker_count: 4,
+            listen_sockets_used: 3,
+            worker_fds_committed: 3,
+            supervisor_fds_committed: 9,
+            bound_count: 1,
+            bindings: vec![failed_binding()],
+            truncated: true,
+        };
+        let read = StreamPlaneReport::decode(before.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(
+            read,
+            StreamPlaneReport {
+                bindings: vec![failed_binding()],
+                usable_source_ports: None,
+                ..stream_plane_report()
+            }
+        );
+        assert_eq!(stream_plane_report_defect(&read), None);
+        // And the older reader skips the new tag, keeping the rest.
+        let back = StreamPlaneReportBeforeSourcePorts::decode(
+            stream_plane_report().encode_to_vec().as_slice(),
+        )
+        .expect("an unknown tag is skipped");
+        assert_eq!(back.fd_limit, 65_536);
+        assert_eq!(back.bindings.len(), 2);
+        // `Some(0)` (a range the margin swallows whole) is a figure, not
+        // an absence: it survives the wire.
+        let zero = StreamPlaneReport {
+            usable_source_ports: Some(0),
+            ..stream_plane_report()
+        };
+        let read = StreamPlaneReport::decode(zero.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(read.usable_source_ports, Some(0));
+    }
+
+    #[test]
+    fn a_1_10_6_control_plane_decodes_a_heartbeat_carrying_a_stream_plane_report() {
+        let new = Heartbeat {
+            timestamp_ms: 7,
+            applied_generation: 3,
+            applied_hash: "ab".to_string(),
+            break_glass: false,
+            resources: Some(reading()),
+            reserved_ports: Some(every_reserved_port()),
+            stream_plane: Some(stream_plane_report()),
+        };
+        let old = v1_10_6::Heartbeat::decode(new.encode_to_vec().as_slice())
+            .expect("an unknown tag is skipped, never refused");
+        assert_eq!(
+            old,
+            v1_10_6::Heartbeat {
+                timestamp_ms: 7,
+                applied_generation: 3,
+                applied_hash: "ab".to_string(),
+                break_glass: false,
+                resources: Some(reading()),
+            },
+            "every field the old peer knows survives the new one"
+        );
+        // And this build reads its own report back whole.
+        let decoded = Heartbeat::decode(new.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(decoded.stream_plane, Some(stream_plane_report()));
+    }
+
+    #[test]
+    fn a_1_11_0_control_plane_reads_a_1_10_6_heartbeat_as_not_reported() {
+        let old = v1_10_6::Heartbeat {
+            timestamp_ms: 7,
+            applied_generation: 3,
+            applied_hash: "ab".to_string(),
+            break_glass: false,
+            resources: Some(reading()),
+        };
+        let new = Heartbeat::decode(old.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(
+            new,
+            Heartbeat {
+                timestamp_ms: 7,
+                applied_generation: 3,
+                applied_hash: "ab".to_string(),
+                break_glass: false,
+                resources: Some(reading()),
+                reserved_ports: None,
+                stream_plane: None,
+            },
+            "neither the ports nor the stream plane: both read as not reported"
+        );
+        // And a 1.11.0 heartbeat without either report is byte-identical
+        // to the 1.10.6 one: the new fields cost an old peer nothing.
+        assert_eq!(new.encode_to_vec(), old.encode_to_vec());
+    }
+
+    #[test]
+    fn a_well_formed_stream_plane_report_has_no_defect() {
+        assert_eq!(stream_plane_report_defect(&stream_plane_report()), None);
+        assert_eq!(
+            stream_plane_report_defect(&StreamPlaneReport::default()),
+            None,
+            "a node binding nothing reports an empty plane"
+        );
+        let full = StreamPlaneReport {
+            bindings: vec![failed_binding(); MAX_STREAM_PLANE_BINDINGS],
+            ..stream_plane_report()
+        };
+        assert_eq!(stream_plane_report_defect(&full), None);
+        // A state from a newer peer is no defect: it renders as unknown.
+        let newer = StreamPlaneReport {
+            bindings: vec![StreamBindingReport {
+                state: 7,
+                ..failed_binding()
+            }],
+            ..stream_plane_report()
+        };
+        assert_eq!(stream_plane_report_defect(&newer), None);
+    }
+
+    #[test]
+    fn a_stream_plane_report_with_any_malformed_binding_is_refused_whole() {
+        let over_long = |n: usize| "a".repeat(n);
+        let spoiled: Vec<(&str, StreamBindingReport)> = vec![
+            (
+                "empty id",
+                StreamBindingReport {
+                    stream_id: String::new(),
+                    ..failed_binding()
+                },
+            ),
+            (
+                "long id",
+                StreamBindingReport {
+                    stream_id: over_long(MAX_STREAM_BINDING_ID_BYTES + 1),
+                    ..failed_binding()
+                },
+            ),
+            (
+                "id alphabet",
+                StreamBindingReport {
+                    stream_id: "../etc".to_string(),
+                    ..failed_binding()
+                },
+            ),
+            (
+                "long kind",
+                StreamBindingReport {
+                    kind: over_long(MAX_STREAM_BINDING_KIND_BYTES + 1),
+                    ..failed_binding()
+                },
+            ),
+            (
+                "kind alphabet",
+                StreamBindingReport {
+                    kind: "Address In Use".to_string(),
+                    ..failed_binding()
+                },
+            ),
+            (
+                "long OS error",
+                StreamBindingReport {
+                    os_error: over_long(MAX_STREAM_BINDING_OS_ERROR_BYTES + 1),
+                    ..failed_binding()
+                },
+            ),
+            (
+                "control character",
+                StreamBindingReport {
+                    os_error: "refused\r\nInjected: 1".to_string(),
+                    ..failed_binding()
+                },
+            ),
+            (
+                "port",
+                StreamBindingReport {
+                    port: 65_536,
+                    ..failed_binding()
+                },
+            ),
+            (
+                "failed without a kind",
+                StreamBindingReport {
+                    kind: String::new(),
+                    ..failed_binding()
+                },
+            ),
+        ];
+        for (name, binding) in spoiled {
+            let report = StreamPlaneReport {
+                bindings: vec![failed_binding(), binding],
+                ..stream_plane_report()
+            };
+            assert!(stream_plane_report_defect(&report).is_some(), "{name}");
+        }
+        let too_many = StreamPlaneReport {
+            bindings: vec![failed_binding(); MAX_STREAM_PLANE_BINDINGS + 1],
+            ..stream_plane_report()
+        };
+        assert!(stream_plane_report_defect(&too_many).is_some());
+        for (usable, defect) in [(65_535, false), (65_536, true)] {
+            let report = StreamPlaneReport {
+                usable_source_ports: Some(usable),
+                ..stream_plane_report()
+            };
+            assert_eq!(
+                stream_plane_report_defect(&report).is_some(),
+                defect,
+                "usable_source_ports {usable}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reserved_ports_report_round_trips_through_its_checked_form() {
+        let report = every_reserved_port();
+        let ports = report.checked().expect("every port is a port");
+        assert_eq!(ports.management, 9443);
+        assert_eq!(ports.enrollment, Some(9445));
+        assert_eq!(ReservedPortsReport::from(ports), report);
+        let decoded =
+            ReservedPortsReport::decode(report.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(decoded, report);
+
+        let all_off = ReservedPortsReport {
+            cluster: None,
+            enrollment: None,
+            automation: None,
+            ..report
+        };
+        let ports = all_off
+            .checked()
+            .expect("a listener that is off is no defect");
+        assert_eq!(
+            (ports.cluster, ports.enrollment, ports.automation),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn a_report_with_any_impossible_port_is_refused_whole() {
+        type Spoil = fn(&mut ReservedPortsReport, u32);
+        let base = every_reserved_port();
+        let fields: [(&str, Spoil); 6] = [
+            ("management", |r, v| r.management = v),
+            ("http", |r, v| r.http = v),
+            ("https", |r, v| r.https = v),
+            ("cluster", |r, v| r.cluster = Some(v)),
+            ("enrollment", |r, v| r.enrollment = Some(v)),
+            ("automation", |r, v| r.automation = Some(v)),
+        ];
+        // Pinned against the encoded field count, so a field added to
+        // the report without a row here turns this test red.
+        assert_eq!(
+            field_numbers(&base.encode_to_vec()).len(),
+            fields.len(),
+            "every report field has a row"
+        );
+        for (name, spoil) in fields {
+            for bad in [0, 65_536, u32::MAX] {
+                let mut report = base;
+                spoil(&mut report, bad);
+                assert_eq!(report.checked(), None, "{name} = {bad}");
+            }
+            for edge in [1, 65_535] {
+                let mut report = base;
+                spoil(&mut report, edge);
+                assert!(report.checked().is_some(), "{name} = {edge} is a port");
+            }
+        }
+    }
+
+    /// A stream row with every field set, optional ones included, so
+    /// prost emits every tag.
+    fn stream_row() -> TelemetryStreamRow {
+        TelemetryStreamRow {
+            timestamp: "2026-11-18T10:00:01.500Z".to_string(),
+            entry: "ended".to_string(),
+            stream_id: "0b6f2a4e-6a43-4bd4-9b8e-3c1f8a2d5e70".to_string(),
+            stream_name: "postgres".to_string(),
+            protocol: "udp".to_string(),
+            listen_port: 5432,
+            client_ip: "192.0.2.10".to_string(),
+            client_port: 40_000,
+            proxied_from: "192.0.2.1:51000".to_string(),
+            backend_id: "backend-1".to_string(),
+            backend_address: "10.0.0.10:5432".to_string(),
+            attempts: 2,
+            bytes_upload: 100,
+            bytes_download: 2_000,
+            datagrams_upload: Some(3),
+            datagrams_download: Some(2),
+            duration_ms: 1_500,
+            connect_ms: Some(7),
+            tls_mode: "passthrough".to_string(),
+            sni: "db.example.com".to_string(),
+            alpn: "h2".to_string(),
+            client_cert: Some("verified".to_string()),
+            detected_protocol: Some("postgres".to_string()),
+            end_reason: "refused".to_string(),
+            refusal_reason: "source_denied".to_string(),
+            suppressed: 4,
+        }
+    }
+
+    #[test]
+    fn the_stream_telemetry_tags_match_the_published_proto() {
+        let tags = proto_tags();
+        let tag = |block: &str, field: &str| -> u32 {
+            *tags
+                .get(&(block.to_string(), field.to_string()))
+                .unwrap_or_else(|| panic!("{block}.{field} missing from cluster.proto"))
+        };
+        let row = stream_row();
+        let fields = [
+            "timestamp",
+            "entry",
+            "stream_id",
+            "stream_name",
+            "protocol",
+            "listen_port",
+            "client_ip",
+            "client_port",
+            "proxied_from",
+            "backend_id",
+            "backend_address",
+            "attempts",
+            "bytes_upload",
+            "bytes_download",
+            "datagrams_upload",
+            "datagrams_download",
+            "duration_ms",
+            "connect_ms",
+            "tls_mode",
+            "sni",
+            "alpn",
+            "client_cert",
+            "detected_protocol",
+            "end_reason",
+            "refusal_reason",
+            "suppressed",
+        ];
+        // Pinned against the encoded field count, so a field added to the
+        // row without a name here turns this test red.
+        assert_eq!(
+            field_numbers(&row.encode_to_vec()),
+            fields
+                .iter()
+                .map(|field| tag("TelemetryStreamRow", field))
+                .collect::<Vec<_>>()
+        );
+        let push = TelemetryPush {
+            stream: vec![row],
+            stream_cursor: 7,
+            ..TelemetryPush::default()
+        };
+        assert_eq!(
+            field_numbers(&push.encode_to_vec()),
+            vec![
+                tag("TelemetryPush", "stream"),
+                tag("TelemetryPush", "stream_cursor")
+            ]
+        );
+        let ack = TelemetryPushAck {
+            accepted_stream: 1,
+            stream_cursor: 7,
+            ..TelemetryPushAck::default()
+        };
+        assert_eq!(
+            field_numbers(&ack.encode_to_vec()),
+            vec![
+                tag("TelemetryPushAck", "accepted_stream"),
+                tag("TelemetryPushAck", "stream_cursor")
+            ]
+        );
+    }
+
+    /// The telemetry push and its ack exactly as the v1.10.7 tag
+    /// declares them (`lorica-cluster/src/messages.rs` at that tag),
+    /// frozen here as released artefacts: the control plane a 1.11.0
+    /// follower pushes to during a rolling upgrade, followers first
+    /// (Story 12.1 D-3, Story 12.9 D-i).
+    mod v1_10_7 {
+        use super::{TelemetryAccessRow, TelemetryAuditRow, TelemetryBan, TelemetryWafRow};
+
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct TelemetryPush {
+            #[prost(message, repeated, tag = "1")]
+            pub access: ::prost::alloc::vec::Vec<TelemetryAccessRow>,
+            #[prost(message, repeated, tag = "2")]
+            pub waf: ::prost::alloc::vec::Vec<TelemetryWafRow>,
+            #[prost(message, repeated, tag = "3")]
+            pub bans: ::prost::alloc::vec::Vec<TelemetryBan>,
+            #[prost(uint64, tag = "4")]
+            pub access_cursor: u64,
+            #[prost(uint64, tag = "5")]
+            pub waf_cursor: u64,
+            #[prost(uint64, tag = "6")]
+            pub dropped_since_last: u64,
+            #[prost(message, repeated, tag = "7")]
+            pub audit: ::prost::alloc::vec::Vec<TelemetryAuditRow>,
+            #[prost(uint64, tag = "8")]
+            pub audit_cursor: u64,
+        }
+
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct TelemetryPushAck {
+            #[prost(uint64, tag = "1")]
+            pub accepted_access: u64,
+            #[prost(uint64, tag = "2")]
+            pub accepted_waf: u64,
+            #[prost(uint64, tag = "3")]
+            pub accepted_bans: u64,
+            #[prost(uint32, tag = "4")]
+            pub retry_after_s: u32,
+            #[prost(uint64, tag = "5")]
+            pub access_cursor: u64,
+            #[prost(uint64, tag = "6")]
+            pub waf_cursor: u64,
+            #[prost(uint64, tag = "7")]
+            pub accepted_audit: u64,
+            #[prost(uint64, tag = "8")]
+            pub audit_cursor: u64,
+        }
+    }
+
+    /// A push of every class but stream rows, every cursor set.
+    fn push_without_stream_rows() -> TelemetryPush {
+        TelemetryPush {
+            access: vec![TelemetryAccessRow {
+                path: "/".to_string(),
+                ..TelemetryAccessRow::default()
+            }],
+            waf: vec![TelemetryWafRow {
+                category: "sqli".to_string(),
+                ..TelemetryWafRow::default()
+            }],
+            bans: vec![TelemetryBan {
+                client_ip: "192.0.2.10".to_string(),
+                ..TelemetryBan::default()
+            }],
+            access_cursor: 11,
+            waf_cursor: 12,
+            dropped_since_last: 1,
+            audit: vec![TelemetryAuditRow {
+                origin_id: 3,
+                ..TelemetryAuditRow::default()
+            }],
+            audit_cursor: 13,
+            ..TelemetryPush::default()
+        }
+    }
+
+    /// The same push as the v1.10.7 type spells it.
+    fn released_push() -> v1_10_7::TelemetryPush {
+        let new = push_without_stream_rows();
+        v1_10_7::TelemetryPush {
+            access: new.access,
+            waf: new.waf,
+            bans: new.bans,
+            access_cursor: new.access_cursor,
+            waf_cursor: new.waf_cursor,
+            dropped_since_last: new.dropped_since_last,
+            audit: new.audit,
+            audit_cursor: new.audit_cursor,
+        }
+    }
+
+    #[test]
+    fn a_1_10_7_control_plane_decodes_a_push_carrying_stream_rows_and_acks_none_of_them() {
+        let new = TelemetryPush {
+            stream: vec![stream_row(); 3],
+            stream_cursor: 99,
+            ..push_without_stream_rows()
+        };
+        let old = v1_10_7::TelemetryPush::decode(new.encode_to_vec().as_slice())
+            .expect("an unknown tag is skipped, never refused");
+        assert_eq!(
+            old,
+            released_push(),
+            "every class the old control plane knows survives the stream rows"
+        );
+        // What that control plane answers, read by a 1.11.0 follower:
+        // nothing accepted of a class it never saw, so the follower's
+        // stream cursor stays where it was.
+        let answer = v1_10_7::TelemetryPushAck {
+            accepted_access: 1,
+            accepted_waf: 1,
+            accepted_bans: 1,
+            retry_after_s: 0,
+            access_cursor: 11,
+            waf_cursor: 12,
+            accepted_audit: 1,
+            audit_cursor: 13,
+        };
+        let read = TelemetryPushAck::decode(answer.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!((read.accepted_stream, read.stream_cursor), (0, 0));
+        assert_eq!(
+            (read.accepted_access, read.access_cursor, read.audit_cursor),
+            (1, 11, 13)
+        );
+    }
+
+    #[test]
+    fn a_1_11_0_control_plane_reads_a_1_10_7_push_as_carrying_no_stream_rows() {
+        let old = released_push();
+        let read = TelemetryPush::decode(old.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(read, push_without_stream_rows());
+        assert!(read.stream.is_empty() && read.stream_cursor == 0);
+        // And a push with no stream row is byte-identical to the 1.10.7
+        // one: the new fields cost an old peer nothing.
+        assert_eq!(read.encode_to_vec(), old.encode_to_vec());
+        // Its ack, read by the old follower, keeps every field it knows.
+        let ack = TelemetryPushAck {
+            accepted_access: 1,
+            access_cursor: 11,
+            ..TelemetryPushAck::default()
+        };
+        let old_ack =
+            v1_10_7::TelemetryPushAck::decode(ack.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!((old_ack.accepted_access, old_ack.access_cursor), (1, 11));
+    }
+
+    #[test]
+    fn a_stream_row_without_its_optional_fields_reads_them_as_absent() {
+        let tcp = TelemetryStreamRow {
+            datagrams_upload: None,
+            datagrams_download: None,
+            connect_ms: None,
+            client_cert: None,
+            detected_protocol: None,
+            ..stream_row()
+        };
+        let read = TelemetryStreamRow::decode(tcp.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(read, tcp, "absent stays absent across the wire");
+        // And zero is a figure, not an absence.
+        let zero = TelemetryStreamRow {
+            datagrams_upload: Some(0),
+            connect_ms: Some(0),
+            ..stream_row()
+        };
+        let read = TelemetryStreamRow::decode(zero.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!((read.datagrams_upload, read.connect_ms), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn the_stream_sla_tags_match_the_published_proto() {
+        let tags = proto_tags();
+        let tag = |block: &str, field: &str| -> u32 {
+            *tags
+                .get(&(block.to_string(), field.to_string()))
+                .unwrap_or_else(|| panic!("{block}.{field} missing from cluster.proto"))
+        };
+        let pull = SlaPull {
+            streams: true,
+            stream_id: "s".to_string(),
+            ..SlaPull::default()
+        };
+        assert_eq!(
+            field_numbers(&pull.encode_to_vec()),
+            vec![tag("SlaPull", "streams"), tag("SlaPull", "stream_id")]
+        );
+        let summary = stream_sla_summary();
+        let summary_fields = [
+            "stream_id",
+            "window",
+            "judged_count",
+            "success_count",
+            "failure_count",
+            "sla_pct",
+            "avg_connect_latency_ms",
+            "p50_connect_latency_ms",
+            "p95_connect_latency_ms",
+            "p99_connect_latency_ms",
+            "target_pct",
+            "meets_target",
+        ];
+        assert_eq!(
+            field_numbers(&summary.encode_to_vec()),
+            summary_fields
+                .iter()
+                .map(|field| tag("StreamSlaSummaryRow", field))
+                .collect::<Vec<_>>()
+        );
+        let bucket = stream_sla_bucket();
+        let bucket_fields = [
+            "stream_id",
+            "bucket_start",
+            "source",
+            "judged_count",
+            "success_count",
+            "failure_count",
+            "connected_count",
+            "connect_latency_sum_ms",
+            "connect_latency_min_ms",
+            "connect_latency_max_ms",
+            "connect_latency_p50_ms",
+            "connect_latency_p95_ms",
+            "connect_latency_p99_ms",
+            "cfg_target_pct",
+            "cfg_max_connect_latency_ms",
+        ];
+        assert_eq!(
+            field_numbers(&bucket.encode_to_vec()),
+            bucket_fields
+                .iter()
+                .map(|field| tag("StreamSlaBucketRow", field))
+                .collect::<Vec<_>>()
+        );
+        let ack = SlaPullAck {
+            stream_summaries: vec![summary],
+            stream_buckets: vec![bucket],
+            streams: true,
+            ..SlaPullAck::default()
+        };
+        assert_eq!(
+            field_numbers(&ack.encode_to_vec()),
+            vec![
+                tag("SlaPullAck", "stream_summaries"),
+                tag("SlaPullAck", "stream_buckets"),
+                tag("SlaPullAck", "streams")
+            ]
+        );
+    }
+
+    /// A stream summary with every field set, so prost emits every tag.
+    fn stream_sla_summary() -> StreamSlaSummaryRow {
+        StreamSlaSummaryRow {
+            stream_id: "s".to_string(),
+            window: "1h".to_string(),
+            judged_count: 10,
+            success_count: 9,
+            failure_count: 1,
+            sla_pct: 90.0,
+            avg_connect_latency_ms: Some(12.5),
+            p50_connect_latency_ms: Some(10),
+            p95_connect_latency_ms: Some(20),
+            p99_connect_latency_ms: Some(30),
+            target_pct: 99.9,
+            meets_target: true,
+        }
+    }
+
+    /// A stream bucket with every field set.
+    fn stream_sla_bucket() -> StreamSlaBucketRow {
+        StreamSlaBucketRow {
+            stream_id: "s".to_string(),
+            bucket_start: "2026-11-18T10:00:00+00:00".to_string(),
+            source: "passive".to_string(),
+            judged_count: 10,
+            success_count: 9,
+            failure_count: 1,
+            connected_count: 9,
+            connect_latency_sum_ms: Some(900),
+            connect_latency_min_ms: Some(20),
+            connect_latency_max_ms: Some(300),
+            connect_latency_p50_ms: Some(80),
+            connect_latency_p95_ms: Some(250),
+            connect_latency_p99_ms: Some(300),
+            cfg_target_pct: 99.9,
+            cfg_max_connect_latency_ms: 500,
+        }
+    }
+
+    /// The SLA pull and its answer exactly as the v1.10.7 tag declares
+    /// them: the follower a 1.11.0 control plane may still ask during a
+    /// rolling upgrade if the fleet's order was not followed.
+    mod v1_10_7_sla {
+        use super::{SlaBucketRow, SlaSummaryRow};
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        pub struct SlaPull {
+            #[prost(string, tag = "1")]
+            pub route_id: ::prost::alloc::string::String,
+            #[prost(string, tag = "2")]
+            pub source: ::prost::alloc::string::String,
+            #[prost(string, tag = "3")]
+            pub from: ::prost::alloc::string::String,
+            #[prost(string, tag = "4")]
+            pub to: ::prost::alloc::string::String,
+            #[prost(bool, tag = "5")]
+            pub buckets: bool,
+        }
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        pub struct SlaPullAck {
+            #[prost(message, repeated, tag = "1")]
+            pub summaries: ::prost::alloc::vec::Vec<SlaSummaryRow>,
+            #[prost(message, repeated, tag = "2")]
+            pub buckets: ::prost::alloc::vec::Vec<SlaBucketRow>,
+        }
+    }
+
+    #[test]
+    fn a_1_10_7_follower_reads_a_stream_pull_as_the_route_overview_and_says_so_by_omission() {
+        let pull = SlaPull {
+            source: "passive".to_string(),
+            streams: true,
+            stream_id: "0b6f2a4e-6a43-4bd4-9b8e-3c1f8a2d5e70".to_string(),
+            ..SlaPull::default()
+        };
+        assert_eq!(sla_pull_defect(&pull), None);
+        let old = v1_10_7_sla::SlaPull::decode(pull.encode_to_vec().as_slice())
+            .expect("an unknown tag is skipped, never refused");
+        assert_eq!(
+            old,
+            v1_10_7_sla::SlaPull {
+                source: "passive".to_string(),
+                ..v1_10_7_sla::SlaPull::default()
+            },
+            "no route named: the old follower answers its route overview"
+        );
+        // That answer, read by the 1.11.0 control plane, carries no
+        // stream marker, which is what the control plane refuses on.
+        let answer = v1_10_7_sla::SlaPullAck {
+            summaries: vec![SlaSummaryRow {
+                route_id: "r".to_string(),
+                ..SlaSummaryRow::default()
+            }],
+            buckets: Vec::new(),
+        };
+        let read = SlaPullAck::decode(answer.encode_to_vec().as_slice()).expect("decodes");
+        assert!(!read.streams);
+        assert!(read.stream_summaries.is_empty() && read.stream_buckets.is_empty());
+    }
+
+    #[test]
+    fn a_1_10_7_control_plane_s_pull_reads_as_a_route_pull_and_its_answer_is_unchanged() {
+        let old = v1_10_7_sla::SlaPull {
+            route_id: "r".to_string(),
+            source: "passive".to_string(),
+            from: String::new(),
+            to: String::new(),
+            buckets: true,
+        };
+        let read = SlaPull::decode(old.encode_to_vec().as_slice()).expect("decodes");
+        assert!(!read.streams && read.stream_id.is_empty());
+        assert_eq!(sla_pull_defect(&read), None);
+        assert_eq!(read.encode_to_vec(), old.encode_to_vec());
+        // A route answer of this build is byte-identical to the old one.
+        let ack = SlaPullAck {
+            buckets: vec![SlaBucketRow {
+                route_id: "r".to_string(),
+                ..SlaBucketRow::default()
+            }],
+            ..SlaPullAck::default()
+        };
+        let old_ack =
+            v1_10_7_sla::SlaPullAck::decode(ack.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(old_ack.encode_to_vec(), ack.encode_to_vec());
+    }
+
+    #[test]
+    fn a_pull_names_a_route_or_a_stream_never_both() {
+        let stream_pull = |stream_id: &str| SlaPull {
+            source: "passive".to_string(),
+            streams: true,
+            stream_id: stream_id.to_string(),
+            ..SlaPull::default()
+        };
+        assert_eq!(sla_pull_defect(&stream_pull("")), None, "the overview");
+        assert_eq!(
+            sla_pull_defect(&stream_pull(&"s".repeat(MAX_SLA_ROUTE_ID_BYTES))),
+            None
+        );
+        assert_eq!(
+            sla_pull_defect(&stream_pull(&"s".repeat(MAX_SLA_ROUTE_ID_BYTES + 1))),
+            Some("stream_id")
+        );
+        assert_eq!(
+            sla_pull_defect(&stream_pull("s\nforged")),
+            Some("stream_id")
+        );
+        assert_eq!(
+            sla_pull_defect(&SlaPull {
+                route_id: "r".to_string(),
+                ..stream_pull("s")
+            }),
+            Some("route_id"),
+            "a stream pull names no route"
+        );
+        assert_eq!(
+            sla_pull_defect(&SlaPull {
+                streams: false,
+                ..stream_pull("s")
+            }),
+            Some("stream_id"),
+            "a stream id outside a stream pull would be ignored, so it is refused"
+        );
     }
 }

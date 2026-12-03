@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { ROUTE_DEFAULTS, numberInputText } from '../../lib/route-form';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -13,9 +13,11 @@
 
   let { form = $bindable(), importedFields }: Props = $props();
 
-  function numErr(raw: number | string, min: number, max: number, label: string): string | null {
-    const str = String(raw).trim();
-    if (str === '') return null;
+  // `required` fields are number-typed: a cleared input binds `null`,
+  // which is no value. The optional ones are text, '' when unset.
+  function numErr(raw: number | string | null, min: number, max: number, label: string, required = false): string | null {
+    const str = numberInputText(raw).trim();
+    if (str === '') return required ? `${label} is required` : null;
     const n = Number(str);
     if (!Number.isInteger(n) || n < min || n > max) {
       return `${label} must be an integer in ${min}..${max}`;
@@ -27,9 +29,9 @@
   let sendErr = $state<string | null>(null);
   let retryAttemptsErr = $state<string | null>(null);
   let retryMethodsErr = $state<string | null>(null);
-  function checkConnect() { connectErr = numErr(form.connect_timeout_s, 1, 3600, 'value'); }
-  function checkRead() { readErr = numErr(form.read_timeout_s, 1, 3600, 'value'); }
-  function checkSend() { sendErr = numErr(form.send_timeout_s, 1, 3600, 'value'); }
+  function checkConnect() { connectErr = numErr(form.connect_timeout_s, 1, 3600, 'value', true); }
+  function checkRead() { readErr = numErr(form.read_timeout_s, 1, 3600, 'value', true); }
+  function checkSend() { sendErr = numErr(form.send_timeout_s, 1, 3600, 'value', true); }
   function checkRetryAttempts() { retryAttemptsErr = numErr(form.retry_attempts, 0, 10, 'value'); }
   function checkRetryMethods() { retryMethodsErr = validateHttpMethodList(form.retry_on_methods); }
 
@@ -103,7 +105,7 @@
   <section class="subsection">
     <SubsectionHeader
       title="Retry"
-      description="Retry the upstream call when it fails. Applies only to idempotent methods by default."
+      description="Try the upstream call again when the backend cannot be reached."
       accent="amber"
       onhelp={() => { activeHelp = 'section:retry'; }}
     />
@@ -115,9 +117,9 @@
             <FieldHelpButton fieldLabel="Retry attempts" onhelp={() => { activeHelp = 'retry_attempts'; }} />
           </label>
           {#if isImported('retry_attempts')}<span class="imported-badge">imported</span>{/if}
-          <input id="retry-attempts" type="number" min="0" max="10" bind:value={form.retry_attempts} placeholder="No retry" onblur={checkRetryAttempts} oninput={checkRetryAttempts} />
+          <input id="retry-attempts" type="number" min="0" max="10" bind:value={() => form.retry_attempts, (v) => { form.retry_attempts = numberInputText(v); }} placeholder="Default" onblur={checkRetryAttempts} oninput={checkRetryAttempts} />
           {#if retryAttemptsErr}<span class="field-error" role="alert">{retryAttemptsErr}</span>{/if}
-          <span class="hint">Extra attempts on 5xx / connection errors. 0 = never retry.</span>
+          <span class="hint">Retries after the first attempt: 2 = up to 3 attempts. 0 = never retry. Empty = the proxy default.</span>
         </div>
         <div class="form-group" class:modified={isModified('retry_on_methods')}>
           <label for="retry-methods">
@@ -126,7 +128,7 @@
           </label>
           <input id="retry-methods" type="text" bind:value={form.retry_on_methods} placeholder="GET, HEAD, OPTIONS" onblur={checkRetryMethods} oninput={checkRetryMethods} />
           {#if retryMethodsErr}<span class="field-error" role="alert">{retryMethodsErr}</span>{/if}
-          <span class="hint">Comma-separated. Leave empty for all methods.</span>
+          <span class="hint">Comma-separated. A method not listed is never retried. Empty = every method.</span>
         </div>
       </div>
     </div>
@@ -158,20 +160,22 @@
 {:else if activeHelp === 'section:retry'}
   <HelpModal title="Retry" onclose={() => { activeHelp = null; }}>
     <p>
-      When the backend returns a 5xx or the connection fails, Lorica
-      can retry the call against the same or another backend up to
-      <code>Retry attempts</code> additional times.
+      When an attempt at the backend fails before it answered, Lorica
+      can try again, up to <code>Retry attempts</code> more times. Each
+      try picks a backend anew, so with several backends a retry can
+      land on another one.
     </p>
     <p>
-      <strong>Idempotent methods only</strong>. Retrying a non-idempotent
-      method (POST, PATCH) may cause the server to process the same
-      operation twice. The <code>Retry on methods</code> field gates
-      this - default is GET + HEAD + OPTIONS when empty, all methods
-      when explicitly listed.
+      A failed connection (refused, or past the connect timeout) is
+      retried for every method <code>Retry on methods</code> lists: the
+      backend received nothing. A kept-alive connection the backend
+      closed before answering is retried only for an idempotent method
+      (GET, HEAD, OPTIONS, PUT, DELETE), since the backend may already
+      have run the request.
     </p>
     <p>
-      Lorica picks a different healthy backend on each retry when
-      multiple are configured in the Routing tab.
+      A response is never retried, a 5xx included, nor is a read or send
+      timeout once the request reached the backend.
     </p>
   </HelpModal>
 {:else if activeHelp === 'connect_timeout_s'}
@@ -227,26 +231,27 @@
 {:else if activeHelp === 'retry_attempts'}
   <HelpModal title="Retry attempts" onclose={() => { activeHelp = null; }}>
     <p>
-      Number of <strong>additional</strong> attempts after the initial
-      request fails. <code>retry_attempts = 2</code> means up to 3
-      total attempts (1 original + 2 retries).
+      Number of <strong>additional</strong> attempts after the first one
+      fails. <code>2</code> means up to 3 attempts in all (1 original + 2
+      retries).
     </p>
-    <p>
-      Retried conditions:
-    </p>
+    <p>Retried:</p>
     <ul>
-      <li>Connect / Send / Read timeout.</li>
-      <li>TCP connection reset by the backend.</li>
-      <li>5xx response codes (500, 502, 503, 504).</li>
+      <li>A connection to the backend that could not be opened (refused,
+        or past the connect timeout).</li>
+      <li>For an idempotent method, a kept-alive connection the backend
+        closed before answering.</li>
     </ul>
     <p>
-      Lorica picks a different healthy backend on each retry when the
-      route has multiple backends configured. Only retries methods
-      listed in <code>Retry on methods</code>.
+      Never retried: a response, 5xx included, and a read or send
+      timeout once the request reached the backend. Only methods listed
+      in <code>Retry on methods</code> are retried.
     </p>
     <p>
-      Set to 0 to disable entirely. Rarely useful above 2 - beyond
-      that, failures tend to be persistent.
+      <code>0</code> never retries. Empty leaves the proxy's default,
+      which retries only a kept-alive connection closed before answering,
+      for an idempotent method. Rarely useful above 2: beyond that,
+      failures tend to be persistent.
     </p>
   </HelpModal>
 {:else if activeHelp === 'retry_on_methods'}
@@ -260,7 +265,8 @@
       Typical values:
     </p>
     <ul>
-      <li><em>(empty)</em> - default list: GET, HEAD, OPTIONS.</li>
+      <li><em>(empty)</em> - every method.</li>
+      <li><code>GET, HEAD, OPTIONS</code> - the safe read methods.</li>
       <li><code>GET, HEAD, PUT, DELETE</code> - adding PUT/DELETE is
         safe if your API is truly idempotent.</li>
       <li><code>GET, HEAD, OPTIONS, POST</code> - only if you are sure
@@ -268,7 +274,10 @@
         header, for example).</li>
     </ul>
     <p>
-      If <code>Retry attempts</code> is 0, this field is ignored.
+      A method not listed is never retried. Even a listed non-idempotent
+      method is retried only when its connection failed, before the
+      backend received anything. If <code>Retry attempts</code> is empty
+      or 0, this field is ignored.
     </p>
   </HelpModal>
 {/if}
@@ -330,7 +339,7 @@
     font-weight: 600;
     text-transform: uppercase;
     background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
     margin-left: 0.375rem;
     vertical-align: middle;
   }

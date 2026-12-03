@@ -10,7 +10,11 @@
 use std::path::Path;
 
 use chrono::{TimeZone, Utc};
-use lorica_config::models::{Role, RouteProtectionRecord};
+use lorica_config::models::{
+    default_compression_encodings, CompressionEncoding, Expectation, HealthCheck, HealthStatus,
+    MatchAnchor, Payload, Role, RouteProtectionRecord, TcpCheckTemplateName,
+    DEFAULT_COMPRESSION_LEVEL,
+};
 use lorica_config::ConfigStore;
 use rusqlite::Connection;
 
@@ -241,7 +245,10 @@ fn an_upgrade_subscribes_explicit_channels_to_the_log_store_alerts() {
             "log_store_unavailable",
             "log_store_recovered",
             "adcs_authority_failed",
-            "cert_issuance_failed"
+            "cert_issuance_failed",
+            "stream_bind_failed",
+            "stream_backend_down",
+            "stream_udp_ceiling_reached"
         ]
     );
     assert!(alert_types_of(&store, "everything").is_empty());
@@ -252,7 +259,10 @@ fn an_upgrade_subscribes_explicit_channels_to_the_log_store_alerts() {
             "log_store_recovered",
             "log_store_unavailable",
             "adcs_authority_failed",
-            "cert_issuance_failed"
+            "cert_issuance_failed",
+            "stream_bind_failed",
+            "stream_backend_down",
+            "stream_udp_ceiling_reached"
         ],
         "a type already ticked is not added twice"
     );
@@ -305,16 +315,152 @@ fn an_upgrade_subscribes_explicit_channels_to_the_adcs_alerts() {
             "backend_down",
             "log_store_unavailable",
             "adcs_authority_failed",
-            "cert_issuance_failed"
+            "cert_issuance_failed",
+            "stream_bind_failed",
+            "stream_backend_down",
+            "stream_udp_ceiling_reached"
         ]
     );
     assert!(alert_types_of(&store, "everything").is_empty());
     assert_eq!(alert_types_of(&store, "wildcard"), ["*"]);
     assert_eq!(
         alert_types_of(&store, "partial"),
-        ["cert_issuance_failed", "adcs_authority_failed"],
+        [
+            "cert_issuance_failed",
+            "adcs_authority_failed",
+            "stream_bind_failed",
+            "stream_backend_down",
+            "stream_udp_ceiling_reached"
+        ],
         "a type already ticked is not added twice"
     );
+
+    let mut explicit = store
+        .get_notification_config("explicit")
+        .expect("channel reads")
+        .expect("channel kept");
+    explicit.alert_types = vec!["backend_down".to_string()];
+    store
+        .update_notification_config(&explicit)
+        .expect("operator edit");
+    drop(store);
+    let reopened = ConfigStore::open(&path, None).expect("an upgraded file reopens");
+    assert_eq!(alert_types_of(&reopened, "explicit"), ["backend_down"]);
+}
+
+/// Migration 74 does for the stream bind-failure alert what migration
+/// 63 did for the log-store ones. The file is rewound to version 73 so
+/// the channels are written as a node before it would have them.
+#[test]
+fn an_upgrade_subscribes_explicit_channels_to_the_stream_alert() {
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    drop(ConfigStore::open(&path, None).expect("test setup: fresh store"));
+    Connection::open(&path)
+        .expect("test setup: raw open")
+        .execute_batch(
+            r#"
+            DELETE FROM schema_migrations WHERE version >= 74;
+            INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+            VALUES ('explicit', 'webhook', 1, '{"url":"https://hooks.example.com/a"}',
+                    '["backend_down"]');
+            INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+            VALUES ('everything', 'webhook', 1, '{"url":"https://hooks.example.com/b"}', '[]');
+            INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+            VALUES ('wildcard', 'slack', 1, '{"url":"https://hooks.example.com/c"}', '["*"]');
+            INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+            VALUES ('partial', 'webhook', 0, '{"url":"https://hooks.example.com/d"}',
+                    '["stream_bind_failed"]');
+            "#,
+        )
+        .expect("test setup: channels saved at version 73");
+
+    let store = ConfigStore::open(&path, None).expect("a version 73 lorica.db must open");
+    assert_eq!(
+        alert_types_of(&store, "explicit"),
+        [
+            "backend_down",
+            "stream_bind_failed",
+            "stream_backend_down",
+            "stream_udp_ceiling_reached"
+        ]
+    );
+    assert!(alert_types_of(&store, "everything").is_empty());
+    assert_eq!(alert_types_of(&store, "wildcard"), ["*"]);
+    assert_eq!(
+        alert_types_of(&store, "partial"),
+        [
+            "stream_bind_failed",
+            "stream_backend_down",
+            "stream_udp_ceiling_reached"
+        ],
+        "a type already ticked is not added twice"
+    );
+
+    let mut explicit = store
+        .get_notification_config("explicit")
+        .expect("channel reads")
+        .expect("channel kept");
+    explicit.alert_types = vec!["backend_down".to_string()];
+    store
+        .update_notification_config(&explicit)
+        .expect("operator edit");
+    drop(store);
+    let reopened = ConfigStore::open(&path, None).expect("an upgraded file reopens");
+    assert_eq!(alert_types_of(&reopened, "explicit"), ["backend_down"]);
+}
+
+/// Migration 80 does for the stream backend-down and UDP ceiling alerts
+/// (Story 12.9) what migration 74 did for the bind failure. The file is
+/// rewound to version 78, before both of Story 12.9's migrations, with
+/// the SLA tables gone as such a node holds it.
+#[test]
+fn an_upgrade_from_version_78_adds_the_stream_sla_tables_and_subscribes_explicit_channels() {
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    drop(ConfigStore::open(&path, None).expect("test setup: fresh store"));
+    Connection::open(&path)
+        .expect("test setup: raw open")
+        .execute_batch(
+            r#"
+            DELETE FROM schema_migrations WHERE version >= 79;
+            DROP TABLE stream_sla_configs;
+            DROP TABLE stream_sla_buckets;
+            INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+            VALUES ('explicit', 'webhook', 1, '{"url":"https://hooks.example.com/a"}',
+                    '["backend_down","stream_bind_failed"]');
+            INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+            VALUES ('everything', 'webhook', 1, '{"url":"https://hooks.example.com/b"}', '[]');
+            INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+            VALUES ('wildcard', 'slack', 1, '{"url":"https://hooks.example.com/c"}', '["*"]');
+            INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+            VALUES ('partial', 'webhook', 0, '{"url":"https://hooks.example.com/d"}',
+                    '["stream_udp_ceiling_reached"]');
+            "#,
+        )
+        .expect("test setup: a node at version 78");
+
+    let store = ConfigStore::open(&path, None).expect("a version 78 lorica.db must open");
+    assert_eq!(
+        alert_types_of(&store, "explicit"),
+        [
+            "backend_down",
+            "stream_bind_failed",
+            "stream_backend_down",
+            "stream_udp_ceiling_reached"
+        ]
+    );
+    assert!(alert_types_of(&store, "everything").is_empty());
+    assert_eq!(alert_types_of(&store, "wildcard"), ["*"]);
+    assert_eq!(
+        alert_types_of(&store, "partial"),
+        ["stream_udp_ceiling_reached", "stream_backend_down"],
+        "a type already ticked is not added twice"
+    );
+    assert!(store
+        .list_stream_sla_configs()
+        .expect("the stream SLA targets read")
+        .is_empty());
 
     let mut explicit = store
         .get_notification_config("explicit")
@@ -417,6 +563,59 @@ fn an_upgrade_from_version_68_adds_case_insensitive_paths_switched_off() {
             .expect("route kept")
             .case_insensitive_paths
     );
+}
+
+/// Migration 81 on a node that ran an earlier 1.11.0 build: the file is
+/// rewound to version 80, without the compression columns. Its route
+/// comes through with the settings a route created today starts with,
+/// which are what the proxy did before they existed, and keeps a
+/// setting written once the columns are there.
+#[test]
+fn an_upgrade_from_version_80_gives_routes_the_default_compression_settings() {
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    write_released_file(&path, LORICA_DB_V1_5_13);
+    drop(ConfigStore::open(&path, None).expect("test setup: upgraded to the head"));
+    Connection::open(&path)
+        .expect("test setup: raw open")
+        .execute_batch(
+            "ALTER TABLE routes DROP COLUMN compression_encodings;
+             ALTER TABLE routes DROP COLUMN compression_gzip_level;
+             ALTER TABLE routes DROP COLUMN compression_brotli_level;
+             ALTER TABLE routes DROP COLUMN compression_zstd_level;
+             DELETE FROM schema_migrations WHERE version >= 81;",
+        )
+        .expect("test setup: a file at version 80");
+
+    let store = ConfigStore::open(&path, None).expect("a version 80 lorica.db must open");
+    let mut route = store
+        .get_route("route-1")
+        .expect("route reads")
+        .expect("route kept");
+    assert_eq!(route.compression_encodings, default_compression_encodings());
+    for encoding in CompressionEncoding::ALL {
+        assert_eq!(route.compression_level(encoding), DEFAULT_COMPRESSION_LEVEL);
+    }
+    route
+        .validate_compression()
+        .expect("the migrated settings pass the write rule");
+
+    route.compression_encodings = vec![CompressionEncoding::Zstd, CompressionEncoding::Gzip];
+    route.compression_zstd_level = 19;
+    store
+        .update_route(&route)
+        .expect("the settings are written");
+    drop(store);
+    let reread = ConfigStore::open(&path, None)
+        .expect("reopens")
+        .get_route("route-1")
+        .expect("route reads")
+        .expect("route kept");
+    assert_eq!(
+        reread.compression_encodings,
+        vec![CompressionEncoding::Zstd, CompressionEncoding::Gzip]
+    );
+    assert_eq!(reread.compression_zstd_level, 19);
 }
 
 /// Names as a node before 1.10.2 could store them: each spelled as the
@@ -630,4 +829,438 @@ fn an_upgrade_from_version_69_writes_ipv6_names_in_their_canonical_spelling() {
         .expect("records read");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].hostname, "[2001:db8::20]");
+}
+
+// ---- A 1.10.6 binary on a 1.11.0 database (Story 12.1, D-2) ----
+//
+// The three statements below are a frozen released artefact, copied
+// from `git show v1.10.6:lorica-config/src/store/backends.rs`
+// (`BACKEND_COLUMNS`, `create_backend`, `update_backend`). They are what
+// a 1.10.6 binary rolled back onto a database this release migrated
+// runs against `backends`; they must keep working there, and what they
+// write must read back by the D-2 matrix. Never edit them to follow the
+// current code.
+
+const V1_10_6_BACKEND_COLUMNS: &str = "id, address, name, group_name, weight, health_status, \
+     health_check_enabled, health_check_interval_s, health_check_path, \
+     lifecycle_state, active_connections, tls_upstream, created_at, updated_at, h2_upstream, \
+     tls_sni, tls_skip_verify, managed_by";
+
+const V1_10_6_INSERT_BACKEND: &str = "INSERT INTO backends (id, address, name, group_name, weight, health_status,
+             health_check_enabled, health_check_interval_s, health_check_path,
+             lifecycle_state, active_connections, tls_upstream, h2_upstream, created_at, updated_at, tls_sni, tls_skip_verify,
+             managed_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)";
+
+const V1_10_6_UPDATE_BACKEND: &str =
+    "UPDATE backends SET address=?2, name=?3, group_name=?4, weight=?5,
+             health_status=?6, health_check_enabled=?7, health_check_interval_s=?8,
+             health_check_path=?9, lifecycle_state=?10, active_connections=?11,
+             tls_upstream=?12, h2_upstream=?13, updated_at=?14, tls_sni=?15, tls_skip_verify=?16,
+             managed_by=?17 WHERE id=?1";
+
+fn v1_10_6_insert(conn: &Connection, id: &str, path: Option<&str>) {
+    conn.execute(
+        V1_10_6_INSERT_BACKEND,
+        rusqlite::params![
+            id,
+            "192.0.2.10:8080",
+            "",
+            "",
+            100,
+            "unknown",
+            true,
+            10,
+            path,
+            "normal",
+            0,
+            false,
+            false,
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00+00:00",
+            "",
+            false,
+            Option::<String>::None,
+        ],
+    )
+    .expect("the 1.10.6 insert runs on a 1.11.0 database");
+}
+
+fn v1_10_6_set_path(conn: &Connection, id: &str, path: Option<&str>) {
+    let changed = conn
+        .execute(
+            V1_10_6_UPDATE_BACKEND,
+            rusqlite::params![
+                id,
+                "192.0.2.10:8080",
+                "",
+                "",
+                100,
+                "unknown",
+                true,
+                10,
+                path,
+                "normal",
+                0,
+                false,
+                false,
+                "2026-01-02T00:00:00+00:00",
+                "",
+                false,
+                Option::<String>::None,
+            ],
+        )
+        .expect("the 1.10.6 update runs on a 1.11.0 database");
+    assert_eq!(changed, 1);
+}
+
+fn read_check(store: &ConfigStore, id: &str) -> (HealthCheck, Option<String>) {
+    let backend = store
+        .get_backend(id)
+        .expect("backend reads")
+        .expect("backend kept");
+    (backend.health_check, backend.health_check_path)
+}
+
+fn http(path: &str) -> HealthCheck {
+    HealthCheck::Http {
+        path: path.to_string(),
+    }
+}
+
+#[test]
+fn a_1_10_6_binary_reads_and_writes_backends_on_a_1_11_0_database() {
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    let store = ConfigStore::open(&path, None).expect("test setup: a database at head");
+
+    // 1.11.0 writes two backends, one per kind it knows today.
+    let template = {
+        let raw = Connection::open(&path).expect("test setup: raw open");
+        v1_10_6_insert(&raw, "template", None);
+        store.get_backend("template").expect("reads").expect("kept")
+    };
+    let mut typed_http = template.clone();
+    typed_http.id = "typed-http".to_string();
+    typed_http.set_health_check(http("/h"));
+    store
+        .create_backend(&typed_http)
+        .expect("1.11.0 writes http");
+    let mut typed_tcp = template.clone();
+    typed_tcp.id = "typed-tcp".to_string();
+    typed_tcp.set_health_check(HealthCheck::TcpConnect);
+    store.create_backend(&typed_tcp).expect("1.11.0 writes tcp");
+    let mut cleared = typed_http.clone();
+    cleared.id = "cleared".to_string();
+    store.create_backend(&cleared).expect("1.11.0 writes http");
+
+    // The rollback: 1.10.6 reads every row through its column list and
+    // writes with its own statements.
+    let raw = Connection::open(&path).expect("raw open");
+    let read_by_1_10_6: Vec<(String, Option<String>)> = raw
+        .prepare(&format!(
+            "SELECT {V1_10_6_BACKEND_COLUMNS} FROM backends ORDER BY address, id"
+        ))
+        .expect("the 1.10.6 select prepares on a 1.11.0 database")
+        .query_map([], |row| Ok((row.get(0)?, row.get(8)?)))
+        .expect("the 1.10.6 select runs")
+        .collect::<rusqlite::Result<_>>()
+        .expect("the 1.10.6 select reads every row");
+    assert!(read_by_1_10_6.contains(&("typed-http".to_string(), Some("/h".to_string()))));
+    assert!(read_by_1_10_6.contains(&("typed-tcp".to_string(), None)));
+
+    v1_10_6_insert(&raw, "legacy-none", None);
+    v1_10_6_insert(&raw, "legacy-path", Some("/h"));
+    v1_10_6_set_path(&raw, "typed-http", Some("/x"));
+    v1_10_6_set_path(&raw, "cleared", None);
+    v1_10_6_set_path(&raw, "typed-tcp", Some("/x"));
+    drop(raw);
+
+    // The re-upgrade reads each row by the D-2 matrix.
+    let expected: [(&str, HealthCheck, Option<&str>); 5] = [
+        ("legacy-none", HealthCheck::TcpConnect, None),
+        ("legacy-path", http("/h"), Some("/h")),
+        ("typed-http", http("/x"), Some("/x")),
+        ("cleared", HealthCheck::TcpConnect, None),
+        ("typed-tcp", http("/x"), Some("/x")),
+    ];
+    drop(store);
+    let store = ConfigStore::open(&path, None).expect("the re-upgrade opens");
+    for (id, check, path) in expected {
+        assert_eq!(
+            read_check(&store, id),
+            (check, path.map(str::to_string)),
+            "{id}"
+        );
+    }
+
+    // And a 1.11.0 write of what it read puts both columns back in step.
+    let mut edited = store
+        .get_backend("typed-http")
+        .expect("reads")
+        .expect("kept");
+    edited.weight = 50;
+    store
+        .update_backend(&edited)
+        .expect("1.11.0 rewrites the row");
+    assert_eq!(
+        read_check(&store, "typed-http"),
+        (http("/x"), Some("/x".to_string()))
+    );
+}
+
+// ---- The send/expect kinds across a 1.10.6 rollback (Story 12.7, D-5) ----
+
+fn redis_ping() -> HealthCheck {
+    HealthCheck::TcpTemplate {
+        template: TcpCheckTemplateName::new("redis_ping").expect("a catalogue template"),
+        timeout_ms: 1_000,
+    }
+}
+
+fn custom_banner() -> HealthCheck {
+    HealthCheck::TcpSendExpect {
+        send: None,
+        expect: vec![Expectation {
+            anchor: MatchAnchor::Prefix,
+            bytes: Payload::Text("220".to_string()),
+        }],
+        timeout_ms: 2_000,
+    }
+}
+
+/// A 1.10.6 binary sees no path on a backend checked by a template or
+/// a custom exchange, so it probes it by TCP connect: weaker, never a
+/// false Down. Its writes leave the typed definition alone, which the
+/// re-upgrade restores unless a path was set meanwhile. A kind or a
+/// template this release does not know reads as absent, so the path
+/// decides, and the status writes of this release's health loop keep it.
+#[test]
+fn a_1_10_6_rollback_probes_send_expect_backends_by_tcp_connect_and_keeps_their_check() {
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    let store = ConfigStore::open(&path, None).expect("test setup: a database at head");
+
+    let template = {
+        let raw = Connection::open(&path).expect("test setup: raw open");
+        v1_10_6_insert(&raw, "template", None);
+        store.get_backend("template").expect("reads").expect("kept")
+    };
+    for (id, check) in [
+        ("redis", redis_ping()),
+        ("banner", custom_banner()),
+        ("redis-then-path", redis_ping()),
+        ("banner-then-path", custom_banner()),
+    ] {
+        let mut backend = template.clone();
+        backend.id = id.to_string();
+        backend.set_health_check(check);
+        store
+            .create_backend(&backend)
+            .expect("1.11.0 writes the check");
+    }
+
+    // The rollback: 1.10.6 reads no path, so it probes by TCP connect,
+    // and writes the rows back with its own statements.
+    let raw = Connection::open(&path).expect("raw open");
+    let read_by_1_10_6: Vec<(String, Option<String>)> = raw
+        .prepare(&format!(
+            "SELECT {V1_10_6_BACKEND_COLUMNS} FROM backends ORDER BY address, id"
+        ))
+        .expect("the 1.10.6 select prepares on a 1.11.0 database")
+        .query_map([], |row| Ok((row.get(0)?, row.get(8)?)))
+        .expect("the 1.10.6 select runs")
+        .collect::<rusqlite::Result<_>>()
+        .expect("the 1.10.6 select reads every row");
+    for id in ["redis", "banner", "redis-then-path", "banner-then-path"] {
+        assert!(
+            read_by_1_10_6.contains(&(id.to_string(), None)),
+            "{id}: 1.10.6 reads no path"
+        );
+    }
+    v1_10_6_set_path(&raw, "redis", None);
+    v1_10_6_set_path(&raw, "banner", None);
+    v1_10_6_set_path(&raw, "redis-then-path", Some("/x"));
+    v1_10_6_set_path(&raw, "banner-then-path", Some("/x"));
+
+    // A later release's kind, then a rollback to this one.
+    raw.execute(
+        "UPDATE backends SET health_check_json = ?1, health_check_path = NULL WHERE id = ?2",
+        rusqlite::params![
+            r#"{"kind":"tcp_template","template":"memcached_stats","timeout_ms":500}"#,
+            "template"
+        ],
+    )
+    .expect("test setup: a later release's definition");
+    drop(raw);
+
+    drop(store);
+    let store = ConfigStore::open(&path, None).expect("the re-upgrade opens");
+    for (id, check, path) in [
+        ("redis", redis_ping(), None),
+        ("banner", custom_banner(), None),
+        ("redis-then-path", http("/x"), Some("/x")),
+        ("banner-then-path", http("/x"), Some("/x")),
+        ("template", HealthCheck::TcpConnect, None),
+    ] {
+        assert_eq!(
+            read_check(&store, id),
+            (check, path.map(str::to_string)),
+            "{id}"
+        );
+    }
+
+    store
+        .set_backend_health_status("template", &HealthStatus::Down)
+        .expect("the health loop stores a flip");
+    let raw = Connection::open(&path).expect("raw open");
+    let kept: String = raw
+        .query_row(
+            "SELECT health_check_json FROM backends WHERE id = 'template'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("column read");
+    assert_eq!(
+        kept, r#"{"kind":"tcp_template","template":"memcached_stats","timeout_ms":500}"#,
+        "a flip does not write the definition this binary could not read"
+    );
+}
+
+// ---- The stream SLA tables across a 1.10.6 rollback (Story 12.9, D-g) ----
+//
+// Frozen released artefacts, copied from
+// `git show v1.10.6:lorica-config/src/store/sla.rs` (`merge_sla_bucket`,
+// `prune_sla_buckets`) and `.../row_helpers.rs` (the `alert_types` read).
+// Never edit them to follow the current code.
+
+const V1_10_6_MERGE_SLA_BUCKET: &str = "INSERT INTO sla_buckets
+             (route_id, bucket_start, request_count, success_count, error_count,
+              latency_sum_ms, latency_min_ms, latency_max_ms,
+              latency_p50_ms, latency_p95_ms, latency_p99_ms, source,
+              cfg_max_latency_ms, cfg_status_min, cfg_status_max, cfg_target_pct)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(route_id, bucket_start, source) DO UPDATE SET
+              request_count  = sla_buckets.request_count  + excluded.request_count,
+              success_count  = sla_buckets.success_count  + excluded.success_count,
+              error_count    = sla_buckets.error_count    + excluded.error_count,
+              latency_sum_ms = sla_buckets.latency_sum_ms + excluded.latency_sum_ms,
+              latency_min_ms = MIN(sla_buckets.latency_min_ms, excluded.latency_min_ms),
+              latency_max_ms = MAX(sla_buckets.latency_max_ms, excluded.latency_max_ms),
+              latency_p50_ms = MAX(sla_buckets.latency_p50_ms, excluded.latency_p50_ms),
+              latency_p95_ms = MAX(sla_buckets.latency_p95_ms, excluded.latency_p95_ms),
+              latency_p99_ms = MAX(sla_buckets.latency_p99_ms, excluded.latency_p99_ms),
+              cfg_max_latency_ms = excluded.cfg_max_latency_ms,
+              cfg_status_min     = excluded.cfg_status_min,
+              cfg_status_max     = excluded.cfg_status_max,
+              cfg_target_pct     = excluded.cfg_target_pct";
+
+const V1_10_6_PRUNE_SLA_BUCKETS: &str = "DELETE FROM sla_buckets WHERE bucket_start < ?1";
+
+/// A 1.10.6 binary rolled back onto a database Story 12.9 migrated keeps
+/// writing and pruning its route SLA buckets, reads every channel's
+/// alert list (which now names types it does not know) as the plain
+/// string list it always parsed, and never touches the stream SLA rows,
+/// which the re-upgrade finds as they were.
+#[test]
+fn a_1_10_6_binary_keeps_its_route_sla_on_a_database_holding_stream_sla() {
+    use lorica_config::models::{Stream, StreamProtocol, StreamSlaBucket, StreamSlaConfig};
+
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    let store = ConfigStore::open(&path, None).expect("test setup: a database at head");
+    let minute = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
+    let stream = Stream::new(
+        "5a5a5a5a-0000-4000-8000-000000000001".to_string(),
+        "postgres".to_string(),
+        StreamProtocol::Tcp,
+        "0.0.0.0".parse().expect("test setup: address"),
+        5432,
+        5432,
+        minute,
+    );
+    store.create_stream(&stream).expect("test setup: stream");
+    let mut target = StreamSlaConfig::default_for_stream(&stream.id);
+    target.created_at = minute;
+    target.updated_at = minute;
+    store
+        .upsert_stream_sla_config(&target)
+        .expect("test setup: stream SLA target");
+    let mut bucket = StreamSlaBucket::empty(&target, minute, "passive");
+    bucket.judged_count = 3;
+    bucket.success_count = 3;
+    store
+        .merge_stream_sla_bucket(&bucket)
+        .expect("test setup: stream SLA bucket");
+    let raw = Connection::open(&path).expect("test setup: raw open");
+    raw.execute(
+        "INSERT INTO notification_configs (id, channel, enabled, config, alert_types)
+         VALUES ('explicit', 'webhook', 1, '{}', ?1)",
+        rusqlite::params![r#"["backend_down","stream_backend_down","stream_udp_ceiling_reached"]"#],
+    )
+    .expect("test setup: a channel subscribed to the new types");
+    drop(store);
+
+    // The rollback: 1.10.6's own statements on the 1.11.0 file.
+    for slice in [10, 5] {
+        raw.execute(
+            V1_10_6_MERGE_SLA_BUCKET,
+            rusqlite::params![
+                "route-1",
+                minute.to_rfc3339(),
+                slice,
+                slice,
+                0,
+                slice * 20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                "passive",
+                500,
+                200,
+                399,
+                99.9
+            ],
+        )
+        .expect("the 1.10.6 SLA merge runs on a 1.11.0 database");
+    }
+    let alert_json: String = raw
+        .query_row(
+            "SELECT alert_types FROM notification_configs WHERE id = 'explicit'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the 1.10.6 channel read runs");
+    let alert_types: Vec<String> =
+        serde_json::from_str(&alert_json).expect("1.10.6 parses the list it always parsed");
+    assert_eq!(alert_types.len(), 3);
+    let pruned = raw
+        .execute(
+            V1_10_6_PRUNE_SLA_BUCKETS,
+            rusqlite::params![(minute - chrono::Duration::days(1)).to_rfc3339()],
+        )
+        .expect("the 1.10.6 prune runs");
+    assert_eq!(pruned, 0);
+    drop(raw);
+
+    let store = ConfigStore::open(&path, None).expect("the re-upgrade opens");
+    let from = minute - chrono::Duration::minutes(1);
+    let to = minute + chrono::Duration::minutes(1);
+    let routes = store
+        .query_sla_buckets("route-1", &from, &to, "passive")
+        .expect("route buckets read");
+    assert_eq!(routes[0].request_count, 15, "1.10.6's slices summed");
+    assert_eq!(
+        store
+            .get_stream_sla_config(&stream.id)
+            .expect("target reads"),
+        target
+    );
+    let streams = store
+        .query_stream_sla_buckets(&stream.id, &from, &to, "passive")
+        .expect("stream buckets read");
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].judged_count, 3);
 }

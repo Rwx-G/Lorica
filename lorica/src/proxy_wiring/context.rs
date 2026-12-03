@@ -175,6 +175,17 @@ pub struct RequestCtx {
     /// every chunk (which was O(routes) per chunk under load). `Arc`
     /// so clones stay cheap.
     pub response_rewrite_rules: Option<Arc<Vec<Option<CompiledRewriteRule>>>>,
+    /// Route compression held back from the upstream response because
+    /// the route's body rewrite may rewrite it: compressing first would
+    /// hand the rewrite an encoded body, which it refuses. Taken in
+    /// `response_filter`, which compresses after the rewrite when it
+    /// fires ([`Self::rewrite_compression`]).
+    pub deferred_compression: Option<lorica_proxy::ResponseCompression>,
+    /// The compression run on the body the rewrite emits, set up in
+    /// `response_filter` when a deferred compression meets a rewrite that
+    /// fires, and fed by `response_body_filter` after the rewrite.
+    pub rewrite_compression:
+        Option<lorica_core::protocols::http::compression::ResponseCompressionCtx>,
 
     /// Pending mirror sub-request awaiting the downstream request body.
     /// Populated in `request_filter` when the route has mirroring
@@ -189,7 +200,7 @@ pub struct RequestCtx {
     pub mirror_body_state: Option<MirrorBodyState>,
     /// Address of the backend admitted via a HalfOpen probe slot on
     /// this request, when any. Drives `was_probe=true` on the
-    /// subsequent `BreakerEngine::record(...)` call for that exact
+    /// subsequent `BreakerEngine::record_detached(...)` call for that exact
     /// backend so the supervisor can close the breaker on success (or
     /// bounce back to Open on failure). `None` for requests that went
     /// out on a Closed breaker.

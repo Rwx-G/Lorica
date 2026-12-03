@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api } from '../../lib/api';
+  import { showToast } from '../../lib/toast';
 
   interface Props {
     warningDays: number;
@@ -19,6 +20,8 @@
   let thresholdWarning = $state(warningDays);
   // svelte-ignore state_referenced_locally
   let thresholdCritical = $state(criticalDays);
+  let saveError = $state('');
+  let saving = $state(false);
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') onClose();
@@ -28,10 +31,21 @@
     if (thresholdCritical >= thresholdWarning) {
       return;
     }
-    await api.updateSettings({
+    saving = true;
+    saveError = '';
+    const res = await api.updateSettings({
       cert_warning_days: thresholdWarning,
       cert_critical_days: thresholdCritical,
     });
+    saving = false;
+    // A refused save keeps the dialog open on what was typed: the page
+    // must not show thresholds the server did not store.
+    if (res.error) {
+      saveError = res.error.message;
+      showToast(`Thresholds not saved: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast('Expiration thresholds saved', 'success');
     onSaved(thresholdWarning, thresholdCritical);
     onClose();
   }
@@ -56,10 +70,13 @@
     {#if thresholdCritical >= thresholdWarning}
       <div class="form-error">Critical threshold must be less than warning threshold.</div>
     {/if}
+    {#if saveError}
+      <div class="form-error" role="alert">{saveError}</div>
+    {/if}
 
     <div class="form-actions">
       <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
-      <button class="btn btn-primary" disabled={thresholdCritical >= thresholdWarning} onclick={save}>Save</button>
+      <button class="btn btn-primary" disabled={saving || thresholdCritical >= thresholdWarning} onclick={save}>{saving ? 'Saving...' : 'Save'}</button>
     </div>
   </div>
 </div>

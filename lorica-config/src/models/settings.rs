@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::enums::ProxyProtocolMode;
 use super::route::SpoofedFallback;
 
 // --- Security Header Presets ---
@@ -94,8 +95,10 @@ pub struct GlobalSettings {
     /// `tracing` subscriber filter, e.g. `"info"`, `"debug"`,
     /// `"lorica=debug,hyper=warn"`.
     pub log_level: String,
-    /// Fallback health-check interval applied when a backend has
-    /// none set of its own.
+    /// Default health-check interval (s) for new backends: what a
+    /// backend created without an interval of its own stores. Read at
+    /// create only; a stored backend keeps its own interval, which is
+    /// what the health loop probes it at.
     pub default_health_check_interval_s: i32,
     /// Days-to-expiry at which the cert expiry task emits a WARN
     /// alert.
@@ -164,7 +167,8 @@ pub struct GlobalSettings {
     /// are not cut by it.
     #[serde(default = "default_downstream_idle_timeout_s")]
     pub downstream_idle_timeout_s: u32,
-    /// Number of WAF blocks before an IP is auto-banned. 0 = disabled (default 5).
+    /// Number of WAF blocks before an IP is auto-banned. 0 = disabled.
+    /// Default: `default_waf_ban_threshold`.
     #[serde(default = "default_waf_ban_threshold")]
     pub waf_ban_threshold: i32,
     /// Duration in seconds for WAF-triggered IP bans. Default 3600 (1h).
@@ -179,6 +183,15 @@ pub struct GlobalSettings {
     /// Older entries are purged periodically. 0 = unlimited. Default: 100000.
     #[serde(default = "default_access_log_retention")]
     pub access_log_retention: i64,
+    /// Maximum number of stream access-log rows (Story 12.9) to retain
+    /// in the persistent store, one row per TCP connection or UDP
+    /// session. Its own cap rather than a share of
+    /// `access_log_retention`, so a chatty UDP stream cannot evict HTTP
+    /// rows, nor the reverse. Older rows are purged periodically.
+    /// 0 = unlimited. Default [`Self::DEFAULT_STREAM_ACCESS_LOG_RETENTION`].
+    /// Replicated fleet policy, like `access_log_retention`.
+    #[serde(default = "default_stream_access_log_retention")]
+    pub stream_access_log_retention: i64,
     /// Maximum number of WAF event entries to retain in the persistent store.
     /// Older entries are purged periodically. 0 = unlimited. Default: 100000.
     #[serde(default = "default_waf_event_retention")]
@@ -205,6 +218,21 @@ pub struct GlobalSettings {
     /// Examples: `["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]`.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Whether the HTTP listener reads a PROXY protocol header from the
+    /// peers in `proxy_protocol_trusted_cidrs` (Story 12.8). Node-local,
+    /// like `trusted_proxies`. Default: off.
+    #[serde(default)]
+    pub proxy_protocol_http: ProxyProtocolMode,
+    /// The same for the HTTPS listener. Default: off.
+    #[serde(default)]
+    pub proxy_protocol_https: ProxyProtocolMode,
+    /// The peers allowed to send a PROXY protocol header, typically the
+    /// load balancers in front of the node. Separate from
+    /// `trusted_proxies`: a connection whose client address came from a
+    /// header never has its `X-Forwarded-For` read. Node-local; never
+    /// `/0`, and not empty while either listener's mode is on.
+    #[serde(default)]
+    pub proxy_protocol_trusted_cidrs: Vec<String>,
     /// IP addresses or CIDR ranges that bypass WAF evaluation, rate limiting,
     /// and auto-ban entirely. Use for admin/operator IPs to prevent self-blocking.
     /// Examples: `["203.0.113.50", "10.0.0.0/8"]`.
@@ -509,6 +537,11 @@ pub struct GlobalSettings {
     /// the setting appeared (backlog #50).
     #[serde(default = "default_true")]
     pub syslog_capture_enabled: bool,
+    /// Export stream access-log rows (Story 12.9) to the syslog sink.
+    /// Default `true` like every kind: a node only has such rows once
+    /// it serves a stream.
+    #[serde(default = "default_true")]
+    pub syslog_stream_enabled: bool,
     /// PEM CA bundle trusted when `syslog_transport` is `tcp-tls`.
     /// `None` = platform trust store. Not a secret (public
     /// certificates only).
@@ -555,6 +588,10 @@ pub struct GlobalSettings {
     /// `true`.
     #[serde(default = "default_true")]
     pub otlp_logs_capture_enabled: bool,
+    /// Ship stream access-log rows (Story 12.9) on the OTLP logs lane.
+    /// Default `true`.
+    #[serde(default = "default_true")]
+    pub otlp_logs_stream_enabled: bool,
     /// Ceiling on the bytes every in-flight WAF body buffer may hold
     /// at once, summed across all routes. Default 268_435_456
     /// (256 MiB).
@@ -567,6 +604,111 @@ pub struct GlobalSettings {
     /// the effective ceiling by the worker count.
     #[serde(default = "default_waf_body_scan_max_inflight_bytes")]
     pub waf_body_scan_max_inflight_bytes: u64,
+    /// How long (seconds) established stream connections and sessions
+    /// are drained before they are closed: on a plain stop, when a
+    /// stream, a stream backend or a listen address is removed or
+    /// changed, and when a worker generation is replaced. A drain ends
+    /// as soon as the traffic is gone; this is its deadline, not its
+    /// length. Read at the moment a drain starts, so an edit applies
+    /// to the next drain without restarting workers.
+    ///
+    /// Default [`Self::DEFAULT_WORKER_DRAIN_TIMEOUT_S`], bounded 1 to
+    /// [`Self::WORKER_DRAIN_TIMEOUT_MAX_S`]. Never 0: a drain that closes
+    /// everything at once is a cut, which is what the setting exists
+    /// to avoid. Replicated fleet policy.
+    #[serde(default = "default_worker_drain_timeout_s")]
+    pub worker_drain_timeout_s: u32,
+    /// Ceiling on the stream listening sockets one node holds, summed
+    /// over every stream bound on it (Story 12.2's fd budget counts
+    /// them). A stream create or update that would take a node past it
+    /// is refused. Default [`Self::DEFAULT_STREAM_LISTEN_SOCKET_CAP`],
+    /// bounded 1 to [`Self::STREAM_LISTEN_SOCKET_CAP_MAX`]. Never 0: a node
+    /// that may hold no stream socket is expressed by its node
+    /// selector, not by a cap that refuses every stream. Replicated
+    /// fleet policy.
+    #[serde(default = "default_stream_listen_socket_cap")]
+    pub stream_listen_socket_cap: u32,
+}
+
+// The stream settings' bounds are associated constants rather than
+// free ones so they reach other crates through `GlobalSettings`, which
+// `models` already re-exports.
+impl GlobalSettings {
+    /// The shipped [`GlobalSettings::worker_drain_timeout_s`], in seconds.
+    pub const DEFAULT_WORKER_DRAIN_TIMEOUT_S: u32 = 30;
+
+    /// The largest [`GlobalSettings::worker_drain_timeout_s`] the API
+    /// accepts, in seconds (one hour).
+    ///
+    /// A hard maximum because a draining generation holds its file
+    /// descriptors and memory next to the live one for as long as it
+    /// drains. A stop or an upgrade that needs longer is a
+    /// session-transfer problem, not a drain problem. One hour is also
+    /// the ceiling [`MAX_HEADER_TIMEOUT_S`] and the downstream idle
+    /// timeout already use. It is the bound the worker's own shutdown
+    /// grace is built from, since that grace is fixed at worker start
+    /// while the setting changes at runtime.
+    pub const WORKER_DRAIN_TIMEOUT_MAX_S: u32 = 3600;
+
+    /// The shipped [`GlobalSettings::stream_listen_socket_cap`], in
+    /// listening sockets per node.
+    pub const DEFAULT_STREAM_LISTEN_SOCKET_CAP: u32 = 2048;
+
+    /// The largest [`GlobalSettings::stream_listen_socket_cap`] the API
+    /// accepts, in listening sockets per node.
+    ///
+    /// A sanity bound on an operator input, not a capacity figure: what
+    /// a node can actually hold is decided by its file-descriptor
+    /// budget, which refuses a binding the process limit cannot honour
+    /// whatever the cap says. The ceiling keeps a mistyped value from
+    /// turning the per-node limit into one nobody chose.
+    pub const STREAM_LISTEN_SOCKET_CAP_MAX: u32 = 16_384;
+
+    /// The shipped [`GlobalSettings::stream_access_log_retention`], in
+    /// rows: the HTTP access log's default.
+    pub const DEFAULT_STREAM_ACCESS_LOG_RETENTION: i64 = 100_000;
+
+    /// The smallest [`GlobalSettings::password_min_length`] the API and an
+    /// import accept: the NIST SP 800-63B floor for a memorised secret.
+    /// Below it the policy stops being one, and an administrator
+    /// lowering it by mistake would not be told.
+    pub const PASSWORD_MIN_LENGTH_FLOOR: u32 = 8;
+
+    /// The longest password Lorica accepts, in bytes, whatever the
+    /// policy, and so the largest [`GlobalSettings::password_min_length`]
+    /// that leaves a password anyone can set. The cap guards the Argon2
+    /// hasher against DoS-sized inputs.
+    pub const PASSWORD_MAX_LENGTH: u32 = 128;
+
+    /// Refuse a password policy no account could satisfy, or one that
+    /// is no policy at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operator-facing reason, naming the setting.
+    pub fn validate_password_policy(&self) -> Result<(), String> {
+        let accepted = Self::PASSWORD_MIN_LENGTH_FLOOR..=Self::PASSWORD_MAX_LENGTH;
+        if !accepted.contains(&self.password_min_length) {
+            return Err(format!(
+                "password_min_length must be in {}..={}",
+                accepted.start(),
+                accepted.end()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_worker_drain_timeout_s() -> u32 {
+    GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S
+}
+
+fn default_stream_listen_socket_cap() -> u32 {
+    GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
+}
+
+fn default_stream_access_log_retention() -> i64 {
+    GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
 }
 
 /// `true` since v1.7.0. See the field doc on
@@ -758,9 +900,13 @@ impl GlobalSettings {
     /// else (backlog #88). The
     /// `every_cidr_bearing_setting_is_enumerated` test fails when a new
     /// list-shaped setting is added without a decision here.
-    pub fn cidr_lists(&self) -> [(&'static str, &[String]); 5] {
+    pub fn cidr_lists(&self) -> [(&'static str, &[String]); 6] {
         [
             ("trusted_proxies", &self.trusted_proxies),
+            (
+                "proxy_protocol_trusted_cidrs",
+                &self.proxy_protocol_trusted_cidrs,
+            ),
             ("waf_whitelist_ips", &self.waf_whitelist_ips),
             ("connection_deny_cidrs", &self.connection_deny_cidrs),
             ("connection_allow_cidrs", &self.connection_allow_cidrs),
@@ -778,6 +924,22 @@ impl GlobalSettings {
             crate::connection_filter::validate_cidr_list(entries, field)?;
         }
         Ok(())
+    }
+
+    /// Refuse a PROXY protocol configuration that trusts every address
+    /// or turns a listener on with no peer allowed to send a header
+    /// (Story 12.8). Checked on the merged result of a write, so a
+    /// partial update that leaves the pair inconsistent is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operator-facing reason, naming the settings.
+    pub fn validate_proxy_protocol(&self) -> Result<(), String> {
+        crate::connection_filter::validate_proxy_protocol(
+            self.proxy_protocol_http,
+            self.proxy_protocol_https,
+            &self.proxy_protocol_trusted_cidrs,
+        )
     }
 }
 
@@ -804,11 +966,15 @@ impl Default for GlobalSettings {
             waf_ban_duration_s: default_waf_ban_duration_s(),
             custom_security_presets: Vec::new(),
             access_log_retention: default_access_log_retention(),
+            stream_access_log_retention: default_stream_access_log_retention(),
             waf_event_retention: default_waf_event_retention(),
             sla_purge_enabled: default_sla_purge_enabled(),
             sla_purge_retention_days: default_sla_purge_retention_days(),
             sla_purge_schedule: default_sla_purge_schedule(),
             trusted_proxies: Vec::new(),
+            proxy_protocol_http: ProxyProtocolMode::default(),
+            proxy_protocol_https: ProxyProtocolMode::default(),
+            proxy_protocol_trusted_cidrs: Vec::new(),
             waf_whitelist_ips: Vec::new(),
             connection_deny_cidrs: Vec::new(),
             connection_allow_cidrs: Vec::new(),
@@ -853,6 +1019,7 @@ impl Default for GlobalSettings {
             syslog_waf_enabled: true,
             syslog_audit_enabled: true,
             syslog_capture_enabled: true,
+            syslog_stream_enabled: true,
             syslog_tls_ca_pem: None,
             syslog_tls_client_cert_pem: None,
             syslog_tls_client_key_pem: None,
@@ -863,7 +1030,10 @@ impl Default for GlobalSettings {
             otlp_logs_waf_enabled: true,
             otlp_logs_audit_enabled: true,
             otlp_logs_capture_enabled: true,
+            otlp_logs_stream_enabled: true,
             waf_body_scan_max_inflight_bytes: default_waf_body_scan_max_inflight_bytes(),
+            worker_drain_timeout_s: default_worker_drain_timeout_s(),
+            stream_listen_socket_cap: default_stream_listen_socket_cap(),
         }
     }
 }
@@ -997,6 +1167,30 @@ mod tests {
             flood_threshold_rps,
             flood_strict_rps,
             ..GlobalSettings::default()
+        }
+    }
+
+    #[test]
+    fn the_password_policy_is_held_to_its_floor_and_the_password_cap() {
+        let with_min = |password_min_length: u32| GlobalSettings {
+            password_min_length,
+            ..GlobalSettings::default()
+        };
+        assert!(GlobalSettings::default().validate_password_policy().is_ok());
+        for accepted in [
+            GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR,
+            GlobalSettings::PASSWORD_MAX_LENGTH,
+        ] {
+            assert!(with_min(accepted).validate_password_policy().is_ok());
+        }
+        for refused in [
+            GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR - 1,
+            GlobalSettings::PASSWORD_MAX_LENGTH + 1,
+        ] {
+            let reason = with_min(refused)
+                .validate_password_policy()
+                .expect_err("out of bounds");
+            assert!(reason.contains("password_min_length"), "{reason}");
         }
     }
 

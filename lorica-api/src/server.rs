@@ -102,6 +102,9 @@ pub(crate) const RL_BUCKET_ADCS_ISSUE: &str = "adcs_issue";
 /// cache purge, dns providers, notifications, preferences,
 /// probes, loadtest, sla, waf rule toggles).
 pub const RL_DESTRUCTIVE_CUD: u32 = 60;
+/// Manual IP blocklist refetches per window. Each one is an outbound
+/// download in this process and, under `--workers`, in every worker.
+pub const RL_BLOCKLIST_RELOAD: u32 = 6;
 /// Forensics-trail wipe (logs clear, WAF events clear). Tight cap
 /// so a stolen session cookie cannot flush the trail in one call.
 pub const RL_LOGS_CLEAR: u32 = 1;
@@ -186,11 +189,18 @@ pub enum Mode {
         /// dedups: concurrent scrapes within a short window collapse into a
         /// single supervisor fan-out.
         metrics_refresher: Option<MetricsRefresher>,
+        /// Fan-out that asks every worker to flush or drop its telemetry
+        /// before a clear ([`crate::workers::clear_worker_telemetry`]).
+        worker_telemetry_clearer: Option<crate::workers::WorkerTelemetryClearer>,
         /// Channel to the supervisor's hot-upgrade orchestration (Story 8.4).
         /// The `POST /api/v1/system/upgrade` handler sends the staged binary
         /// here after a successful verify+stage to start the zero-downtime
         /// handoff.
         upgrade_trigger: UpgradeTrigger,
+        /// The per-worker command tasks' feed of one-off instructions
+        /// (an unban, a blocklist refetch): the state that answers them
+        /// lives in each worker, not in this process.
+        worker_directives: tokio::sync::broadcast::Sender<crate::workers::WorkerDirective>,
     },
     /// Test harness: no proxy-side handles.
     Test,
@@ -221,6 +231,10 @@ pub struct AppState {
     pub http_port: u16,
     /// HTTPS proxy port (for load test URL construction).
     pub https_port: u16,
+    /// Every port this process's own listeners hold (management, proxy,
+    /// cluster plane, automation), which a stream this node binds must
+    /// not overlap (Story 12.1, D-5).
+    pub reserved_ports: lorica_config::listen_ports::ReservedPorts,
     /// Sender that signals the proxy engine to reload its configuration.
     /// Incremented on each mutation. `None` in tests or when no proxy is running.
     pub config_reload_tx: Option<watch::Sender<u64>>,
@@ -241,6 +255,11 @@ pub struct AppState {
     pub pending_dns_challenges: crate::acme::PendingDnsChallenges,
     /// Passive SLA metrics collector.
     pub sla_collector: Option<Arc<lorica_bench::SlaCollector>>,
+    /// Passive stream SLA collector (Story 12.9): the stream SLA API
+    /// refreshes its cached target on a config write and drops its
+    /// unflushed minutes when the stream's history is cleared. `None`
+    /// where no collector runs in this process.
+    pub stream_sla_collector: Option<Arc<lorica_bench::StreamSlaCollector>>,
     /// Load test engine.
     pub load_test_engine: Option<Arc<lorica_bench::LoadTestEngine>>,
     /// Notification event history ring buffer (shared with NotifyDispatcher).
@@ -293,6 +312,12 @@ pub struct AppState {
     /// call, and the channel the breaker's alert goes to. One for the
     /// process, since the breaker protects one service account.
     pub adcs: crate::adcs::AdcsRuntime,
+    /// This process's stream plane (Story 12.2): the bind-state
+    /// registry its reconcile driver writes, read for each stream's
+    /// `bind`, and the fd limit and worker count its budget is computed
+    /// from, read by the budget check of stream writes and the budget
+    /// view.
+    pub stream_plane: crate::stream_budget::StreamPlaneState,
 }
 
 impl AppState {
@@ -389,6 +414,35 @@ impl AppState {
         } = &self.mode
         {
             metrics_refresher.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Supervisor feed of [`crate::workers::WorkerDirective`]s to every
+    /// worker. `None` outside supervisor mode.
+    pub fn worker_directives(
+        &self,
+    ) -> Option<&tokio::sync::broadcast::Sender<crate::workers::WorkerDirective>> {
+        if let Mode::Supervisor {
+            worker_directives, ..
+        } = &self.mode
+        {
+            Some(worker_directives)
+        } else {
+            None
+        }
+    }
+
+    /// The supervisor's fan-out of a telemetry clear to its workers.
+    /// `None` outside supervisor mode.
+    pub fn worker_telemetry_clearer(&self) -> Option<&crate::workers::WorkerTelemetryClearer> {
+        if let Mode::Supervisor {
+            worker_telemetry_clearer,
+            ..
+        } = &self.mode
+        {
+            worker_telemetry_clearer.as_ref()
         } else {
             None
         }
@@ -626,6 +680,30 @@ async fn adopt_recovered_log_store(
     next.run(req).await
 }
 
+/// Give a request's `AppState` the fleet role this process holds now.
+///
+/// The router clones one `AppState` into every request, taken at boot,
+/// so a follower that left the fleet would otherwise keep answering as
+/// one until a restart: `/cluster/status` would still say `follower`
+/// and the read-only gate would keep refusing writes on a node nothing
+/// replicates to any more. Every handler and gate below reads the role
+/// from the patched clone, so they all switch together.
+async fn adopt_current_cluster_role(
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if let Some(state) = req.extensions_mut().get_mut::<AppState>() {
+        adopt_cluster_role(state);
+    }
+    next.run(req).await
+}
+
+/// Replace `state`'s fleet role with the one it holds now; see
+/// [`lorica_fleet::ClusterRuntime::current`].
+pub(crate) fn adopt_cluster_role(state: &mut AppState) {
+    state.cluster = state.cluster.current();
+}
+
 /// Fill the empty log-store handles of `state` from `slot`.
 ///
 /// The management router runs it from [`adopt_recovered_log_store`],
@@ -758,9 +836,11 @@ pub fn build_router(
         )
         .route(
             "/api/v1/cluster/nodes/{id}",
-            get(crate::cluster::get_node)
-                .delete(crate::cluster::revoke_node)
-                .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
+            get(crate::cluster::get_node).layer(rl("cluster_read", RL_CLUSTER_READ, RL_WINDOW_S)),
+        )
+        .route(
+            "/api/v1/cluster/nodes/{id}",
+            delete(crate::cluster::revoke_node).layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )
         .route(
             "/api/v1/cluster/nodes/{id}/activate",
@@ -787,11 +867,17 @@ pub fn build_router(
         // Telemetry fan-in (Story 9.6 AC #9). Cursor-paginated with no
         // total: a COUNT(*) per page on an aggregated table is a full
         // scan under the store lock, which would stall ingest.
+        // The reads of this path and the two below sit in the read
+        // bucket like every other cluster read: the Security bans tab
+        // polls the fan-in every ten seconds, which would spend the
+        // mutation bucket's 30 a minute on its own.
         .route(
             "/api/v1/cluster/bans",
-            get(crate::cluster::fleet_bans)
-                .post(crate::cluster::fleet_ban)
-                .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
+            get(crate::cluster::fleet_bans).layer(rl("cluster_read", RL_CLUSTER_READ, RL_WINDOW_S)),
+        )
+        .route(
+            "/api/v1/cluster/bans",
+            post(crate::cluster::fleet_ban).layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )
         .route(
             "/api/v1/cluster/logs",
@@ -807,8 +893,15 @@ pub fn build_router(
         )
         .route(
             "/api/v1/cluster/break-glass",
-            get(crate::cluster::get_break_glass)
-                .post(crate::cluster::open_break_glass)
+            get(crate::cluster::get_break_glass).layer(rl(
+                "cluster_read",
+                RL_CLUSTER_READ,
+                RL_WINDOW_S,
+            )),
+        )
+        .route(
+            "/api/v1/cluster/break-glass",
+            post(crate::cluster::open_break_glass)
                 .delete(crate::cluster::close_break_glass)
                 .layer(rl("cluster", RL_CLUSTER, RL_WINDOW_S)),
         )
@@ -829,6 +922,40 @@ pub fn build_router(
         .route(
             "/api/v1/routes/{id}",
             delete(crate::routes::delete_route).layer(rl("routes_cud", RL_ROUTES_CUD, RL_WINDOW_S)),
+        )
+        // Streams (Story 12.1, D-10): the route's floors, body cap and
+        // write budget, in a bucket of their own.
+        .route("/api/v1/streams", get(crate::streams::list_streams))
+        // The fd budget view (Story 12.2 D-e), Operator and above. A
+        // static segment, so it wins over `{id}` below.
+        .route(
+            "/api/v1/streams/budget",
+            get(crate::stream_budget::get_stream_budget),
+        )
+        .route(
+            "/api/v1/streams/status",
+            get(crate::streams::get_stream_status),
+        )
+        .route(
+            "/api/v1/streams",
+            post(crate::streams::create_stream)
+                .layer(bl(BODY_CAP_DEFAULT))
+                .layer(rl("streams_cud", RL_ROUTES_CUD, RL_WINDOW_S)),
+        )
+        .route("/api/v1/streams/{id}", get(crate::streams::get_stream))
+        .route(
+            "/api/v1/streams/{id}",
+            put(crate::streams::update_stream)
+                .layer(bl(BODY_CAP_DEFAULT))
+                .layer(rl("streams_cud", RL_ROUTES_CUD, RL_WINDOW_S)),
+        )
+        .route(
+            "/api/v1/streams/{id}",
+            delete(crate::streams::delete_stream).layer(rl(
+                "streams_cud",
+                RL_ROUTES_CUD,
+                RL_WINDOW_S,
+            )),
         )
         // Traffic-capture rules (Story 10.1). Role floors live in the
         // authorize middleware: the listing and `disable` are
@@ -1107,6 +1234,26 @@ pub fn build_router(
         )
         .route("/api/v1/logs/export", get(crate::logs::export_logs))
         .route("/api/v1/logs/ws", get(crate::logs::logs_ws))
+        // Story 12.9 D-b: the stream access log, at the roles of its
+        // `/api/v1/logs` counterparts (the authorize middleware's GET
+        // default and Operator default). Its wipe has the same cap in a
+        // bucket of its own, for the reason the WAF events wipe gives.
+        .route(
+            "/api/v1/stream-logs",
+            get(crate::stream_logs::get_stream_logs),
+        )
+        .route(
+            "/api/v1/stream-logs",
+            delete(crate::stream_logs::clear_stream_logs).layer(rl(
+                "stream_logs_clear",
+                RL_LOGS_CLEAR,
+                RL_WINDOW_S,
+            )),
+        )
+        .route(
+            "/api/v1/stream-logs/export",
+            get(crate::stream_logs::export_stream_logs),
+        )
         .route("/api/v1/system", get(crate::system::get_system))
         // Story 8.4 hot binary upgrade: upload + Ed25519-verify + stage
         // a new `lorica` executable. Generous body cap (carries a full
@@ -1118,6 +1265,11 @@ pub fn build_router(
             post(crate::upgrade::upgrade_binary)
                 .layer(bl(BODY_CAP_UPGRADE))
                 .layer(rl("destructive_cud", RL_DESTRUCTIVE_CUD, RL_WINDOW_S)),
+        )
+        // Story 12.11 D-f: what an upgrade started now would do here.
+        .route(
+            "/api/v1/system/upgrade/preview",
+            get(crate::upgrade::get_upgrade_preview),
         )
         .route("/api/v1/workers", get(crate::workers::get_workers))
         .route("/api/v1/config/export", post(crate::config::export_config))
@@ -1373,7 +1525,11 @@ pub fn build_router(
         )
         .route(
             "/api/v1/waf/blocklist/reload",
-            post(crate::waf::reload_blocklist),
+            post(crate::waf::reload_blocklist).layer(rl(
+                "waf_blocklist_reload",
+                RL_BLOCKLIST_RELOAD,
+                RL_WINDOW_S,
+            )),
         )
         .route(
             "/api/v1/acme/provision",
@@ -1418,7 +1574,9 @@ pub fn build_router(
         )
         .route(
             "/api/v1/waf/rules/custom",
-            post(crate::waf::create_custom_rule).layer(bl(BODY_CAP_WAF_RULE)),
+            post(crate::waf::create_custom_rule)
+                .layer(bl(BODY_CAP_WAF_RULE))
+                .layer(rl("destructive_cud", RL_DESTRUCTIVE_CUD, RL_WINDOW_S)),
         )
         .route(
             "/api/v1/waf/rules/custom/{id}",
@@ -1469,6 +1627,39 @@ pub fn build_router(
         .route(
             "/api/v1/sla/routes/{id}/active",
             get(crate::probes::get_active_sla),
+        )
+        .route(
+            "/api/v1/sla/streams",
+            get(crate::sla::get_stream_sla_overview),
+        )
+        .route("/api/v1/sla/streams/{id}", get(crate::sla::get_stream_sla))
+        .route(
+            "/api/v1/sla/streams/{id}/buckets",
+            get(crate::sla::get_stream_sla_buckets),
+        )
+        .route(
+            "/api/v1/sla/streams/{id}/config",
+            get(crate::sla::get_stream_sla_config),
+        )
+        .route(
+            "/api/v1/sla/streams/{id}/config",
+            put(crate::sla::update_stream_sla_config).layer(rl(
+                "destructive_cud",
+                RL_DESTRUCTIVE_CUD,
+                RL_WINDOW_S,
+            )),
+        )
+        .route(
+            "/api/v1/sla/streams/{id}/export",
+            get(crate::sla::export_stream_sla_data),
+        )
+        .route(
+            "/api/v1/sla/streams/{id}/data",
+            delete(crate::sla::clear_stream_sla).layer(rl(
+                "destructive_cud",
+                RL_DESTRUCTIVE_CUD,
+                RL_WINDOW_S,
+            )),
         )
         .route("/api/v1/probes", get(crate::probes::list_probes))
         .route(
@@ -1597,6 +1788,7 @@ pub fn build_router(
         // Inside the `AppState` extension below, so it patches the
         // clone that layer has just inserted.
         .layer(middleware::from_fn(adopt_recovered_log_store))
+        .layer(middleware::from_fn(adopt_current_cluster_role))
         .layer(axum::Extension(state.clone()))
         .layer(axum::Extension(session_store))
         .layer(axum::Extension(rate_limiter))
@@ -1722,10 +1914,18 @@ pub async fn start_server(
             };
             let io = TokioIo::new(tls_stream);
             let hyper_service = TowerToHyperService::new(tower_service);
-            if let Err(e) = HyperAutoBuilder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(io, hyper_service)
-                .await
-            {
+            // Ends with the process's shutdown, a hot upgrade's handoff
+            // included, so no client keeps a keep-alive connection to
+            // an outgoing binary.
+            let builder = HyperAutoBuilder::new(TokioExecutor::new());
+            let connection = builder.serve_connection_with_upgrades(io, hyper_service);
+            tokio::pin!(connection);
+            let served =
+                crate::shutdown::serve_until(connection, &crate::shutdown::token(), |connection| {
+                    connection.graceful_shutdown()
+                })
+                .await;
+            if let Err(e) = served {
                 tracing::debug!(peer = %remote_addr, error = %e, "management connection ended with error");
             }
         });

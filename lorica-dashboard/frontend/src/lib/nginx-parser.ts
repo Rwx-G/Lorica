@@ -9,6 +9,12 @@
  * @license Apache-2.0
  */
 
+import {
+  COMPRESSION_ENCODINGS,
+  DEFAULT_COMPRESSION_LEVEL,
+  type CompressionEncoding,
+} from './compression.generated';
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -43,6 +49,29 @@ export interface NginxServer {
   directives: NginxDirective[];
 }
 
+/** A parsed `upstream` block inside `stream {}`. */
+export interface NginxStreamUpstream {
+  name: string;
+  /** Server entries as "ip:port" strings. */
+  servers: string[];
+  /** Line of the `upstream` opener. */
+  line: number;
+}
+
+/**
+ * A parsed `server` block inside `stream {}`: a TCP or UDP listener, not an
+ * HTTP virtual host. Kept apart from {@link NginxServer} so that it can never
+ * be converted into an HTTP route.
+ */
+export interface NginxStreamServer {
+  listen: string[];
+  /** Raw `proxy_pass` value: a stream upstream name or a host:port. */
+  proxyPass: string | null;
+  directives: NginxDirective[];
+  /** Line of the `server` opener. */
+  line: number;
+}
+
 /** A diagnostic message produced during parsing. */
 export interface NginxDiagnostic {
   level: 'info' | 'warning' | 'error';
@@ -55,6 +84,16 @@ export interface NginxDiagnostic {
 export interface NginxParseResult {
   servers: NginxServer[];
   upstreams: NginxUpstream[];
+  /** `server` blocks inside `stream {}`. Never converted to routes. */
+  streamServers: NginxStreamServer[];
+  /** `upstream` blocks inside `stream {}`. Never used to resolve an HTTP `proxy_pass`. */
+  streamUpstreams: NginxStreamUpstream[];
+  /**
+   * The compression directives (`COMPRESSION_DIRECTIVES`) set in `http {}`
+   * or at the top level, which nginx applies to every server that does
+   * not set its own.
+   */
+  httpDirectives: NginxDirective[];
   diagnostics: NginxDiagnostic[];
 }
 
@@ -94,6 +133,13 @@ export interface LoricaRouteImport {
   _securityHeaders?: Record<string, string>;
   /** Backends need tls_skip_verify (detected from proxy_pass https:// or proxy_ssl_verify off). */
   _backendTlsSkipVerify?: boolean;
+  /** `proxy_pass https://` targets, as written (an address or an upstream name). */
+  _tlsProxyPass?: string[];
+  /**
+   * The resolved backend addresses, the route's and its path rules',
+   * that are reached over TLS (`tls_upstream` on the backend).
+   */
+  _tlsBackendAddresses?: string[];
   strip_path_prefix: string | null;
   add_path_prefix: string | null;
   path_rewrite_pattern: string | null;
@@ -104,6 +150,21 @@ export interface LoricaRouteImport {
   rate_limit_burst: number | null;
   cache_enabled: boolean;
   cache_ttl_s: number;
+  compression_enabled: boolean;
+  compression_encodings: CompressionEncoding[];
+  compression_gzip_level: number;
+  compression_brotli_level: number;
+  /**
+   * The `gzip`, `brotli` and `*_comp_level` directives as read, in
+   * directive order, turned into the compression fields once the whole
+   * server is read (`resolveCompression`).
+   */
+  _nginxCompression?: NginxCompression;
+  /**
+   * The `limit_req_zone` rates in scope, requests per second by zone
+   * name, so a `limit_req zone=<name>` can read the rate its zone sets.
+   */
+  _limitReqZones?: Record<string, number>;
   path_rules: PathRuleImport[];
   return_status: number | null;
   /** Detected ssl_certificate path from Nginx config. */
@@ -113,6 +174,32 @@ export interface LoricaRouteImport {
   /** Tracks which fields were explicitly imported (vs defaults). */
   importedFields: Set<string>;
 }
+
+/** The compression directives of one server, as nginx would apply them. */
+export interface NginxCompression {
+  gzip?: boolean;
+  brotli?: boolean;
+  gzipLevel?: { value: string; line: number };
+  brotliLevel?: { value: string; line: number };
+}
+
+/**
+ * The directives nginx inherits from `http {}` that the import reads:
+ * the switches and levels of gzip and of the Brotli module
+ * (`ngx_brotli`). The rest of the gzip family stays annotated only.
+ */
+export const COMPRESSION_DIRECTIVES: ReadonlySet<string> = new Set([
+  'gzip',
+  'gzip_comp_level',
+  'brotli',
+  'brotli_comp_level',
+]);
+
+/**
+ * The level nginx compresses at when a server turns a module on without
+ * a level: `gzip_comp_level` defaults to 1, `brotli_comp_level` to 6.
+ */
+const NGINX_DEFAULT_LEVEL: Record<'gzip' | 'br', number> = { gzip: 1, br: 6 };
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -190,10 +277,30 @@ export function parseNginxSize(s: string): number {
 export function extractHostPort(proxyPass: string): string {
   const trimmed = proxyPass.trim().replace(/;$/, '');
   // Strip scheme
-  const withoutScheme = trimmed.replace(/^https?:\/\//, '');
+  const withoutScheme = trimmed.replace(/^https?:\/\//i, '');
   // Strip path
   const hostPort = withoutScheme.split('/')[0];
   return hostPort;
+}
+
+/** Whether a `proxy_pass` value reaches its target over TLS. */
+export function proxyPassIsTls(proxyPass: string): boolean {
+  return /^https:\/\//i.test(proxyPass.trim());
+}
+
+/**
+ * `address` with the port nginx uses when it names none: 443 for an
+ * `https://` `proxy_pass` target, 80 otherwise (an `http://` target, and
+ * every `server` of an `upstream` block whatever the scheme). A Unix
+ * socket and an address built from a variable are left as written: the
+ * first is no TCP backend, the second is only known at request time.
+ */
+export function withDefaultPort(address: string, defaultPort: number): string {
+  if (address.startsWith('unix:') || address.includes('$')) return address;
+  if (address.startsWith('[')) {
+    return address.includes(']:') ? address : `${address}:${defaultPort}`;
+  }
+  return address.includes(':') ? address : `${address}:${defaultPort}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +342,22 @@ type DirectiveHandler = (
  * a LoricaRouteImport.
  */
 const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
+  gzip: (v, r) => {
+    r._nginxCompression = { ...r._nginxCompression, gzip: v.trim() === 'on' };
+  },
+
+  gzip_comp_level: (v, r, _diagnostics, line) => {
+    r._nginxCompression = { ...r._nginxCompression, gzipLevel: { value: v.trim(), line } };
+  },
+
+  brotli: (v, r) => {
+    r._nginxCompression = { ...r._nginxCompression, brotli: v.trim() === 'on' };
+  },
+
+  brotli_comp_level: (v, r, _diagnostics, line) => {
+    r._nginxCompression = { ...r._nginxCompression, brotliLevel: { value: v.trim(), line } };
+  },
+
   server_name: (v, r) => {
     const names = v.split(/\s+/).filter(Boolean);
     if (names.length > 0) {
@@ -246,10 +369,14 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
   },
 
   proxy_pass: (v, r) => {
-    r.backend_addresses.push(extractHostPort(v));
+    const target = extractHostPort(v);
+    r.backend_addresses.push(target);
     r.importedFields.add('backend_addresses');
-    // Detect HTTPS backend (proxy_pass https://...)
-    if (v.trim().startsWith('https://')) {
+    // An HTTPS backend: reached over TLS, and, as nginx leaves
+    // `proxy_ssl_verify` off by default, without checking its
+    // certificate.
+    if (proxyPassIsTls(v)) {
+      r._tlsProxyPass = [...(r._tlsProxyPass ?? []), target];
       r._backendTlsSkipVerify = true;
     }
   },
@@ -341,15 +468,35 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
     r.importedFields.add('max_request_body_bytes');
   },
 
+  limit_req_zone: (v, r, diagnostics, line) => {
+    const zone = v.match(/zone=([^:\s]+)/);
+    if (!zone) return;
+    const perSecond = v.match(/rate=(\d+)r\/s/);
+    if (perSecond) {
+      r._limitReqZones = { ...r._limitReqZones, [zone[1]]: parseInt(perSecond[1], 10) };
+    } else if (/rate=\d+r\/m/.test(v)) {
+      diagnostics.push({
+        level: 'warning',
+        line,
+        message: `limit_req_zone "${zone[1]}" sets a per-minute rate; Lorica rate limits are per second, so routes using this zone are imported without a rate limit.`,
+        directive: 'limit_req_zone',
+      });
+    }
+  },
+
   limit_req: (v, r) => {
     const burst = v.match(/burst=(\d+)/);
     if (burst) {
       r.rate_limit_burst = parseInt(burst[1], 10);
       r.importedFields.add('rate_limit_burst');
     }
+    // The rate lives on the zone the directive names.
+    const zone = v.match(/zone=(\S+)/);
+    const zoneRate = zone ? r._limitReqZones?.[zone[1]] : undefined;
     const rate = v.match(/rate=(\d+)r\/s/);
-    if (rate) {
-      r.rate_limit_rps = parseInt(rate[1], 10);
+    const rps = zoneRate ?? (rate ? parseInt(rate[1], 10) : undefined);
+    if (rps !== undefined) {
+      r.rate_limit_rps = rps;
       r.importedFields.add('rate_limit_rps');
     }
   },
@@ -471,12 +618,40 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
 // ---------------------------------------------------------------------------
 
 /** Represents a block type during parsing. */
-type BlockType = 'root' | 'server' | 'upstream' | 'location' | 'other';
+type BlockType =
+  | 'root'
+  | 'server'
+  | 'upstream'
+  | 'location'
+  | 'stream'
+  | 'stream_server'
+  | 'stream_upstream'
+  | 'mail'
+  | 'other';
 
 interface BlockFrame {
   type: BlockType;
   name: string;
   startLine: number;
+}
+
+/**
+ * Name a block for a diagnostic.
+ *
+ * @param frame - The block frame
+ * @returns A human-readable block name, e.g. "server", "stream server", "limit_except"
+ */
+function describeBlock(frame: BlockFrame): string {
+  switch (frame.type) {
+    case 'stream_server':
+      return 'stream server';
+    case 'stream_upstream':
+      return 'stream upstream';
+    case 'other':
+      return frame.name || 'anonymous';
+    default:
+      return frame.type;
+  }
 }
 
 /**
@@ -581,16 +756,27 @@ function parseDirectiveString(stmt: string): [string, string] {
  *
  * This is a line-based parser that:
  * 1. Strips comments
- * 2. Tracks brace depth to identify blocks
+ * 2. Tracks a stack of block frames: every statement followed by `{` opens
+ *    one, known or not, so each `}` closes the block it belongs to
  * 3. Splits directives by semicolons
  * 4. Handles multi-line directives (continuation when no semicolon)
  *
+ * `server` and `upstream` blocks inside `stream {}` are TCP/UDP listeners,
+ * not HTTP virtual hosts: they go to `streamServers` / `streamUpstreams` and
+ * each stream server yields a "not imported" warning. Everything inside
+ * `mail {}` is skipped, with one warning per mail `server`: Lorica does not
+ * proxy mail. Everywhere else `server` and `upstream` are read as HTTP, so a
+ * snippet pasted without its `http {}` wrapper parses the same as a wrapped one.
+ *
  * @param text - Raw Nginx configuration text
- * @returns Parsed result with servers, upstreams, and diagnostics
+ * @returns Parsed result with HTTP and stream blocks, and diagnostics
  */
 export function parseNginxConfig(text: string): NginxParseResult {
   const servers: NginxServer[] = [];
   const upstreams: NginxUpstream[] = [];
+  const streamServers: NginxStreamServer[] = [];
+  const streamUpstreams: NginxStreamUpstream[] = [];
+  const httpDirectives: NginxDirective[] = [];
   const diagnostics: NginxDiagnostic[] = [];
 
   const blockStack: BlockFrame[] = [{ type: 'root', name: '', startLine: 0 }];
@@ -599,6 +785,8 @@ export function parseNginxConfig(text: string): NginxParseResult {
   let currentServer: NginxServer | null = null;
   let currentUpstream: NginxUpstream | null = null;
   let currentLocation: NginxLocation | null = null;
+  let currentStreamServer: NginxStreamServer | null = null;
+  let currentStreamUpstream: NginxStreamUpstream | null = null;
 
   // Multi-line directive accumulator
   let pendingLine = '';
@@ -649,9 +837,13 @@ export function parseNginxConfig(text: string): NginxParseResult {
 
     const statements = splitStatements(lineToProcess);
 
-    for (const stmt of statements) {
+    for (let k = 0; k < statements.length; k++) {
+      const stmt = statements[k];
+
       if (stmt === '{') {
-        // Opening brace already handled by the block-opening statement
+        // A `{` is consumed with the statement before it. One that reaches
+        // here has no opener, and still needs a frame for its `}` to close.
+        blockStack.push({ type: 'other', name: '', startLine: effectiveLine });
         continue;
       }
 
@@ -679,6 +871,18 @@ export function parseNginxConfig(text: string): NginxParseResult {
         } else if (frame.type === 'upstream' && currentUpstream) {
           upstreams.push(currentUpstream);
           currentUpstream = null;
+        } else if (frame.type === 'stream_server' && currentStreamServer) {
+          streamServers.push(currentStreamServer);
+          const listening = currentStreamServer.listen.join(', ') || 'no listen directive';
+          diagnostics.push({
+            level: 'warning',
+            line: currentStreamServer.line,
+            message: `Stream (TCP/UDP) server block (listen ${listening}) was not imported: stream {} blocks are not imported yet.`,
+          });
+          currentStreamServer = null;
+        } else if (frame.type === 'stream_upstream' && currentStreamUpstream) {
+          streamUpstreams.push(currentStreamUpstream);
+          currentStreamUpstream = null;
         }
         continue;
       }
@@ -686,51 +890,62 @@ export function parseNginxConfig(text: string): NginxParseResult {
       const [name, value] = parseDirectiveString(stmt);
       const nameLower = name.toLowerCase();
 
-      // Block-opening directives
-      if (nameLower === 'server' && (value === '' || value === '{')) {
-        currentServer = {
-          serverNames: [],
-          listen: [],
-          ssl: false,
-          locations: [],
-          directives: [],
-        };
-        seenDirectives.clear();
-        blockStack.push({ type: 'server', name: '', startLine: effectiveLine });
-        continue;
-      }
+      // Block openers: the statement right before a `{` token
+      if (statements[k + 1] === '{') {
+        k++;
+        const inStream = blockStack.some(f => f.type === 'stream');
+        const inMail = blockStack.some(f => f.type === 'mail');
 
-      if (nameLower === 'upstream') {
-        const upstreamName = value.replace(/\s*\{?\s*$/, '').trim();
-        currentUpstream = { name: upstreamName, servers: [] };
-        blockStack.push({ type: 'upstream', name: upstreamName, startLine: effectiveLine });
-        continue;
-      }
-
-      if (nameLower === 'location') {
-        const locPath = value
-          .replace(/\s*\{?\s*$/, '')
-          .replace(/^[~=^]+\s*/, '') // Strip modifiers like ~, ~*, =, ^~
-          .trim();
-        currentLocation = { path: locPath || '/', proxyPass: null, directives: [] };
-        blockStack.push({ type: 'location', name: locPath, startLine: effectiveLine });
-        continue;
-      }
-
-      // Warn about unsupported 'if' blocks
-      if (nameLower === 'if') {
-        diagnostics.push({
-          level: 'warning',
-          line: effectiveLine,
-          message: 'Conditional "if" block skipped. Most applications handle this logic internally - verify behavior after import.',
-        });
-        blockStack.push({ type: 'other', name: nameLower, startLine: effectiveLine });
-        continue;
-      }
-
-      // Skip block types we do not specifically handle
-      if (value.endsWith('{') || value === '{') {
-        blockStack.push({ type: 'other', name: nameLower, startLine: effectiveLine });
+        if (inMail) {
+          // Everything inside mail {} is skipped; only its servers are reported.
+          if (nameLower === 'server') {
+            diagnostics.push({
+              level: 'warning',
+              line: effectiveLine,
+              message: 'Mail server block was not imported: Lorica does not proxy mail.',
+            });
+          }
+          blockStack.push({ type: 'other', name: nameLower, startLine: effectiveLine });
+        } else if (inStream && nameLower === 'server') {
+          currentStreamServer = { listen: [], proxyPass: null, directives: [], line: effectiveLine };
+          blockStack.push({ type: 'stream_server', name: '', startLine: effectiveLine });
+        } else if (inStream && nameLower === 'upstream') {
+          currentStreamUpstream = { name: value, servers: [], line: effectiveLine };
+          blockStack.push({ type: 'stream_upstream', name: value, startLine: effectiveLine });
+        } else if (!inStream && nameLower === 'server') {
+          currentServer = {
+            serverNames: [],
+            listen: [],
+            ssl: false,
+            locations: [],
+            directives: [],
+          };
+          seenDirectives.clear();
+          blockStack.push({ type: 'server', name: '', startLine: effectiveLine });
+        } else if (!inStream && nameLower === 'upstream') {
+          currentUpstream = { name: value, servers: [] };
+          blockStack.push({ type: 'upstream', name: value, startLine: effectiveLine });
+        } else if (!inStream && nameLower === 'location') {
+          const locPath = value
+            .replace(/^[~=^]+\s*/, '') // Strip modifiers like ~, ~*, =, ^~
+            .trim();
+          currentLocation = { path: locPath || '/', proxyPass: null, directives: [] };
+          blockStack.push({ type: 'location', name: locPath, startLine: effectiveLine });
+        } else if (!inStream && nameLower === 'if') {
+          diagnostics.push({
+            level: 'warning',
+            line: effectiveLine,
+            message: 'Conditional "if" block skipped. Most applications handle this logic internally - verify behavior after import.',
+          });
+          blockStack.push({ type: 'other', name: nameLower, startLine: effectiveLine });
+        } else {
+          // Any other block (http, stream, mail, events, limit_except, map, ...):
+          // its directives are not imported, but it still closes where it should.
+          let type: BlockType = 'other';
+          if (nameLower === 'stream') type = 'stream';
+          else if (nameLower === 'mail') type = 'mail';
+          blockStack.push({ type, name: nameLower, startLine: effectiveLine });
+        }
         continue;
       }
 
@@ -766,7 +981,18 @@ export function parseNginxConfig(text: string): NginxParseResult {
       }
 
       // Place directive in the right container
-      if (currentFrame?.type === 'upstream' && currentUpstream) {
+      if (currentFrame?.type === 'stream_upstream' && currentStreamUpstream) {
+        if (nameLower === 'server') {
+          currentStreamUpstream.servers.push(value.split(/\s+/)[0]);
+        }
+      } else if (currentFrame?.type === 'stream_server' && currentStreamServer) {
+        currentStreamServer.directives.push(directive);
+        if (nameLower === 'listen') {
+          currentStreamServer.listen.push(value);
+        } else if (nameLower === 'proxy_pass') {
+          currentStreamServer.proxyPass = value;
+        }
+      } else if (currentFrame?.type === 'upstream' && currentUpstream) {
         if (nameLower === 'server') {
           // Upstream server entry: "ip:port weight=N" - keep just the address
           const addr = value.split(/\s+/)[0];
@@ -777,6 +1003,11 @@ export function parseNginxConfig(text: string): NginxParseResult {
         if (nameLower === 'proxy_pass') {
           currentLocation.proxyPass = value;
         }
+      } else if (
+        (COMPRESSION_DIRECTIVES.has(nameLower) || nameLower === 'limit_req_zone') &&
+        (currentFrame?.type === 'root' || (currentFrame?.type === 'other' && currentFrame.name === 'http'))
+      ) {
+        httpDirectives.push(directive);
       } else if (currentFrame?.type === 'server' && currentServer) {
         currentServer.directives.push(directive);
         if (nameLower === 'listen') {
@@ -811,12 +1042,12 @@ export function parseNginxConfig(text: string): NginxParseResult {
       diagnostics.push({
         level: 'error',
         line: blockStack[j].startLine,
-        message: `Unclosed ${blockStack[j].type} block.`,
+        message: `Unclosed ${describeBlock(blockStack[j])} block.`,
       });
     }
   }
 
-  return { servers, upstreams, diagnostics };
+  return { servers, upstreams, streamServers, streamUpstreams, httpDirectives, diagnostics };
 }
 
 // ---------------------------------------------------------------------------
@@ -855,10 +1086,76 @@ function createDefaultRoute(): LoricaRouteImport {
     rate_limit_burst: null,
     cache_enabled: false,
     cache_ttl_s: 0,
+    compression_enabled: false,
+    compression_encodings: COMPRESSION_ENCODINGS.map((e) => e.token),
+    compression_gzip_level: DEFAULT_COMPRESSION_LEVEL,
+    compression_brotli_level: DEFAULT_COMPRESSION_LEVEL,
     path_rules: [],
     return_status: null,
     importedFields: new Set<string>(),
   };
+}
+
+/**
+ * The level nginx would use for `encoding`, brought into the range Lorica
+ * accepts (`COMPRESSION_ENCODINGS`), with a warning when it had to move.
+ */
+function importedLevel(
+  encoding: 'gzip' | 'br',
+  directive: { value: string; line: number } | undefined,
+  diagnostics: NginxDiagnostic[],
+): number {
+  const spec = COMPRESSION_ENCODINGS.find((e) => e.token === encoding);
+  const fallback = NGINX_DEFAULT_LEVEL[encoding];
+  if (!spec || !directive) return fallback;
+  const name = encoding === 'gzip' ? 'gzip_comp_level' : 'brotli_comp_level';
+  const level = Number(directive.value);
+  if (!Number.isInteger(level)) {
+    diagnostics.push({
+      level: 'warning',
+      line: directive.line,
+      message: `${name} "${directive.value}" is not a level; nginx's default ${fallback} is used.`,
+      directive: name,
+    });
+    return fallback;
+  }
+  const clamped = Math.min(spec.maxLevel, Math.max(spec.minLevel, level));
+  if (clamped !== level) {
+    diagnostics.push({
+      level: 'warning',
+      line: directive.line,
+      message: `${name} ${level} is outside the ${spec.minLevel} to ${spec.maxLevel} Lorica accepts; ${clamped} is used.`,
+      directive: name,
+    });
+  }
+  return clamped;
+}
+
+/**
+ * Turn the compression directives read for `route` into its compression
+ * fields. nginx's Brotli filter runs ahead of gzip, so a client that
+ * accepts both gets Brotli: with both on the route prefers `br`, then
+ * `gzip`. A server that names neither switch keeps the defaults, off.
+ */
+function resolveCompression(route: LoricaRouteImport, diagnostics: NginxDiagnostic[]): void {
+  const read = route._nginxCompression;
+  if (!read || (read.gzip === undefined && read.brotli === undefined)) return;
+  const encodings: CompressionEncoding[] = [];
+  if (read.brotli) encodings.push('br');
+  if (read.gzip) encodings.push('gzip');
+  route.compression_enabled = encodings.length > 0;
+  route.importedFields.add('compression_enabled');
+  if (encodings.length === 0) return;
+  route.compression_encodings = encodings;
+  route.importedFields.add('compression_encodings');
+  if (read.gzip) {
+    route.compression_gzip_level = importedLevel('gzip', read.gzipLevel, diagnostics);
+    route.importedFields.add('compression_gzip_level');
+  }
+  if (read.brotli) {
+    route.compression_brotli_level = importedLevel('br', read.brotliLevel, diagnostics);
+    route.importedFields.add('compression_brotli_level');
+  }
 }
 
 /**
@@ -944,21 +1241,15 @@ export const LORICA_HANDLED_DIRECTIVES: Record<string, string> = {
   log_subrequest: 'ignored: not applicable',
   open_log_file_cache: 'ignored: not applicable',
   // Compression
-  gzip: 'Lorica: compression_enabled',
   gzip_types: 'ignored: fixed type list',
   gzip_vary: 'Lorica: compression auto',
   gzip_proxied: 'Lorica: compression auto',
-  gzip_comp_level: 'ignored: fixed compression level',
   gzip_min_length: 'ignored: fixed minimum length',
   gzip_disable: 'Lorica: compression auto',
   gzip_buffers: 'Lorica: compression auto',
   gzip_http_version: 'Lorica: compression auto',
   gzip_static: 'ignored: static files',
-  // compression_enabled also compresses with Brotli, for a client that
-  // lists br first.
-  brotli: 'Lorica: compression_enabled',
   brotli_types: 'ignored: fixed type list',
-  brotli_comp_level: 'ignored: fixed compression level',
   brotli_min_length: 'ignored: fixed minimum length',
   brotli_static: 'ignored: static files',
   // Server/networking
@@ -1011,7 +1302,7 @@ export const LORICA_HANDLED_DIRECTIVES: Record<string, string> = {
   grpc_pass: 'ignored: not supported',
   grpc_set_header: 'ignored: not supported',
   // Rate limiting zones (handled differently)
-  limit_req_zone: 'Lorica: rate_limit_rps',
+  limit_req_zone: 'Lorica: rate_limit (token bucket)',
   limit_conn: 'Lorica: max_connections',
   limit_conn_zone: 'Lorica: max_connections',
   limit_rate: 'ignored: not applicable',
@@ -1096,21 +1387,15 @@ function resolveUpstreams(
   route: LoricaRouteImport,
   upstreams: NginxUpstream[],
 ): void {
-  const upstreamMap = new Map<string, NginxUpstream>();
-  for (const u of upstreams) {
-    upstreamMap.set(u.name, u);
-  }
+  const resolved = resolveBackendAddresses(route.backend_addresses, upstreams, route._tlsProxyPass ?? []);
+  route.backend_addresses = resolved.addresses;
+  addTlsBackendAddresses(route, resolved.tls);
+}
 
-  const resolved: string[] = [];
-  for (const addr of route.backend_addresses) {
-    const upstream = upstreamMap.get(addr);
-    if (upstream) {
-      resolved.push(...upstream.servers);
-    } else {
-      resolved.push(addr);
-    }
-  }
-  route.backend_addresses = resolved;
+/** Record `addresses` as reached over TLS on `route`, once each. */
+function addTlsBackendAddresses(route: LoricaRouteImport, addresses: string[]): void {
+  if (addresses.length === 0) return;
+  route._tlsBackendAddresses = [...new Set([...(route._tlsBackendAddresses ?? []), ...addresses])];
 }
 
 /**
@@ -1294,18 +1579,30 @@ export function mergeRelatedRoutes(routes: LoricaRouteImport[]): LoricaRouteImpo
  * @param upstreams - Parsed upstream blocks
  * @returns Resolved address list
  */
-function resolveBackendAddresses(addresses: string[], upstreams: NginxUpstream[]): string[] {
+/**
+ * Resolve `proxy_pass` targets to backend addresses: an upstream name to
+ * its servers, every address given the port nginx would use when it
+ * names none (`withDefaultPort`). `tlsTargets` are the targets written
+ * with `https://`; the addresses they resolve to come back in `tls`.
+ */
+export function resolveBackendAddresses(
+  addresses: string[],
+  upstreams: NginxUpstream[],
+  tlsTargets: readonly string[],
+): { addresses: string[]; tls: string[] } {
   const upstreamMap = new Map(upstreams.map(u => [u.name, u]));
   const resolved: string[] = [];
+  const tls: string[] = [];
   for (const addr of addresses) {
+    const overTls = tlsTargets.includes(addr);
     const upstream = upstreamMap.get(addr);
-    if (upstream) {
-      resolved.push(...upstream.servers);
-    } else {
-      resolved.push(addr);
-    }
+    const targets = upstream
+      ? upstream.servers.map((server) => withDefaultPort(server, 80))
+      : [withDefaultPort(addr, overTls ? 443 : 80)];
+    resolved.push(...targets);
+    if (overTls) tls.push(...targets);
   }
-  return resolved;
+  return { addresses: resolved, tls };
 }
 
 /**
@@ -1328,6 +1625,8 @@ function locationToPathRule(
 ): PathRuleImport | null {
   // Build a temporary route to apply directives and detect what changed
   const tempRoute = createDefaultRoute();
+  // The zones are declared in http {}, which only the parent saw.
+  tempRoute._limitReqZones = parentRoute._limitReqZones;
   // Do NOT copy parent backends - let applyDirective populate from scratch
 
   for (const dir of location.directives) {
@@ -1346,10 +1645,11 @@ function locationToPathRule(
   // Detect what's different from parent route
   // Backend override: if proxy_pass in location points to a different upstream than parent
   if (tempRoute.importedFields.has('backend_addresses') && tempRoute.backend_addresses.length > 0) {
-    const resolvedAddrs = resolveBackendAddresses(tempRoute.backend_addresses, upstreams);
-    const parentAddrs = resolveBackendAddresses(parentRoute.backend_addresses, upstreams);
-    if (JSON.stringify(resolvedAddrs) !== JSON.stringify(parentAddrs)) {
-      rule.backend_addresses = resolvedAddrs;
+    const resolved = resolveBackendAddresses(tempRoute.backend_addresses, upstreams, tempRoute._tlsProxyPass ?? []);
+    const parentAddrs = resolveBackendAddresses(parentRoute.backend_addresses, upstreams, parentRoute._tlsProxyPass ?? []).addresses;
+    if (JSON.stringify(resolved.addresses) !== JSON.stringify(parentAddrs)) {
+      rule.backend_addresses = resolved.addresses;
+      addTlsBackendAddresses(parentRoute, resolved.tls);
     }
   }
 
@@ -1385,6 +1685,16 @@ function locationToPathRule(
   if (tempRoute.importedFields.has('redirect_to') && tempRoute.redirect_to) {
     rule.redirect_to = tempRoute.redirect_to;
     rule.return_status = 301;
+  }
+
+  if (tempRoute._nginxCompression) {
+    const first = location.directives.find((d) => COMPRESSION_DIRECTIVES.has(d.name));
+    diagnostics.push({
+      level: 'info',
+      line: first?.line ?? 0,
+      message: `Compression set in location ${location.path} is not imported: Lorica sets compression per route, from the server and its "location /".`,
+      directive: first?.name,
+    });
   }
 
   // Skip empty rules that have no meaningful overrides
@@ -1428,6 +1738,11 @@ export function convertToLoricaRoutes(result: NginxParseResult): LoricaRouteImpo
       route.importedFields.add('certificate_needed');
     }
 
+    // Compression set in http {} first, so the server's own wins.
+    for (const dir of result.httpDirectives) {
+      applyDirective(dir, route, diagnostics);
+    }
+
     // Apply server-level directives
     for (const dir of server.directives) {
       applyDirective(dir, route, diagnostics);
@@ -1435,6 +1750,7 @@ export function convertToLoricaRoutes(result: NginxParseResult): LoricaRouteImpo
 
     if (server.locations.length === 0) {
       // No locations: simple route
+      resolveCompression(route, diagnostics);
       resolveUpstreams(route, result.upstreams);
       routes.push(route);
     } else {
@@ -1458,6 +1774,7 @@ export function convertToLoricaRoutes(result: NginxParseResult): LoricaRouteImpo
         }
       }
 
+      resolveCompression(route, diagnostics);
       resolveUpstreams(route, result.upstreams);
       routes.push(route);
     }

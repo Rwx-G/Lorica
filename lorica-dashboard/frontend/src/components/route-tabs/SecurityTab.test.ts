@@ -69,3 +69,55 @@ describe('SecurityTab Validate PEM', () => {
     expect(screen.queryByTestId('mtls-bundle-warnings')).not.toBeInTheDocument();
   });
 });
+
+describe('SecurityTab audit fixes', () => {
+  it('offers the built-in presets the API publishes, then the custom ones', () => {
+    const form = reactive({ ...ROUTE_DEFAULTS, security_headers: 'moderate' });
+    render(SecurityTab, {
+      props: {
+        form,
+        builtinPresetNames: ['strict', 'moderate', 'none'],
+        customPresets: [{ name: 'house', headers: {} }],
+      },
+    });
+    const options = Array.from(
+      (document.getElementById('security-headers') as HTMLSelectElement).options,
+    ).map((o) => o.value);
+    expect(options).toEqual(['strict', 'moderate', 'none', 'house']);
+  });
+
+  it('keeps the route preset selectable before the lists load', () => {
+    const form = reactive({ ...ROUTE_DEFAULTS, security_headers: 'house' });
+    render(SecurityTab, { props: { form } });
+    const options = Array.from(
+      (document.getElementById('security-headers') as HTMLSelectElement).options,
+    ).map((o) => o.value);
+    expect(options).toEqual(['house']);
+  });
+
+  it('flags a Basic auth username with no password', () => {
+    render(SecurityTab, { props: { form: reactive({ ...ROUTE_DEFAULTS, basic_auth_username: 'alice' }) } });
+    expect(screen.getByText(/A username needs a password/)).toBeInTheDocument();
+  });
+
+  it('does not flag a username whose password is stored', () => {
+    render(SecurityTab, {
+      props: { form: reactive({ ...ROUTE_DEFAULTS, basic_auth_username: 'alice', basic_auth_has_password: true }) },
+    });
+    expect(screen.queryByText(/A username needs a password/)).not.toBeInTheDocument();
+  });
+
+  it('binds the forward-auth verdict cache and sends it', async () => {
+    const form = reactive({ ...ROUTE_DEFAULTS, forward_auth_address: 'http://auth.internal/verify' });
+    render(SecurityTab, { props: { form } });
+    const ttl = document.getElementById('fa-verdict-cache') as HTMLInputElement;
+    await fireEvent.input(ttl, { target: { value: '15000' } });
+    expect(form.forward_auth_verdict_cache_ttl_ms).toBe(15000);
+    expect(formStateToUpdateRequest(form).forward_auth?.verdict_cache_ttl_ms).toBe(15000);
+  });
+
+  it('says an address in both IP lists is denied', () => {
+    render(SecurityTab, { props: { form: reactive({ ...ROUTE_DEFAULTS }) } });
+    expect(screen.getByText(/an address in both is denied/)).toBeInTheDocument();
+  });
+});

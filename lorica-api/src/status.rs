@@ -239,6 +239,7 @@ mod tests {
             role: Role::Viewer,
             created_at: now,
             expires_at: now + chrono::Duration::hours(1),
+            must_change_password: false,
         };
         let Json(body) = get_status(Extension(state), Extension(session))
             .await

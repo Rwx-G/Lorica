@@ -1,4 +1,4 @@
-import type { RouteResponse, CreateRouteRequest, UpdateRouteRequest, PathRuleRequest, HeaderRuleRequest, TrafficSplitRequest, ForwardAuthConfigRequest, MirrorConfigRequest, ResponseRewriteConfigRequest, MtlsConfigRequest, AiBotPolicy, AiBotSpoofedFallback } from './api';
+import type { RouteResponse, CreateRouteRequest, UpdateRouteRequest, PathRuleRequest, HeaderRuleRequest, TrafficSplitRequest, ForwardAuthConfigRequest, MirrorConfigRequest, ResponseRewriteConfigRequest, MtlsConfigRequest, AiBotPolicy, AiBotSpoofedFallback, RouteProtectionRecord } from './api';
 import {
   validateUrl,
   validateRegex,
@@ -13,7 +13,25 @@ import {
   validateHostnameAliasList,
   validateErrorPageHtml,
   validateGroupName,
+  validateCidr,
 } from './validators';
+import {
+  COMPRESSION_ENCODINGS,
+  DEFAULT_COMPRESSION_LEVEL,
+  type CompressionEncoding,
+} from './compression.generated';
+
+/**
+ * The text a numeric form field holds, from what a `type="number"`
+ * input hands back. Svelte binds such an input to a number, or to
+ * `null` once it is cleared, while these fields are kept as text so
+ * that '' reads as "unset". Every text-typed numeric input binds
+ * through this, so the form never holds a number or a `null` where
+ * its type says text.
+ */
+export function numberInputText(value: number | string | null | undefined): string {
+  return value == null ? '' : String(value);
+}
 
 /**
  * Byte range the API accepts for the per-route WAF body-scan cap
@@ -62,6 +80,61 @@ export function validateWafBodyScanMb(mb: string): string | null {
     return `WAF body scan limit must be between ${WAF_BODY_SCAN_MIN_MB} MB (4 KiB) and ${WAF_BODY_SCAN_MAX_MB} MB (64 MiB)`;
   }
   return null;
+}
+
+/**
+ * `null` when the compression settings hold what the API accepts,
+ * otherwise the message to show: at least one encoding, none twice, and
+ * each level within its encoding's range (`COMPRESSION_ENCODINGS`,
+ * rendered from the Rust model). Every level is checked, an encoding
+ * left out included, as the API checks it. Shared by the two form
+ * validators.
+ */
+export function validateCompressionSettings(form: RouteFormState): string | null {
+  if (form.compression_encodings.length === 0) {
+    return 'Compression needs at least one encoding; switch compression off to compress nothing';
+  }
+  if (new Set(form.compression_encodings).size !== form.compression_encodings.length) {
+    return 'Each compression encoding may be listed once';
+  }
+  for (const spec of COMPRESSION_ENCODINGS) {
+    const level = form[spec.levelField];
+    if (!Number.isInteger(level) || level < spec.minLevel || level > spec.maxLevel) {
+      return `The ${spec.token} compression level must be an integer between ${spec.minLevel} and ${spec.maxLevel}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * `encodings` with `token` added at the end (least preferred) or
+ * removed. A new list, so a bound form sees the change.
+ */
+export function toggleCompressionEncoding(
+  encodings: readonly CompressionEncoding[],
+  token: CompressionEncoding,
+  included: boolean,
+): CompressionEncoding[] {
+  const without = encodings.filter((e) => e !== token);
+  return included ? [...without, token] : without;
+}
+
+/**
+ * `encodings` with `token` moved `delta` places towards the front
+ * (negative) or the back (positive), clamped to the list. A token not in
+ * the list leaves it as it is.
+ */
+export function moveCompressionEncoding(
+  encodings: readonly CompressionEncoding[],
+  token: CompressionEncoding,
+  delta: number,
+): CompressionEncoding[] {
+  const from = encodings.indexOf(token);
+  if (from < 0) return [...encodings];
+  const to = Math.max(0, Math.min(encodings.length - 1, from + delta));
+  const moved = encodings.filter((e) => e !== token);
+  moved.splice(to, 0, token);
+  return moved;
 }
 
 export interface PathRuleFormState {
@@ -119,6 +192,12 @@ export interface RouteFormState {
   websocket_enabled: boolean;
   access_log_enabled: boolean;
   compression_enabled: boolean;
+  // The codings compression may use, most preferred first, and the
+  // level each one takes.
+  compression_encodings: CompressionEncoding[];
+  compression_gzip_level: number;
+  compression_brotli_level: number;
+  compression_zstd_level: number;
   connect_timeout_s: number;
   read_timeout_s: number;
   send_timeout_s: number;
@@ -130,8 +209,6 @@ export interface RouteFormState {
   security_headers: string;
   max_body_mb: string;
   waf_body_scan_max_mb: string;
-  rate_limit_rps: string;
-  rate_limit_burst: string;
   ip_allowlist: string;
   ip_denylist: string;
   proxy_headers: string;
@@ -153,6 +230,9 @@ export interface RouteFormState {
   sticky_session: boolean;
   basic_auth_username: string;
   basic_auth_password: string;
+  // Read-only: the stored route already has a Basic auth password, so
+  // an empty password field keeps it. Never sent.
+  basic_auth_has_password: boolean;
   stale_while_revalidate_s: number;
   stale_if_error_s: number;
   retry_on_methods: string;
@@ -163,6 +243,7 @@ export interface RouteFormState {
   forward_auth_address: string;        // empty = feature off
   forward_auth_timeout_ms: number;     // 5000 default
   forward_auth_response_headers: string; // CSV
+  forward_auth_verdict_cache_ttl_ms: number; // 0 = verdicts not cached
   mirror_backend_ids: string[];         // empty = feature off
   mirror_sample_percent: number;        // 0..100
   mirror_timeout_ms: number;            // 5000 default
@@ -215,6 +296,9 @@ export interface RouteFormState {
   // The backend treats paths case-insensitively, so the prefix and the
   // path rules match with ASCII case folded.
   case_insensitive_paths: boolean;
+  // Cluster node names the route is pinned to, comma or newline
+  // separated. Empty = every node of the fleet.
+  node_selector: string;
 }
 
 export const ROUTE_DEFAULTS: RouteFormState = {
@@ -234,6 +318,10 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   websocket_enabled: true,
   access_log_enabled: true,
   compression_enabled: false,
+  compression_encodings: COMPRESSION_ENCODINGS.map((e) => e.token),
+  compression_gzip_level: DEFAULT_COMPRESSION_LEVEL,
+  compression_brotli_level: DEFAULT_COMPRESSION_LEVEL,
+  compression_zstd_level: DEFAULT_COMPRESSION_LEVEL,
   connect_timeout_s: 5,
   read_timeout_s: 60,
   send_timeout_s: 60,
@@ -245,8 +333,6 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   security_headers: 'moderate',
   max_body_mb: '',
   waf_body_scan_max_mb: '',
-  rate_limit_rps: '',
-  rate_limit_burst: '',
   ip_allowlist: '',
   ip_denylist: '',
   proxy_headers: '',
@@ -268,6 +354,7 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   sticky_session: false,
   basic_auth_username: '',
   basic_auth_password: '',
+  basic_auth_has_password: false,
   stale_while_revalidate_s: 10,
   stale_if_error_s: 60,
   retry_on_methods: '',
@@ -278,6 +365,7 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   forward_auth_address: '',
   forward_auth_timeout_ms: 5000,
   forward_auth_response_headers: '',
+  forward_auth_verdict_cache_ttl_ms: 0,
   mirror_backend_ids: [],
   mirror_sample_percent: 100,
   mirror_timeout_ms: 5000,
@@ -309,13 +397,15 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   ai_bot_spoofed_fallback: '',
   serve_robots_txt: false,
   case_insensitive_paths: false,
+  node_selector: '',
 };
 
 // Tab field mappings for dot indicators
 export const TAB_FIELDS: Record<string, (keyof RouteFormState)[]> = {
   general: [
     // Identity + Response override only (v1.4.0 UX refactor pass 1).
-    'hostname', 'path_prefix', 'hostname_aliases',
+    'hostname', 'path_prefix', 'hostname_aliases', 'group_name', 'enabled',
+    'node_selector',
     'websocket_enabled', 'access_log_enabled',
     'redirect_to', 'redirect_hostname', 'return_status', 'error_page_html',
   ],
@@ -343,7 +433,8 @@ export const TAB_FIELDS: Record<string, (keyof RouteFormState)[]> = {
     // Response body rewrite (absorbed from former Rewrite tab)
     'response_rewrite_rules', 'response_rewrite_max_body_bytes', 'response_rewrite_content_type_prefixes',
     // Compression
-    'compression_enabled',
+    'compression_enabled', 'compression_encodings',
+    'compression_gzip_level', 'compression_brotli_level', 'compression_zstd_level',
   ],
   upstream: [
     // Renamed from the former Timeouts tab. Path rewrite fields moved to Transform.
@@ -359,6 +450,7 @@ export const TAB_FIELDS: Record<string, (keyof RouteFormState)[]> = {
     'ip_allowlist', 'ip_denylist',
     'basic_auth_username', 'basic_auth_password',
     'forward_auth_address', 'forward_auth_timeout_ms', 'forward_auth_response_headers',
+    'forward_auth_verdict_cache_ttl_ms',
     'mtls_ca_cert_pem', 'mtls_required', 'mtls_allowed_organizations',
     'case_insensitive_paths',
   ],
@@ -376,7 +468,7 @@ export const TAB_FIELDS: Record<string, (keyof RouteFormState)[]> = {
     'max_body_mb',
     // WAF body inspection: how much of an accepted body is scanned.
     'waf_body_scan_max_mb',
-    // Auto-ban (depends on WAF being enabled; warning banner when not)
+    // Auto-ban (counts rate-limit refusals; warning banner without a rate limit)
     'auto_ban_threshold', 'auto_ban_duration_s',
     // GeoIP
     'geoip_mode', 'geoip_countries',
@@ -412,10 +504,14 @@ export const TAB_FIELDS: Record<string, (keyof RouteFormState)[]> = {
  * to a tab via a small explicit prefix table covering the nested
  * route-config shapes that are not individual form fields.
  *
+ * The API prefixes each message with its error class (`bad request: `,
+ * `unprocessable: `, ...), which is stripped first.
+ *
  * Returns `null` when no match - callers stay on the current tab.
  */
 export function inferTabFromBackendError(message: string): string | null {
-  const match = message.trim().match(/^([A-Za-z_][A-Za-z0-9_]*(?:\[\d+\])?(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/);
+  const field = message.trim().replace(/^(bad request|unprocessable|conflict|forbidden):\s*/i, '');
+  const match = field.match(/^([A-Za-z_][A-Za-z0-9_]*(?:\[\d+\])?(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/);
   if (!match) return null;
   const raw = match[1];
 
@@ -440,6 +536,10 @@ export function inferTabFromBackendError(message: string): string | null {
     ['waf_body_scan', 'protection'],
     ['geoip', 'protection'],
     ['forward_auth', 'security'],
+    ['basic_auth', 'security'],
+    ['ip_allowlist', 'security'],
+    ['ip_denylist', 'security'],
+    ['node_selector', 'general'],
     ['mtls', 'security'],
     ['mirror', 'routing'],
     ['response_rewrite', 'transform'],
@@ -451,6 +551,27 @@ export function inferTabFromBackendError(message: string): string | null {
     if (flat === prefix || flat.startsWith(`${prefix}_`)) return tab;
   }
   return null;
+}
+
+/**
+ * The route protection records holding one of the form's names, its
+ * hostname or an alias, compared ASCII case-insensitively. An operator's
+ * save of the route, enabled, clears such a record for the names and
+ * paths the route serves; the API decides which, this only says that a
+ * save touches them.
+ */
+export function protectionRecordsNaming(
+  records: readonly RouteProtectionRecord[],
+  form: Pick<RouteFormState, 'hostname' | 'hostname_aliases'>,
+): RouteProtectionRecord[] {
+  const names = new Set(
+    [form.hostname, ...tokenListToArray(form.hostname_aliases)]
+      .map((n) => n.trim().toLowerCase())
+      .filter((n) => n !== ''),
+  );
+  return records.filter((record) =>
+    [record.hostname, ...record.hostname_aliases].some((n) => names.has(n.toLowerCase())),
+  );
 }
 
 function recordToText(rec: Record<string, string>): string {
@@ -517,6 +638,10 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     websocket_enabled: route.websocket_enabled,
     access_log_enabled: route.access_log_enabled,
     compression_enabled: route.compression_enabled,
+    compression_encodings: [...(route.compression_encodings ?? ROUTE_DEFAULTS.compression_encodings)],
+    compression_gzip_level: route.compression_gzip_level ?? DEFAULT_COMPRESSION_LEVEL,
+    compression_brotli_level: route.compression_brotli_level ?? DEFAULT_COMPRESSION_LEVEL,
+    compression_zstd_level: route.compression_zstd_level ?? DEFAULT_COMPRESSION_LEVEL,
     connect_timeout_s: route.connect_timeout_s,
     read_timeout_s: route.read_timeout_s,
     send_timeout_s: route.send_timeout_s,
@@ -528,8 +653,6 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     security_headers: route.security_headers,
     max_body_mb: route.max_request_body_bytes != null ? String(route.max_request_body_bytes / (1024 * 1024)) : '',
     waf_body_scan_max_mb: route.waf_body_scan_max_bytes != null ? String(route.waf_body_scan_max_bytes / (1024 * 1024)) : '',
-    rate_limit_rps: route.rate_limit_rps != null ? String(route.rate_limit_rps) : '',
-    rate_limit_burst: route.rate_limit_burst != null ? String(route.rate_limit_burst) : '',
     ip_allowlist: route.ip_allowlist.join('\n'),
     ip_denylist: route.ip_denylist.join('\n'),
     proxy_headers: recordToText(route.proxy_headers),
@@ -541,7 +664,9 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     cors_max_age_s: route.cors_max_age_s != null ? String(route.cors_max_age_s) : '',
     cache_enabled: route.cache_enabled,
     cache_ttl_s: route.cache_ttl_s,
-    cache_max_mb: Math.round(route.cache_max_bytes / 1048576),
+    // Exact, not rounded: a cap under half a MiB would round to 0,
+    // which is "no cap".
+    cache_max_mb: route.cache_max_bytes / 1048576,
     max_connections: route.max_connections != null ? String(route.max_connections) : '',
     slowloris_threshold_ms: route.slowloris_threshold_ms,
     auto_ban_threshold: route.auto_ban_threshold != null ? String(route.auto_ban_threshold) : '',
@@ -563,6 +688,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     sticky_session: route.sticky_session ?? false,
     basic_auth_username: route.basic_auth_username ?? '',
     basic_auth_password: '',
+    basic_auth_has_password: !!route.basic_auth_username,
     stale_while_revalidate_s: route.stale_while_revalidate_s ?? 10,
     stale_if_error_s: route.stale_if_error_s ?? 60,
     retry_on_methods: (route.retry_on_methods ?? []).join(', '),
@@ -583,6 +709,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     forward_auth_address: route.forward_auth?.address ?? '',
     forward_auth_timeout_ms: route.forward_auth?.timeout_ms ?? 5000,
     forward_auth_response_headers: (route.forward_auth?.response_headers ?? []).join(', '),
+    forward_auth_verdict_cache_ttl_ms: route.forward_auth?.verdict_cache_ttl_ms ?? 0,
     mirror_backend_ids: [...(route.mirror?.backend_ids ?? [])],
     mirror_sample_percent: route.mirror?.sample_percent ?? 100,
     mirror_timeout_ms: route.mirror?.timeout_ms ?? 5000,
@@ -598,9 +725,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     mtls_ca_cert_pem: route.mtls?.ca_cert_pem ?? '',
     mtls_required: route.mtls?.required ?? false,
     mtls_allowed_organizations: (route.mtls?.allowed_organizations ?? []).join(', '),
-    rate_limit_capacity: route.rate_limit?.capacity ?? '',
-    rate_limit_refill_per_sec: route.rate_limit?.refill_per_sec ?? '',
-    rate_limit_scope: route.rate_limit?.scope ?? 'per_ip',
+    ...rateLimitFormFields(route),
     geoip_mode: route.geoip?.mode ?? 'denylist',
     geoip_countries: (route.geoip?.countries ?? []).join(', '),
     bot_enabled: route.bot_protection != null,
@@ -620,7 +745,39 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     ai_bot_spoofed_fallback: route.ai_bot_spoofed_fallback ?? '',
     serve_robots_txt: route.serve_robots_txt ?? false,
     case_insensitive_paths: route.case_insensitive_paths ?? false,
+    node_selector: (route.node_selector ?? []).join(', '),
   };
+}
+
+/**
+ * The form's token-bucket fields for `route`. A route that still carries
+ * only the legacy `rate_limit_rps` / `rate_limit_burst` pair shows it as
+ * the token bucket the proxy already enforces it as (the API's
+ * `RateLimit::from_legacy`: capacity the burst, or the rate when no
+ * burst is set, refilled at the rate, per client IP). Saving stores it
+ * in `rate_limit` and clears the legacy pair, so the drawer never holds
+ * a limit it does not show.
+ */
+function rateLimitFormFields(
+  route: RouteResponse,
+): Pick<RouteFormState, 'rate_limit_capacity' | 'rate_limit_refill_per_sec' | 'rate_limit_scope'> {
+  if (route.rate_limit) {
+    return {
+      rate_limit_capacity: route.rate_limit.capacity,
+      rate_limit_refill_per_sec: route.rate_limit.refill_per_sec,
+      rate_limit_scope: route.rate_limit.scope,
+    };
+  }
+  const rps = route.rate_limit_rps ?? 0;
+  if (rps > 0) {
+    const burst = route.rate_limit_burst ?? 0;
+    return {
+      rate_limit_capacity: Math.max(burst > 0 ? burst : rps, 1),
+      rate_limit_refill_per_sec: rps,
+      rate_limit_scope: 'per_ip',
+    };
+  }
+  return { rate_limit_capacity: '', rate_limit_refill_per_sec: '', rate_limit_scope: 'per_ip' };
 }
 
 function headerRuleFormToRequest(rules: HeaderRuleFormState[]): HeaderRuleRequest[] | undefined {
@@ -702,13 +859,14 @@ function forwardAuthFormToRequest(
     // an explicit empty-address object so the API disables it. On create,
     // leave it undefined so the row is inserted with forward_auth = NULL.
     return isUpdate
-      ? { address: '', timeout_ms: 0, response_headers: [] }
+      ? { address: '', timeout_ms: 0, response_headers: [], verdict_cache_ttl_ms: 0 }
       : undefined;
   }
   return {
     address: addr,
     timeout_ms: form.forward_auth_timeout_ms,
     response_headers: tokenListToArray(form.forward_auth_response_headers),
+    verdict_cache_ttl_ms: form.forward_auth_verdict_cache_ttl_ms,
   };
 }
 
@@ -772,8 +930,11 @@ function buildAdvancedFields(form: RouteFormState, isUpdate = false) {
     // normalises back to `None`, so an untouched field round-trips
     // as unset instead of being written as a literal 0.
     waf_body_scan_max_bytes: wafBodyScanMbToBytes(form.waf_body_scan_max_mb) ?? empty(0),
-    rate_limit_rps: form.rate_limit_rps ? Number(form.rate_limit_rps) : empty(0),
-    rate_limit_burst: form.rate_limit_burst ? Number(form.rate_limit_burst) : empty(0),
+    // The legacy pair is shown and saved as `rate_limit` (see
+    // `rateLimitFormFields`); an update clears it so the two cannot
+    // disagree.
+    rate_limit_rps: empty(0),
+    rate_limit_burst: empty(0),
     ip_allowlist: linesToArray(form.ip_allowlist).length > 0 ? linesToArray(form.ip_allowlist) : empty([]),
     ip_denylist: linesToArray(form.ip_denylist).length > 0 ? linesToArray(form.ip_denylist) : empty([]),
     proxy_headers: form.proxy_headers.trim() ? textToRecord(form.proxy_headers) : empty({}),
@@ -782,12 +943,19 @@ function buildAdvancedFields(form: RouteFormState, isUpdate = false) {
     response_headers_remove: csvToArray(form.response_headers_remove).length > 0 ? csvToArray(form.response_headers_remove) : empty([]),
     cors_allowed_origins: csvToArray(form.cors_allowed_origins).length > 0 ? csvToArray(form.cors_allowed_origins) : empty([]),
     cors_allowed_methods: csvToArray(form.cors_allowed_methods).length > 0 ? csvToArray(form.cors_allowed_methods) : empty([]),
-    cors_max_age_s: form.cors_max_age_s ? Number(form.cors_max_age_s) : empty(0),
+    // 0 is a value here (preflight not cached), so an emptied field is
+    // cleared with `null` on an update rather than with the 0 sentinel.
+    cors_max_age_s: form.cors_max_age_s !== '' ? Number(form.cors_max_age_s) : (isUpdate ? null : undefined),
     compression_enabled: form.compression_enabled,
-    retry_attempts: form.retry_attempts ? Number(form.retry_attempts) : empty(0),
+    compression_encodings: [...form.compression_encodings],
+    compression_gzip_level: form.compression_gzip_level,
+    compression_brotli_level: form.compression_brotli_level,
+    compression_zstd_level: form.compression_zstd_level,
+    // Same: 0 is "never retry", and `null` clears the setting.
+    retry_attempts: form.retry_attempts !== '' ? Number(form.retry_attempts) : (isUpdate ? null : undefined),
     cache_enabled: form.cache_enabled,
     cache_ttl_s: form.cache_ttl_s,
-    cache_max_bytes: form.cache_max_mb * 1048576,
+    cache_max_bytes: Math.round(form.cache_max_mb * 1048576),
     max_connections: form.max_connections ? Number(form.max_connections) : empty(0),
     slowloris_threshold_ms: form.slowloris_threshold_ms,
     auto_ban_threshold: form.auto_ban_threshold ? Number(form.auto_ban_threshold) : empty(0),
@@ -811,6 +979,9 @@ function buildAdvancedFields(form: RouteFormState, isUpdate = false) {
     stale_while_revalidate_s: form.stale_while_revalidate_s,
     stale_if_error_s: form.stale_if_error_s,
     retry_on_methods: csvToArray(form.retry_on_methods).length > 0 ? csvToArray(form.retry_on_methods) : empty([]),
+    node_selector: tokenListToArray(form.node_selector).length > 0
+      ? tokenListToArray(form.node_selector)
+      : empty([]),
     // maintenance_mode is deliberately NOT sent from the drawer: it is
     // toggled from the Routes list (inline button) so the drawer is not
     // authoritative. Omitting the field keeps the backend's "missing =
@@ -841,12 +1012,14 @@ function buildAdvancedFields(form: RouteFormState, isUpdate = false) {
     // bot_protection field (undefined above).
     bot_protection_disable: isUpdate && !form.bot_enabled ? true : undefined,
     // AI crawler policy (Story 8.2). Policy always rides (off / deny /
-    // log). The spoofed-bot fallback uses null to mean "inherit the
-    // global default"; the empty-string sentinel in the form maps to
-    // null on the wire.
+    // log). The form's '' is "inherit the global default": the API
+    // reads a `null` fallback as "leave alone", so an update spells
+    // inherit with the explicit flag that drops a stored override.
     ai_bot_policy: form.ai_bot_policy,
     ai_bot_spoofed_fallback:
-      form.ai_bot_spoofed_fallback === '' ? null : form.ai_bot_spoofed_fallback,
+      form.ai_bot_spoofed_fallback === '' ? undefined : form.ai_bot_spoofed_fallback,
+    ai_bot_spoofed_fallback_inherit:
+      isUpdate && form.ai_bot_spoofed_fallback === '' ? true : undefined,
     serve_robots_txt: form.serve_robots_txt,
     case_insensitive_paths: form.case_insensitive_paths,
   };
@@ -891,11 +1064,8 @@ function botProtectionFormToRequest(
   };
   only_country?: string[];
 } | undefined {
-  // Feature toggled off → omit the field entirely. Update
-  // semantics on the backend say "missing = leave alone" so an
-  // operator that toggles OFF via a PUT is currently a no-op;
-  // proper "clear on update" support is a v1.4.x follow-up noted
-  // in the docs.
+  // Feature toggled off: omit the field. An update clears a stored
+  // config with `bot_protection_disable` (see `buildAdvancedFields`).
   if (!form.bot_enabled) {
     return undefined;
   }
@@ -1047,12 +1217,48 @@ export function getModifiedFields(form: RouteFormState): Set<string> {
 
 const HOSTNAME_PATTERN = /^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
+/**
+ * Upper bound of the forward-auth verdict cache. The API refuses more
+ * (`FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS` in
+ * `lorica-api/src/routes/forward_auth.rs`); this value only spares the
+ * round trip, and `forward-auth-bounds.test.ts` reads that file to hold the two
+ * equal.
+ */
+export const FORWARD_AUTH_VERDICT_CACHE_MAX_MS = 60_000;
+
+/**
+ * Upper bound of the forward-auth timeout, held equal to
+ * `FORWARD_AUTH_TIMEOUT_CEILING_MS` the same way.
+ */
+export const FORWARD_AUTH_TIMEOUT_MAX_MS = 60_000;
+
+/**
+ * Whether a number-typed form field is out of `min..=max` or not an
+ * integer. A cleared `type="number"` input binds to `null`, which is
+ * not a value either.
+ */
+function intOutside(value: number | null, min: number, max: number): boolean {
+  return value === null || !Number.isInteger(value) || value < min || value > max;
+}
+
+/**
+ * `null` when every node name of the selector text has the shape the
+ * API accepts, the `group_name` alphabet; otherwise the message.
+ * Whether each name is enrolled is the API's check, on the control
+ * plane.
+ */
+export function validateNodeSelectorText(text: string): string | null {
+  for (const name of tokenListToArray(text)) {
+    const err = validateGroupName(name);
+    if (err !== null) return `\`${name}\` is not a valid node name (${err})`;
+  }
+  return null;
+}
+
 function validateIpList(text: string): string {
-  const lines = text.split('\n').map((s) => s.trim()).filter((s) => s.length > 0);
-  for (const line of lines) {
-    if (!line.includes('.') && !line.includes(':')) {
-      return `Invalid IP or CIDR: "${line}"`;
-    }
+  for (const line of linesToArray(text)) {
+    const err = validateCidr(line);
+    if (err !== null) return `Invalid IP or CIDR "${line}": ${err}`;
   }
   return '';
 }
@@ -1109,13 +1315,10 @@ export interface ValidationResult {
 }
 
 /**
- * Same checks as `validateRouteForm` but returns an object that
- * includes the owning tab id. RouteDrawer uses this to auto-switch
- * to the correct tab when a submit fails so users don't have to hunt
- * for the offending field (F-02 UX review finding).
- *
- * Kept alongside the legacy string-returning `validateRouteForm`
- * because 75 existing unit tests depend on the string contract.
+ * Every client-side check of the route form, with the tab that owns
+ * the first offending field. RouteDrawer uses the tab to auto-switch
+ * when a submit fails so users don't have to hunt for the offending
+ * field (F-02 UX review finding).
  */
 export function validateRouteFormWithTab(form: RouteFormState): ValidationResult {
   const r = (message: string, tab: string | null = null): ValidationResult => ({ message, tab });
@@ -1133,11 +1336,11 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   for (let i = 0; i < form.path_rules.length; i++) {
     const pr = form.path_rules[i];
     const prRedirErr = validateUrl(pr.redirect_to);
-    if (prRedirErr !== null) return r(`Path rule #${i + 1} redirect: ${prRedirErr}`, 'path_rules');
+    if (prRedirErr !== null) return r(`Path rule #${i + 1} redirect: ${prRedirErr}`, 'routing');
     if (pr.return_status) {
       const s = Number(pr.return_status);
       if (!Number.isInteger(s) || s < 100 || s > 599) {
-        return r(`Path rule #${i + 1} return status must be in 100..599`, 'path_rules');
+        return r(`Path rule #${i + 1} return status must be in 100..599`, 'routing');
       }
     }
   }
@@ -1149,12 +1352,14 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (addErr !== null) return r(`Add path prefix: ${addErr}`, 'transform');
   for (let i = 0; i < form.path_rules.length; i++) {
     const prPathErr = validateRoutePath(form.path_rules[i].path);
-    if (prPathErr !== null) return r(`Path rule #${i + 1} path: ${prPathErr}`, 'path_rules');
+    if (prPathErr !== null) return r(`Path rule #${i + 1} path: ${prPathErr}`, 'routing');
   }
   const aliasErr = validateHostnameAliasList(form.hostname_aliases);
   if (aliasErr !== null) return r(`Hostname aliases: ${aliasErr}`, 'general');
   const groupErr = validateGroupName(form.group_name);
   if (groupErr !== null) return r(`Group: ${groupErr}`, 'general');
+  const nodeSelectorErr = validateNodeSelectorText(form.node_selector);
+  if (nodeSelectorErr !== null) return r(`Node selector: ${nodeSelectorErr}`, 'general');
   const retryErr = validateHttpMethodList(form.retry_on_methods);
   if (retryErr !== null) return r(`Retry on methods: ${retryErr}`, 'upstream');
   const errorPageErr = validateErrorPageHtml(form.error_page_html);
@@ -1173,31 +1378,33 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (corsOriginsErr) return r(`CORS allowed origins: ${corsOriginsErr}`, 'transform');
   const corsMethodsErr = validateHttpMethodList(form.cors_allowed_methods);
   if (corsMethodsErr) return r(`CORS allowed methods: ${corsMethodsErr}`, 'transform');
-  if (form.connect_timeout_s < 1 || form.connect_timeout_s > 3600) return r('Connect timeout must be between 1 and 3600', 'upstream');
-  if (form.read_timeout_s < 1 || form.read_timeout_s > 3600) return r('Read timeout must be between 1 and 3600', 'upstream');
-  if (form.send_timeout_s < 1 || form.send_timeout_s > 3600) return r('Send timeout must be between 1 and 3600', 'upstream');
+  if (intOutside(form.connect_timeout_s, 1, 3600)) return r('Connect timeout must be between 1 and 3600', 'upstream');
+  if (intOutside(form.read_timeout_s, 1, 3600)) return r('Read timeout must be between 1 and 3600', 'upstream');
+  if (intOutside(form.send_timeout_s, 1, 3600)) return r('Send timeout must be between 1 and 3600', 'upstream');
   if (form.max_body_mb && Number(form.max_body_mb) <= 0) return r('Max body size must be greater than 0', 'protection');
   const wafBodyScanErr = validateWafBodyScanMb(form.waf_body_scan_max_mb);
   if (wafBodyScanErr) return r(wafBodyScanErr, 'protection');
+  const compressionErr = validateCompressionSettings(form);
+  if (compressionErr) return r(compressionErr, 'transform');
   // Cache TTL / max size : 0 is a valid sentinel (always-
   // revalidate for TTL, no size cap for max_size). See the
   // matching backend comment in `validate_route_numeric_bounds`.
-  if (form.cache_ttl_s < 0 || form.cache_ttl_s > 31_536_000) return r('Cache TTL must be between 0 and 31536000 (1 year)', 'cache');
-  if (form.cache_max_mb < 0 || form.cache_max_mb > 131_072) return r('Cache max size must be between 0 and 131072 MiB (128 GiB)', 'cache');
-  if (form.stale_while_revalidate_s < 0 || form.stale_while_revalidate_s > 86_400) return r('Stale-while-revalidate must be between 0 and 86400 (1 day)', 'cache');
-  if (form.stale_if_error_s < 0 || form.stale_if_error_s > 86_400) return r('Stale-if-error must be between 0 and 86400 (1 day)', 'cache');
+  if (intOutside(form.cache_ttl_s, 0, 31_536_000)) return r('Cache TTL must be between 0 and 31536000 (1 year)', 'cache');
+  if (!Number.isFinite(form.cache_max_mb) || form.cache_max_mb < 0 || form.cache_max_mb > 131_072) return r('Cache max size must be between 0 and 131072 MiB (128 GiB)', 'cache');
+  if (intOutside(form.stale_while_revalidate_s, 0, 86_400)) return r('Stale-while-revalidate must be between 0 and 86400 (1 day)', 'cache');
+  if (intOutside(form.stale_if_error_s, 0, 86_400)) return r('Stale-if-error must be between 0 and 86400 (1 day)', 'cache');
   if (form.max_connections) {
     const n = Number(form.max_connections);
     if (!Number.isInteger(n) || n < 1 || n > 1_000_000) return r('Max connections must be between 1 and 1000000', 'protection');
   }
-  if (form.slowloris_threshold_ms < 100 || form.slowloris_threshold_ms > 600_000) {
+  if (intOutside(form.slowloris_threshold_ms, 100, 600_000)) {
     return r('Slowloris threshold must be between 100 and 600000 ms', 'protection');
   }
   if (form.auto_ban_threshold) {
     const n = Number(form.auto_ban_threshold);
     if (!Number.isInteger(n) || n < 1 || n > 10_000) return r('Auto-ban threshold must be between 1 and 10000', 'protection');
   }
-  if (form.auto_ban_duration_s < 1 || form.auto_ban_duration_s > 31_536_000) {
+  if (intOutside(form.auto_ban_duration_s, 1, 31_536_000)) {
     return r('Auto-ban duration must be between 1 and 31536000 (1 year)', 'protection');
   }
   if (form.retry_attempts) {
@@ -1208,12 +1415,6 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     const n = Number(form.return_status);
     if (!Number.isInteger(n) || n < 100 || n > 599) return r('Return status must be an HTTP code in 100..599', 'general');
   }
-  // Legacy rate_limit_rps / rate_limit_burst UI removed in pass 4; these branches are dead weight but kept in case imported data carries stale values - route them at Protection since that is where the modern rate limit lives now.
-  if (form.rate_limit_rps && Number(form.rate_limit_rps) <= 0) return r('Rate limit RPS must be greater than 0', 'protection');
-  if (form.rate_limit_burst && Number(form.rate_limit_burst) <= 0) return r('Rate limit burst must be greater than 0', 'protection');
-  if (form.rate_limit_rps && form.rate_limit_burst && Number(form.rate_limit_burst) < Number(form.rate_limit_rps)) {
-    return r('Rate limit burst must be >= RPS', 'protection');
-  }
   if (form.cors_max_age_s) {
     const n = Number(form.cors_max_age_s);
     if (!Number.isInteger(n) || n < 0) return r('CORS max age must be a non-negative integer', 'transform');
@@ -1222,6 +1423,9 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (allowErr) return r(`IP allowlist: ${allowErr}`, 'security');
   const denyErr = validateIpList(form.ip_denylist);
   if (denyErr) return r(`IP denylist: ${denyErr}`, 'security');
+  if (form.basic_auth_username.trim() !== '' && form.basic_auth_password === '' && !form.basic_auth_has_password) {
+    return r('Basic auth needs a password; clear the username to turn it off', 'security');
+  }
   // Traffic splits
   let totalWeight = 0;
   for (const s of form.traffic_splits) {
@@ -1243,8 +1447,11 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
       return r('Forward auth URL must start with http:// or https:// and include a host', 'security');
     }
     const t = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(t) || t < 1 || t > 60000) {
-      return r('Forward auth timeout must be 1..60000 ms', 'security');
+    if (!Number.isInteger(t) || t < 1 || t > FORWARD_AUTH_TIMEOUT_MAX_MS) {
+      return r(`Forward auth timeout must be 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} ms`, 'security');
+    }
+    if (intOutside(form.forward_auth_verdict_cache_ttl_ms, 0, FORWARD_AUTH_VERDICT_CACHE_MAX_MS)) {
+      return r(`Forward auth verdict cache must be 0..${FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms`, 'security');
     }
   }
   // Mirror (absorbed into Routing tab in the v1.4.0 UX refactor)
@@ -1310,190 +1517,10 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   return r('', null);
 }
 
+/**
+ * `validateRouteFormWithTab` without the tab: the message alone, empty
+ * when the form is clean.
+ */
 export function validateRouteForm(form: RouteFormState): string {
-  const hostErr = validateHostname(form.hostname);
-  if (hostErr) return hostErr;
-  const redirHostErr = validateRedirectHostname(form.redirect_hostname);
-  if (redirHostErr) return `Redirect to another host: ${redirHostErr}`;
-  const redirToErr = validateUrl(form.redirect_to);
-  if (redirToErr !== null) return `Redirect to (full URL): ${redirToErr}`;
-  const prePatternErr = validateRegex(form.path_rewrite_pattern);
-  if (prePatternErr !== null) return `Path rewrite pattern: ${prePatternErr}`;
-  const preReplErr = validateRewriteReplacement(form.path_rewrite_replacement, form.path_rewrite_pattern);
-  if (preReplErr !== null) return `Path rewrite replacement: ${preReplErr}`;
-  for (let i = 0; i < form.path_rules.length; i++) {
-    const pr = form.path_rules[i];
-    const prRedirErr = validateUrl(pr.redirect_to);
-    if (prRedirErr !== null) return `Path rule #${i + 1} redirect: ${prRedirErr}`;
-    if (pr.return_status) {
-      const s = Number(pr.return_status);
-      if (!Number.isInteger(s) || s < 100 || s > 599) {
-        return `Path rule #${i + 1} return status must be in 100..599`;
-      }
-    }
-  }
-  const pathPrefixErr = validateRoutePath(form.path_prefix);
-  if (pathPrefixErr !== null) return `Path prefix: ${pathPrefixErr}`;
-  const stripErr = validateRoutePath(form.strip_path_prefix);
-  if (stripErr !== null) return `Strip path prefix: ${stripErr}`;
-  const addErr = validateRoutePath(form.add_path_prefix);
-  if (addErr !== null) return `Add path prefix: ${addErr}`;
-  for (let i = 0; i < form.path_rules.length; i++) {
-    const prPathErr = validateRoutePath(form.path_rules[i].path);
-    if (prPathErr !== null) return `Path rule #${i + 1} path: ${prPathErr}`;
-  }
-  const aliasErr = validateHostnameAliasList(form.hostname_aliases);
-  if (aliasErr !== null) return `Hostname aliases: ${aliasErr}`;
-  const groupErr = validateGroupName(form.group_name);
-  if (groupErr !== null) return `Group: ${groupErr}`;
-  const retryErr = validateHttpMethodList(form.retry_on_methods);
-  if (retryErr !== null) return `Retry on methods: ${retryErr}`;
-  const errorPageErr = validateErrorPageHtml(form.error_page_html);
-  if (errorPageErr !== null) return `Error page HTML: ${errorPageErr}`;
-  const proxyHeadersErr = validateHeadersMapText(form.proxy_headers);
-  if (proxyHeadersErr) return `Proxy headers: ${proxyHeadersErr}`;
-  const respHeadersErr = validateHeadersMapText(form.response_headers);
-  if (respHeadersErr) return `Response headers: ${respHeadersErr}`;
-  const proxyHeadersRemoveErr = validateHttpHeaderNameList(form.proxy_headers_remove);
-  if (proxyHeadersRemoveErr) return `Remove proxy headers: ${proxyHeadersRemoveErr}`;
-  const respHeadersRemoveErr = validateHttpHeaderNameList(form.response_headers_remove);
-  if (respHeadersRemoveErr) return `Remove response headers: ${respHeadersRemoveErr}`;
-  const cacheVaryErr = validateHttpHeaderNameList(form.cache_vary_headers);
-  if (cacheVaryErr) return `Cache vary headers: ${cacheVaryErr}`;
-  const corsOriginsErr = validateCorsOriginList(form.cors_allowed_origins);
-  if (corsOriginsErr) return `CORS allowed origins: ${corsOriginsErr}`;
-  const corsMethodsErr = validateHttpMethodList(form.cors_allowed_methods);
-  if (corsMethodsErr) return `CORS allowed methods: ${corsMethodsErr}`;
-  if (form.cors_max_age_s) {
-    const n = Number(form.cors_max_age_s);
-    if (!Number.isInteger(n) || n < 0) return 'CORS max age must be a non-negative integer';
-  }
-  if (form.connect_timeout_s < 1 || form.connect_timeout_s > 3600) return 'Connect timeout must be between 1 and 3600';
-  if (form.read_timeout_s < 1 || form.read_timeout_s > 3600) return 'Read timeout must be between 1 and 3600';
-  if (form.send_timeout_s < 1 || form.send_timeout_s > 3600) return 'Send timeout must be between 1 and 3600';
-  if (form.max_body_mb && Number(form.max_body_mb) <= 0) return 'Max body size must be greater than 0';
-  const wafBodyScanErr = validateWafBodyScanMb(form.waf_body_scan_max_mb);
-  if (wafBodyScanErr) return wafBodyScanErr;
-  if (form.cache_ttl_s < 0 || form.cache_ttl_s > 31_536_000) return 'Cache TTL must be between 0 and 31536000 (1 year)';
-  if (form.cache_max_mb < 0 || form.cache_max_mb > 131_072) return 'Cache max size must be between 0 and 131072 MiB (128 GiB)';
-  if (form.stale_while_revalidate_s < 0 || form.stale_while_revalidate_s > 86_400) return 'Stale-while-revalidate must be between 0 and 86400 (1 day)';
-  if (form.stale_if_error_s < 0 || form.stale_if_error_s > 86_400) return 'Stale-if-error must be between 0 and 86400 (1 day)';
-  if (form.max_connections) {
-    const n = Number(form.max_connections);
-    if (!Number.isInteger(n) || n < 1 || n > 1_000_000) return 'Max connections must be between 1 and 1000000';
-  }
-  if (form.slowloris_threshold_ms < 100 || form.slowloris_threshold_ms > 600_000) {
-    return 'Slowloris threshold must be between 100 and 600000 ms';
-  }
-  if (form.auto_ban_threshold) {
-    const n = Number(form.auto_ban_threshold);
-    if (!Number.isInteger(n) || n < 1 || n > 10_000) return 'Auto-ban threshold must be between 1 and 10000';
-  }
-  if (form.auto_ban_duration_s < 1 || form.auto_ban_duration_s > 31_536_000) {
-    return 'Auto-ban duration must be between 1 and 31536000 (1 year)';
-  }
-  if (form.retry_attempts) {
-    const n = Number(form.retry_attempts);
-    if (!Number.isInteger(n) || n < 0 || n > 10) return 'Retry attempts must be between 0 and 10';
-  }
-  if (form.return_status) {
-    const n = Number(form.return_status);
-    if (!Number.isInteger(n) || n < 100 || n > 599) return 'Return status must be an HTTP code in 100..599';
-  }
-  if (form.rate_limit_rps && Number(form.rate_limit_rps) <= 0) return 'Rate limit RPS must be greater than 0';
-  if (form.rate_limit_burst && Number(form.rate_limit_burst) <= 0) return 'Rate limit burst must be greater than 0';
-  if (form.rate_limit_rps && form.rate_limit_burst && Number(form.rate_limit_burst) < Number(form.rate_limit_rps)) {
-    return 'Rate limit burst must be >= RPS';
-  }
-  const allowErr = validateIpList(form.ip_allowlist);
-  if (allowErr) return `IP allowlist: ${allowErr}`;
-  const denyErr = validateIpList(form.ip_denylist);
-  if (denyErr) return `IP denylist: ${denyErr}`;
-  // Traffic splits: weights in range + cumulative <= 100. Catching this
-  // client-side gives an immediate red outline instead of a 400 round-trip.
-  let totalWeight = 0;
-  for (const s of form.traffic_splits) {
-    if (!Number.isInteger(s.weight_percent) || s.weight_percent < 0 || s.weight_percent > 100) {
-      return `Traffic split weight must be 0..100 (got ${s.weight_percent})`;
-    }
-    if (s.weight_percent > 0 && s.backend_ids.length === 0) {
-      return 'Traffic split with non-zero weight must select at least one backend';
-    }
-    totalWeight += s.weight_percent;
-  }
-  if (totalWeight > 100) {
-    return `Traffic splits: cumulative weight must be <= 100 (got ${totalWeight})`;
-  }
-  // Forward auth URL + timeout sanity. Empty address = feature off (OK).
-  if (form.forward_auth_address.trim() !== '') {
-    const addr = form.forward_auth_address.trim();
-    if (!/^https?:\/\/[^\s/]+/.test(addr)) {
-      return 'Forward auth URL must start with http:// or https:// and include a host';
-    }
-    const t = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(t) || t < 1 || t > 60000) {
-      return 'Forward auth timeout must be 1..60000 ms';
-    }
-  }
-  // Mirror sanity. Empty backend list = feature off (OK).
-  if (form.mirror_backend_ids.length > 0) {
-    const pct = Number(form.mirror_sample_percent);
-    if (!Number.isInteger(pct) || pct < 0 || pct > 100) {
-      return 'Mirror sample percent must be 0..100';
-    }
-    const mt = Number(form.mirror_timeout_ms);
-    if (!Number.isInteger(mt) || mt < 1 || mt > 60000) {
-      return 'Mirror timeout must be 1..60000 ms';
-    }
-    const mb = Number(form.mirror_max_body_bytes);
-    if (!Number.isInteger(mb) || mb < 0 || mb > 128 * 1048576) {
-      return 'Mirror max body bytes must be 0..134217728 (128 MiB; 0 = headers only)';
-    }
-  }
-  // Response rewrite sanity. Empty rules = feature off.
-  if (form.response_rewrite_rules.length > 0) {
-    const mb = Number(form.response_rewrite_max_body_bytes);
-    if (!Number.isInteger(mb) || mb < 1 || mb > 128 * 1048576) {
-      return 'Response rewrite max body bytes must be 1..134217728 (128 MiB)';
-    }
-    for (let i = 0; i < form.response_rewrite_rules.length; i++) {
-      const r = form.response_rewrite_rules[i];
-      if (!r.pattern.trim()) {
-        return `Response rewrite rule ${i + 1}: pattern must not be empty`;
-      }
-      if (r.pattern.length > 4096) {
-        return `Response rewrite rule ${i + 1}: pattern must be <= 4096 characters`;
-      }
-      if (r.replacement.length > 4096) {
-        return `Response rewrite rule ${i + 1}: replacement must be <= 4096 characters`;
-      }
-      if (r.is_regex) {
-        try {
-
-          new RegExp(r.pattern);
-        } catch (e) {
-          return `Response rewrite rule ${i + 1}: invalid regex (${(e as Error).message})`;
-        }
-        const replErr = validateRewriteReplacement(r.replacement, r.pattern);
-        if (replErr) {
-          return `Response rewrite rule ${i + 1}: ${replErr}`;
-        }
-      }
-      const maxStr = r.max_replacements.trim();
-      if (maxStr !== '') {
-        const n = Number(maxStr);
-        if (!Number.isInteger(n) || n < 1) {
-          return `Response rewrite rule ${i + 1}: max_replacements must be a positive integer (or empty for unlimited)`;
-        }
-      }
-    }
-  }
-  // mTLS sanity. Empty ca_cert_pem = feature off.
-  const mtlsPemErr = validateMtlsPemShape(form.mtls_ca_cert_pem);
-  if (mtlsPemErr) return `mTLS CA PEM: ${mtlsPemErr}`;
-  if (form.mtls_ca_cert_pem.trim() !== '') {
-    const orgErr = validateMtlsOrganizationList(form.mtls_allowed_organizations);
-    if (orgErr) return `mTLS allowed organizations: ${orgErr}`;
-  }
-  return '';
+  return validateRouteFormWithTab(form).message;
 }

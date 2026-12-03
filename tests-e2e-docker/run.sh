@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Run the Lorica E2E test suite with Docker Compose.
 # Usage: ./run.sh [--build] [--keep] [--skip-workers] [--skip-cert-export]
-#                 [--skip-ai-bot] [--skip-rbac] [--skip-audit] [--skip-hot-upgrade]
+#                 [--skip-geoip] [--skip-ai-bot] [--skip-rbac] [--skip-audit] [--skip-hot-upgrade]
 #                 [--skip-log-sinks] [--skip-log-sinks-workers] [--skip-acme]
 #                 [--skip-cluster] [--skip-capture] [--skip-capture-workers]
-#                 [--skip-mcp] [--skip-adcs]
+#                 [--skip-mcp] [--skip-adcs] [--skip-l4] [--skip-perf]
+#                 [--only-l4] [--only-perf] [--perf-advisory]
 #   --build             Force rebuild all images
 #   --keep              Don't tear down containers after tests
 #   --skip-workers      Skip worker isolation tests (faster)
+#   --skip-geoip        Skip the v1.4.0 Story 2.7 GeoIP profile (faster)
 #   --skip-cert-export  Skip the v1.4.1 cert-export profile (faster)
 #   --skip-ai-bot       Skip the v1.6.0 Story 8.2 AI-bot profile (faster)
 #   --skip-rbac         Skip the v1.6.0 Story 8.3 RBAC profile (faster)
@@ -21,6 +23,39 @@
 #   --skip-capture-workers  Skip the worker-mode variant of the capture profile
 #   --skip-mcp          Skip the v1.9.0 Story 11.4 MCP profile (faster)
 #   --skip-adcs         Skip the v1.10.0 Story 13.6 AD CS profile (faster)
+#   --skip-l4           Skip the v1.11.0 Story 12.12 L4 phase (streams and
+#                       streams-single profiles, docker-compose.l4.yml)
+#   --skip-perf         Skip the Story 12.12 performance phase
+#   --only-l4           Run the L4 phase alone: every pre-existing phase,
+#                       Phase 1 included, is skipped
+#   --only-perf         Run the performance phase alone: every other phase,
+#                       Phase 1 and the L4 phase included, is skipped
+#   --perf-advisory     Report the performance verdicts without gating (CI)
+#
+# Every run is teed to results/e2e-<UTC timestamp>.log. After the last
+# phase, test-runner/l4/report.py checks the log against the L4 scenario
+# registry (l4/scenarios.tsv) and writes results/l4-summary.md. A run with
+# no --skip-* and no --only-* flag is the release run: there, every row of
+# the registry must report, pending rows included (Story 12.12 D-m).
+#
+# L4 lanes: `L4_LANE=1..4 ./run.sh --only-l4` runs the L4 phase as an
+# isolated lane (its own compose project, subnets and results files; see
+# l4/lib.sh), so several lanes run at once on one Docker host. A lane is
+# --only-l4 only and never builds: build the images once with
+# `[L4_IMAGE_TAG=<tag>] l4/build-images.sh` and run every lane with the
+# same L4_IMAGE_TAG. Without L4_LANE, nothing changes. `L4_LOTS=B,D`
+# (any run) runs only those Lots' L4 rows; the report reads the others
+# as not run. The lane's report is results/l4-summary-lane-N.md.
+#
+# The performance phase (Story 12.12 D-i to D-m, perf/run-perf.sh) runs
+# last, in its own compose project (lorica-e2e-perf), after the other
+# projects are torn down: its environment guard makes every gated verdict
+# INCONCLUSIVE when a container outside it is running, so with --keep a
+# full run's perf verdicts are inconclusive by design. It gates the run
+# (any FAIL, INCONCLUSIVE or NOT-RUN) unless --perf-advisory; on the
+# release run (no --skip-* or --only-* flag) it also requires the larger
+# cpuset layout. Its own knobs (PERF_LAYOUT, PERF_REPS, ...) are listed in
+# perf/run-perf.sh.
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -28,6 +63,7 @@ cd "$(dirname "$0")"
 BUILD_FLAG=""
 KEEP=false
 SKIP_WORKERS=false
+SKIP_GEOIP=false
 SKIP_CERT_EXPORT=false
 SKIP_AI_BOT=false
 SKIP_RBAC=false
@@ -41,12 +77,19 @@ SKIP_CAPTURE=false
 SKIP_CAPTURE_WORKERS=false
 SKIP_MCP=false
 SKIP_ADCS=false
+SKIP_L4=false
+SKIP_PERF=false
+ONLY_L4=false
+ONLY_PERF=false
+PERF_ADVISORY=false
+STRICT_REPORT=true
 
 for arg in "$@"; do
     case "$arg" in
         --build)             BUILD_FLAG="--build" ;;
         --keep)              KEEP=true ;;
         --skip-workers)      SKIP_WORKERS=true ;;
+        --skip-geoip)        SKIP_GEOIP=true ;;
         --skip-cert-export)  SKIP_CERT_EXPORT=true ;;
         --skip-ai-bot)       SKIP_AI_BOT=true ;;
         --skip-rbac)         SKIP_RBAC=true ;;
@@ -60,10 +103,83 @@ for arg in "$@"; do
         --skip-capture-workers) SKIP_CAPTURE_WORKERS=true ;;
         --skip-mcp)          SKIP_MCP=true ;;
         --skip-adcs)         SKIP_ADCS=true ;;
+        --skip-l4)           SKIP_L4=true ;;
+        --skip-perf)         SKIP_PERF=true ;;
+        --only-l4)           ONLY_L4=true ;;
+        --only-perf)         ONLY_PERF=true ;;
+        --perf-advisory)     PERF_ADVISORY=true ;;
+    esac
+    case "$arg" in
+        --skip-*|--only-*) STRICT_REPORT=false ;;
     esac
 done
 
+if [ "$ONLY_L4" = true ] && [ "$ONLY_PERF" = true ]; then
+    echo "run.sh: --only-l4 and --only-perf exclude each other" >&2
+    exit 2
+fi
+
+# --only-l4 skips every pre-existing phase and the performance phase;
+# --only-perf skips them and the L4 phase. A new phase gets its SKIP_
+# variable set here too.
+RUN_PHASE_1=true
+if [ "$ONLY_L4" = true ]; then
+    SKIP_PERF=true
+fi
+if [ "$ONLY_PERF" = true ]; then
+    SKIP_L4=true
+fi
+if [ "$ONLY_L4" = true ] || [ "$ONLY_PERF" = true ]; then
+    RUN_PHASE_1=false
+    SKIP_WORKERS=true
+    SKIP_GEOIP=true
+    SKIP_CERT_EXPORT=true
+    SKIP_AI_BOT=true
+    SKIP_RBAC=true
+    SKIP_AUDIT=true
+    SKIP_HOT_UPGRADE=true
+    SKIP_LOG_SINKS=true
+    SKIP_LOG_SINKS_WORKERS=true
+    SKIP_ACME=true
+    SKIP_CLUSTER=true
+    SKIP_CAPTURE=true
+    SKIP_CAPTURE_WORKERS=true
+    SKIP_MCP=true
+    SKIP_ADCS=true
+fi
+
+# The L4 project's name, subnets and image tag, from L4_LANE and
+# L4_IMAGE_TAG (l4/lib.sh is their one derivation). A lane runs the L4
+# phase alone, on images built beforehand: the pre-existing phases share
+# one compose project, and several lanes building one tag would race.
+# shellcheck source=l4/lib.sh
+. l4/lib.sh
+if [ -n "${L4_LANE:-}" ]; then
+    if [ "$ONLY_L4" = false ] || [ -n "$BUILD_FLAG" ]; then
+        echo "run.sh: L4_LANE runs --only-l4 without --build; build first with l4/build-images.sh" >&2
+        exit 2
+    fi
+fi
+
+# Tee the whole run, so the L4 report can read every phase's scenario
+# lines and CI can upload the log.
+mkdir -p results
+RESULTS_LOG="results/e2e${L4_LANE:+-l4-lane-$L4_LANE}-$(date -u +%Y%m%dT%H%M%SZ).log"
+exec > >(tee -a "$RESULTS_LOG") 2>&1
+echo "Logging this run to tests-e2e-docker/${RESULTS_LOG}"
+
 EXIT_CODE=0
+
+# Mark the start of a phase for the L4 report: a scenario line belongs to
+# the profile of the last marker before it (Story 12.12 D-c).
+announce_profile() {
+    echo "L4-PROFILE $1"
+}
+
+# The L4 project's compose file and every profile in it, for build and
+# teardown.
+L4_COMPOSE="docker compose -p ${L4_PROJECT} -f docker-compose.l4.yml"
+L4_ALL_PROFILES="--profile streams --profile streams-single --profile l4-report"
 
 # Dump a node's log when a smoke fails.
 #
@@ -98,38 +214,53 @@ ALL_PROFILES="--profile bot --profile bot-workers --profile cert-export --profil
 # gated images, which once left a pre-HTTPS `ai-bot-smoke` image (built
 # before the management API went TLS) failing every curl with a TLS
 # verification error against the now-self-signed endpoint.
-if [ -n "$BUILD_FLAG" ]; then
-    docker compose $ALL_PROFILES build
+# The L4 report runs after every run (except --only-perf), so its image
+# is rebuilt whatever is skipped: a stale one would check the log with an
+# old report. The performance phase builds its own images when it starts
+# (perf/run-perf.sh --build); the Lorica one is cached by then.
+if [ -n "$BUILD_FLAG" ] && [ "$ONLY_PERF" = false ]; then
+    if [ "$ONLY_L4" = false ]; then
+        docker compose $ALL_PROFILES build
+    fi
+    if [ "$SKIP_L4" = false ]; then
+        $L4_COMPOSE $L4_ALL_PROFILES build
+    else
+        $L4_COMPOSE --profile l4-report build
+    fi
 fi
 
 # ---- Phase 1: Single-process tests ----
-echo "=== Lorica E2E Tests (single-process) ==="
-echo ""
+if [ "$RUN_PHASE_1" = true ]; then
+    echo "=== Lorica E2E Tests (single-process) ==="
+    echo ""
+    announce_profile default
 
-docker compose up $BUILD_FLAG -d backend1 backend2 lorica
+    docker compose up $BUILD_FLAG -d backend1 backend2 lorica
 
-echo "Waiting for Lorica to initialize..."
-for i in $(seq 1 60); do
-    if docker compose exec -T lorica curl -skf https://127.0.0.1:19443/ >/dev/null 2>&1; then
-        echo "Lorica is ready."
-        break
-    fi
-    if [ "$i" = "60" ]; then
-        echo "ERROR: Lorica did not start within 120s"
-        docker compose logs lorica | tail -20
-        docker compose $ALL_PROFILES down -v
-        exit 1
-    fi
-    sleep 2
-done
+    echo "Waiting for Lorica to initialize..."
+    for i in $(seq 1 60); do
+        if docker compose exec -T lorica curl -skf https://127.0.0.1:19443/ >/dev/null 2>&1; then
+            echo "Lorica is ready."
+            break
+        fi
+        if [ "$i" = "60" ]; then
+            echo "ERROR: Lorica did not start within 120s"
+            docker compose logs lorica | tail -20
+            docker compose $ALL_PROFILES down -v
+            exit 1
+        fi
+        sleep 2
+    done
 
-docker compose run --rm test-runner || EXIT_CODE=$?
+    docker compose run --rm test-runner || EXIT_CODE=$?
+fi
 
 # ---- Phase 2: Worker isolation tests ----
 if [ "$SKIP_WORKERS" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (worker isolation) ==="
     echo ""
+    announce_profile workers
 
     docker compose up $BUILD_FLAG -d lorica-workers
 
@@ -150,6 +281,40 @@ if [ "$SKIP_WORKERS" = false ] && [ "$EXIT_CODE" = "0" ]; then
     docker compose run --rm test-runner-workers || EXIT_CODE=$?
 fi
 
+# ---- Phase 2b: GeoIP profile (Story 2.7; Story 12.8 IV1 and IV2) ----
+# The MaxMind test database mounted on a single-process node: route
+# GeoIP allow and deny lists, then the PROXY protocol scenarios of Story
+# 12.8, which need a carried address the database knows. The profile
+# existed before run.sh ran it (Story 12.12 Lot A). Opt-out via
+# --skip-geoip (default ON).
+if [ "$SKIP_GEOIP" = false ] && [ "$EXIT_CODE" = "0" ]; then
+    echo ""
+    echo "=== Lorica E2E Tests (geoip profile) ==="
+    echo ""
+    announce_profile geoip
+
+    docker compose --profile geoip up $BUILD_FLAG -d backend1 lorica-geoip
+
+    echo "Waiting for Lorica (geoip) to initialize..."
+    for i in $(seq 1 60); do
+        if docker compose exec -T lorica-geoip curl -skf https://127.0.0.1:19443/ >/dev/null 2>&1; then
+            echo "Lorica (geoip) is ready."
+            break
+        fi
+        if [ "$i" = "60" ]; then
+            echo "ERROR: Lorica (geoip) did not start within 120s"
+            docker compose logs lorica-geoip | tail -20
+            break
+        fi
+        sleep 2
+    done
+
+    if ! docker compose --profile geoip run --rm geoip-smoke; then
+        EXIT_CODE=1
+        dump_node_log lorica-geoip
+    fi
+fi
+
 # ---- Phase 3: Cert export profile ----
 # Profile is opt-out via --skip-cert-export (default is ON) so the
 # main suite covers the v1.4.1 filesystem export path end-to-end.
@@ -157,6 +322,7 @@ if [ "$SKIP_CERT_EXPORT" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (cert export profile) ==="
     echo ""
+    announce_profile cert-export
 
     docker compose --profile cert-export up $BUILD_FLAG -d lorica-cert-export
 
@@ -185,6 +351,7 @@ if [ "$SKIP_AI_BOT" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (AI-bot deny-list profile) ==="
     echo ""
+    announce_profile ai-bot
 
     docker compose --profile ai-bot up $BUILD_FLAG -d lorica-ai-bot
 
@@ -208,6 +375,7 @@ if [ "$SKIP_AI_BOT" = false ] && [ "$EXIT_CODE" = "0" ]; then
         echo ""
         echo "=== Lorica E2E Tests (AI-bot deny-list, worker mode) ==="
         echo ""
+        announce_profile ai-bot-workers
 
         docker compose --profile ai-bot-workers up $BUILD_FLAG -d lorica-ai-bot-workers
 
@@ -236,6 +404,7 @@ if [ "$SKIP_RBAC" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (RBAC profile) ==="
     echo ""
+    announce_profile rbac
 
     docker compose --profile rbac up $BUILD_FLAG -d lorica-rbac
 
@@ -259,6 +428,7 @@ if [ "$SKIP_RBAC" = false ] && [ "$EXIT_CODE" = "0" ]; then
         echo ""
         echo "=== Lorica E2E Tests (RBAC, worker mode) ==="
         echo ""
+        announce_profile rbac-workers
 
         docker compose --profile rbac-workers up $BUILD_FLAG -d lorica-rbac-workers
 
@@ -288,6 +458,7 @@ if [ "$SKIP_AUDIT" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (audit-log profile) ==="
     echo ""
+    announce_profile audit
 
     docker compose --profile audit up $BUILD_FLAG -d lorica-audit
 
@@ -316,6 +487,7 @@ if [ "$SKIP_HOT_UPGRADE" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (hot binary-upgrade profile) ==="
     echo ""
+    announce_profile hot-upgrade
 
     docker compose --profile hot-upgrade up $BUILD_FLAG -d lorica-hot-upgrade
 
@@ -345,6 +517,7 @@ if [ "$SKIP_LOG_SINKS" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (log-sinks profile) ==="
     echo ""
+    announce_profile log-sinks
 
     docker compose --profile log-sinks up $BUILD_FLAG -d backend1 syslog-collector otelcol-logs lorica-log-sinks
 
@@ -378,6 +551,7 @@ if [ "$SKIP_LOG_SINKS_WORKERS" = false ] && [ "$SKIP_LOG_SINKS" = false ] \
     echo ""
     echo "=== Lorica E2E Tests (log-sinks profile, worker mode) ==="
     echo ""
+    announce_profile log-sinks-workers
 
     docker compose --profile log-sinks-workers up $BUILD_FLAG -d \
         backend1 syslog-collector-log-sinks-workers otelcol-logs-log-sinks-workers \
@@ -412,6 +586,7 @@ if [ "$SKIP_ACME" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (acme profile) ==="
     echo ""
+    announce_profile acme
 
     docker compose --profile acme up $BUILD_FLAG -d backend1 challtestsrv pebble lorica-acme
 
@@ -446,6 +621,7 @@ if [ "$SKIP_CAPTURE" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (capture profile) ==="
     echo ""
+    announce_profile capture
 
     docker compose --profile capture up $BUILD_FLAG -d \
         backend1 syslog-collector-capture otelcol-logs-capture lorica-capture
@@ -486,6 +662,7 @@ if [ "$SKIP_CAPTURE_WORKERS" = false ] && [ "$SKIP_CAPTURE" = false ] \
     echo ""
     echo "=== Lorica E2E Tests (capture profile, worker mode) ==="
     echo ""
+    announce_profile capture-workers
 
     docker compose --profile capture-workers up $BUILD_FLAG -d \
         backend1 syslog-collector-capture-workers otelcol-logs-capture-workers \
@@ -523,6 +700,7 @@ if [ "$SKIP_MCP" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (mcp profile) ==="
     echo ""
+    announce_profile mcp
 
     docker compose --profile mcp up $BUILD_FLAG -d lorica-mcp
 
@@ -558,6 +736,7 @@ if [ "$SKIP_ADCS" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (adcs profile) ==="
     echo ""
+    announce_profile adcs
 
     docker compose --profile adcs up $BUILD_FLAG -d lorica-adcs
 
@@ -602,6 +781,7 @@ if [ "$SKIP_CLUSTER" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (cluster profile) ==="
     echo ""
+    announce_profile cluster
 
     # backend2 and oidc-issuer serve the automation phase below: the
     # backend an environment moves its traffic to, and the ID-token
@@ -702,9 +882,87 @@ if [ "$SKIP_CLUSTER" = false ] && [ "$EXIT_CODE" = "0" ]; then
     fi
 fi
 
-# Cleanup unless --keep
+# ---- 12.8 IV3: the pre-existing suite with PROXY accept off ----------
+# Announced only when every pre-existing phase was asked for: the `suite`
+# profile of the L4 registry is the whole pre-existing suite, and a run
+# that skipped part of it proves nothing about it. Each profile starts
+# with PROXY accept off (the default), and the two sections that turn it
+# on (geoip, workers) put it back. What "unchanged" means is a review of
+# the diff of tests-e2e-docker/ since v1.10.7 (Story 12.12 Lot O), which
+# no run can do, hence PARTIAL.
+SUITE_COMPLETE=$RUN_PHASE_1
+for skipped in "$SKIP_WORKERS" "$SKIP_GEOIP" "$SKIP_CERT_EXPORT" "$SKIP_AI_BOT" \
+    "$SKIP_RBAC" "$SKIP_AUDIT" "$SKIP_HOT_UPGRADE" "$SKIP_LOG_SINKS" "$SKIP_LOG_SINKS_WORKERS" \
+    "$SKIP_ACME" "$SKIP_CLUSTER" "$SKIP_CAPTURE" "$SKIP_CAPTURE_WORKERS" "$SKIP_MCP" "$SKIP_ADCS"; do
+    [ "$skipped" = false ] || SUITE_COMPLETE=false
+done
+if [ "$SUITE_COMPLETE" = true ]; then
+    announce_profile suite
+    if [ "$EXIT_CODE" = "0" ]; then
+        echo "L4-SCENARIO 12.8-iv3-proxy-off-suite-unchanged PARTIAL every pre-existing profile passed with PROXY accept off -- not automated: that no pre-existing assertion changed is the review of git diff v1.10.7 -- tests-e2e-docker/ (Story 12.12 Lot O)"
+    else
+        echo "L4-SCENARIO 12.8-iv3-proxy-off-suite-unchanged FAIL a pre-existing phase failed (exit ${EXIT_CODE}); the phases after it did not run"
+    fi
+fi
+
+# ---- Phase: L4 (Story 12.12 D-b, D-c) ---------------------------------
+# Its own compose project (lorica-e2e-l4): the `streams` profile (worker
+# mode) then `streams-single`, each scenario of l4/scenarios/*.sh run by
+# the host-side driver. Opt-out via --skip-l4 (default ON).
+if [ "$SKIP_L4" = false ] && [ "$EXIT_CODE" = "0" ]; then
+    L4_ARGS=""
+    if [ "$KEEP" = true ]; then
+        L4_ARGS="--keep"
+    fi
+    bash l4/run-l4.sh $L4_ARGS || EXIT_CODE=$?
+fi
+
+# ---- L4 report: every scenario line of the run against the registry --
+# Runs whatever failed before it, so a failing run still shows which
+# scenarios reported. The host user's uid makes results/ files the
+# user's own; MSYS_NO_PATHCONV keeps Git Bash from rewriting /results.
+REPORT_ARGS="--log /results/$(basename "$RESULTS_LOG") --markdown /results/l4-summary${L4_LANE:+-lane-$L4_LANE}.md"
+if [ "$STRICT_REPORT" = true ]; then
+    REPORT_ARGS="$REPORT_ARGS --strict"
+fi
+# L4_LOTS (l4/run-l4.sh) selects part of the registry; never on a release
+# run, which the report refuses.
+if [ -n "${L4_LOTS:-}" ]; then
+    REPORT_ARGS="$REPORT_ARGS --lots ${L4_LOTS}"
+fi
+if [ "$ONLY_PERF" = false ]; then
+    echo ""
+    echo "=== L4 scenario report ==="
+    if ! MSYS_NO_PATHCONV=1 $L4_COMPOSE --profile l4-report run --rm -T \
+            --user "$(id -u):$(id -g)" l4-report $REPORT_ARGS; then
+        EXIT_CODE=1
+    fi
+fi
+
+# Cleanup unless --keep. An --only-l4 or --only-perf run started nothing
+# in the main project, and tearing it down would stop another run's
+# containers: it leaves it alone.
 if [ "$KEEP" = false ]; then
-    docker compose $ALL_PROFILES down -v
+    if [ "$ONLY_L4" = false ] && [ "$ONLY_PERF" = false ]; then
+        docker compose $ALL_PROFILES down -v
+    fi
+    if [ "$ONLY_PERF" = false ]; then
+        $L4_COMPOSE $L4_ALL_PROFILES down -v --remove-orphans
+    fi
+fi
+
+# ---- Phase: performance (Story 12.12 D-i to D-m) ------------------------
+# Last, with the other projects gone (see the header). The release run
+# passes PERF_RELEASE_RUN=1, which holds it to the larger cpuset layout.
+# --perf-advisory reports the verdicts and never fails the run on them.
+if [ "$SKIP_PERF" = false ] && [ "$EXIT_CODE" = "0" ]; then
+    PERF_ARGS=""
+    [ -n "$BUILD_FLAG" ] && PERF_ARGS="$PERF_ARGS --build"
+    [ "$KEEP" = true ] && PERF_ARGS="$PERF_ARGS --keep"
+    [ "$PERF_ADVISORY" = true ] && PERF_ARGS="$PERF_ARGS --advisory"
+    PERF_RELEASE_RUN=0
+    [ "$STRICT_REPORT" = true ] && PERF_RELEASE_RUN=1
+    PERF_RELEASE_RUN=$PERF_RELEASE_RUN bash perf/run-perf.sh $PERF_ARGS || EXIT_CODE=$?
 fi
 
 if [ "$EXIT_CODE" = "0" ]; then

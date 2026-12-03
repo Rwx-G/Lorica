@@ -1,7 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { auth, type AuthState } from './lib/auth';
-  import { api } from './lib/api';
+  import { api, trackUserActivity } from './lib/api';
+  import { clusterStatus } from './lib/cluster';
+  import { loadTheme } from './lib/theme';
   import Login from './routes/Login.svelte';
   import PasswordChange from './routes/PasswordChange.svelte';
   import Dashboard from './routes/Dashboard.svelte';
@@ -18,45 +20,57 @@
     authState = v;
   });
 
-  function applyTheme(t: 'dark' | 'light') {
-    document.documentElement.setAttribute('data-theme', t);
+  // The stored theme is read once per signed-in session: on a reload
+  // with a live session cookie, and after a sign-in, which a reload does
+  // not follow.
+  let themeLoadedFor: string | null = null;
+  async function ensureTheme(username: string): Promise<void> {
+    if (themeLoadedFor === username) return;
+    themeLoadedFor = username;
+    await loadTheme();
   }
 
-  async function loadTheme() {
-    const res = await api.listPreferences();
-    if (res.data) {
-      const themePref = res.data.preferences.find(
-        (p) => p.preference_key === 'theme',
-      );
-      if (themePref) {
-        const t = themePref.value === 'always' ? 'light' : 'dark';
-        applyTheme(t);
-        return;
-      }
+  $effect(() => {
+    if (authState.status === 'authenticated') {
+      void ensureTheme(authState.username);
+    } else if (authState.status === 'unauthenticated') {
+      themeLoadedFor = null;
+      // The fleet state belongs to the session that read it: the next
+      // sign-in must not start from the last one's role or banner.
+      clusterStatus.set(null);
     }
-    // No preference saved yet - ensure light is explicit
-    applyTheme('light');
-  }
+  });
 
-  onMount(async () => {
+  onMount(() => {
+    // Clicks and key presses mark the requests that follow as the
+    // user's, which renew the session; polls do not (backlog #96).
+    const stopTracking = trackUserActivity();
+    void restoreSession();
+    return stopTracking;
+  });
+
+  async function restoreSession() {
     // Check if we already have a valid session cookie (survives F5).
     // /auth/me also restores the username + role the RBAC-aware UI
-    // needs (Story 8.3).
+    // needs (Story 8.3), and says whether the account still owes its
+    // password change: a refresh lands on that screen, not past it.
     try {
       const res = await api.getMe();
-      if (res.data) {
+      if (res.data?.must_change_password) {
+        auth.set({ status: 'must_change_password' });
+      } else if (res.data) {
         auth.set({
           status: 'authenticated',
           username: res.data.username,
           role: res.data.role,
         });
-        await loadTheme();
+        await ensureTheme(res.data.username);
       }
     } catch {
       // Backend unreachable - stay on login screen
     }
     checking = false;
-  });
+  }
 </script>
 
 {#if checking}

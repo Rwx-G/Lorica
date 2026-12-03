@@ -4,22 +4,29 @@
     type NotificationConfigResponse,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { validateUrl } from '../../lib/validators';
-  import { isSuperAdmin } from '../../lib/auth';
+  import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
   import { ALERT_TYPE_CHOICES, choiceSelected, mergeAlertTypes } from '../../lib/alert-types';
 
   let {
     notifications = $bindable([]),
+    loadError = '',
     expandedSections = $bindable({}),
     toggleSection,
     onReload,
   }: {
     notifications: NotificationConfigResponse[];
+    /** Why the list could not be read, or ''; shown instead of an empty list. */
+    loadError?: string;
     expandedSections: Record<string, boolean>;
     toggleSection: (key: string) => void;
     onReload: () => Promise<void>;
   } = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
 
   // Notification form state
   let showNotifForm = $state(false);
@@ -179,22 +186,31 @@
 
     const body = { channel: notifChannel, enabled: notifEnabled, config: configStr, alert_types: alertArr };
 
-    if (notifEditing) {
-      const res = await api.updateNotification(notifEditing.id, body);
-      if (res.error) { notifError = res.error.message; notifSaving = false; return; }
-    } else {
-      const res = await api.createNotification(body);
-      if (res.error) { notifError = res.error.message; notifSaving = false; return; }
+    const editing = notifEditing !== null;
+    const res = notifEditing
+      ? await api.updateNotification(notifEditing.id, body)
+      : await api.createNotification(body);
+    notifSaving = false;
+    if (res.error) {
+      notifError = res.error.message;
+      showToast(`Failed to save the notification channel: ${res.error.message}`, 'error');
+      return;
     }
     showNotifForm = false;
-    notifSaving = false;
+    showToast(editing ? 'Notification channel updated' : 'Notification channel created', 'success');
     await onReload();
   }
 
   async function confirmDeleteNotif() {
     if (!deletingNotif) return;
-    await api.deleteNotification(deletingNotif.id);
+    const target = deletingNotif;
     deletingNotif = null;
+    const res = await api.deleteNotification(target.id);
+    if (res.error) {
+      showToast(`Failed to delete the ${target.channel} channel: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast(`Notification channel ${target.channel} deleted`, 'success');
     await onReload();
   }
 
@@ -213,14 +229,16 @@
 <!-- Notification Channels -->
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expandedSections.notifications} aria-expanded={Boolean(expandedSections.notifications)} onclick={() => toggleSection('notifications')}>
-    <h2>Notification Channels</h2>
+    <h2>Notification channels</h2>
     <span class="settings-chevron" class:expanded={expandedSections.notifications}></span>
   </button>
   {#if expandedSections.notifications}
     <div class="settings-section-body">
       <p class="settings-hint">Stdout logging is always enabled. Configure additional channels below.</p>
 
-      {#if notifications.length === 0}
+      {#if loadError}
+        <div class="settings-form-error" role="alert">The notification channels could not be loaded: {loadError}</div>
+      {:else if notifications.length === 0}
         <p class="settings-empty-text">No notification channels configured.</p>
       {:else}
         <div class="settings-table-wrap">
@@ -243,8 +261,11 @@
                     {nc.enabled ? 'Yes' : 'No'}
                   </td>
                   <td class="settings-actions-cell">
-                    {#if $isSuperAdmin}
+                    <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
+                    {#if $isSuperAdminRole}
                       <button class="settings-btn-action settings-btn-test" onclick={() => handleTestNotif(nc.id)} disabled={testingNotif === nc.id}>Test</button>
+                    {/if}
+                    {#if $isSuperAdmin}
                       <button class="settings-btn-action settings-btn-edit" onclick={() => openNotifEdit(nc)}>Edit</button>
                       <button class="settings-btn-action settings-btn-delete" onclick={() => deletingNotif = nc}>Delete</button>
                     {/if}
@@ -266,9 +287,9 @@
 
 <!-- Notification form modal -->
 {#if showNotifForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showNotifForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showNotifForm = false; }} role="dialog" aria-modal="true" tabindex="-1">
+  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showNotifForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showNotifForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3>{notifEditing ? 'Edit' : 'Add'} Notification Channel</h3>
+      <h3 id={dialogTitleId}>{notifEditing ? 'Edit' : 'Add'} Notification Channel</h3>
       <div class="settings-form-row">
         <label for="notif-channel">Channel</label>
         <select id="notif-channel" bind:value={notifChannel}>
@@ -286,9 +307,9 @@
 
       {#if notifChannel === 'email'}
         <fieldset class="settings-fieldset">
-          <legend>SMTP Server</legend>
+          <legend>SMTP server</legend>
           <div class="settings-form-row">
-            <label for="notif-smtp-host">SMTP Host <span class="settings-required">*</span></label>
+            <label for="notif-smtp-host">SMTP host <span class="settings-required">*</span></label>
             <input id="notif-smtp-host" type="text" bind:value={notifSmtpHost} placeholder="smtp.example.com" required />
           </div>
           <div class="settings-form-row">
@@ -309,7 +330,7 @@
             </span>
           </div>
           <div class="settings-form-row">
-            <label for="notif-smtp-port">SMTP Port</label>
+            <label for="notif-smtp-port">SMTP port</label>
             <input id="notif-smtp-port" type="number" bind:value={notifSmtpPort} placeholder="587" min="1" max="65535" />
             <span class="settings-form-hint">Leave at the default for the selected encryption (587 / 465 / 25) unless your relay uses a custom port.</span>
           </div>
@@ -341,7 +362,7 @@
         </div>
         {#if notifChannel === 'webhook'}
           <div class="settings-form-row">
-            <label for="notif-auth">Authorization Header</label>
+            <label for="notif-auth">Authorization header</label>
             <input id="notif-auth" type="text" bind:value={notifAuthHeader} placeholder={notifEditing ? 'Leave empty to keep current' : 'Bearer your-token'} onblur={checkNotifAuthHeader} oninput={checkNotifAuthHeader} />
             {#if notifAuthHeaderError}<span class="field-error" role="alert">{notifAuthHeaderError}</span>{/if}
             <span class="settings-form-hint">Optional - sent as Authorization header</span>
@@ -350,7 +371,7 @@
       {/if}
 
       <fieldset class="settings-fieldset">
-        <legend>Alert Types</legend>
+        <legend>Alert types</legend>
         <div class="settings-alert-select-all">
           <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(true)}>Select all</button>
           <span class="settings-separator">|</span>
@@ -384,8 +405,3 @@
     oncancel={() => deletingNotif = null}
   />
 {/if}
-
-<style>
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-</style>
-

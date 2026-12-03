@@ -191,7 +191,7 @@ jobs:
           pnpm run build
 
       - name: Run Rust unit tests (product crates)
-        run: cargo test -p lorica-config -p lorica-waf -p lorica-api -p lorica-notify -p lorica-bench -p lorica-command -p lorica-cluster -p lorica-metrics -p lorica-acme -p lorica-challenge -p lorica-geoip -p lorica-shmem -p lorica-worker -p lorica-dashboard -p lorica-mcp -p lorica-automation-policy -p lorica-adcs
+        run: cargo test -p lorica-config -p lorica-waf -p lorica-api -p lorica-notify -p lorica-bench -p lorica-command -p lorica-cluster -p lorica-metrics -p lorica-acme -p lorica-challenge -p lorica-geoip -p lorica-shmem -p lorica-worker -p lorica-dashboard -p lorica-mcp -p lorica-automation-policy -p lorica-adcs -p lorica-fleet -p lorica-stream
         env:
           SKIP_FRONTEND_BUILD: ""
 
@@ -213,9 +213,11 @@ jobs:
       # run here, in the rustls build the binary ships, with lorica-core's
       # self-contained integration binaries. A step of its own: the same
       # features on the line above would unify into every crate built on
-      # lorica-core and leave the no-TLS build untested.
+      # lorica-core and leave the no-TLS build untested. The binary also
+      # builds lorica-core with `connection_filter`, under which the accept
+      # path and its own tests compile: no other line runs those tests.
       - name: Run Rust unit tests (forked crates, rustls build)
-        run: cargo test -p lorica-core -p lorica-lb --features lorica-core/rustls,lorica-core/integration-tests,lorica-lb/rustls
+        run: cargo test -p lorica-core -p lorica-lb --features lorica-core/rustls,lorica-core/integration-tests,lorica-core/connection_filter,lorica-lb/rustls
         env:
           SKIP_FRONTEND_BUILD: "1"
 
@@ -255,7 +257,7 @@ jobs:
           pnpm run build
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-llvm-cov
 
@@ -270,7 +272,7 @@ jobs:
             -p lorica-bench -p lorica-command -p lorica-metrics -p lorica-acme \
             -p lorica-challenge -p lorica-geoip -p lorica-shmem -p lorica-worker \
             -p lorica-dashboard -p lorica-mcp -p lorica-automation-policy -p lorica-adcs \
-            -p lorica -p lorica-cluster -p lorica-tls \
+            -p lorica -p lorica-cluster -p lorica-fleet -p lorica-stream -p lorica-tls \
             -p lorica-core -p lorica-proxy -p lorica-http -p lorica-error \
             -p lorica-lb -p lorica-pool -p lorica-cache -p lorica-header-serde \
             -p lorica-limits -p lorica-runtime -p lorica-timeout -p lorica-ketama \
@@ -306,13 +308,151 @@ jobs:
     # the workflow triggers keep it to PRs against main plus main/tag pushes,
     # not every feature-branch push. run.sh exits non-zero if any phase fails
     # and its per-assertion output lands in this job log.
+    # The suite runs in three jobs (Story 12.12 D-m), because the L4 and
+    # performance phases on top of this one would not fit one job's time:
+    # this one runs every pre-existing profile with the stream sections
+    # appended to them, E2E (L4) the L4 phase, E2E (performance) the
+    # performance phase. Each builds its own images.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Run the Docker e2e suite
         run: |
           cd tests-e2e-docker
-          ./run.sh --build
+          ./run.sh --build --skip-l4 --skip-perf
+      - name: Publish the stream scenarios of the pre-existing profiles
+        if: always()
+        run: |
+          if [ -f tests-e2e-docker/results/l4-summary.md ]; then
+            cat tests-e2e-docker/results/l4-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The run wrote no L4 report: see the job log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # E2E scenario report reads this job's log.
+      - name: Upload the run's results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-docker-results
+          path: tests-e2e-docker/results/
+          retention-days: 30
+
+  e2e-l4:
+    name: E2E (L4)
+    needs: lint
+    runs-on: ubuntu-latest
+    # The L4 phase of Story 12.12: every Integration Verification of
+    # Stories 12.1 to 12.11 that runs in the streams and streams-single
+    # profiles (docker-compose.l4.yml), as named scenarios against real
+    # backends. It gates the release like E2E (Docker).
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the L4 phase
+        run: |
+          cd tests-e2e-docker
+          ./run.sh --build --only-l4
+      - name: Publish the scenario table and the parity matrix
+        if: always()
+        run: |
+          if [ -f tests-e2e-docker/results/l4-summary.md ]; then
+            cat tests-e2e-docker/results/l4-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The run wrote no L4 report: see the job log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the run's results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-l4-results
+          path: tests-e2e-docker/results/
+          retention-days: 30
+
+  # Each e2e job's report judges only the profiles that job ran, so no
+  # job alone checks that every registry row reported. The release run
+  # does (run.sh with no --skip-* or --only-* flag passes --strict);
+  # here the two logs together are held to the same rule, so a phase
+  # that silently stopped announcing its profile fails the release
+  # instead of reading as "did not run" in both jobs.
+  e2e-report:
+    name: E2E scenario report (every row)
+    needs: [e2e-docker, e2e-l4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-docker-results
+          path: e2e-docker-results/
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-l4-results
+          path: e2e-l4-results/
+      - name: Every registry row reports across both jobs
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          docker_logs=(e2e-docker-results/e2e-*.log)
+          l4_logs=(e2e-l4-results/e2e-*.log)
+          if [ "${#docker_logs[@]}" != 1 ] || [ "${#l4_logs[@]}" != 1 ]; then
+            echo "::error::expected one run log per job, found: ${docker_logs[*]} ${l4_logs[*]}"
+            exit 1
+          fi
+          cat "${docker_logs[0]}" "${l4_logs[0]}" > e2e-union.log
+          rc=0
+          python3 tests-e2e-docker/test-runner/l4/report.py --strict --log e2e-union.log \
+            --registry tests-e2e-docker/l4/scenarios.tsv \
+            --prd docs/prd/epic-12-v1.11.0.md \
+            --markdown e2e-union-summary.md || rc=$?
+          cat e2e-union-summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+  e2e-perf:
+    name: E2E (performance)
+    needs: lint
+    runs-on: ubuntu-latest
+    # The performance phase of Story 12.12: Lorica against nginx `stream`
+    # and against the latest release (NFR1), as ratios. A shared runner is too
+    # noisy for those ratios (AC #5), so here they are published, never
+    # gated: --perf-advisory exits 0 on any verdict, and continue-on-error
+    # keeps a harness error or a timeout from failing the workflow. The
+    # release waits for this job, so the numbers land in the run that
+    # released, and never fails on them. On a 4-CPU runner the phase
+    # takes the small cpuset layout; the summary says which ran. The
+    # gate is the local release run, which has the machine to itself.
+    # The small layout took 58 min at 10 p99 runs per arm; the 20 of D-k's
+    # 2026-11-25 amendment add 80 runs of about 22 s (connect 2 arms,
+    # NFR1 HTTP and HTTPS p99 3 arms each), about 29 min, before the
+    # image builds and any re-run of an incomplete p99 attempt.
+    continue-on-error: true
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the performance phase (advisory)
+        # The step's own limit, inside the job's: a step that runs out of
+        # time fails, which continue-on-error absorbs, and the two steps
+        # below still publish what the run measured. A job that runs out
+        # of time is cancelled instead, and so is the workflow run.
+        timeout-minutes: 170
+        run: |
+          cd tests-e2e-docker
+          ./run.sh --build --only-perf --perf-advisory
+      - name: Publish the verdict table
+        if: always()
+        run: |
+          if [ -f tests-e2e-docker/results/perf-summary.md ]; then
+            cat tests-e2e-docker/results/perf-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The performance phase wrote no summary: see the job log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the run's results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-perf-results
+          path: tests-e2e-docker/results/
+          retention-days: 30
 
   adcs-harness:
     name: AD CS Kerberos harness
@@ -954,9 +1094,30 @@ jobs:
   verify-tag:
     name: Verify tag signature
     timeout-minutes: 10
-    needs: [run-on-oldest, test-deb-install, test-rpm-install, test-deb-upgrade, test-rpm-upgrade, test-package-repo, e2e-docker, adcs-harness]
+    # e2e-perf is here so a release waits for its numbers and publishes
+    # them in the run that released, and it never holds the release
+    # (Story 12.12 AC #5). continue-on-error covers a failure, which its
+    # dependents read as success, but not a timeout: a job cancelled by
+    # its timeout-minutes reads as cancelled, and the default condition
+    # skips every job that needs it (Lot N's branch run). So the
+    # condition is written out: every other need succeeded, whatever
+    # e2e-perf's result. !cancelled() still stops it when the run itself
+    # is cancelled.
+    needs: [run-on-oldest, test-deb-install, test-rpm-install, test-deb-upgrade, test-rpm-upgrade, test-package-repo, e2e-docker, e2e-l4, e2e-report, e2e-perf, adcs-harness]
     # Only a tag push reaches this. A branch build has no tag to verify.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled()
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.run-on-oldest.result == 'success'
+      && needs.test-deb-install.result == 'success'
+      && needs.test-rpm-install.result == 'success'
+      && needs.test-deb-upgrade.result == 'success'
+      && needs.test-rpm-upgrade.result == 'success'
+      && needs.test-package-repo.result == 'success'
+      && needs.e2e-docker.result == 'success'
+      && needs.e2e-l4.result == 'success'
+      && needs.e2e-report.result == 'success'
+      && needs.adcs-harness.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -964,7 +1125,7 @@ jobs:
           # The annotated tag object itself is needed, not just the commit.
           fetch-depth: 0
       - name: Import the published signing key
-        # The same file operators are told to import in the README to verify
+        # The same file operators are told to import in docs/installation.md to verify
         # the .deb and .rpm. If it cannot verify the tag, it is the wrong key
         # or the tag was signed by something else, and both are release blockers.
         run: gpg --import docs/lorica-signing-key.asc
@@ -989,6 +1150,10 @@ jobs:
     name: Release
     timeout-minutes: 20
     needs: verify-tag
+    # Written out because the default success() weighs every job upstream,
+    # e2e-perf included: its timeout would skip this job after verify-tag
+    # passed (see verify-tag's condition).
+    if: ${{ !cancelled() && needs.verify-tag.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1178,7 +1343,8 @@ jobs:
     name: Deploy package repositories
     timeout-minutes: 10
     needs: release
-    if: needs.release.outputs.publish-site == 'true'
+    # !cancelled() for the same reason as release's condition.
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.publish-site == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

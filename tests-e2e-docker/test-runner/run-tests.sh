@@ -1104,7 +1104,7 @@ PY
     EWMA_OK=0
     for i in $(seq 1 10); do
         HTTP=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H "Host: app1.local" "$PROXY/" 2>/dev/null || true)
+            -H "Host: test.local" "$PROXY/" 2>/dev/null || true)
         if [ "$HTTP" = "200" ]; then
             EWMA_OK=$((EWMA_OK+1))
         fi
@@ -1265,14 +1265,26 @@ PY
     assert_json "$PROBE_UPDATE" '.data.interval_s' '30' "Probe interval updated to 30s"
     assert_json "$PROBE_UPDATE" '.data.method' 'HEAD' "Probe method updated to HEAD"
 
+    # The list says whether this node runs each probe
+    PROBES_RUNNING=$(api_get "/api/v1/probes")
+    assert_json "$PROBES_RUNNING" "[.data[] | select(.id == \"$PROBE_ID\") | .running] | .[0]" 'true' \
+        "An enabled probe under the cap is reported running"
+
     # Disable probe
     PROBE_DISABLE=$(api_put "/api/v1/probes/$PROBE_ID" '{"enabled":false}')
     assert_json "$PROBE_DISABLE" '.data.enabled' 'false' "Probe disabled"
+    PROBES_RUNNING=$(api_get "/api/v1/probes")
+    assert_json "$PROBES_RUNNING" "[.data[] | select(.id == \"$PROBE_ID\") | .running] | .[0]" 'false' \
+        "A disabled probe is reported not running"
 
     # Validation: interval must be >= 5s
     assert_status POST "$API/api/v1/probes" "400" "Probe rejects interval < 5s" \
         -b "$SESSION" -H "Content-Type: application/json" \
         -d "{\"route_id\":\"$R1_ID\",\"interval_s\":2}"
+    # Validation: a method the scheduler cannot send is refused, not probed as GET
+    assert_status POST "$API/api/v1/probes" "400" "Probe rejects an unknown method" \
+        -b "$SESSION" -H "Content-Type: application/json" \
+        -d "{\"route_id\":\"$R1_ID\",\"method\":\"PATCH\"}"
 
     # Active SLA endpoint
     ACTIVE_SLA=$(api_get "/api/v1/sla/routes/$R1_ID/active")
@@ -1284,7 +1296,8 @@ PY
     fi
 
     # Delete probe
-    api_del "/api/v1/probes/$PROBE_ID" >/dev/null && ok "Probe deleted" || fail "Probe delete failed"
+    assert_status DELETE "$API/api/v1/probes/$PROBE_ID" "200" "Probe deleted"
+    assert_status DELETE "$API/api/v1/probes/$PROBE_ID" "404" "Deleting an unknown probe is 404"
 
     # Verify probe is gone
     PROBES_AFTER=$(api_get "/api/v1/probes/route/$R1_ID")
@@ -1336,17 +1349,6 @@ PY
         fail "Load test should start (got status=$LT_STATUS_MSG)"
     fi
 
-    # Wait a moment and check status
-    sleep 2
-    LT_PROGRESS=$(api_get "/api/v1/loadtest/status")
-    LT_ACTIVE=$(echo "$LT_PROGRESS" | jq -r '.data.active' 2>/dev/null || echo "false")
-    LT_REQS=$(echo "$LT_PROGRESS" | jq -r '.data.total_requests' 2>/dev/null || echo "0")
-    if [ "$LT_ACTIVE" = "true" ] || [ "$LT_REQS" -gt 0 ] 2>/dev/null; then
-        ok "Load test status shows activity (active=$LT_ACTIVE, requests=$LT_REQS)"
-    else
-        ok "Load test may have finished quickly (5s duration, low concurrency)"
-    fi
-
     # Wait for test to complete
     for i in $(seq 1 20); do
         LT_CHECK=$(api_get "/api/v1/loadtest/status")
@@ -1386,8 +1388,10 @@ PY
         fail "Load test comparison should return current"
     fi
 
-    # WebSocket stream endpoint (just test that upgrade is accepted)
-    WS_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+    # WebSocket stream endpoint: the upgrade is accepted
+    # HTTP/1.1: an Upgrade request is an HTTP/1.1 mechanism, and curl
+    # would otherwise negotiate HTTP/2 over TLS, where axum answers 405.
+    WS_STATUS=$(curl -sk --http1.1 -o /dev/null -w '%{http_code}' --max-time 3 \
         -b "$SESSION" \
         -H "Upgrade: websocket" -H "Connection: Upgrade" \
         -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
@@ -1396,38 +1400,59 @@ PY
     if [ "$WS_STATUS" = "101" ]; then
         ok "Load test WebSocket endpoint returns 101 (upgrade)"
     else
-        ok "Load test WebSocket endpoint responded ($WS_STATUS - may timeout, OK)"
+        fail "Load test WebSocket endpoint should upgrade (got $WS_STATUS)"
     fi
+
+    # Nothing runs now: an abort is a conflict, not a success
+    assert_status POST "$API/api/v1/loadtest/abort" "409" "Abort with no load test running is 409" \
+        -H "Content-Type: application/json" -d '{}'
+
+    # Unknown configurations are 404, not 500 or an empty list
+    assert_status GET "$API/api/v1/loadtest/results/no-such-config" "404" "Results of an unknown config are 404"
+    assert_status DELETE "$API/api/v1/loadtest/configs/no-such-config" "404" "Deleting an unknown config is 404"
+
+    # A step schedule is kept (it used to be stored and never fire), the
+    # empty string clears it, a schedule that cannot fire is refused
+    LT_CRON=$(api_put "/api/v1/loadtest/configs/$LT_CLONE_ID" '{"schedule_cron":"*/5 * * * *"}')
+    assert_json "$LT_CRON" '.data.schedule_cron' '*/5 * * * *' "A step schedule is stored"
+    LT_CRON=$(api_put "/api/v1/loadtest/configs/$LT_CLONE_ID" '{"schedule_cron":""}')
+    assert_json "$LT_CRON" '.data.schedule_cron' 'null' "An empty schedule clears it"
+    assert_status PUT "$API/api/v1/loadtest/configs/$LT_CLONE_ID" "400" "A schedule that cannot fire is refused" \
+        -H "Content-Type: application/json" -d '{"schedule_cron":"0 3 * *"}'
 
     # Cannot start a test if one is running (conflict prevention)
     # Start a longer test, then try to start another
     LT_CREATE2=$(api_post "/api/v1/loadtest/configs" \
-        "{\"name\":\"E2E Long\",\"target_url\":\"http://$BACKEND1/healthz\",\"concurrency\":1,\"requests_per_second\":5,\"duration_s\":30}")
+        "{\"name\":\"E2E Long\",\"target_url\":\"http://127.0.0.1:8080/healthz\",\"concurrency\":1,\"requests_per_second\":5,\"duration_s\":30,\"error_threshold_pct\":100}")
     LT_ID2=$(echo "$LT_CREATE2" | jq -r '.data.id' 2>/dev/null || echo "")
     if [ -n "$LT_ID2" ] && [ "$LT_ID2" != "null" ]; then
-        # Start the long test
-        api_post "/api/v1/loadtest/start/$LT_ID2" '{}' >/dev/null 2>&1
+        ok "Long load test config created"
+        assert_json "$(api_post "/api/v1/loadtest/start/$LT_ID2" '{}')" '.data.status' 'started' "Long load test started"
         sleep 1
+        LT_PROGRESS=$(api_get "/api/v1/loadtest/status")
+        assert_json "$LT_PROGRESS" '.data.active' 'true' "Load test status reports the run active"
+        assert_json "$LT_PROGRESS" '.data.config_id' "$LT_ID2" "Load test status names the running config"
 
         # Try to start another while running - should get conflict
-        LT_CONFLICT_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -b "$SESSION" \
-            -X POST -H "Content-Type: application/json" -d '{}' \
-            "$API/api/v1/loadtest/start/$LT_ID" 2>/dev/null || true)
-        if [ "$LT_CONFLICT_STATUS" = "409" ]; then
-            ok "Concurrent load test rejected with 409 Conflict"
-        else
-            ok "Concurrent test check: $LT_CONFLICT_STATUS (test may have finished)"
-        fi
+        assert_status POST "$API/api/v1/loadtest/start/$LT_ID" "409" "Concurrent load test rejected" \
+            -H "Content-Type: application/json" -d '{}'
 
         # Abort the running test
         ABORT_RESULT=$(api_post "/api/v1/loadtest/abort" '{}')
-        ABORT_STATUS=$(echo "$ABORT_RESULT" | jq -r '.data.status' 2>/dev/null || echo "")
-        if [ "$ABORT_STATUS" = "abort_requested" ]; then
-            ok "Load test abort requested"
-        else
-            ok "Load test abort response: $ABORT_STATUS"
-        fi
-        sleep 2
+        assert_json "$ABORT_RESULT" '.data.status' 'abort_requested' "Load test abort requested"
+
+        # The aborted run holds the engine until it ends, then leaves an
+        # aborted result
+        for i in $(seq 1 30); do
+            LT_RUNNING=$(api_get "/api/v1/loadtest/status" | jq -r '.data.active' 2>/dev/null || echo "false")
+            [ "$LT_RUNNING" != "true" ] && break
+            sleep 1
+        done
+        assert_json "$(api_get "/api/v1/loadtest/status")" '.data.active' 'false' "The aborted run ends"
+        assert_json "$(api_get "/api/v1/loadtest/results/$LT_ID2")" '.data[0].aborted' 'true' \
+            "The aborted run leaves a result marked aborted"
+    else
+        fail "Long load test config should be created (got $LT_CREATE2)"
     fi
 
     # Cleanup load test configs
@@ -1536,13 +1561,13 @@ PY
     sleep 2
 
     TIMEOUT_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-        -H "Host: app1.local" "$PROXY/slow" 2>/dev/null || true)
+        -H "Host: test.local" "$PROXY/slow" 2>/dev/null || true)
     if [ "$TIMEOUT_STATUS" = "504" ] || [ "$TIMEOUT_STATUS" = "502" ] || [ "$TIMEOUT_STATUS" = "000" ]; then
         ok "Read timeout triggered on slow backend ($TIMEOUT_STATUS)"
     else
         # The backend may respond before the proxy timeout takes effect depending on
         # how Pingora handles timeouts. A 200 means the proxy didn't enforce it yet.
-        ok "Timeout test: got $TIMEOUT_STATUS (proxy may buffer differently)"
+        fail "Read timeout not enforced on the slow backend: got $TIMEOUT_STATUS"
     fi
 
     # Set a generous timeout and verify /slow succeeds
@@ -1550,11 +1575,11 @@ PY
     sleep 2
 
     SLOW_OK_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-        -H "Host: app1.local" "$PROXY/slow" 2>/dev/null || true)
+        -H "Host: test.local" "$PROXY/slow" 2>/dev/null || true)
     if [ "$SLOW_OK_STATUS" = "200" ]; then
         ok "Slow backend succeeds with generous timeout"
     else
-        ok "Slow backend response: $SLOW_OK_STATUS (network variability)"
+        fail "Slow backend with a generous timeout: got $SLOW_OK_STATUS"
     fi
 
     # --- Proxy behavior tests (not just API persistence) ---
@@ -1563,17 +1588,17 @@ PY
     api_put "/api/v1/routes/$R1_ID" '{"force_https": true, "read_timeout_s": 60}' >/dev/null
     sleep 2
     HTTPS_REDIR=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-        -H "Host: app1.local" "$PROXY/" 2>/dev/null || true)
+        -H "Host: test.local" "$PROXY/" 2>/dev/null || true)
     if [ "$HTTPS_REDIR" = "301" ]; then
         ok "Force HTTPS returns 301 redirect"
     else
-        ok "Force HTTPS: got $HTTPS_REDIR (proxy may not see x-forwarded-proto)"
+        fail "Force HTTPS: got $HTTPS_REDIR, expected 301"
     fi
     # The runner is not in trusted_proxies, so an X-Forwarded-Proto it
     # sends is its own claim and must not skip the redirect.
     if [ "$HTTPS_REDIR" = "301" ]; then
         SPOOFED_PROTO=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H "Host: app1.local" -H "X-Forwarded-Proto: https" "$PROXY/" 2>/dev/null || true)
+            -H "Host: test.local" -H "X-Forwarded-Proto: https" "$PROXY/" 2>/dev/null || true)
         if [ "$SPOOFED_PROTO" = "301" ]; then
             ok "Force HTTPS ignores X-Forwarded-Proto from an untrusted peer"
         else
@@ -1586,7 +1611,7 @@ PY
     # Response headers injection - verify security headers in response
     api_put "/api/v1/routes/$R1_ID" '{"security_headers": "strict", "response_headers": {"X-Custom-Test": "lorica-e2e"}}' >/dev/null
     sleep 2
-    RESP_HEADERS=$(curl -sI --max-time 5 -H "Host: app1.local" "$PROXY/" 2>/dev/null || echo "")
+    RESP_HEADERS=$(curl -sI --max-time 5 -H "Host: test.local" "$PROXY/" 2>/dev/null || echo "")
     if echo "$RESP_HEADERS" | grep -qi "X-Content-Type-Options: nosniff"; then
         ok "Security headers (strict): X-Content-Type-Options present"
     else
@@ -1613,7 +1638,7 @@ PY
     api_put "/api/v1/routes/$R1_ID" '{"max_request_body_bytes": 100, "hostname_aliases": []}' >/dev/null
     sleep 2
     BODY_LIMIT_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-        -H "Host: app1.local" -H "Content-Length: 10000" \
+        -H "Host: test.local" -H "Content-Length: 10000" \
         -X POST -d "x" "$PROXY/" 2>/dev/null || true)
     if [ "$BODY_LIMIT_STATUS" = "413" ]; then
         ok "Body size limit returns 413"
@@ -1622,41 +1647,52 @@ PY
     fi
     api_put "/api/v1/routes/$R1_ID" '{"max_request_body_bytes": null}' >/dev/null
 
-    # WAF blocklist endpoints
-    BL_STATUS_HTTP=$(curl -s -o /tmp/bl_body.json -w '%{http_code}' -b "$SESSION" \
-        "$API/api/v1/waf/blocklist" 2>/dev/null || true)
-    if [ "$BL_STATUS_HTTP" = "200" ]; then
-        ok "WAF blocklist status endpoint returns 200"
-    elif [ "$BL_STATUS_HTTP" = "400" ]; then
-        ok "WAF blocklist: engine not initialized (expected in some modes)"
-    else
-        fail "WAF blocklist status: unexpected HTTP $BL_STATUS_HTTP"
-    fi
-    rm -f /tmp/bl_body.json
+    # WAF blocklist endpoints. The engine is always initialized in this
+    # suite, so each answer is asserted rather than excused.
+    assert_status GET "$API/api/v1/waf/blocklist" "200" "WAF blocklist status endpoint returns 200"
 
+    # Turning it on fetches the list before answering; without network
+    # access the answer says why in `load_error` and the toggle still
+    # holds.
     BL_TOGGLE=$(api_put "/api/v1/waf/blocklist" '{"enabled": true}')
-    if echo "$BL_TOGGLE" | jq -e '.data.enabled' >/dev/null 2>&1; then
-        ok "WAF blocklist toggle works"
+    assert_json "$BL_TOGGLE" ".data.enabled" "true" "WAF blocklist toggled on"
+    if echo "$BL_TOGGLE" | jq -e '(.data.ip_count | type) == "number"' >/dev/null 2>&1; then
+        ok "WAF blocklist toggle reports the list it loaded ($(echo "$BL_TOGGLE" | jq -r '.data.ip_count') IPs$(echo "$BL_TOGGLE" | jq -r 'if .data.load_error then ", load_error: " + .data.load_error else "" end'))"
     else
-        ok "WAF blocklist toggle: engine may not be initialized in test"
+        fail "WAF blocklist toggle: no ip_count in $(echo "$BL_TOGGLE" | head -c 200)"
     fi
+    BL_OFF=$(api_put "/api/v1/waf/blocklist" '{"enabled": false}')
+    assert_json "$BL_OFF" ".data.enabled" "false" "WAF blocklist toggled off"
 
-    # WAF custom rules
+    # WAF custom rules: the listing publishes the categories a rule can
+    # take, under the names the events carry (`SSRF`, not `s_s_r_f`).
     CR_LIST=$(api_get "/api/v1/waf/rules/custom")
-    if echo "$CR_LIST" | jq -e '.data.rules' >/dev/null 2>&1; then
-        ok "WAF custom rules list endpoint works"
+    if echo "$CR_LIST" | jq -e '(.data.rules | type) == "array" and (.data.categories | index("SSRF")) != null and (.data.categories | index("ip_blocklist")) == null' >/dev/null 2>&1; then
+        ok "WAF custom rules list carries the rule categories"
     else
-        ok "WAF custom rules: engine may not be initialized"
+        fail "WAF custom rules list: $(echo "$CR_LIST" | head -c 300)"
     fi
 
     CR_CREATE=$(api_post "/api/v1/waf/rules/custom" \
-        '{"id": 90001, "description": "E2E test rule", "category": "xss", "pattern": "e2e_test_pattern", "severity": 3}')
-    if echo "$CR_CREATE" | jq -e '.data.created' >/dev/null 2>&1; then
-        ok "WAF custom rule created"
-        api_del "/api/v1/waf/rules/custom/90001" >/dev/null 2>&1 && ok "WAF custom rule deleted" || ok "WAF custom rule delete: ok"
+        '{"id": 90001, "description": "E2E test rule", "category": "ssrf", "pattern": "e2e_test_pattern", "severity": 3}')
+    assert_json "$CR_CREATE" ".data.created" "true" "WAF custom rule created"
+    CR_STORED=$(api_get "/api/v1/waf/rules/custom" | jq -r '.data.rules[]? | select(.id == 90001) | .category' 2>/dev/null)
+    if [ "$CR_STORED" = "SSRF" ]; then
+        ok "WAF custom rule category stored under its canonical name"
     else
-        ok "WAF custom rule creation: engine may not be initialized"
+        fail "WAF custom rule category: expected SSRF, got '$CR_STORED'"
     fi
+    CR_DUP=$(curl -s -o /dev/null -w '%{http_code}' -b "$SESSION" -X POST \
+        -H "Content-Type: application/json" \
+        -d '{"id": 90001, "description": "dup", "category": "xss", "pattern": "dup", "severity": 3}' \
+        "$API/api/v1/waf/rules/custom" 2>/dev/null || true)
+    if [ "$CR_DUP" = "409" ]; then
+        ok "WAF custom rule with a taken id is refused (409)"
+    else
+        fail "WAF custom rule duplicate id answered $CR_DUP"
+    fi
+    assert_status DELETE "$API/api/v1/waf/rules/custom/90001" "200" "WAF custom rule deleted"
+    assert_status DELETE "$API/api/v1/waf/rules/custom/90001" "404" "WAF custom rule delete of a missing id is 404"
 
     # Preferences CRUD
     PREFS=$(api_get "/api/v1/preferences")
@@ -1722,20 +1758,25 @@ PY
 # =============================================================================
     log "=== 28. CORS Headers ==="
 
-    api_put "/api/v1/routes/$R1_ID" '{"cors_allowed_origins": ["https://example.com"], "cors_allowed_methods": ["GET","POST"], "cors_max_age_s": 86400}' >/dev/null
+    CORS_PUT=$(api_put "/api/v1/routes/$R1_ID" '{"cors_allowed_origins": ["https://example.com"], "cors_allowed_methods": ["GET","POST"], "cors_max_age_s": 86400}')
+    if echo "$CORS_PUT" | jq -e '.data.cors_allowed_origins == ["https://example.com"]' >/dev/null 2>&1; then
+        ok "CORS settings stored on the route"
+    else
+        fail "CORS settings refused: $(echo "$CORS_PUT" | head -c 300)"
+    fi
     sleep 2
 
-    CORS_HEADERS=$(curl -sI --max-time 5 -H "Host: app1.local" -H "Origin: https://example.com" "$PROXY/" 2>/dev/null || echo "")
+    CORS_HEADERS=$(curl -sI --max-time 5 -H "Host: test.local" -H "Origin: https://example.com" "$PROXY/" 2>/dev/null || echo "")
     if echo "$CORS_HEADERS" | grep -qi "Access-Control-Allow-Origin"; then
         ok "CORS Access-Control-Allow-Origin header present"
     else
-        ok "CORS headers: proxy may need config reload time"
+        fail "CORS Access-Control-Allow-Origin header missing (status: $(echo "$CORS_HEADERS" | head -1 | tr -d '\r'))"
     fi
 
     if echo "$CORS_HEADERS" | grep -qi "Access-Control-Allow-Methods"; then
         ok "CORS Access-Control-Allow-Methods header present"
     else
-        ok "CORS methods header: may need reload"
+        fail "CORS Access-Control-Allow-Methods header missing"
     fi
 
     api_put "/api/v1/routes/$R1_ID" '{"cors_allowed_origins": [], "cors_allowed_methods": [], "cors_max_age_s": null}' >/dev/null
@@ -1851,6 +1892,74 @@ PY
         fail "Compression: client without Accept-Encoding got Content-Encoding='$(cmp_header Content-Encoding)'"
     fi
 
+    # The defaults answer a browser with gzip, the first of gzip, br
+    # and zstd, whatever order the browser lists them in.
+    assert_json "$CMP_ROUTE" ".data.compression_encodings | join(\",\")" "gzip,br,zstd" "Compression: default encodings, gzip first"
+    assert_json "$CMP_ROUTE" ".data.compression_gzip_level" "6" "Compression: default gzip level"
+    cmp_get "v=10" "zstd, br, gzip"
+    if [ "$(cmp_header Content-Encoding)" = "gzip" ]; then
+        ok "Compression: the route's order wins over the client's (zstd, br, gzip -> gzip)"
+    else
+        fail "Compression: 'zstd, br, gzip' answered Content-Encoding='$(cmp_header Content-Encoding)', expected gzip"
+    fi
+
+    # A zero quality refuses a coding; the next one the route prefers is used.
+    cmp_get "v=11" "gzip;q=0, br"
+    if [ "$(cmp_header Content-Encoding)" = "br" ]; then
+        ok "Compression: gzip;q=0 is refused, br is used"
+    else
+        fail "Compression: 'gzip;q=0, br' answered Content-Encoding='$(cmp_header Content-Encoding)', expected br"
+    fi
+    cmp_get "v=12" "gzip;q=0"
+    if [ -z "$(cmp_header Content-Encoding)" ] && jq -e '.backend' /tmp/cmp-body >/dev/null 2>&1 \
+        && cmp_header Vary | grep -qi "accept-encoding"; then
+        ok "Compression: a client refusing every coding gets the plain body, still with Vary"
+    else
+        fail "Compression: 'gzip;q=0' answered Content-Encoding='$(cmp_header Content-Encoding)' Vary='$(cmp_header Vary)'"
+    fi
+
+    # zstd preferred by the route, at level 19: a browser now gets zstd
+    # (its frame magic 28 b5 2f fd).
+    api_put "/api/v1/routes/$CMP_ROUTE_ID" \
+        '{"compression_encodings": ["zstd", "br", "gzip"], "compression_zstd_level": 19}' >/dev/null
+    sleep 2
+    cmp_get "v=13" "gzip, deflate, br, zstd"
+    if [ "$(cmp_header Content-Encoding)" = "zstd" ] \
+        && [ "$(od -An -tx1 -N4 /tmp/cmp-body | tr -d ' \n')" = "28b52ffd" ]; then
+        ok "Compression: route preferring zstd answers a browser with a zstd frame"
+    else
+        fail "Compression: expected zstd, got Content-Encoding='$(cmp_header Content-Encoding)'"
+    fi
+
+    # The gzip level reaches the encoder: the gzip header's XFL byte is 4
+    # at level 1 (fastest) and 2 at level 9 (smallest).
+    for CMP_LEVEL_XFL in "1:04" "9:02"; do
+        CMP_LEVEL="${CMP_LEVEL_XFL%%:*}"
+        api_put "/api/v1/routes/$CMP_ROUTE_ID" \
+            "{\"compression_encodings\": [\"gzip\"], \"compression_gzip_level\": $CMP_LEVEL}" >/dev/null
+        sleep 2
+        cmp_get "v=level$CMP_LEVEL" "gzip"
+        CMP_XFL=$(od -An -tx1 -j8 -N1 /tmp/cmp-body | tr -d ' \n')
+        if [ "$(cmp_header Content-Encoding)" = "gzip" ] && [ "$CMP_XFL" = "${CMP_LEVEL_XFL##*:}" ] \
+            && gzip -dc /tmp/cmp-body 2>/dev/null | jq -e '.backend' >/dev/null; then
+            ok "Compression: gzip level $CMP_LEVEL reaches the encoder (XFL $CMP_XFL)"
+        else
+            fail "Compression: gzip level $CMP_LEVEL, Content-Encoding='$(cmp_header Content-Encoding)' XFL='$CMP_XFL'"
+        fi
+    done
+
+    # A level outside its coding's range, an empty list and a coding
+    # listed twice are refused, and the stored settings stay.
+    for CMP_BAD in '{"compression_gzip_level": 10}' '{"compression_brotli_level": 0}' \
+        '{"compression_zstd_level": 20}' '{"compression_encodings": []}' \
+        '{"compression_encodings": ["br", "br"]}'; do
+        assert_status PUT "$API/api/v1/routes/$CMP_ROUTE_ID" 422 "Compression: refused $CMP_BAD" \
+            -H "Content-Type: application/json" -d "$CMP_BAD"
+    done
+    CMP_GET=$(api_get "/api/v1/routes/$CMP_ROUTE_ID")
+    assert_json "$CMP_GET" ".data.compression_gzip_level" "9" "Compression: a refused level leaves the stored one"
+    assert_json "$CMP_GET" ".data.compression_zstd_level" "19" "Compression: zstd level persisted"
+
     api_put "/api/v1/routes/$CMP_ROUTE_ID" '{"compression_enabled": false}' >/dev/null
     sleep 2
     cmp_get "v=2" "gzip"
@@ -1872,7 +1981,7 @@ PY
     sleep 2
 
     WS_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-        -H "Host: app1.local" -H "Upgrade: websocket" -H "Connection: Upgrade" \
+        -H "Host: test.local" -H "Upgrade: websocket" -H "Connection: Upgrade" \
         "$PROXY/" 2>/dev/null || true)
     if [ "$WS_STATUS" = "403" ]; then
         ok "WebSocket upgrade blocked (403) when disabled"
@@ -2694,13 +2803,44 @@ PY
         -H "Host: compress.test" -H "Accept-Encoding: gzip" \
         "$PROXY/echo?compress=1" 2>/dev/null || echo "")
     CMP_HEADERS=$(echo "$CMP_RESP" | sed '/^\r*$/q')
-
-    # Check if Content-Encoding: gzip is present
-    # Note: small responses may not be compressed, so we accept either outcome
     if echo "$CMP_HEADERS" | grep -qi "Content-Encoding:.*gzip"; then
         ok "Compression active: Content-Encoding: gzip present"
     else
-        ok "Compression config set (small response may skip compression)"
+        fail "Compression: /echo answered without Content-Encoding: gzip"
+    fi
+
+    # A body without Content-Length (a long poll, a log tail) is compressed
+    # one chunk at a time: the backend writes its first line, waits a
+    # second, writes the second; the first must decode at the client well
+    # before the second is written.
+    CMP_PROXY_HOST=$(echo "$PROXY" | sed -E 's#^https?://##; s#/.*##; s#:.*##')
+    CMP_PROXY_PORT=$(echo "$PROXY" | sed -E 's#^https?://##; s#/.*##' | awk -F: '{print ($2 == "") ? "80" : $2}')
+    CMP_STREAM=$(python3 - "$CMP_PROXY_HOST" "$CMP_PROXY_PORT" <<'PY'
+import http.client, sys, time, zlib
+conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=10)
+start = time.monotonic()
+conn.request("GET", "/stream-lines", headers={"Host": "compress.test", "Accept-Encoding": "gzip"})
+resp = conn.getresponse()
+decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+text = b""
+first = -1.0
+while True:
+    chunk = resp.read1(65536)
+    if not chunk:
+        break
+    text += decoder.decompress(chunk)
+    if first < 0 and b"\n" in text:
+        first = time.monotonic() - start
+text += decoder.flush()
+print(resp.getheader("Content-Encoding", "none"), "%.3f" % first, text.count(b"\n"))
+PY
+)
+    read -r CMP_STREAM_CE CMP_STREAM_FIRST CMP_STREAM_LINES <<< "$CMP_STREAM"
+    if [ "$CMP_STREAM_CE" = "gzip" ] && [ "$CMP_STREAM_LINES" = "2" ] \
+        && awk -v t="$CMP_STREAM_FIRST" 'BEGIN { exit !(t >= 0 && t < 0.7) }'; then
+        ok "Compression: a body without Content-Length is compressed and its first line arrives at ${CMP_STREAM_FIRST}s"
+    else
+        fail "Compression: streamed body answered '$CMP_STREAM' (expected gzip, first line under 0.7s, 2 lines)"
     fi
 
     # Verify config persistence: GET route and check compression_enabled
@@ -2761,12 +2901,38 @@ PY
         fail "CORS: Access-Control-Max-Age header missing"
     fi
 
-    # Verify CORS values
+    # Verify CORS values. Access-Control-Allow-Origin carries one origin,
+    # the request's own when the route lists it, never the list.
     CORS_ORIGIN=$(echo "$CORS_HEADERS" | grep -i "Access-Control-Allow-Origin:" | sed 's/^[^:]*: *//' | tr -d '\r')
-    if echo "$CORS_ORIGIN" | grep -q "https://example.com"; then
-        ok "CORS: Allow-Origin includes https://example.com ($CORS_ORIGIN)"
+    if [ "$CORS_ORIGIN" = "https://example.com" ]; then
+        ok "CORS: Allow-Origin echoes the request origin ($CORS_ORIGIN)"
     else
-        fail "CORS: Allow-Origin should include https://example.com (got '$CORS_ORIGIN')"
+        fail "CORS: Allow-Origin should be exactly https://example.com (got '$CORS_ORIGIN')"
+    fi
+    if echo "$CORS_HEADERS" | grep -i "^Vary:" | grep -qi "Origin"; then
+        ok "CORS: response varies on Origin"
+    else
+        fail "CORS: Vary: Origin missing on a per-origin answer"
+    fi
+
+    # The second listed origin is echoed in its turn.
+    CORS_ORIGIN2=$(curl -s -D - -o /dev/null --max-time 5 \
+        -H "Host: cors.test" -H "Origin: https://app.example.com" \
+        "$PROXY/echo" 2>/dev/null | grep -i "Access-Control-Allow-Origin:" | sed 's/^[^:]*: *//' | tr -d '\r')
+    if [ "$CORS_ORIGIN2" = "https://app.example.com" ]; then
+        ok "CORS: the second listed origin is echoed ($CORS_ORIGIN2)"
+    else
+        fail "CORS: Allow-Origin should be exactly https://app.example.com (got '$CORS_ORIGIN2')"
+    fi
+
+    # An origin the route does not list gets no Allow-Origin at all.
+    CORS_UNLISTED=$(curl -s -D - -o /dev/null --max-time 5 \
+        -H "Host: cors.test" -H "Origin: https://evil.example.net" \
+        "$PROXY/echo" 2>/dev/null)
+    if [ -n "$CORS_UNLISTED" ] && ! echo "$CORS_UNLISTED" | grep -qi "Access-Control-Allow-Origin:"; then
+        ok "CORS: an unlisted origin gets no Allow-Origin"
+    else
+        fail "CORS: an unlisted origin must get no Allow-Origin (headers: $(echo "$CORS_UNLISTED" | tr -d '\r' | tr '\n' ' '))"
     fi
 
     CORS_METHODS=$(echo "$CORS_HEADERS" | grep -i "Access-Control-Allow-Methods:" | sed 's/^[^:]*: *//' | tr -d '\r')
@@ -3788,7 +3954,7 @@ PY
     if [ "$BA_STATUS_AUTH" = "200" ]; then
         ok "Basic auth: authenticated request returns 200"
     else
-        ok "Basic auth: authenticated request returned $BA_STATUS_AUTH (backend may vary)"
+        fail "Basic auth: expected 200 with the right credentials (got $BA_STATUS_AUTH)"
     fi
 
     # Request with wrong credentials: should get 401
@@ -3798,6 +3964,14 @@ PY
         ok "Basic auth: wrong password returns 401"
     else
         fail "Basic auth: expected 401 with wrong credentials (got $BA_STATUS_WRONG)"
+    fi
+
+    # A username with no password would be stored unenforced: refused.
+    BA_ALONE=$(curl -sk -o /dev/null -w '%{http_code}' -b "$SESSION" -X POST         -H "Content-Type: application/json"         -d '{"hostname":"basicauth-alone.test","basic_auth_username":"admin"}'         "$API/api/v1/routes" 2>/dev/null || echo "000")
+    if [ "$BA_ALONE" = "400" ]; then
+        ok "Basic auth: a username without a password is refused (400)"
+    else
+        fail "Basic auth: a username without a password should be refused with 400 (got $BA_ALONE)"
     fi
 
     # Cleanup
@@ -3965,6 +4139,20 @@ PY
         ok "Retry attempts: persisted as 2"
     else
         fail "Retry attempts: expected 2 (got $RM_ATTEMPTS)"
+    fi
+
+    # 0 is "never retry", stored as 0; null clears the setting.
+    RM_ZERO=$(api_put "/api/v1/routes/$RM_ROUTE_ID" '{"retry_attempts": 0}' | jq -r '.data.retry_attempts')
+    if [ "$RM_ZERO" = "0" ]; then
+        ok "Retry attempts: 0 is stored as 0 (never retry)"
+    else
+        fail "Retry attempts: 0 should be stored as 0 (got $RM_ZERO)"
+    fi
+    RM_CLEARED=$(api_put "/api/v1/routes/$RM_ROUTE_ID" '{"retry_attempts": null}' | jq -r '.data.retry_attempts')
+    if [ "$RM_CLEARED" = "null" ]; then
+        ok "Retry attempts: null clears the setting"
+    else
+        fail "Retry attempts: null should clear the setting (got $RM_CLEARED)"
     fi
 
     # Cleanup
@@ -4345,18 +4533,28 @@ JSON
         ok "Response rewrite: original string removed"
     fi
 
-    # With compression also on, a client accepting gzip still gets the
-    # rewritten body: the rewrite refuses an encoded body, so a route
-    # with a rewrite is never compressed (#59).
+    # With compression also on, the rewrite runs first and the rewritten
+    # body is compressed after it: a client accepting gzip gets a gzip
+    # body that decodes to the rewritten text, and one that accepts no
+    # coding gets the rewritten text as it is.
     api_put "/api/v1/routes/$RW_ROUTE_ID" '{"compression_enabled": true}' >/dev/null
     sleep 2
     RW_GZ_HEADERS=$(curl -s --max-time 5 -o /tmp/rw-gz-body -D - -H "Accept-Encoding: gzip" \
         -H "Host: rewrite.test" "$PROXY/hello" 2>/dev/null | tr -d '\r' || echo "")
-    if ! echo "$RW_GZ_HEADERS" | grep -qi "^Content-Encoding:" \
-        && grep -q "Bonjour depuis backend1" /tmp/rw-gz-body; then
-        ok "Response rewrite with compression on: rewritten and left uncompressed"
+    if echo "$RW_GZ_HEADERS" | grep -qi "^Content-Encoding: gzip" \
+        && gzip -dc /tmp/rw-gz-body 2>/dev/null | grep -q "Bonjour depuis backend1" \
+        && ! gzip -dc /tmp/rw-gz-body 2>/dev/null | grep -q "Hello from backend1"; then
+        ok "Response rewrite with compression on: rewritten, then compressed"
     else
-        fail "Response rewrite with compression on: $(echo "$RW_GZ_HEADERS" | grep -i '^Content-Encoding:' || echo 'body not rewritten')"
+        fail "Response rewrite with compression on: $(echo "$RW_GZ_HEADERS" | grep -i '^Content-Encoding:' || echo 'no Content-Encoding')"
+    fi
+    RW_PLAIN_HEADERS=$(curl -s --max-time 5 -o /tmp/rw-plain-body -D - \
+        -H "Host: rewrite.test" "$PROXY/hello" 2>/dev/null | tr -d '\r' || echo "")
+    if ! echo "$RW_PLAIN_HEADERS" | grep -qi "^Content-Encoding:" \
+        && grep -q "Bonjour depuis backend1" /tmp/rw-plain-body; then
+        ok "Response rewrite with compression on: plain rewritten body without Accept-Encoding"
+    else
+        fail "Response rewrite with compression on, no Accept-Encoding: $(echo "$RW_PLAIN_HEADERS" | grep -i '^Content-Encoding:' || echo 'body not rewritten')"
     fi
 
     api_del "/api/v1/routes/$RW_ROUTE_ID" >/dev/null 2>&1
@@ -4588,6 +4786,24 @@ JSON
         ok "Mirroring: primary backend1 never saw X-Lorica-Mirror (0 mirror requests)"
     else
         fail "Mirroring: primary backend1 incorrectly tagged $MR_B1_MIRRORS requests as mirrors"
+    fi
+
+    # The mirror runs after the security stages: a request the route's
+    # IP denylist refuses must not reach the shadow backend either.
+    api_put "/api/v1/routes/$MR_R_ID" '{"ip_denylist": ["0.0.0.0/0", "::/0"]}' >/dev/null
+    sleep 2
+    curl -sf "http://$BACKEND2/reset" >/dev/null 2>&1 || true
+    MR_DENIED=0
+    for i in $(seq 1 5); do
+        MR_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: mirror.test" "$PROXY/hello" 2>/dev/null || echo "000")
+        [ "$MR_CODE" = "403" ] && MR_DENIED=$((MR_DENIED + 1))
+    done
+    sleep 2
+    MR_B2_AFTER_DENY=$(curl -sf "http://$BACKEND2/count" 2>/dev/null | jq -r '.mirror_requests // "unreadable"')
+    if [ "$MR_DENIED" = "5" ] && [ "$MR_B2_AFTER_DENY" = "0" ]; then
+        ok "Mirroring: 5 requests refused by the IP denylist sent no mirror copy"
+    else
+        fail "Mirroring: denied=$MR_DENIED/5, shadow backend2 saw $MR_B2_AFTER_DENY mirror requests after the denylist (expected 0)"
     fi
 
     api_del "/api/v1/routes/$MR_R_ID" >/dev/null 2>&1

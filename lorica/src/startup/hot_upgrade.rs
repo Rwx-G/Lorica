@@ -19,8 +19,8 @@
 //! The old supervisor keeps long-lived `dup`s of its proxy listening
 //! sockets (see `WorkerManager::handoff_listen_fds`). On upgrade it serves
 //! those exact FDs to a freshly exec'd new supervisor over a Unix socket
-//! (`<data_dir>/upgrade/transfer.sock`) using `lorica_core`'s `Fds`
-//! SCM_RIGHTS machinery. The new supervisor hands the SAME kernel
+//! (`<data_dir>/upgrade/transfer.sock`) as an `SCM_RIGHTS` table
+//! ([`super::fd_transfer`]). The new supervisor hands the SAME kernel
 //! listening sockets to its own workers. Because both processes' workers
 //! now `accept` from the same single kernel accept queue, every incoming
 //! connection is delivered to exactly one of them - there is ALWAYS an
@@ -40,21 +40,30 @@
 //!    to `ready.sock` until it receives an "ack" back (or its deadline
 //!    elapses, in which case it exits so the old rolls back cleanly).
 //! 4. Old: wait up to 10 s for the readiness datagram while watching the
-//!    child for an early exit. On ready -> ack the new side, drain
-//!    workers, record the metrics, exit(0). On early exit / timeout ->
-//!    roll back (kill the child, quarantine the staged binary, resume).
+//!    child for an early exit. On ready -> ack the new side, stop
+//!    serving the APIs, quiesce the workers for the upgrade and drain
+//!    them for `worker_drain_timeout_s`, write the drain report, exit(0)
+//!    (Story 12.11 D-b). On early exit / timeout -> roll back (kill the
+//!    child, quarantine the staged binary, resume).
 //! 5. New: only AFTER the ack does it `sd_notify` `READY=1` +
 //!    `MAINPID=<newpid>` (systemd main-PID handover) and record the
 //!    terminal `completed` outcome. Deferring the MAINPID reassignment
 //!    until the old has committed to draining is what prevents a lost
 //!    readiness datagram from stranding systemd on a killed PID (H3).
+//!    It then waits for the old generation's [`DrainReport`] and records
+//!    the drain's metrics, which the old process's registry would lose.
 
-use std::os::fd::RawFd;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use lorica_config::models::GlobalSettings;
 use lorica_core::server::Fds;
+
+use super::fd_transfer;
 
 /// Deadline for the freshly exec'd supervisor to signal readiness before
 /// the old side rolls back (Story 8.4 AC #6).
@@ -115,6 +124,24 @@ const CLUSTER_KEY_PREFIX: &str = "cluster:";
 /// first hot upgrade, silently, with no error anywhere.
 const AUTOMATION_KEY_PREFIX: &str = "automation:";
 
+/// `Fds` table key prefix for the TCP stream listeners (Story 12.2 D-j),
+/// keyed `stream-tcp:<stream_id>:<bind_gen>:<addr>`.
+///
+/// A TCP stream listener holds its port without `SO_REUSEPORT`, so the
+/// new generation cannot bind it while the old one holds it: it must
+/// inherit the socket. Like the automation family, it needs its arm
+/// above the proxy catch-all of `partition_inherited_fds`.
+const STREAM_TCP_KEY_PREFIX: &str = "stream-tcp:";
+
+/// `Fds` table key prefix for the UDP stream slot sockets (Story 12.11
+/// D-e), keyed `stream-udp:<stream_id>:<bind_gen>:<slot>:<addr>`, slot `k`
+/// being worker `k`'s socket of the binding's `SO_REUSEPORT` group.
+///
+/// The group is handed over rather than joined by a fresh one, so its
+/// size never changes and no client is remapped. Its arm sits above the
+/// proxy catch-all of `partition_inherited_fds`, like every family.
+const STREAM_UDP_KEY_PREFIX: &str = "stream-udp:";
+
 /// Role of a cluster-plane listener in the FD-handoff table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClusterListenerRole {
@@ -146,6 +173,94 @@ impl ClusterListenerRole {
 /// `bind_addr`: `cluster:<role>:<bind>`.
 pub fn cluster_fds_key(role: ClusterListenerRole, bind_addr: &str) -> String {
     format!("{CLUSTER_KEY_PREFIX}{}:{bind_addr}", role.key_part())
+}
+
+/// `Fds` table key of a TCP stream listener.
+pub fn stream_tcp_fds_key(stream_id: &str, bind_gen: u64, addr: SocketAddr) -> String {
+    format!("{STREAM_TCP_KEY_PREFIX}{stream_id}:{bind_gen}:{addr}")
+}
+
+/// Split the part of a `stream-tcp:` key after its prefix into stream id,
+/// `bind_gen` and address. The stream id is an unvalidated string that
+/// may itself hold colons, so the first split that leaves a well-formed
+/// `<bind_gen>:<addr>` tail wins.
+fn parse_stream_tcp_key(rest: &str) -> Option<(String, u64, SocketAddr)> {
+    rest.match_indices(':').find_map(|(i, _)| {
+        let (stream_id, tail) = (&rest[..i], &rest[i + 1..]);
+        let (bind_gen, addr) = tail.split_once(':')?;
+        if stream_id.is_empty() || !bind_gen.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((
+            stream_id.to_string(),
+            bind_gen.parse().ok()?,
+            addr.parse().ok()?,
+        ))
+    })
+}
+
+/// `Fds` table key of one UDP stream slot socket.
+pub fn stream_udp_fds_key(stream_id: &str, bind_gen: u64, slot: u32, addr: SocketAddr) -> String {
+    format!("{STREAM_UDP_KEY_PREFIX}{stream_id}:{bind_gen}:{slot}:{addr}")
+}
+
+/// Split the part of a `stream-udp:` key after its prefix into stream id,
+/// `bind_gen`, slot and address, with the rule of
+/// [`parse_stream_tcp_key`]: the stream id may hold colons, so the first
+/// split that leaves a well-formed `<bind_gen>:<slot>:<addr>` tail wins.
+fn parse_stream_udp_key(rest: &str) -> Option<(String, u64, u32, SocketAddr)> {
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    rest.match_indices(':').find_map(|(i, _)| {
+        let (stream_id, tail) = (&rest[..i], &rest[i + 1..]);
+        let (bind_gen, tail) = tail.split_once(':')?;
+        let (slot, addr) = tail.split_once(':')?;
+        if stream_id.is_empty() || !decimal(bind_gen) || !decimal(slot) {
+            return None;
+        }
+        Some((
+            stream_id.to_string(),
+            bind_gen.parse().ok()?,
+            slot.parse().ok()?,
+            addr.parse().ok()?,
+        ))
+    })
+}
+
+/// One UDP stream slot socket crossing a hot upgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamUdpFd {
+    /// The stream it serves.
+    pub stream_id: String,
+    /// The outgoing supervisor's generation of the binding.
+    pub bind_gen: u64,
+    /// The worker index the socket belongs to in the group.
+    pub slot: u32,
+    /// The bound address and port, shared by every slot of the group.
+    pub addr: SocketAddr,
+    /// The UDP socket.
+    pub fd: RawFd,
+}
+
+/// One TCP stream listener crossing a hot upgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTcpFd {
+    /// The stream it listens for.
+    pub stream_id: String,
+    /// The outgoing supervisor's generation of the binding.
+    pub bind_gen: u64,
+    /// The bound address and port.
+    pub addr: SocketAddr,
+    /// The listening socket.
+    pub fd: RawFd,
+}
+
+/// The stream sockets an outgoing supervisor hands over.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamHandoffFds {
+    /// One per TCP stream listener.
+    pub tcp: Vec<StreamTcpFd>,
+    /// One per UDP slot socket: every slot of every port of each group.
+    pub udp: Vec<StreamUdpFd>,
 }
 
 /// `Fds` table key for the automation listener bound at `bind_addr`:
@@ -196,8 +311,9 @@ pub enum RollbackReason {
     /// The new process exited before signalling ready, or never signalled
     /// ready within [`READY_DEADLINE`].
     ExecFailed,
-    /// The connection drain on the (otherwise successful) handoff exceeded
-    /// its window and stragglers were force-killed.
+    /// Not a rollback: the (otherwise successful) handoff's drain reached
+    /// `worker_drain_timeout_s` with traffic still open, as the outgoing
+    /// generation's [`DrainReport`] says. Shares this enum for its label.
     DrainTimeout,
 }
 
@@ -255,6 +371,14 @@ pub fn notify_payload(main_pid: i32) -> String {
     format!("READY=1\nMAINPID={main_pid}\n")
 }
 
+/// `sd_notify` payload asking systemd for `usec` more microseconds on the
+/// job in progress (`EXTEND_TIMEOUT_USEC`, systemd 236 and later). Sent
+/// during a stop, it extends the stop job past `TimeoutStopSec` for as
+/// long as the sender keeps renewing it (Story 12.2 D-f).
+pub fn extend_timeout_payload(usec: u64) -> String {
+    format!("EXTEND_TIMEOUT_USEC={usec}\n")
+}
+
 /// Listener FDs pulled from an outgoing supervisor during a hot upgrade.
 #[derive(Debug)]
 pub struct InheritedListeners {
@@ -269,19 +393,28 @@ pub struct InheritedListeners {
     /// Automation-API listeners (bind address, FD), if the outgoing
     /// supervisor ran with `--automation-listen` (Story 10.3).
     pub automation: Vec<(String, RawFd)>,
+    /// TCP stream listeners (Story 12.2 D-j), adopted by the stream
+    /// plane before its first reconcile.
+    pub stream_tcp: Vec<StreamTcpFd>,
+    /// UDP stream slot sockets (Story 12.11 D-e), adopted slot by slot
+    /// by the stream plane before its first reconcile.
+    pub stream_udp: Vec<StreamUdpFd>,
 }
 
 /// Build the `Fds` table the old supervisor serves: every proxy listener
 /// keyed by its bind address, the management listener under the
 /// [`MANAGEMENT_KEY_PREFIX`] key, each cluster listener (when present)
 /// under its role-qualified [`CLUSTER_KEY_PREFIX`] key, and the
-/// automation listener under its [`AUTOMATION_KEY_PREFIX`] key.
+/// automation listener under its [`AUTOMATION_KEY_PREFIX`] key, each
+/// TCP stream listener under its [`STREAM_TCP_KEY_PREFIX`] key and each
+/// UDP stream slot socket under its [`STREAM_UDP_KEY_PREFIX`] key.
 fn build_fds_table(
     proxy: &[(String, RawFd)],
     management_fd: RawFd,
     management_port: u16,
     cluster: &[(ClusterListenerRole, String, RawFd)],
     automation: &[(String, RawFd)],
+    streams: &StreamHandoffFds,
 ) -> Fds {
     let mut fds = Fds::new();
     for (addr, fd) in proxy {
@@ -294,14 +427,47 @@ fn build_fds_table(
     for (bind, fd) in automation {
         fds.add(automation_fds_key(bind), *fd);
     }
+    for s in &streams.tcp {
+        fds.add(stream_tcp_fds_key(&s.stream_id, s.bind_gen, s.addr), s.fd);
+    }
+    for s in &streams.udp {
+        fds.add(
+            stream_udp_fds_key(&s.stream_id, s.bind_gen, s.slot, s.addr),
+            s.fd,
+        );
+    }
     fds
+}
+
+/// Whether every release from 1.8.0 to 1.10.x adopts `key`'s descriptor
+/// as what it is when it pulls the legacy single message.
+///
+/// Those receivers know the management, cluster and automation prefixes
+/// and file every other key with their HTTP listeners, which are keyed by
+/// a bare bind address. Any other key, a stream listener's or a family
+/// added later, would have its socket served as an HTTP listener: HTTP
+/// routes answering on a port the operator opened for a TCP service.
+fn legacy_receivers_file(key: &str) -> bool {
+    [
+        MANAGEMENT_KEY_PREFIX,
+        CLUSTER_KEY_PREFIX,
+        AUTOMATION_KEY_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+        || key.parse::<SocketAddr>().is_ok()
 }
 
 /// Serve the listening-socket FDs on `transfer.sock` (BLOCKING).
 ///
-/// Runs on a blocking thread (the underlying `send_to_sock` uses
-/// `thread::sleep` for its connect/send retry budget). Returns once the
-/// new supervisor has connected and pulled the FDs, or on error/timeout.
+/// Runs on a blocking thread (the transfer sleeps between connect
+/// attempts). Returns once the new supervisor has connected and pulled
+/// the FDs, or on error/timeout. The table goes as the legacy single
+/// message when it fits and holds only keys [`legacy_receivers_file`],
+/// so a 1.10.x binary can still take a node without streams, and chunked
+/// otherwise, which a 1.10.x binary refuses: the handoff rolls back
+/// (`exec_failed`) and this generation keeps serving
+/// ([`super::fd_transfer`]).
 pub fn serve_listener_fds_blocking(
     data_dir: &Path,
     proxy: &[(String, RawFd)],
@@ -309,35 +475,44 @@ pub fn serve_listener_fds_blocking(
     management_port: u16,
     cluster: &[(ClusterListenerRole, String, RawFd)],
     automation: &[(String, RawFd)],
+    streams: &StreamHandoffFds,
 ) -> Result<(), String> {
-    let table = build_fds_table(proxy, management_fd, management_port, cluster, automation);
+    let table = build_fds_table(
+        proxy,
+        management_fd,
+        management_port,
+        cluster,
+        automation,
+        streams,
+    );
     let sock = transfer_sock_path(data_dir);
-    let sock_str = sock.to_string_lossy().into_owned();
-    table
-        .send_to_sock(sock_str.as_str())
-        .map(|_sent| ())
-        .map_err(|e| format!("failed to serve listener FDs on {sock_str}: {e}"))
+    fd_transfer::send_table(&table, &sock, legacy_receivers_file)
+        .map_err(|e| format!("failed to serve listener FDs on {}: {e}", sock.display()))
 }
 
 /// Pull the inherited listening sockets from `transfer.sock` (BLOCKING).
 ///
 /// Called by the NEW supervisor before it starts its tokio runtime,
-/// mirroring the bind-then-fork ordering of a fresh start. Partitions the
-/// pulled FD set into proxy listeners, the management listener, and the
-/// cluster listener.
+/// mirroring the bind-then-fork ordering of a fresh start. Reads either
+/// transfer format ([`super::fd_transfer`]) and partitions the pulled FD
+/// set by key family. A failed transfer has closed every descriptor it
+/// received.
 pub fn pull_inherited_listeners(
     data_dir: &Path,
     management_port: u16,
 ) -> Result<InheritedListeners, String> {
     let sock = transfer_sock_path(data_dir);
-    let sock_str = sock.to_string_lossy().into_owned();
-
-    let mut fds = Fds::new();
-    fds.get_from_sock(sock_str.as_str())
-        .map_err(|e| format!("failed to pull inherited listeners from {sock_str}: {e}"))?;
-
-    let (serialized_keys, serialized_fds) = fds.serialize();
-    partition_inherited_fds(serialized_keys, serialized_fds, management_port)
+    let table = fd_transfer::receive_table(&sock).map_err(|e| {
+        format!(
+            "failed to pull inherited listeners from {}: {e}",
+            sock.display()
+        )
+    })?;
+    let (keys, fds): (Vec<String>, Vec<RawFd>) = table
+        .into_iter()
+        .map(|(key, fd)| (key, fd.into_raw_fd()))
+        .unzip();
+    partition_inherited_fds(keys, fds, management_port)
 }
 
 /// Partition a pulled FD table into proxy / management / cluster /
@@ -366,6 +541,8 @@ fn partition_inherited_fds(
     let mut management: Option<RawFd> = None;
     let mut cluster: Vec<(ClusterListenerRole, String, RawFd)> = Vec::new();
     let mut automation: Vec<(String, RawFd)> = Vec::new();
+    let mut stream_tcp: Vec<StreamTcpFd> = Vec::new();
+    let mut stream_udp: Vec<StreamUdpFd> = Vec::new();
     for (key, fd) in keys.into_iter().zip(fds) {
         if key.starts_with(MANAGEMENT_KEY_PREFIX) {
             if management.is_some() {
@@ -402,6 +579,46 @@ fn partition_inherited_fds(
                 ));
             }
             automation.push((bind.to_string(), fd));
+        } else if let Some(rest) = key.strip_prefix(STREAM_TCP_KEY_PREFIX) {
+            let (stream_id, bind_gen, addr) = parse_stream_tcp_key(rest).ok_or_else(|| {
+                format!("inherited FD table carries a malformed stream key `{key}`")
+            })?;
+            if stream_tcp
+                .iter()
+                .any(|s| s.stream_id == stream_id && s.bind_gen == bind_gen && s.addr == addr)
+            {
+                return Err(format!(
+                    "inherited FD table carries a duplicate stream key `{key}`"
+                ));
+            }
+            stream_tcp.push(StreamTcpFd {
+                stream_id,
+                bind_gen,
+                addr,
+                fd,
+            });
+        } else if let Some(rest) = key.strip_prefix(STREAM_UDP_KEY_PREFIX) {
+            let (stream_id, bind_gen, slot, addr) =
+                parse_stream_udp_key(rest).ok_or_else(|| {
+                    format!("inherited FD table carries a malformed UDP stream key `{key}`")
+                })?;
+            if stream_udp.iter().any(|s| {
+                s.stream_id == stream_id
+                    && s.bind_gen == bind_gen
+                    && s.slot == slot
+                    && s.addr == addr
+            }) {
+                return Err(format!(
+                    "inherited FD table carries a duplicate UDP stream key `{key}`"
+                ));
+            }
+            stream_udp.push(StreamUdpFd {
+                stream_id,
+                bind_gen,
+                slot,
+                addr,
+                fd,
+            });
         } else {
             proxy.push((key, fd));
         }
@@ -411,6 +628,8 @@ fn partition_inherited_fds(
         management,
         cluster,
         automation,
+        stream_tcp,
+        stream_udp,
     })
 }
 
@@ -472,25 +691,40 @@ async fn send_ack_burst(ack_target: &Path) {
     }
 }
 
-/// Send the `sd_notify` `READY=1` + `MAINPID` datagram to `$NOTIFY_SOCKET`
-/// (NEW side). Returns `Ok(true)` when sent, `Ok(false)` when
-/// `$NOTIFY_SOCKET` is unset (not under systemd: Docker, manual run) so
-/// the caller can log "skipped" rather than error.
-///
-/// Abstract sockets (`$NOTIFY_SOCKET` beginning with `@`) are not
-/// supported on stable std and are skipped with `Ok(false)`; systemd's
-/// default is a filesystem path, which is handled.
-pub fn sd_notify_ready(main_pid: i32) -> std::io::Result<bool> {
-    let Some(socket_path) = std::env::var_os("NOTIFY_SOCKET") else {
+/// The socket `sd_notify` datagrams go to: `$NOTIFY_SOCKET`, or `None`
+/// when it is unset (not under systemd: Docker, a manual run) or names
+/// an abstract socket (`@` prefix), which stable std cannot address;
+/// systemd's default is a filesystem path.
+pub fn notify_socket() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("NOTIFY_SOCKET")?);
+    if path.as_os_str().to_string_lossy().starts_with('@') {
+        return None;
+    }
+    Some(path)
+}
+
+/// Send one `sd_notify` datagram carrying `payload` to `socket`.
+pub fn sd_notify_to(socket: &Path, payload: &str) -> std::io::Result<()> {
+    let dgram = std::os::unix::net::UnixDatagram::unbound()?;
+    dgram.send_to(payload.as_bytes(), socket)?;
+    Ok(())
+}
+
+/// Send `payload` to [`notify_socket`]. Returns `Ok(true)` when sent,
+/// `Ok(false)` when there is no socket to send to, so the caller can log
+/// "skipped" rather than error.
+pub fn sd_notify(payload: &str) -> std::io::Result<bool> {
+    let Some(socket) = notify_socket() else {
         return Ok(false);
     };
-    let path = PathBuf::from(&socket_path);
-    if path.as_os_str().to_string_lossy().starts_with('@') {
-        return Ok(false);
-    }
-    let dgram = std::os::unix::net::UnixDatagram::unbound()?;
-    dgram.send_to(notify_payload(main_pid).as_bytes(), &path)?;
+    sd_notify_to(&socket, payload)?;
     Ok(true)
+}
+
+/// Send the `sd_notify` `READY=1` + `MAINPID` datagram (NEW side, and
+/// every cold start), through [`sd_notify`].
+pub fn sd_notify_ready(main_pid: i32) -> std::io::Result<bool> {
+    sd_notify(&notify_payload(main_pid))
 }
 
 /// Quarantine a staged binary whose handoff failed by renaming it to
@@ -567,6 +801,9 @@ pub struct HandoffArgs {
     /// Automation-API listeners (bind address, FD) to hand over, when
     /// the node runs with `--automation-listen` (Story 10.3).
     pub automation_fds: Vec<(String, RawFd)>,
+    /// Stream sockets to hand over: the TCP listeners (Story 12.2 D-j)
+    /// and the UDP slot sockets (Story 12.11 D-e).
+    pub stream_fds: StreamHandoffFds,
     /// Full argv for the new binary, `argv[0]` first.
     pub child_argv: Vec<String>,
 }
@@ -623,6 +860,7 @@ pub async fn run_old_side_handoff(args: HandoffArgs) -> HandoffRun {
     let serve_port = args.management_port;
     let serve_cluster = args.cluster_fds.clone();
     let serve_automation = args.automation_fds.clone();
+    let serve_streams = args.stream_fds.clone();
     let serve_task = tokio::task::spawn_blocking(move || {
         serve_listener_fds_blocking(
             &serve_data_dir,
@@ -631,6 +869,7 @@ pub async fn run_old_side_handoff(args: HandoffArgs) -> HandoffRun {
             serve_port,
             &serve_cluster,
             &serve_automation,
+            &serve_streams,
         )
     });
 
@@ -665,9 +904,230 @@ pub async fn run_old_side_handoff(args: HandoffArgs) -> HandoffRun {
     }
 }
 
+// ---- The generation drain report (Story 12.11 D-g) ----
+//
+// The outgoing supervisor's registry dies with it, so what its drain did
+// travels to the new generation as a file: written once its workers are
+// gone, read by the new supervisor, which records the metrics and
+// deletes it.
+
+/// How long a new supervisor waits for its predecessor's drain report,
+/// and how old a report addressed to another process must be before a
+/// starting supervisor deletes it: the longest drain, the kill margin,
+/// and a minute for the old side to collect and write.
+pub const DRAIN_REPORT_WAIT: Duration = Duration::from_secs(
+    GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S as u64
+        + crate::startup::drain::WORKER_KILL_MARGIN.as_secs()
+        + 60,
+);
+
+/// How often the new supervisor looks for its predecessor's report.
+pub const DRAIN_REPORT_POLL: Duration = Duration::from_secs(1);
+
+const DRAIN_REPORT_PREFIX: &str = "drain-report.";
+const DRAIN_REPORT_SUFFIX: &str = ".json";
+const DRAIN_REPORT_TMP_SUFFIX: &str = ".json.tmp";
+
+/// `<data_dir>/upgrade/drain-report.<new_pid>.json`: the report the
+/// generation that handed over to `new_pid` writes for it.
+pub fn drain_report_path(data_dir: &Path, new_pid: u32) -> PathBuf {
+    upgrade_dir(data_dir).join(format!(
+        "{DRAIN_REPORT_PREFIX}{new_pid}{DRAIN_REPORT_SUFFIX}"
+    ))
+}
+
+/// How a generation's drain ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationDrainEnd {
+    /// Every worker ran out of traffic before the deadline.
+    Idle,
+    /// A worker reached the deadline and closed what was left.
+    Deadline,
+    /// A worker outlived the deadline and its margin and was SIGKILLed.
+    Killed,
+}
+
+impl GenerationDrainEnd {
+    /// Whether the drain reached `worker_drain_timeout_s` with traffic
+    /// still open, which `lorica_hot_upgrade_total{outcome="drain_timeout"}`
+    /// counts.
+    pub fn reached_the_deadline(self) -> bool {
+        matches!(
+            self,
+            GenerationDrainEnd::Deadline | GenerationDrainEnd::Killed
+        )
+    }
+
+    /// The token the summary log line uses, the serialized form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GenerationDrainEnd::Idle => "idle",
+            GenerationDrainEnd::Deadline => "deadline",
+            GenerationDrainEnd::Killed => "killed",
+        }
+    }
+}
+
+/// One stream's counts in a drain report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StreamDrainCounts {
+    /// Connections and sessions the upgrade ended, `drained_by_upgrade`.
+    pub closed: u64,
+    /// Those the upgrade marked draining that ended on their own.
+    pub finished: u64,
+}
+
+/// What an outgoing generation's drain did, as its supervisor writes it
+/// for the new one.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DrainReport {
+    /// The outgoing supervisor.
+    pub old_pid: u32,
+    /// The supervisor it handed over to, which the file is addressed to.
+    pub new_pid: u32,
+    /// `worker_drain_timeout_s` as read at the handoff.
+    pub drain_timeout_s: u64,
+    /// From the SIGTERM to the last worker's exit.
+    pub drain_secs: f64,
+    /// How the drain ended.
+    pub end: GenerationDrainEnd,
+    /// Workers that sent no `drained_end`: killed, crashed, or whose
+    /// channel was full. Their streams are counted from what they sent.
+    pub workers_unreported: u32,
+    /// HTTP requests in flight at the deadline, cut by the exits.
+    pub http_cut: u64,
+    /// Per stream id, summed over the workers.
+    pub streams: BTreeMap<String, StreamDrainCounts>,
+}
+
+/// Write `report` where its new supervisor reads it, 0600, through a
+/// temp file and a rename so the reader never sees half of it.
+pub fn write_drain_report(data_dir: &Path, report: &DrainReport) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let path = drain_report_path(data_dir, report.new_pid);
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec(report).map_err(std::io::Error::other)?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&body)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// The report addressed to `new_pid`, or `None` while there is none.
+pub fn read_drain_report(data_dir: &Path, new_pid: u32) -> std::io::Result<Option<DrainReport>> {
+    let body = match std::fs::read(drain_report_path(data_dir, new_pid)) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The pid a report file name is addressed to, the finished file or its
+/// temp file alike.
+fn drain_report_addressee(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix(DRAIN_REPORT_PREFIX)?;
+    let pid = rest
+        .strip_suffix(DRAIN_REPORT_TMP_SUFFIX)
+        .or_else(|| rest.strip_suffix(DRAIN_REPORT_SUFFIX))?;
+    pid.parse().ok()
+}
+
+/// Delete the report files left by a crash: those addressed to another
+/// process than `self_pid` and last written more than `max_age` ago. A
+/// younger one is never touched, since a chained upgrade's new
+/// supervisor may still be waiting for it. Returns what was deleted.
+pub fn remove_stale_drain_reports(
+    data_dir: &Path,
+    self_pid: u32,
+    max_age: Duration,
+) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(upgrade_dir(data_dir)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut removed = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(addressee) = name.to_str().and_then(drain_report_addressee) else {
+            continue;
+        };
+        if addressee == self_pid {
+            continue;
+        }
+        let age = entry
+            .metadata()?
+            .modified()?
+            .elapsed()
+            .unwrap_or(Duration::ZERO);
+        if age > max_age {
+            std::fs::remove_file(entry.path())?;
+            removed.push(entry.path());
+        }
+    }
+    Ok(removed)
+}
+
+/// What [`record_drain_report`] did with a report's streams.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordedDrain {
+    /// Streams whose counts were recorded.
+    pub recorded: Vec<String>,
+    /// Streams the node's table no longer holds: logged, not recorded,
+    /// so no series outlives its stream.
+    pub skipped: Vec<String>,
+}
+
+/// Record `report` in this process's registry, the new generation's:
+/// `lorica_hot_upgrade_stream_connections_total` for every stream `held`
+/// accepts, `lorica_hot_upgrade_drain_seconds`, and
+/// `lorica_hot_upgrade_total{outcome="drain_timeout"}` when the drain
+/// reached the deadline.
+pub fn record_drain_report(report: &DrainReport, held: impl Fn(&str) -> bool) -> RecordedDrain {
+    use lorica_api::metrics::{
+        observe_hot_upgrade_drain, record_hot_upgrade, record_hot_upgrade_stream_connections,
+        HotUpgradeStreamOutcome,
+    };
+
+    let mut out = RecordedDrain::default();
+    for (stream_id, counts) in &report.streams {
+        if !held(stream_id) {
+            out.skipped.push(stream_id.clone());
+            continue;
+        }
+        for outcome in HotUpgradeStreamOutcome::ALL {
+            let connections = match outcome {
+                HotUpgradeStreamOutcome::Drained => counts.closed,
+                HotUpgradeStreamOutcome::Finished => counts.finished,
+            };
+            record_hot_upgrade_stream_connections(stream_id, outcome, connections);
+        }
+        out.recorded.push(stream_id.clone());
+    }
+    observe_hot_upgrade_drain(report.drain_secs);
+    if report.end.reached_the_deadline() {
+        record_hot_upgrade(RollbackReason::DrainTimeout.metric_outcome());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::startup::fd_transfer::fixtures::{close_received, path_of, DescriptorFixture};
 
     #[test]
     fn partition_routes_cluster_listeners_by_role_key() {
@@ -773,6 +1233,7 @@ mod tests {
             9443,
             &[],
             &automation,
+            &no_streams(),
         );
         let (keys, fds) = table.serialize();
         let mut inherited = partition_inherited_fds(keys, fds, 9443).expect("partition succeeds");
@@ -801,7 +1262,7 @@ mod tests {
         assert_eq!(produced.len(), 1);
         assert_eq!(produced[0].0, bind.to_string());
 
-        let table = build_fds_table(&[], 12, 9443, &[], &produced);
+        let table = build_fds_table(&[], 12, 9443, &[], &produced, &no_streams());
         let (keys, fds) = table.serialize();
         let inherited = partition_inherited_fds(keys, fds, 9443).expect("partition succeeds");
         assert_eq!(inherited.automation, produced);
@@ -828,7 +1289,14 @@ mod tests {
                 32,
             ),
         ];
-        let table = build_fds_table(&[("0.0.0.0:8080".to_string(), 10)], 12, 9443, &cluster, &[]);
+        let table = build_fds_table(
+            &[("0.0.0.0:8080".to_string(), 10)],
+            12,
+            9443,
+            &cluster,
+            &[],
+            &no_streams(),
+        );
         let (keys, fds) = table.serialize();
         let mut inherited = partition_inherited_fds(keys, fds, 9443).expect("partition succeeds");
         assert_eq!(inherited.proxy, vec![("0.0.0.0:8080".to_string(), 10)]);
@@ -873,6 +1341,553 @@ mod tests {
     #[test]
     fn notify_payload_is_well_formed() {
         assert_eq!(notify_payload(4321), "READY=1\nMAINPID=4321\n");
+    }
+
+    #[test]
+    fn extend_timeout_payload_is_well_formed() {
+        assert_eq!(
+            extend_timeout_payload(30_000_000),
+            "EXTEND_TIMEOUT_USEC=30000000\n"
+        );
+    }
+
+    #[test]
+    fn a_stream_tcp_key_never_falls_into_the_proxy_set() {
+        // Same silent failure as the automation family: without its arm
+        // above the catch-all, a stream listener would be adopted as an
+        // HTTP proxy listener on the first hot upgrade.
+        let streams = vec![
+            StreamTcpFd {
+                stream_id: "6f1c1a52-5b0e-4f7e-9a51-1a7c5a1b2c3d".to_string(),
+                bind_gen: 7,
+                addr: "0.0.0.0:5432".parse().unwrap(),
+                fd: 60,
+            },
+            // An IPv6 address carries colons of its own, and the stream
+            // id is not validated: neither may confuse the split.
+            StreamTcpFd {
+                stream_id: "odd:id".to_string(),
+                bind_gen: u64::MAX,
+                addr: "[2001:db8::1]:6000".parse().unwrap(),
+                fd: 61,
+            },
+        ];
+        let table = build_fds_table(
+            &[("0.0.0.0:8080".to_string(), 10)],
+            12,
+            9443,
+            &[],
+            &[],
+            &tcp_streams(&streams),
+        );
+        let (keys, fds) = table.serialize();
+        let mut inherited = partition_inherited_fds(keys, fds, 9443).expect("partition succeeds");
+        assert_eq!(inherited.proxy, vec![("0.0.0.0:8080".to_string(), 10)]);
+        inherited.stream_tcp.sort_by_key(|s| s.fd);
+        assert_eq!(inherited.stream_tcp, streams);
+    }
+
+    /// The stream part of a table that holds no stream.
+    fn no_streams() -> StreamHandoffFds {
+        StreamHandoffFds::default()
+    }
+
+    /// The stream part of a table that holds the TCP listeners `tcp`.
+    fn tcp_streams(tcp: &[StreamTcpFd]) -> StreamHandoffFds {
+        StreamHandoffFds {
+            tcp: tcp.to_vec(),
+            udp: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_duplicate_stream_tcp_key_fails_the_pull() {
+        for bad in [
+            "stream-tcp:",
+            "stream-tcp:s1",
+            "stream-tcp:s1:notanumber:0.0.0.0:5432",
+            "stream-tcp:s1:7:not-an-address",
+            "stream-tcp::7:0.0.0.0:5432",
+        ] {
+            let err = partition_inherited_fds(vec![bad.to_string()], vec![70], 9443)
+                .expect_err("a malformed stream key must fail");
+            assert!(err.contains("malformed stream key"), "{bad}: {err}");
+        }
+        let key = stream_tcp_fds_key("s1", 7, "0.0.0.0:5432".parse().unwrap());
+        let err = partition_inherited_fds(vec![key.clone(), key], vec![71, 72], 9443)
+            .expect_err("duplicate stream key must fail");
+        assert!(err.contains("duplicate stream key"), "{err}");
+    }
+
+    /// Serve a table through `serve_listener_fds_blocking` and pull it
+    /// back through `pull_inherited_listeners`, as the outgoing and the
+    /// incoming supervisor do across a hot upgrade.
+    fn transfer_through_the_upgrade_socket(
+        proxy: &[(String, RawFd)],
+        management_fd: RawFd,
+        stream_tcp: &[StreamTcpFd],
+    ) -> InheritedListeners {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        let receiver_dir = data_dir.path().to_path_buf();
+        let receiver = std::thread::spawn(move || pull_inherited_listeners(&receiver_dir, 9443));
+        serve_listener_fds_blocking(
+            data_dir.path(),
+            proxy,
+            management_fd,
+            9443,
+            &[],
+            &[],
+            &tcp_streams(stream_tcp),
+        )
+        .expect("the old side serves the table");
+        receiver
+            .join()
+            .expect("the new side does not panic")
+            .expect("the new side pulls the table")
+    }
+
+    /// `proxy_count` proxy listeners and the management listener cross
+    /// the upgrade socket, each received descriptor naming the file sent
+    /// under its key.
+    fn assert_proxy_table_round_trips(proxy_count: usize) {
+        let fixture = DescriptorFixture::new(proxy_count + 1);
+        let proxy: Vec<(String, RawFd)> = (0..proxy_count)
+            .map(|i| (format!("192.0.2.10:{}", 10_000 + i), fixture.fd(i)))
+            .collect();
+        let inherited = transfer_through_the_upgrade_socket(&proxy, fixture.fd(proxy_count), &[]);
+
+        let management = inherited.management.expect("management listener received");
+        assert_eq!(path_of(management), fixture.path(proxy_count));
+        close_received(management);
+        assert_eq!(
+            inherited.proxy.len(),
+            proxy_count,
+            "every proxy listener received"
+        );
+        for (key, fd) in inherited.proxy {
+            let i = proxy
+                .iter()
+                .position(|(sent, _)| *sent == key)
+                .unwrap_or_else(|| panic!("received key `{key}` was never sent"));
+            assert_eq!(path_of(fd), fixture.path(i), "descriptor of `{key}`");
+            close_received(fd);
+        }
+    }
+
+    #[test]
+    fn a_table_of_33_descriptors_crosses_the_upgrade_socket() {
+        // 32 proxy listeners and the management one: one past the single
+        // message's receive buffer.
+        assert_proxy_table_round_trips(32);
+    }
+
+    #[test]
+    fn tables_of_1_32_and_1100_descriptors_cross_the_upgrade_socket() {
+        for total in [1, 32, 1_100] {
+            assert_proxy_table_round_trips(total - 1);
+        }
+    }
+
+    #[test]
+    fn a_table_whose_keys_exceed_2048_bytes_crosses_the_upgrade_socket() {
+        // 20 stream listeners keyed by long stream ids: well under the
+        // descriptor limit, well over the single message's key buffer.
+        let fixture = DescriptorFixture::new(21);
+        let streams: Vec<StreamTcpFd> = (0..20)
+            .map(|i| StreamTcpFd {
+                stream_id: format!("{i:02}-{}", "x".repeat(120)),
+                bind_gen: 7,
+                addr: SocketAddr::from(([192, 0, 2, 10], 5_000 + i as u16)),
+                fd: fixture.fd(i),
+            })
+            .collect();
+        let keys_len: usize = streams
+            .iter()
+            .map(|s| stream_tcp_fds_key(&s.stream_id, s.bind_gen, s.addr).len() + 1)
+            .sum();
+        assert!(keys_len > 2_048, "the fixture must overflow the key buffer");
+
+        let inherited = transfer_through_the_upgrade_socket(&[], fixture.fd(20), &streams);
+
+        let management = inherited.management.expect("management listener received");
+        assert_eq!(path_of(management), fixture.path(20));
+        close_received(management);
+        assert!(inherited.proxy.is_empty(), "{:?}", inherited.proxy);
+        assert_eq!(inherited.stream_tcp.len(), streams.len());
+        for received in inherited.stream_tcp {
+            let i = streams
+                .iter()
+                .position(|s| s.stream_id == received.stream_id)
+                .unwrap_or_else(|| {
+                    panic!("received stream `{}` was never sent", received.stream_id)
+                });
+            assert_eq!(received.bind_gen, streams[i].bind_gen);
+            assert_eq!(received.addr, streams[i].addr);
+            assert_eq!(path_of(received.fd), fixture.path(i));
+            close_received(received.fd);
+        }
+    }
+
+    /// Pull `transfer.sock` under `data_dir` as every release from 1.8.0
+    /// to 1.10.x does: the fork's `get_from_sock`, then that release's
+    /// partition, whose last arm files every key without a management,
+    /// cluster or automation prefix with the HTTP listeners. Returns the
+    /// keys it would serve as HTTP listeners, every received descriptor
+    /// closed.
+    fn pull_as_a_released_receiver(data_dir: &Path) -> Result<Vec<String>, String> {
+        let sock = transfer_sock_path(data_dir);
+        let mut fds = Fds::new();
+        fds.get_from_sock(sock.to_string_lossy().as_ref())
+            .map_err(|e| format!("{e:?}"))?;
+        let (keys, received) = fds.serialize();
+        received.into_iter().for_each(close_received);
+        Ok(keys
+            .into_iter()
+            .filter(|k| {
+                !["management:", "cluster:", "automation:"]
+                    .iter()
+                    .any(|prefix| k.starts_with(prefix))
+            })
+            .collect())
+    }
+
+    /// Serve `streams` with one proxy and the management listener to a
+    /// released receiver, returning what the old side and the receiver
+    /// each made of it.
+    fn hand_down_to_a_released_receiver(
+        fixture: &DescriptorFixture,
+        streams: &StreamHandoffFds,
+    ) -> (Result<(), String>, Result<Vec<String>, String>) {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        let receiver_dir = data_dir.path().to_path_buf();
+        let receiver = std::thread::spawn(move || pull_as_a_released_receiver(&receiver_dir));
+        let sent = serve_listener_fds_blocking(
+            data_dir.path(),
+            &[("0.0.0.0:8080".to_string(), fixture.fd(0))],
+            fixture.fd(1),
+            9443,
+            &[],
+            &[],
+            streams,
+        );
+        let pulled = receiver
+            .join()
+            .expect("the released receiver refuses without a panic");
+        (sent, pulled)
+    }
+
+    #[test]
+    fn a_released_receiver_never_takes_a_stream_socket_for_an_http_listener() {
+        // The hot downgrade to 1.10.7 with one TCP stream bound: a table
+        // that small fits the legacy message, and 1.10.x would serve the
+        // stream's port as an HTTP listener. It must be refused instead,
+        // before any descriptor reaches the receiver, for TCP listeners
+        // and UDP slot sockets alike.
+        let tcp = StreamHandoffFds {
+            tcp: vec![StreamTcpFd {
+                stream_id: "6f1c1a52-5b0e-4f7e-9a51-1a7c5a1b2c3d".to_string(),
+                bind_gen: 1,
+                addr: "0.0.0.0:7801".parse().unwrap(),
+                fd: 0,
+            }],
+            udp: Vec::new(),
+        };
+        let udp = StreamHandoffFds {
+            tcp: Vec::new(),
+            udp: vec![StreamUdpFd {
+                stream_id: "6f1c1a52-5b0e-4f7e-9a51-1a7c5a1b2c3d".to_string(),
+                bind_gen: 1,
+                slot: 0,
+                addr: "0.0.0.0:5353".parse().unwrap(),
+                fd: 0,
+            }],
+        };
+        for mut streams in [tcp, udp] {
+            let fixture = DescriptorFixture::new(3);
+            streams.tcp.iter_mut().for_each(|s| s.fd = fixture.fd(2));
+            streams.udp.iter_mut().for_each(|s| s.fd = fixture.fd(2));
+            let (sent, pulled) = hand_down_to_a_released_receiver(&fixture, &streams);
+            assert_eq!(pulled, Err("EINVAL".to_string()), "{streams:?}");
+            let err = sent.expect_err("the released receiver acknowledges nothing");
+            assert!(err.contains("before 1.11.0"), "{err}");
+            assert_eq!(
+                fixture.open_descriptors(),
+                3,
+                "no descriptor reached the receiver"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_without_streams_still_hands_down_to_a_released_receiver() {
+        // Every family a released receiver knows still goes as the legacy
+        // message, so a node without streams keeps its hot downgrade.
+        let fixture = DescriptorFixture::new(2);
+        let (sent, pulled) = hand_down_to_a_released_receiver(&fixture, &no_streams());
+        sent.expect("the released receiver takes the table");
+        assert_eq!(pulled, Ok(vec!["0.0.0.0:8080".to_string()]));
+    }
+
+    #[test]
+    fn only_the_families_released_receivers_know_take_the_legacy_message() {
+        let addr: SocketAddr = "0.0.0.0:7801".parse().unwrap();
+        for known in [
+            "0.0.0.0:8080".to_string(),
+            "[::]:8443".to_string(),
+            management_fds_key(9443),
+            cluster_fds_key(ClusterListenerRole::Operational, "192.0.2.10:9444"),
+            cluster_fds_key(ClusterListenerRole::Enrollment, "[2001:db8::1]:9445"),
+            automation_fds_key("192.0.2.10:9600"),
+        ] {
+            assert!(legacy_receivers_file(&known), "{known}");
+        }
+        for unknown in [
+            stream_tcp_fds_key("s1", 1, addr),
+            stream_udp_fds_key("s1", 1, 0, addr),
+            "mystery:192.0.2.10:1".to_string(),
+        ] {
+            assert!(!legacy_receivers_file(&unknown), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_stream_udp_key_never_falls_into_the_proxy_set() {
+        let slots = vec![
+            StreamUdpFd {
+                stream_id: "6f1c1a52-5b0e-4f7e-9a51-1a7c5a1b2c3d".to_string(),
+                bind_gen: 3,
+                slot: 0,
+                addr: "0.0.0.0:53".parse().unwrap(),
+                fd: 80,
+            },
+            StreamUdpFd {
+                stream_id: "6f1c1a52-5b0e-4f7e-9a51-1a7c5a1b2c3d".to_string(),
+                bind_gen: 3,
+                slot: 1,
+                addr: "0.0.0.0:53".parse().unwrap(),
+                fd: 81,
+            },
+            // The stream id is not validated and an IPv6 address carries
+            // colons of its own: neither may confuse the split.
+            StreamUdpFd {
+                stream_id: "odd:1:2".to_string(),
+                bind_gen: u64::MAX,
+                slot: u32::MAX,
+                addr: "[2001:db8::1]:6000".parse().unwrap(),
+                fd: 82,
+            },
+        ];
+        // Through the producer, as `HandoffArgs::stream_fds` carries them.
+        let streams = StreamHandoffFds {
+            tcp: Vec::new(),
+            udp: slots.clone(),
+        };
+        let table = build_fds_table(
+            &[("0.0.0.0:8080".to_string(), 10)],
+            12,
+            9443,
+            &[],
+            &[],
+            &streams,
+        );
+        let (keys, fds) = table.serialize();
+        let mut inherited = partition_inherited_fds(keys, fds, 9443).expect("partition succeeds");
+        assert_eq!(inherited.proxy, vec![("0.0.0.0:8080".to_string(), 10)]);
+        assert!(inherited.stream_tcp.is_empty());
+        inherited.stream_udp.sort_by_key(|s| s.fd);
+        assert_eq!(inherited.stream_udp, slots);
+    }
+
+    fn report(new_pid: u32, end: GenerationDrainEnd) -> DrainReport {
+        DrainReport {
+            old_pid: 100,
+            new_pid,
+            drain_timeout_s: 120,
+            drain_secs: 42.5,
+            end,
+            workers_unreported: 1,
+            http_cut: 3,
+            streams: BTreeMap::from([
+                (
+                    "s1211c-db".to_string(),
+                    StreamDrainCounts {
+                        closed: 2,
+                        finished: 5,
+                    },
+                ),
+                (
+                    "s1211c-gone".to_string(),
+                    StreamDrainCounts {
+                        closed: 1,
+                        finished: 0,
+                    },
+                ),
+            ]),
+        }
+    }
+
+    #[test]
+    fn a_drain_report_round_trips_through_its_file_owner_only() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        assert_eq!(read_drain_report(data_dir.path(), 4242).unwrap(), None);
+
+        let sent = report(4242, GenerationDrainEnd::Deadline);
+        let path = write_drain_report(data_dir.path(), &sent).expect("the report is written");
+
+        assert_eq!(path, drain_report_path(data_dir.path(), 4242));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            read_drain_report(data_dir.path(), 4242).unwrap(),
+            Some(sent)
+        );
+        assert_eq!(
+            read_drain_report(data_dir.path(), 4243).unwrap(),
+            None,
+            "a report is read by the process it is addressed to only"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(upgrade_dir(data_dir.path()))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temp file left: {leftovers:?}");
+    }
+
+    #[test]
+    fn a_drain_report_end_serializes_as_its_token() {
+        for end in [
+            GenerationDrainEnd::Idle,
+            GenerationDrainEnd::Deadline,
+            GenerationDrainEnd::Killed,
+        ] {
+            assert_eq!(
+                serde_json::to_value(end).unwrap(),
+                serde_json::Value::from(end.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn stale_report_deletion_spares_a_young_file_and_our_own() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        let age = |path: &Path, ago: Duration| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - ago)
+                .unwrap();
+        };
+        let old_other =
+            write_drain_report(data_dir.path(), &report(11, GenerationDrainEnd::Idle)).unwrap();
+        let young_other =
+            write_drain_report(data_dir.path(), &report(12, GenerationDrainEnd::Idle)).unwrap();
+        let old_own =
+            write_drain_report(data_dir.path(), &report(13, GenerationDrainEnd::Idle)).unwrap();
+        let old_tmp = upgrade_dir(data_dir.path()).join("drain-report.14.json.tmp");
+        std::fs::write(&old_tmp, b"{").unwrap();
+        let unrelated = upgrade_dir(data_dir.path()).join("lorica.failed.1");
+        std::fs::write(&unrelated, b"x").unwrap();
+        for path in [&old_other, &old_own, &old_tmp, &unrelated] {
+            age(path, DRAIN_REPORT_WAIT + Duration::from_secs(60));
+        }
+        age(&young_other, DRAIN_REPORT_WAIT - Duration::from_secs(60));
+
+        let mut removed =
+            remove_stale_drain_reports(data_dir.path(), 13, DRAIN_REPORT_WAIT).unwrap();
+
+        removed.sort();
+        let mut expected = vec![old_other, old_tmp];
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert!(
+            young_other.exists(),
+            "a chained upgrade may still wait for it"
+        );
+        assert!(old_own.exists(), "this process's own report is never stale");
+        assert!(unrelated.exists());
+        assert_eq!(
+            remove_stale_drain_reports(Path::new("/nonexistent/s1211c"), 1, DRAIN_REPORT_WAIT)
+                .unwrap(),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    fn drain_timeout_count() -> u64 {
+        lorica_api::metrics::hot_upgrade_value(RollbackReason::DrainTimeout.metric_outcome())
+    }
+
+    #[test]
+    fn a_report_records_its_streams_and_drain_timeout_follows_its_end() {
+        use lorica_api::metrics::{hot_upgrade_stream_connections_value, HotUpgradeStreamOutcome};
+        // The only test of this binary that records `drain_timeout`: the
+        // deltas below are this test's own.
+        for (end, ticks) in [
+            (GenerationDrainEnd::Idle, 0),
+            (GenerationDrainEnd::Deadline, 1),
+            (GenerationDrainEnd::Killed, 1),
+        ] {
+            let before = drain_timeout_count();
+            let drained_before =
+                hot_upgrade_stream_connections_value("s1211c-db", HotUpgradeStreamOutcome::Drained)
+                    .unwrap_or(0);
+            let finished_before = hot_upgrade_stream_connections_value(
+                "s1211c-db",
+                HotUpgradeStreamOutcome::Finished,
+            )
+            .unwrap_or(0);
+
+            let recorded = record_drain_report(&report(7, end), |id| id == "s1211c-db");
+
+            assert_eq!(recorded.recorded, vec!["s1211c-db".to_string()]);
+            assert_eq!(recorded.skipped, vec!["s1211c-gone".to_string()]);
+            assert_eq!(drain_timeout_count() - before, ticks, "{end:?}");
+            assert_eq!(
+                hot_upgrade_stream_connections_value("s1211c-db", HotUpgradeStreamOutcome::Drained),
+                Some(drained_before + 2),
+                "drained counts the report's closed"
+            );
+            assert_eq!(
+                hot_upgrade_stream_connections_value(
+                    "s1211c-db",
+                    HotUpgradeStreamOutcome::Finished
+                ),
+                Some(finished_before + 5),
+                "finished counts the report's finished"
+            );
+            assert_eq!(
+                hot_upgrade_stream_connections_value(
+                    "s1211c-gone",
+                    HotUpgradeStreamOutcome::Drained
+                ),
+                None,
+                "a stream the table no longer holds is not recorded"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_duplicate_stream_udp_key_fails_the_pull() {
+        for bad in [
+            "stream-udp:",
+            "stream-udp:s1",
+            "stream-udp:s1:3:0.0.0.0:53",
+            "stream-udp:s1:x:0:0.0.0.0:53",
+            "stream-udp:s1:3:x:0.0.0.0:53",
+            "stream-udp:s1:3:-1:0.0.0.0:53",
+            "stream-udp:s1:3:4294967296:0.0.0.0:53",
+            "stream-udp:s1:3:0:not-an-address",
+            "stream-udp::3:0:0.0.0.0:53",
+        ] {
+            let err = partition_inherited_fds(vec![bad.to_string()], vec![90], 9443)
+                .expect_err("a malformed UDP stream key must fail");
+            assert!(err.contains("malformed UDP stream key"), "{bad}: {err}");
+        }
+        let key = stream_udp_fds_key("s1", 3, 0, "0.0.0.0:53".parse().unwrap());
+        let err = partition_inherited_fds(vec![key.clone(), key], vec![91, 92], 9443)
+            .expect_err("duplicate UDP stream key must fail");
+        assert!(err.contains("duplicate UDP stream key"), "{err}");
     }
 
     #[test]

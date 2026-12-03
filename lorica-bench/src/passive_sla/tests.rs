@@ -62,6 +62,10 @@ fn example_route() -> lorica_config::models::Route {
         cors_allowed_methods: Vec::new(),
         cors_max_age_s: None,
         compression_enabled: false,
+        compression_encodings: lorica_config::models::default_compression_encodings(),
+        compression_gzip_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_brotli_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_zstd_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
         retry_attempts: None,
         cache_enabled: false,
         cache_ttl_s: 300,
@@ -173,6 +177,66 @@ fn test_collector_record_and_flush() {
 }
 
 #[test]
+fn a_finished_minute_reaches_the_store_when_the_next_one_starts_before_the_flush() {
+    let collector = SlaCollector::new();
+    let store = ConfigStore::open_in_memory().expect("test setup: open in-memory store");
+    let now = current_bucket_start();
+    let finished = now - chrono::Duration::minutes(1);
+
+    collector.record_at("route-1", 200, 10, finished);
+    collector.record_at("route-1", 200, 20, finished);
+    // The next minute's first request lands before the flush task runs.
+    collector.record_at("route-1", 200, 30, now);
+
+    assert_eq!(super::persistence::flush_before(&collector, &store, now), 1);
+    let stored = store
+        .query_sla_buckets("route-1", &finished, &now, "passive")
+        .expect("query");
+    assert_eq!(stored.len(), 1, "the finished minute is stored");
+    assert_eq!(stored[0].request_count, 2);
+
+    let next = now + chrono::Duration::minutes(1);
+    assert_eq!(
+        super::persistence::flush_before(&collector, &store, next),
+        1,
+        "the started minute is kept for the next flush"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_flush_task_ends_and_flushes_the_open_minute() {
+    let collector = std::sync::Arc::new(SlaCollector::new());
+    let store = std::sync::Arc::new(tokio::sync::Mutex::new(
+        ConfigStore::open_in_memory().expect("test setup: open in-memory store"),
+    ));
+    let now = current_bucket_start();
+    collector.record_at("route-open", 200, 10, now);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+
+    let task = collector.start_flush_task(std::sync::Arc::clone(&store), None, async move {
+        let _ = stopped.await;
+    });
+    stop.send(()).expect("the task listens");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the task ends on its stop")
+        .expect("the task does not panic");
+    let stored = store
+        .lock()
+        .await
+        .query_sla_buckets(
+            "route-open",
+            &now,
+            &(now + chrono::Duration::minutes(1)),
+            "passive",
+        )
+        .expect("query");
+    assert_eq!(stored.len(), 1, "the open minute is stored");
+    assert_eq!(stored[0].request_count, 1);
+}
+
+#[test]
 fn test_collector_default_success_criteria() {
     let collector = SlaCollector::new();
     assert!(collector.is_success("any", 200, 100));
@@ -200,6 +264,50 @@ fn test_collector_custom_success_criteria() {
     assert!(collector.is_success("r1", 200, 100));
     assert!(!collector.is_success("r1", 301, 100)); // 3xx not in range
     assert!(!collector.is_success("r1", 200, 300)); // too slow
+}
+
+#[test]
+fn an_upstream_failure_is_a_failure_even_where_the_success_range_would_accept_its_status() {
+    let collector = SlaCollector::new();
+    let store = ConfigStore::open_in_memory().expect("test setup: open in-memory store");
+    let wide_open = SlaConfig {
+        route_id: "r1".to_string(),
+        target_pct: 99.0,
+        max_latency_ms: 10_000,
+        success_status_min: 100,
+        success_status_max: 599,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    collector.set_sla_config("r1", wide_open);
+    assert!(
+        collector.is_success("r1", 502, 100),
+        "test setup: the range accepts the 502 the proxy writes"
+    );
+
+    collector.record("r1", 200, 40);
+    collector.record_upstream_failure("r1", 100);
+    collector.flush_all(&store);
+
+    let start = current_bucket_start();
+    let stored = store
+        .query_sla_buckets(
+            "r1",
+            &(start - chrono::Duration::minutes(1)),
+            &(start + chrono::Duration::minutes(1)),
+            "passive",
+        )
+        .expect("query");
+    // Summed: the two records may straddle a minute boundary.
+    let total = |field: fn(&SlaBucket) -> i64| stored.iter().map(field).sum::<i64>();
+    assert_eq!(total(|b| b.request_count), 2);
+    assert_eq!(total(|b| b.success_count), 1);
+    assert_eq!(total(|b| b.error_count), 1);
+    assert_eq!(
+        stored.iter().map(|b| b.latency_max_ms).max(),
+        Some(100),
+        "its latency is kept"
+    );
 }
 
 #[test]

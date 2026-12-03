@@ -5,6 +5,20 @@
 **Status:** Draft
 **Version:** 1.0
 
+> **Status: the v1.0 planning blueprint, kept as written and not
+> maintained.** It predates every release: the crate list, the data
+> models, the endpoints and the source tree below are the v1.0 design,
+> and the planes, crates and listeners added since (the cluster plane,
+> the automation plane and its MCP server, AD CS, the fleet runtime,
+> the layer-4 stream plane) are absent from it. The maintained
+> architecture is the sharded set under
+> [docs/architecture/](architecture/index.md): start with
+> [source-tree.md](architecture/source-tree.md) for the crates,
+> [component-architecture.md](architecture/component-architecture.md)
+> for how they connect, and
+> [data-models-and-schema-changes.md](architecture/data-models-and-schema-changes.md)
+> for where the schema actually lives.
+
 ---
 
 ## 1. Introduction
@@ -411,7 +425,7 @@ graph TB
 
 **API Integration Strategy:** REST API over HTTPS on the management port. JSON request/response bodies. All state mutations go through the API - the dashboard and any future CLI are pure consumers.
 
-**Authentication:** Session-based. Login returns an HTTP-only secure cookie. Sessions stored in-memory with configurable timeout (default: 30 minutes). Rate limiting on login endpoint (5 attempts per minute).
+**Authentication:** Session-based. Login returns an HTTP-only secure cookie. Sessions are stored in SQLite (`sessions` table) with an in-memory cache in front, so they survive a restart. The idle timeout is a fixed 30 minutes (`SESSION_TIMEOUT_MINUTES` in `lorica-api/src/middleware/auth.rs`), slid by every request the user makes; a request marked `X-Lorica-Background: 1` (a dashboard poll) is checked without renewing it. A session whose account must change its password (first run, admin reset) may only change it, read `/auth/me` and log out; everything else answers 403 `password_change_required`. Rate limiting on login endpoint (5 attempts per minute).
 
 **Versioning:** API path prefix `/api/v1/`. Version bump only on breaking changes. Non-breaking additions (new fields, new endpoints) don't require version bump.
 
@@ -437,7 +451,7 @@ graph TB
 ```
 
 **PUT /api/v1/auth/password**
-- **Purpose:** Change admin password (required on first login)
+- **Purpose:** Change the signed-in account's password (every role; required on first login and after an admin reset, enforced by the server)
 - **Request:**
 ```json
 {

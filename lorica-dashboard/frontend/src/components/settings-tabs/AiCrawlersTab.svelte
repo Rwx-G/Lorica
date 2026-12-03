@@ -2,10 +2,15 @@
   import { onMount } from 'svelte';
   import {
     api,
+    type AiBotSpoofedFallback,
     type BuiltinCrawler,
     type CustomCrawler,
     type AiCrawlerTestResponse,
+    type SettingsFieldBounds,
   } from '../../lib/api';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
   import {
     crawlerToEdit,
     editToBody,
@@ -16,15 +21,49 @@
     type CrawlerEditState,
   } from '../../lib/ai-crawlers';
   import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { canWrite } from '../../lib/auth';
+
+  /** The two global settings this section edits beside the registry. */
+  interface AiCrawlerPolicyForm {
+    ai_bot_treat_spoofed_as: AiBotSpoofedFallback;
+    ai_bot_inject_headers: boolean;
+  }
 
   interface Props {
     expanded: boolean;
     toggleSection: () => void;
+    /** The settings form, or null while the settings are not loaded. */
+    settingsForm?: AiCrawlerPolicyForm | null;
+    schema?: SettingsFieldBounds;
+    settingsSaving?: boolean;
+    settingsError?: string;
+    dirty?: boolean;
+    onSave?: () => void | Promise<void>;
   }
 
-  let { expanded, toggleSection }: Props = $props();
+  let {
+    expanded,
+    toggleSection,
+    settingsForm = $bindable(null),
+    schema = {},
+    settingsSaving = false,
+    settingsError = '',
+    dirty = false,
+    onSave = () => {},
+  }: Props = $props();
+
+  // Names the open dialog after its title (aria-labelledby).
+  const dialogTitleId = $props.id();
+
+  // The choices the server publishes, so a fallback it gains is offered
+  // here; before the schema loads, the stored value is the only one.
+  const spoofedChoices = $derived.by((): string[] => {
+    const published = schema.ai_bot_treat_spoofed_as?.choices ?? [];
+    const current = settingsForm?.ai_bot_treat_spoofed_as;
+    return current && !published.includes(current) ? [...published, current] : published;
+  });
 
   let builtins = $state<BuiltinCrawler[]>([]);
   let customs = $state<CustomCrawler[]>([]);
@@ -113,6 +152,7 @@
         : await api.createAiCrawlerCustom(body);
     if (res.error) {
       formError = res.error.message;
+      showToast(`Failed to save the crawler: ${res.error.message}`, 'error');
       saving = false;
       return;
     }
@@ -132,22 +172,24 @@
     body.enabled = !c.enabled;
     const res = await api.updateAiCrawlerCustom(c.id, body);
     if (res.error) {
-      showToast(res.error.message, 'error');
+      showToast(`Failed to update ${c.name}: ${res.error.message}`, 'error');
     } else {
       customs = customs.map((x) => (x.id === c.id ? (res.data ?? x) : x));
+      showToast(`Crawler ${c.name} ${body.enabled ? 'enabled' : 'disabled'}`, 'success');
     }
   }
 
   async function confirmDelete(): Promise<void> {
     if (deletingId === null) return;
     const id = deletingId;
+    deletingId = null;
     const res = await api.deleteAiCrawlerCustom(id);
     if (res.error) {
-      showToast(res.error.message, 'error');
+      showToast(`Failed to delete the crawler: ${res.error.message}`, 'error');
     } else {
       customs = customs.filter((x) => x.id !== id);
+      showToast('Crawler deleted', 'success');
     }
-    deletingId = null;
   }
 
   async function runTest(): Promise<void> {
@@ -172,7 +214,7 @@
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>AI Crawlers</h2>
+    <h2>AI crawlers</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
@@ -183,6 +225,48 @@
         Routes &gt; Advanced Configuration &gt; Protection &gt; AI crawler policy.
       </p>
 
+      {#if settingsForm}
+        <h3 class="settings-subheading">Global policy</h3>
+        {#if $settingsReadOnlyReason}
+          <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+        {/if}
+        <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+          <legend class="sr-only">AI crawler global policy</legend>
+        <div class="settings-form-row">
+          <div class="settings-field-head">
+            <label for="ai-bot-spoofed">Spoofed crawler fallback</label>
+            <ScopeBadge field="ai_bot_treat_spoofed_as" />
+          </div>
+          <select id="ai-bot-spoofed" bind:value={settingsForm.ai_bot_treat_spoofed_as}>
+            {#each spoofedChoices as choice (choice)}
+              <option value={choice}>{choice}</option>
+            {/each}
+          </select>
+          <span class="settings-hint">
+            What a request gets when its User-Agent names a crawler whose rDNS or
+            IP range verification then fails: <code>deny</code> refuses it,
+            <code>log</code> serves it and counts it as spoofed, <code>allow</code>
+            serves it silently. A route's AI crawler policy can override it.
+          </span>
+        </div>
+        <div class="settings-form-row">
+          <div class="settings-field-head">
+            <label class="settings-toggle" for="ai-bot-inject">
+              <input id="ai-bot-inject" type="checkbox" bind:checked={settingsForm.ai_bot_inject_headers} />
+              <span>Tell backends about verified crawlers</span>
+            </label>
+            <ScopeBadge field="ai_bot_inject_headers" />
+          </div>
+          <span class="settings-hint">
+            Adds <code>X-Lorica-Verified-Bot</code> and
+            <code>X-Lorica-Bot-Verification</code> to the upstream request when a
+            crawler's verification passes.
+          </span>
+        </div>
+        </fieldset>
+        <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={false} {onSave} />
+      {/if}
+
       {#if loadError}
         <div class="settings-form-error">{loadError}</div>
       {/if}
@@ -190,7 +274,7 @@
         <p class="settings-hint">Loading...</p>
       {/if}
 
-      <h3>Built-in crawlers</h3>
+      <h3 class="settings-subheading">Built-in crawlers</h3>
       <div class="settings-table-wrap">
         <table class="settings-table">
           <thead>
@@ -221,7 +305,7 @@
         </table>
       </div>
 
-      <h3>Custom crawlers</h3>
+      <h3 class="settings-subheading">Custom crawlers</h3>
       <div class="settings-table-wrap">
         <table class="settings-table settings-table-wide">
           <thead>
@@ -282,9 +366,9 @@
 
 <!-- Create / edit form modal -->
 {#if showForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }} role="dialog" aria-modal="true" tabindex="-1">
+  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3>{editingId !== null ? 'Edit' : 'Add'} Custom Crawler</h3>
+      <h3 id={dialogTitleId}>{editingId !== null ? 'Edit' : 'Add'} Custom Crawler</h3>
 
       <div class="settings-form-row">
         <label for="crawler-name">Name <span class="settings-required">*</span></label>
@@ -333,7 +417,7 @@
         <label for="crawler-test-ua">Test pattern against a sample UA</label>
         <div class="test-row">
           <input id="crawler-test-ua" type="text" bind:value={testUa} placeholder="Paste a User-Agent string" autocomplete="off" spellcheck="false" />
-          <button type="button" class="btn btn-cancel" onclick={runTest} disabled={testLoading}>{testLoading ? 'Testing...' : 'Test'}</button>
+          <button type="button" class="btn btn-secondary" onclick={runTest} disabled={testLoading}>{testLoading ? 'Testing...' : 'Test'}</button>
         </div>
         {#if testError}<span class="field-error" role="alert">{testError}</span>{/if}
         {#if testResult}
@@ -345,7 +429,8 @@
               Policy depends on the route; test from a route's Protection tab to see the applied policy.
             </span>
           {:else}
-            <span class="settings-hint test-result">No AI bot match{testResult.note ? ` - ${testResult.note}` : ''}</span>
+            <!-- The server's note for no match says the same words; it is added only when it says more. -->
+            <span class="settings-hint test-result">No AI bot match{testResult.note && testResult.note !== 'No AI bot match' ? ` - ${testResult.note}` : ''}</span>
           {/if}
         {/if}
       </div>
@@ -369,14 +454,6 @@
 {/if}
 
 <style>
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
-
   .badge {
     display: inline-block;
     padding: 0.125rem 0.5rem;
@@ -386,7 +463,7 @@
   }
   .badge-verify {
     background: var(--color-primary-subtle);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
     cursor: help;
   }
 
@@ -425,5 +502,4 @@
   .test-result { margin-top: 0.375rem; color: var(--color-text); }
   .test-result-note { margin-top: 0.25rem; color: var(--color-text-muted); font-size: var(--text-xs); }
 
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
 </style>

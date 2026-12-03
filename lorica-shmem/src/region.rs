@@ -25,15 +25,17 @@
 //!       16    hash_key[0]        u64                       8
 //!       24    hash_key[1]        u64                       8
 //!       32    _pad0              [u8; 32]                 32
-//!       64    waf_flood          AtomicHashTable<N>   N * 64
+//!       64    rate_counters      AtomicHashTable<N>   N * 64
 //!      ...    waf_auto_ban       AtomicHashTable<N>   N * 64
+//!      ...    stream_breakers    BreakerStates        B * 32
 //! ```
 //!
 //! The padding to offset 64 is enforced by `#[repr(C, align(64))]` on
-//! both this struct and `AtomicHashTable`. N is fixed at compile time
-//! to [`WAF_SLOTS`]; any change to N, to the struct layout, or to the
-//! ABI of `Slot` must bump [`LAYOUT_VERSION`] and be documented in
-//! `docs/BUMP-CHECKLIST.md`.
+//! this struct, `AtomicHashTable` and `BreakerStates`. N is fixed at
+//! compile time to [`WAF_SLOTS`] and B to
+//! [`BREAKER_SLOTS`](crate::BREAKER_SLOTS); any change to either, to the
+//! struct layout, or to the ABI of `Slot` or `BreakerCell` must bump
+//! [`LAYOUT_VERSION`] and be documented in `docs/BUMP-CHECKLIST.md`.
 
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
@@ -41,6 +43,7 @@ use nix::errno::Errno;
 use nix::sys::mman::{mmap, MapFlags, ProtFlags};
 use std::num::NonZeroUsize;
 
+use crate::breaker::{BreakerKey, BreakerStates};
 use crate::hash::random_key;
 use crate::table::AtomicHashTable;
 
@@ -49,13 +52,23 @@ use crate::table::AtomicHashTable;
 pub const MAGIC: u64 = 0x4c4f_5249_4341_5348;
 
 /// Current layout version. Bumped on any change to the binary ABI of
-/// [`SharedRegion`] or its tables.
-pub const LAYOUT_VERSION: u32 = 1;
+/// [`SharedRegion`] or its tables. Version 2 (1.11.0) appended
+/// [`SharedRegion::stream_breakers`].
+pub const LAYOUT_VERSION: u32 = 2;
 
-/// Number of slots per WAF table. Must be a power of two. 128 Ki slots
-/// ≈ 8 MiB per table, 16 MiB for both. At 50 % load factor this covers
-/// ~64 Ki concurrent live IPs per table, more than any single-node
-/// Lorica deployment expects.
+/// Number of slots per WAF table, 64 bytes each. Must be a power of two.
+///
+/// A table is sized to hold live keys in half its slots: for the
+/// auto-ban table, one key per client address with a WAF violation in
+/// the last [`DEFAULT_STALE_AFTER`](crate::DEFAULT_STALE_AFTER), and
+/// for the rate counters, one key per client and per minute with a
+/// rate-limit violation over the same span, plus one per second of
+/// proxy-wide request count, since idle keys are evicted. Up to that load a key is refused with
+/// [`SATURATED`](crate::SATURATED) less than once in 100 000, the bound
+/// the table's fill test holds. Past it, refusals grow steeply with the
+/// load (see [`MAX_PROBE`](crate::MAX_PROBE)); they fail open and are
+/// counted on `lorica_waf_auto_ban_uncounted_total` and
+/// `lorica_rate_limit_auto_ban_uncounted_total`.
 pub const WAF_SLOTS: usize = 128 * 1024;
 const _: () = {
     assert!(WAF_SLOTS.is_power_of_two());
@@ -73,17 +86,32 @@ pub struct SharedRegion {
     /// read-only thereafter. Workers inherit it by mapping the same
     /// pages. Prevents HashDoS on the probe chain.
     pub hash_key: [u64; 2],
-    /// Explicit pad so `waf_flood` starts at a fresh 64-byte cache line.
+    /// Explicit pad so `rate_counters` starts at a fresh 64-byte cache line.
     _pad0: [u8; 32],
-    pub waf_flood: AtomicHashTable<WAF_SLOTS>,
+    /// Windowed counts shared by the workers, written and read through
+    /// [`WindowedCount`](crate::WindowedCount): each client's rate-limit
+    /// violations per minute, for the rate-limit auto-ban, and the
+    /// proxy's requests per second, for the flood defence.
+    ///
+    /// Named `waf_flood` until 1.11.0, for a per-client WAF flood count
+    /// that was designed and never built: no release ever wrote to it.
+    /// The rename moves no byte, so [`LAYOUT_VERSION`] stays.
+    pub rate_counters: AtomicHashTable<WAF_SLOTS>,
+    /// Each client's WAF violations, bumped by the workers, read and
+    /// reset by the supervisor's auto-ban.
     pub waf_auto_ban: AtomicHashTable<WAF_SLOTS>,
+    /// The stream circuit states the supervisor's breaker registry
+    /// publishes and the workers' stream admissions read (Story 12.3
+    /// D-g): written by the supervisor alone, keyed through
+    /// [`SharedRegion::breaker_key`].
+    pub stream_breakers: BreakerStates,
 }
 
 // Sanity-check layout at compile time so accidental reordering is caught.
 const _: () = {
     assert!(std::mem::align_of::<SharedRegion>() == 64);
     // Header (offsets 0..64) must be exactly one cache line wide.
-    assert!(std::mem::offset_of!(SharedRegion, waf_flood) == 64);
+    assert!(std::mem::offset_of!(SharedRegion, rate_counters) == 64);
 };
 
 /// Error returned when opening or creating the region.
@@ -180,6 +208,12 @@ impl SharedRegion {
     pub fn tagged(&self, raw: u64) -> u64 {
         crate::table::tagged_hash(crate::hash::siphash13_u64(self.hash_key, raw))
     }
+
+    /// The [`stream_breakers`](Self::stream_breakers) key of the circuit
+    /// of `backend` under `route_id`, hashed with this region's key.
+    pub fn breaker_key(&self, route_id: &str, backend: &str) -> BreakerKey {
+        BreakerKey::new(self.hash_key, route_id, backend)
+    }
 }
 
 /// # Safety
@@ -229,7 +263,7 @@ mod tests {
     fn supervisor_and_worker_see_same_hash_key() {
         let (sup, fd) = SharedRegion::create_supervisor().expect("create");
 
-        // Duplicate the fd so both sides hold their own OwnedFd. nix 0.31
+        // Duplicate the fd so both sides hold their own OwnedFd. nix's
         // `dup` takes an `AsFd` and yields an `OwnedFd`; `open_worker`
         // adopts a `RawFd`, so release ownership with `into_raw_fd`.
         let dup_fd = nix::unistd::dup(&fd).expect("dup").into_raw_fd();
@@ -244,20 +278,20 @@ mod tests {
     fn increment_via_region_propagates() {
         let (region, _fd) = SharedRegion::create_supervisor().expect("create");
         let h = region.tagged(0x10_20_30_40);
-        assert_eq!(region.waf_flood.increment(h, 1, 100), 1);
-        assert_eq!(region.waf_flood.increment(h, 4, 200), 5);
-        assert_eq!(region.waf_flood.read(h), Some(5));
+        assert_eq!(region.rate_counters.increment(h, 1, 100), 1);
+        assert_eq!(region.rate_counters.increment(h, 4, 200), 5);
+        assert_eq!(region.rate_counters.read(h), Some(5));
     }
 
     #[test]
-    fn flood_and_auto_ban_are_independent() {
+    fn rate_counters_and_auto_ban_are_independent() {
         let (region, _fd) = SharedRegion::create_supervisor().expect("create");
         let h = region.tagged(42);
-        region.waf_flood.increment(h, 10, 1);
+        region.rate_counters.increment(h, 10, 1);
         assert_eq!(region.waf_auto_ban.read(h), None);
         region.waf_auto_ban.increment(h, 1, 2);
         assert_eq!(region.waf_auto_ban.read(h), Some(1));
-        assert_eq!(region.waf_flood.read(h), Some(10));
+        assert_eq!(region.rate_counters.read(h), Some(10));
     }
 
     #[test]
@@ -279,11 +313,31 @@ mod tests {
     }
 
     #[test]
-    fn layout_is_exactly_16_mib_plus_header() {
-        // Two tables × 128 Ki slots × 64 B = 16 MiB. Plus the 64 B
-        // header cache line. Repr enforces; assert at runtime anyway.
-        let expected = 64 + 2 * WAF_SLOTS * 64;
+    fn layout_is_the_header_and_the_three_tables() {
+        // Two tables × 128 Ki slots × 64 B = 16 MiB, the breaker table's
+        // 32-byte cells, and the 64 B header cache line. Repr enforces;
+        // assert at runtime anyway.
+        let expected = 64 + 2 * WAF_SLOTS * 64 + crate::BREAKER_SLOTS * 32;
         assert_eq!(REGION_SIZE, expected);
+    }
+
+    #[test]
+    fn a_breaker_state_the_supervisor_publishes_reads_back_in_the_worker_mapping() {
+        use crate::BreakerState;
+        let (sup, fd) = SharedRegion::create_supervisor().expect("create");
+        let dup_fd = nix::unistd::dup(&fd).expect("dup").into_raw_fd();
+        let worker = unsafe { SharedRegion::open_worker(dup_fd) }.expect("worker open");
+        let key = worker.breaker_key("stream:s1", "192.0.2.10:5432");
+        assert_eq!(key, sup.breaker_key("stream:s1", "192.0.2.10:5432"));
+        assert_eq!(
+            worker.stream_breakers.lookup(key),
+            Some(BreakerState::Closed)
+        );
+        let open = BreakerState::Open {
+            until_ns: crate::now_ns() + 10_000_000_000,
+        };
+        assert!(sup.stream_breakers.publish(key, open));
+        assert_eq!(worker.stream_breakers.lookup(key), Some(open));
     }
 
     #[test]

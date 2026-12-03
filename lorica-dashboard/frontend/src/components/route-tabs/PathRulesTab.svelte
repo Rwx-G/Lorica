@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { RouteFormState, PathRuleFormState } from '../../lib/route-form';
+  import { numberInputText } from '../../lib/route-form';
   import type { BackendResponse } from '../../lib/api';
   import BackendCheckboxList from '../BackendCheckboxList.svelte';
   import {
@@ -293,7 +294,7 @@
                     id="pr-rps-{index}"
                     type="number"
                     min="1"
-                    bind:value={rule.rate_limit_rps}
+                    bind:value={() => rule.rate_limit_rps, (v) => { rule.rate_limit_rps = numberInputText(v); }}
                     placeholder="Inherit"
                     onchange={() => { form.path_rules = [...form.path_rules]; }}
                   />
@@ -305,7 +306,7 @@
                     id="pr-burst-{index}"
                     type="number"
                     min="1"
-                    bind:value={rule.rate_limit_burst}
+                    bind:value={() => rule.rate_limit_burst, (v) => { rule.rate_limit_burst = numberInputText(v); }}
                     placeholder="Inherit"
                     onchange={() => { form.path_rules = [...form.path_rules]; }}
                   />
@@ -337,7 +338,7 @@
                 type="number"
                 min="100"
                 max="599"
-                bind:value={rule.return_status}
+                bind:value={() => rule.return_status, (v) => { rule.return_status = numberInputText(v); }}
                 placeholder="e.g. 403, 404"
                 onchange={() => { form.path_rules = [...form.path_rules]; }}
               />
@@ -601,7 +602,7 @@
     font-weight: 600;
     text-transform: uppercase;
     background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
     margin-left: 0.375rem;
     vertical-align: middle;
   }

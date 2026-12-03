@@ -1,5 +1,51 @@
+<script module lang="ts">
+  import type { EntityDiff, ImportDiffResponse } from '../../lib/api';
+
+  /** One table of an import preview, as the preview lists it. */
+  export interface DiffSection {
+    key: string;
+    label: string;
+    diff: EntityDiff;
+  }
+
+  function isEntityDiff(value: unknown): value is EntityDiff {
+    if (typeof value !== 'object' || value === null) return false;
+    const fields = value as Record<string, unknown>;
+    return ['added', 'modified', 'removed'].every((name) => Array.isArray(fields[name]));
+  }
+
+  function hasEntityChanges(diff: EntityDiff): boolean {
+    return diff.added.length > 0 || diff.modified.length > 0 || diff.removed.length > 0;
+  }
+
+  /**
+   * Every table the preview answered with a change, in its order. Read
+   * from the answer rather than listed here: a table the server's diff
+   * gains (streams did, in 1.11.0) is previewed and applicable from the
+   * day it ships, instead of reading as "no changes".
+   *
+   * Exported for the test beside this file and for no other reason.
+   */
+  export function changedDiffSections(diff: ImportDiffResponse): DiffSection[] {
+    return Object.entries(diff)
+      .filter((entry): entry is [string, EntityDiff] => isEntityDiff(entry[1]))
+      .filter(([, entity]) => hasEntityChanges(entity))
+      .map(([key, entity]) => ({
+        key,
+        label: key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, ' '),
+        diff: entity,
+      }));
+  }
+
+  /** Whether applying the previewed import would change anything. */
+  export function diffHasChanges(diff: ImportDiffResponse): boolean {
+    return changedDiffSections(diff).length > 0 || diff.global_settings.changes.length > 0;
+  }
+</script>
+
 <script lang="ts">
-  import { api, type ImportDiffResponse } from '../../lib/api';
+  import { api } from '../../lib/api';
+  import { showToast } from '../../lib/toast';
   import { canWriteRole, isSuperAdmin } from '../../lib/auth';
 
   interface Props {
@@ -18,7 +64,6 @@
   let importDiff: ImportDiffResponse | null = $state(null);
   let importPreviewing = $state(false);
   let importApplying = $state(false);
-  let importSuccess = $state('');
   let importWarnings: string[] = $state([]);
 
   async function handleExport() {
@@ -27,6 +72,7 @@
     const res = await api.exportConfig();
     if (res.error) {
       exportError = res.error.message;
+      showToast(`Export failed: ${res.error.message}`, 'error');
     } else if (res.data) {
       const blob = new Blob([res.data], { type: 'application/toml' });
       const url = URL.createObjectURL(blob);
@@ -47,7 +93,6 @@
     importToml = await file.text();
     importDiff = null;
     importError = '';
-    importSuccess = '';
     importWarnings = [];
   }
 
@@ -62,6 +107,7 @@
     const res = await api.importPreview(importToml);
     if (res.error) {
       importError = res.error.message;
+      showToast(`Import preview failed: ${res.error.message}`, 'error');
     } else if (res.data) {
       importDiff = res.data;
     }
@@ -71,13 +117,13 @@
   async function applyImport() {
     importApplying = true;
     importError = '';
-    importSuccess = '';
     importWarnings = [];
     const res = await api.importConfig(importToml);
     if (res.error) {
       importError = res.error.message;
+      showToast(`Import failed: ${res.error.message}`, 'error');
     } else {
-      importSuccess = 'Configuration imported successfully.';
+      showToast('Configuration imported.', 'success');
       importWarnings = res.data?.warnings ?? [];
       importDiff = null;
       importToml = '';
@@ -94,21 +140,11 @@
     importFile = null;
   }
 
-  function diffHasChanges(diff: ImportDiffResponse): boolean {
-    const e = (d: { added: string[]; modified: string[]; removed: string[] }) =>
-      d.added.length > 0 || d.modified.length > 0 || d.removed.length > 0;
-    return (
-      e(diff.routes) || e(diff.backends) || e(diff.certificates) ||
-      e(diff.route_backends) || e(diff.notification_configs) ||
-      e(diff.user_preferences) || e(diff.users) ||
-      diff.global_settings.changes.length > 0
-    );
-  }
 </script>
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Configuration Export / Import</h2>
+    <h2>Configuration export / import</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
@@ -143,8 +179,9 @@
           <p class="settings-hint">Upload a TOML file to preview and apply changes.</p>
           {#if $isSuperAdmin && !importDiff}
             <div class="actions-center">
+              <!-- Visually hidden, not display:none, so Tab reaches it and the label shows its focus. -->
               <label class="file-input-label">
-                <input type="file" accept=".toml,text/plain" onchange={handleFileSelect} style="display:none" />
+                <input type="file" class="sr-only" accept=".toml,text/plain" onchange={handleFileSelect} />
                 {importFile ? importFile.name : 'Choose TOML file...'}
               </label>
             </div>
@@ -153,9 +190,6 @@
             {/if}
             {#if importError}
               <div class="settings-form-error">{importError}</div>
-            {/if}
-            {#if importSuccess}
-              <div class="form-success">{importSuccess}</div>
             {/if}
             {#if importWarnings.length > 0}
               <div class="import-warnings" role="alert">
@@ -183,42 +217,31 @@
           {#if !diffHasChanges(importDiff)}
             <p class="settings-empty-text">No changes detected - the imported configuration is identical to the current one.</p>
           {:else}
-            {@const sections = [
-              { label: 'Routes', diff: importDiff.routes },
-              { label: 'Backends', diff: importDiff.backends },
-              { label: 'Certificates', diff: importDiff.certificates },
-              { label: 'Route-Backend Links', diff: importDiff.route_backends },
-              { label: 'Notification Configs', diff: importDiff.notification_configs },
-              { label: 'User Preferences', diff: importDiff.user_preferences },
-              { label: 'Users', diff: importDiff.users },
-            ]}
-            {#each sections as sec (sec.label)}
-              {#if sec.diff.added.length > 0 || sec.diff.modified.length > 0 || sec.diff.removed.length > 0}
-                <div class="diff-section">
-                  <h4>{sec.label}</h4>
-                  {#if sec.diff.added.length > 0}
-                    <ul class="diff-list diff-added">
-                      {#each sec.diff.added as item, i (i)}
-                        <li>+ {item}</li>
-                      {/each}
-                    </ul>
-                  {/if}
-                  {#if sec.diff.modified.length > 0}
-                    <ul class="diff-list diff-modified">
-                      {#each sec.diff.modified as item, i (i)}
-                        <li>~ {item}</li>
-                      {/each}
-                    </ul>
-                  {/if}
-                  {#if sec.diff.removed.length > 0}
-                    <ul class="diff-list diff-removed">
-                      {#each sec.diff.removed as item, i (i)}
-                        <li>- {item}</li>
-                      {/each}
-                    </ul>
-                  {/if}
-                </div>
-              {/if}
+            {#each changedDiffSections(importDiff) as sec (sec.key)}
+              <div class="diff-section">
+                <h4>{sec.label}</h4>
+                {#if sec.diff.added.length > 0}
+                  <ul class="diff-list diff-added">
+                    {#each sec.diff.added as item, i (i)}
+                      <li>+ {item}</li>
+                    {/each}
+                  </ul>
+                {/if}
+                {#if sec.diff.modified.length > 0}
+                  <ul class="diff-list diff-modified">
+                    {#each sec.diff.modified as item, i (i)}
+                      <li>~ {item}</li>
+                    {/each}
+                  </ul>
+                {/if}
+                {#if sec.diff.removed.length > 0}
+                  <ul class="diff-list diff-removed">
+                    {#each sec.diff.removed as item, i (i)}
+                      <li>- {item}</li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
             {/each}
             {#if importDiff.global_settings.changes.length > 0}
               <div class="diff-section">
@@ -230,6 +253,16 @@
                 </ul>
               </div>
             {/if}
+          {/if}
+          {#if importDiff.warnings && importDiff.warnings.length > 0}
+            <div class="import-warnings" role="note" data-testid="import-preview-warnings">
+              <h4>The import would also report:</h4>
+              <ul>
+                {#each importDiff.warnings as warning, i (i)}
+                  <li>{warning}</li>
+                {/each}
+              </ul>
+            </div>
           {/if}
           {#if importError}
             <div class="settings-form-error">{importError}</div>
@@ -249,17 +282,11 @@
 </section>
 
 <style>
-  .form-success {
-    color: var(--color-green);
-    font-size: 0.8125rem;
-    margin: 0.5rem 0;
-  }
-
   .import-warnings {
     background: var(--color-orange-subtle);
     border: 1px solid var(--color-orange);
     border-radius: var(--radius-md);
-    color: var(--color-orange);
+    color: var(--color-orange-text);
     font-size: 0.8125rem;
     margin: 0.5rem 0;
     padding: 0.75rem 1rem;
@@ -286,6 +313,12 @@
     grid-template-columns: 1fr 1fr;
     gap: 1rem;
     margin-bottom: 1rem;
+  }
+
+  @media (max-width: 720px) {
+    .export-import-grid {
+      grid-template-columns: 1fr;
+    }
   }
 
   .diff-preview {
@@ -325,17 +358,17 @@
 
   .diff-added li {
     background: var(--color-green-subtle);
-    color: var(--color-green);
+    color: var(--color-green-text);
   }
 
   .diff-modified li {
     background: var(--color-orange-subtle);
-    color: var(--color-orange);
+    color: var(--color-orange-text);
   }
 
   .diff-removed li {
     background: var(--color-red-subtle);
-    color: var(--color-red);
+    color: var(--color-red-text);
   }
 
   .diff-actions {
@@ -363,6 +396,10 @@
     font-size: 0.875rem;
     cursor: pointer;
     transition: all 0.15s;
+  }
+  .file-input-label:focus-within {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
   }
   .file-input-label:hover {
     background: var(--color-bg-hover);

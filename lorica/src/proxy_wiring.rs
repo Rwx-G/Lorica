@@ -160,14 +160,22 @@ pub struct LoricaProxy {
     /// duration in seconds, ban reason). Bans expire after the
     /// route-specific `auto_ban_duration_s`.
     pub ban_list: Arc<lorica_api::ban::BanMap>,
-    /// Rate limit violation counter (per minute) for auto-ban decisions.
+    /// Rate limit violation counter (per minute) for auto-ban decisions,
+    /// in single-process mode. Worker mode counts in `shmem` instead, see
+    /// [`LoricaProxy::rate_limit_violation_earns_ban`].
     pub rate_violations: Arc<lorica_limits::rate::Rate>,
+    /// Rate-limit auto-bans this worker decided, waiting for the WAF
+    /// forwarder to send them to the supervisor, which applies them on
+    /// every worker. Never filled in single-process mode.
+    pub rate_limit_bans: Arc<RateLimitBanQueue>,
     /// Cumulative WAF block counter per IP for WAF auto-ban (single-process fallback).
     /// In multi-worker mode the supervisor counts globally and broadcasts BanIp commands.
     pub waf_violations: Arc<DashMap<String, AtomicU64>>,
     /// Per-route active connection counters for `max_connections` enforcement.
     pub route_connections: Arc<DashMap<String, Arc<AtomicU64>>>,
-    /// Global request rate tracker for flood detection and dashboard metrics.
+    /// Global request rate tracker for flood detection, in
+    /// single-process mode. Worker mode counts in `shmem` instead, see
+    /// [`LoricaProxy::count_request_for_flood_defence`].
     pub global_rate: Arc<lorica_limits::rate::Rate>,
     /// Cache hit counter for dashboard stats.
     pub cache_hits: Arc<AtomicU64>,
@@ -271,7 +279,7 @@ pub(crate) use forward_auth::{
 pub(crate) use forward_auth::{run_forward_auth_keyed, ForwardAuthOutcome};
 
 mod compression;
-use compression::{compresses_response, RESPONSE_COMPRESSION_LEVEL};
+use compression::{compresses_response, rewrite_may_apply, route_response_compression};
 
 pub mod mirror_rewrite;
 #[cfg(test)]
@@ -287,9 +295,10 @@ pub mod helpers;
 // because they're re-exported by integration tests under `tests/`
 // (canary_e2e_test, mtls_e2e_test).
 pub(crate) use helpers::{
-    cache_vary_for_request, downstream_ssl_digest, extract_host, forwarded_client, forwarded_proto,
-    host_without_port, path_after_strip, pick_consistent_hash, request_host, sanitize_html,
-    upstream_forwarded_for,
+    cache_vary_for_request, cors_allow_origin, downstream_ssl_digest, extract_host,
+    forwarded_client, forwarded_proto, host_without_port, path_after_strip, pick_consistent_hash,
+    request_host, route_upstream_attempts, sanitize_html, upstream_forwarded_for, vary_covers,
+    ForwardedClient,
 };
 pub use helpers::{
     canary_bucket, evaluate_mtls, mtls_refusal_status, route_client_cert, HandshakeName,
@@ -300,6 +309,7 @@ pub(crate) use helpers::{
     compute_cache_variance, match_header_rule_backends, pick_traffic_split_backends,
 };
 
+pub mod breaker_reports;
 pub mod engines;
 pub use engines::{BreakerAdmission, BreakerEngine, RateLimitEngine, VerdictCacheEngine};
 
@@ -325,10 +335,12 @@ pub mod ai_bot_merged;
 pub mod filters;
 #[cfg(test)]
 pub(crate) use filters::build_redirect_location;
-pub use filters::ip_to_shmem_key;
+pub use filters::{ip_to_shmem_key, RateLimitBan, RateLimitBanQueue};
 
 pub mod waf_body_budget;
 pub use waf_body_budget::{waf_body_budget, WAF_BODY_SCAN_DEFAULT_INFLIGHT_BYTES};
+
+pub mod sla_outcome;
 
 pub mod worker_rpc;
 #[cfg(test)]
@@ -356,10 +368,13 @@ impl LoricaProxy {
             waf_engine: Arc::new(WafEngine::new()),
             sla_collector,
             ban_list: Arc::new(DashMap::new()),
-            rate_violations: Arc::new(lorica_limits::rate::Rate::new(Duration::from_secs(60))),
+            rate_violations: Arc::new(lorica_limits::rate::Rate::new(
+                filters::RATE_LIMIT_VIOLATION_WINDOW,
+            )),
+            rate_limit_bans: Arc::new(RateLimitBanQueue::default()),
             waf_violations: Arc::new(DashMap::new()),
             route_connections: Arc::new(DashMap::new()),
-            global_rate: Arc::new(lorica_limits::rate::Rate::new(Duration::from_secs(1))),
+            global_rate: Arc::new(lorica_limits::rate::Rate::new(filters::FLOOD_RATE_WINDOW)),
             cache_hits: Arc::new(AtomicU64::new(0)),
             cache_misses: Arc::new(AtomicU64::new(0)),
             request_counts: Arc::new(DashMap::new()),
@@ -385,7 +400,9 @@ impl LoricaProxy {
     /// inserts a new entry (which is when `retain` runs); under a
     /// sustained password-spray with no successful logins the cache
     /// would grow until process restart. The task is registered with
-    /// the supplied `TaskTracker` so it drains on graceful shutdown.
+    /// the supplied `TaskTracker` and, like every periodic task here,
+    /// ends when the process's shutdown begins (`lorica_api::shutdown`),
+    /// so the exit drain does not wait on it.
     pub fn spawn_basic_auth_cache_prune(
         &self,
         tracker: &tokio_util::task::TaskTracker,
@@ -396,8 +413,7 @@ impl LoricaProxy {
         tracker.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await; // skip the immediate tick
-            loop {
-                ticker.tick().await;
+            while lorica_api::shutdown::tick(&mut ticker).await {
                 cache.retain(|_, t| t.elapsed() < AUTH_CACHE_TTL);
             }
         })
@@ -418,8 +434,7 @@ impl LoricaProxy {
         tracker.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.tick().await; // skip the immediate tick
-            loop {
-                ticker.tick().await;
+            while lorica_api::shutdown::tick(&mut ticker).await {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
@@ -451,8 +466,7 @@ impl LoricaProxy {
         tracker.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await; // skip the immediate tick
-            loop {
-                ticker.tick().await;
+            while lorica_api::shutdown::tick(&mut ticker).await {
                 engine.prune_idle(lorica_shmem::now_ns(), idle_ttl_ns);
             }
         })
@@ -489,8 +503,7 @@ impl LoricaProxy {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await; // skip the immediate tick
             let mut cursor = 0usize;
-            loop {
-                ticker.tick().await;
+            while lorica_api::shutdown::tick(&mut ticker).await {
                 let entries = rate_limit::collect_sync_batch(
                     &buckets,
                     &mut cursor,
@@ -827,8 +840,8 @@ impl ProxyHttp for LoricaProxy {
     type CTX = RequestCtx;
 
     fn init_downstream_modules(&self, modules: &mut lorica_core::modules::http::HttpModules) {
-        // Default compression module (disabled; per-route level set in
-        // response_compression_level)
+        // Default compression module (disabled; per-route compression is
+        // set in response_compression)
         modules.add_module(
             lorica_core::modules::http::compression::ResponseCompressionBuilder::enable(0),
         );
@@ -901,6 +914,8 @@ impl ProxyHttp for LoricaProxy {
             breaker_probe_backend: None,
             response_rewrite_state: None,
             response_rewrite_rules: None,
+            deferred_compression: None,
+            rewrite_compression: None,
             outgoing_traceparent: None,
             incoming_traceparent: None,
             traceparent_from_client: false,
@@ -1026,8 +1041,9 @@ impl ProxyHttp for LoricaProxy {
         async move {
             let config = self.config.load();
 
-            // Client IP resolution (direct TCP peer, or XFF behind a
-            // trusted proxy), first of all: it is never terminal, and
+            // Client IP resolution (the connection's client address, or
+            // XFF behind a trusted proxy on a connection that did not
+            // come through a PROXY header), first of all: it is never terminal, and
             // every stage that can answer the request, the access log
             // and the console line read the address it stamps on ctx,
             // so all of them name the same client.
@@ -1065,7 +1081,10 @@ impl ProxyHttp for LoricaProxy {
             }
 
             // Global flood tracking (before any other processing)
-            self.global_rate.observe(&"global", 1);
+            self.count_request_for_flood_defence(
+                config.flood_threshold_rps,
+                lorica_shmem::now_ns(),
+            );
 
             // Global connection limit (before any other processing)
             if let Some(handled) = self
@@ -1223,9 +1242,6 @@ impl ProxyHttp for LoricaProxy {
             // Backend selection: header rules, canary split, path rules
             self.apply_backend_selection(session, ctx, entry);
 
-            // Request mirroring: fire-and-forget shadow copies
-            self.setup_request_mirror(session, ctx, entry);
-
             // Maintenance mode - return 503 with optional custom HTML
             if let Some(handled) = self.check_maintenance_mode(session, ctx).await? {
                 return Ok(handled);
@@ -1315,6 +1331,15 @@ impl ProxyHttp for LoricaProxy {
             {
                 return Ok(true);
             }
+
+            // Request mirroring: fire-and-forget shadow copies. After
+            // every stage that can refuse the request on security
+            // grounds, so a shadow backend never sees a request the
+            // primary was protected from. Before the body hold, which
+            // feeds the held body through `request_body_filter`: that is
+            // where a body-bearing mirror buffers its copy, and where a
+            // body the WAF refuses cancels it.
+            self.setup_request_mirror(session, ctx, entry);
 
             // Blocking-mode body hold: the body is read and scanned before
             // the upstream is dialled
@@ -2156,62 +2181,26 @@ impl ProxyHttp for LoricaProxy {
             None
         };
 
-        // Backend selection based on load balancing algorithm
-        use lorica_config::models::LoadBalancing;
+        // Backend selection by the route's algorithm. `ctx.client_ip`
+        // is populated in `request_filter` and already honors
+        // X-Forwarded-For when the immediate peer is in
+        // `trusted_proxies`, so consistent hashing uses the same key
+        // whether Lorica sits at the edge or behind another proxy.
         let idx = if let Some(sticky_idx) = sticky_backend_idx {
             sticky_idx
         } else {
-            match entry.route.load_balancing {
-                LoadBalancing::PeakEwma => self.ewma_tracker.select_best(&healthy_backends),
-                LoadBalancing::Random => {
-                    use std::collections::hash_map::DefaultHasher;
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = DefaultHasher::new();
-                    ctx.start_time.hash(&mut hasher);
-                    (hasher.finish() as usize) % healthy_backends.len()
-                }
-                LoadBalancing::LeastConn => {
-                    // Select the backend with the fewest active connections
-                    healthy_backends
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, b)| self.backend_connections.get(&b.address))
-                        .map(|(i, _)| i)
-                        .unwrap_or(0)
-                }
-                LoadBalancing::ConsistentHash => {
-                    // Ketama hash ring keyed by client IP. `ctx.client_ip`
-                    // is populated in `request_filter` and already honors
-                    // X-Forwarded-For when the immediate peer is in
-                    // `trusted_proxies`, so the same key is used whether
-                    // Lorica sits at the edge or behind another proxy.
-                    //
-                    // Falls back to smooth weighted round-robin when the
-                    // helper returns `None` (no client IP, or no healthy
-                    // backend parses as an Inet `SocketAddr` - ketama
-                    // does not support Unix-domain backends).
-                    let pairs: Vec<(&str, i32)> = healthy_backends
-                        .iter()
-                        .map(|b| (b.address.as_str(), b.weight))
-                        .collect();
-                    pick_consistent_hash(&pairs, ctx.client_ip.as_deref()).unwrap_or_else(|| {
-                        let bw: Vec<(&str, i64)> = healthy_backends
-                            .iter()
-                            .map(|b| (b.address.as_str(), b.weight.max(1) as i64))
-                            .collect();
-                        entry.wrr_state.next(&bw)
-                    })
-                }
-                _ => {
-                    // Smooth weighted round-robin (Nginx algorithm) for
-                    // RoundRobin. ConsistentHash is handled above.
-                    let bw: Vec<(&str, i64)> = healthy_backends
-                        .iter()
-                        .map(|b| (b.address.as_str(), b.weight.max(1) as i64))
-                        .collect();
-                    entry.wrr_state.next(&bw)
-                }
-            }
+            lb::select_index(
+                &entry.route.load_balancing,
+                &healthy_backends,
+                None,
+                ctx.client_ip.as_deref(),
+                lb::random_seed(&ctx.start_time),
+                lb::SelectionState {
+                    wrr: &entry.wrr_state,
+                    ewma: &self.ewma_tracker,
+                    connections: &self.backend_connections,
+                },
+            )
         };
         let backend = healthy_backends[idx];
 
@@ -2580,10 +2569,19 @@ impl ProxyHttp for LoricaProxy {
         }
 
         // CORS headers
-        if !route.cors_allowed_origins.is_empty() {
-            let origins = route.cors_allowed_origins.join(", ");
-            headers_to_set.push(("Access-Control-Allow-Origin".to_string(), origins));
+        let request_origin = session
+            .req_header()
+            .headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok());
+        let cors = cors_allow_origin(&route.cors_allowed_origins, request_origin);
+        if let Some(origin) = cors.allow_origin {
+            headers_to_set.push((
+                "Access-Control-Allow-Origin".to_string(),
+                origin.to_string(),
+            ));
         }
+        let vary_on_origin = cors.vary_on_origin;
         if !route.cors_allowed_methods.is_empty() {
             let methods = route.cors_allowed_methods.join(", ");
             headers_to_set.push(("Access-Control-Allow-Methods".to_string(), methods));
@@ -2615,6 +2613,16 @@ impl ProxyHttp for LoricaProxy {
         }
         for (name, value) in headers_to_set {
             let _ = upstream_response.insert_header(name, value);
+        }
+        // Added to the upstream's own `Vary`, never in place of it.
+        if vary_on_origin
+            && !upstream_response
+                .headers
+                .get_all("vary")
+                .iter()
+                .any(|v| v.to_str().is_ok_and(|v| vary_covers(v, "Origin")))
+        {
+            let _ = upstream_response.append_header("Vary", "Origin");
         }
 
         // Inject sticky session cookie
@@ -2649,10 +2657,9 @@ impl ProxyHttp for LoricaProxy {
         // so naively combining the two would either double-rewrite
         // (if the cache stored rewritten bytes) or silently break
         // the stream framing (the cache relies on the
-        // upstream-reported Content-Length we would strip). Pick
-        // one per route; rewriting wins over caching with a loud
-        // warning, because rewriting is typically the stricter
-        // security / integrity requirement.
+        // upstream-reported Content-Length we would strip). The
+        // cache wins: a response the cache handles is not rewritten,
+        // with a warning, so cached bytes never drift from the rules.
         let cache_active = session.cache.enabled();
         if cache_active && route.response_rewrite.is_some() {
             tracing::warn!(
@@ -2691,6 +2698,23 @@ impl ProxyHttp for LoricaProxy {
             }
         }
 
+        // Route compression the hook held back for the rewrite runs on
+        // the body the rewrite emits. A response the rewrite then passes
+        // over (the cache took it, or the route's header overrides moved
+        // it out of the rewrite's types) goes out unencoded, as every
+        // response of a route with a rewrite did before 1.11.0.
+        if let Some(compression) = ctx.deferred_compression.take() {
+            if ctx.response_rewrite_state.is_some() {
+                let mut after_rewrite =
+                    lorica_core::protocols::http::compression::ResponseCompressionCtx::new(
+                        0, false, false,
+                    );
+                compression.configure(&mut after_rewrite);
+                after_rewrite.response_header_filter(upstream_response, false);
+                ctx.rewrite_compression = Some(after_rewrite);
+            }
+        }
+
         Ok(())
     }
 
@@ -2710,138 +2734,92 @@ impl ProxyHttp for LoricaProxy {
         // upstream sent, before any rewrite rule edits them. Route
         // compression has already run by this point, so on a route with
         // `compression_enabled` the recorded body is the encoded one the
-        // client receives. The chunk is read, never replaced.
+        // client receives, except where the route's rewrite rewrites the
+        // response: compression then runs after the rewrite, below, and
+        // the recorded body is the upstream's, unencoded. The chunk is
+        // read, never replaced.
         if let Some(ref mut capture) = ctx.capture {
             if let Some(ref chunk) = *body {
                 capture.push_response(chunk);
             }
         }
 
-        // Fast path: feature off for this response.
-        if ctx.response_rewrite_state.is_none() {
-            return Ok(None);
-        }
-
-        // Resolve the configured cap and compiled rules. Config absent
-        // would be an engine bug (we only set state when config exists)
-        // but guard anyway so we fail open (stream unchanged).
-        let (max_body_bytes, compiled) = {
-            let route = match ctx.route_snapshot.as_ref() {
-                Some(r) => r,
-                None => {
-                    ctx.response_rewrite_state = None;
-                    return Ok(None);
+        rewrite_response_chunk(body, end_of_stream, ctx);
+        if let Some(compression) = ctx.rewrite_compression.as_mut() {
+            if body.is_some() || end_of_stream {
+                if let Some(encoded) =
+                    compression.response_body_filter(body.as_ref(), end_of_stream)
+                {
+                    *body = Some(encoded);
                 }
-            };
-            let cfg = match route.response_rewrite.as_ref() {
-                Some(c) => c,
-                None => {
-                    ctx.response_rewrite_state = None;
-                    return Ok(None);
-                }
-            };
-            (cfg.max_body_bytes as usize, route.clone())
-        };
-        // Compiled rules were resolved once in response_filter and
-        // stored in ctx - a pointer clone here, no per-chunk scan.
-        let rules = ctx
-            .response_rewrite_rules
-            .clone()
-            .unwrap_or_else(|| Arc::new(Vec::new()));
-        let route_id = compiled.id.as_str();
-
-        // Accumulate or overflow.
-        let state = ctx.response_rewrite_state.take();
-        let (mut buffer, was_overflowed) = match state {
-            Some(ResponseRewriteState::Active(buf)) => (buf, false),
-            Some(ResponseRewriteState::Overflowed) => (Vec::new(), true),
-            None => return Ok(None),
-        };
-
-        if was_overflowed {
-            // Already overflowed: stream chunks verbatim, state stays
-            // Overflowed until end_of_stream when we clear it.
+            }
             if end_of_stream {
-                // no-op; drop state
-            } else {
-                ctx.response_rewrite_state = Some(ResponseRewriteState::Overflowed);
+                ctx.rewrite_compression = None;
             }
-            return Ok(None);
         }
-
-        if let Some(chunk) = body.take() {
-            if buffer.len().saturating_add(chunk.len()) > max_body_bytes {
-                tracing::debug!(
-                    route_id = %route_id,
-                    max = max_body_bytes,
-                    "response_rewrite: body exceeded max_body_bytes, streaming verbatim"
-                );
-                // Flush what we buffered so far plus the current chunk.
-                // The downstream already received no bytes for this
-                // response (we've suppressed previous chunks), so the
-                // entire response body must be emitted now.
-                let mut flush = std::mem::take(&mut buffer);
-                flush.extend_from_slice(&chunk);
-                *body = Some(bytes::Bytes::from(flush));
-                ctx.response_rewrite_state = Some(ResponseRewriteState::Overflowed);
-                return Ok(None);
-            }
-            buffer.extend_from_slice(&chunk);
-            // Suppress the chunk: we'll emit the rewritten body at
-            // end_of_stream in one go.
-            *body = None;
-        }
-
-        if end_of_stream {
-            let rewritten = apply_response_rewrites(&buffer, rules.as_slice());
-            *body = Some(bytes::Bytes::from(rewritten));
-            // Drop state; no more chunks expected.
-        } else {
-            ctx.response_rewrite_state = Some(ResponseRewriteState::Active(buffer));
-        }
-
         Ok(None)
     }
 
-    /// A route with a body rewrite is never compressed. Compression runs
-    /// before `response_filter`, and the rewrite refuses an encoded body;
-    /// whether it fires is only settled there, after the cache has judged
-    /// the response and the route's header overrides have applied, so the
-    /// only answer this hook can give without racing it is "not here".
-    fn response_compression_level(
+    /// Compression decided on the final upstream header. A route with a
+    /// body rewrite holds it back for a response the rewrite may rewrite
+    /// ([`rewrite_may_apply`]) and runs it after the rewrite: run first,
+    /// it would hand the rewrite an encoded body, which the rewrite
+    /// refuses. Whether the rewrite fires is only settled in
+    /// `response_filter`, after the cache has judged the response and the
+    /// route's header overrides have applied, so the hold is decided on
+    /// what may happen there.
+    fn response_compression(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &ResponseHeader,
         ctx: &mut Self::CTX,
-    ) -> u32 {
-        match ctx.route_snapshot.as_deref() {
-            Some(route)
-                if route.compression_enabled
-                    && route.response_rewrite.is_none()
-                    && compresses_response(upstream_response) =>
-            {
-                RESPONSE_COMPRESSION_LEVEL
-            }
-            _ => 0,
+    ) -> Option<lorica_proxy::ResponseCompression> {
+        let route = ctx.route_snapshot.as_deref()?;
+        if !route.compression_enabled || !compresses_response(upstream_response) {
+            return None;
         }
+        let compression =
+            route_response_compression(route, session.req_header(), upstream_response);
+        if route.response_rewrite.is_some() {
+            let config = self.config.load();
+            let preset = config
+                .security_presets
+                .iter()
+                .find(|p| p.name == route.security_headers)
+                .map(|p| &p.headers);
+            if rewrite_may_apply(route, preset, session.req_header(), upstream_response) {
+                ctx.deferred_compression = Some(compression);
+                return None;
+            }
+        }
+        Some(compression)
     }
 
     fn max_request_retries(&self, session: &Session, ctx: &Self::CTX) -> Option<usize> {
-        ctx.route_snapshot.as_ref().and_then(|r| {
-            let attempts = r.retry_attempts?;
-            // If retry_on_methods is configured, only retry for listed methods
-            if !r.retry_on_methods.is_empty() {
-                let method = session.req_header().method.as_str();
-                if !r
-                    .retry_on_methods
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case(method))
-                {
-                    return None; // method not eligible for retry
-                }
-            }
-            Some(attempts as usize)
-        })
+        let route = ctx.route_snapshot.as_ref()?;
+        route_upstream_attempts(route, session.req_header().method.as_str())
+    }
+
+    /// A failed connection to the backend is retried when the route
+    /// asks for retries and the request's method may be retried: no
+    /// byte of the request reached the backend, so sending it again,
+    /// to the same or another backend, cannot apply it twice. The
+    /// proxy's default leaves a connect error final.
+    fn fail_to_connect(
+        &self,
+        session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        let retries_connect = ctx.route_snapshot.as_ref().is_some_and(|route| {
+            route_upstream_attempts(route, session.req_header().method.as_str())
+                .is_some_and(|attempts| attempts > 1)
+        });
+        if retries_connect && !session.as_ref().retry_buffer_truncated() {
+            e.set_retry(true);
+        }
+        e
     }
 
     #[tracing::instrument(
@@ -3109,10 +3087,11 @@ impl ProxyHttp for LoricaProxy {
             // failure, a completed sub-500 response is a success. Keyed by
             // (route_id, backend) so a failing route does not punish sibling
             // routes that share the same upstream IP:port. In worker mode the
-            // supervisor owns the state machine and `record(...)` issues an
-            // RPC; `was_probe` is derived from `ctx.breaker_probe_backend` so a
-            // HalfOpen probe can transition the breaker back to Closed on
-            // success.
+            // supervisor owns the state machine and the report leaves from a
+            // task of its own, so the connection is handed back without
+            // waiting for the supervisor (backlog #99); `was_probe` is derived
+            // from `ctx.breaker_probe_backend` so a HalfOpen probe can
+            // transition the breaker back to Closed on success.
             //
             // A downstream-origin error (client navigated away, reset the
             // stream, or dropped the connection mid-flight) carries no signal
@@ -3131,8 +3110,7 @@ impl ProxyHttp for LoricaProxy {
                         .map(|probe_addr| probe_addr == addr.as_str())
                         .unwrap_or(false);
                     self.circuit_breaker_engine
-                        .record(route_id, addr, success, was_probe)
-                        .await;
+                        .record_detached(route_id, addr, success, was_probe);
                 }
             }
         }
@@ -3175,14 +3153,18 @@ impl ProxyHttp for LoricaProxy {
             .or_insert_with(|| AtomicU64::new(0))
             .fetch_add(1, Ordering::Relaxed);
 
-        // Record SLA metrics for passive monitoring.
-        // Exclude WebSocket upgrades (status 101), proxy-level rejections
-        // (WAF blocks, bans, rate limits, return_status), and connection
-        // errors (downstream/upstream resets, timeouts) as their latency
-        // is not representative of backend performance.
+        // Record SLA metrics for passive monitoring: what counts and what
+        // is left out is `sla_outcome`'s to say.
         if let Some(ref route_id) = ctx.route_id {
-            if status != 101 && ctx.block_reason.is_none() && !ctx.waf_blocked && e.is_none() {
-                self.sla_collector.record(route_id, status, latency_ms);
+            let refused_by_proxy = ctx.block_reason.is_some() || ctx.waf_blocked;
+            match sla_outcome::sla_outcome(status, refused_by_proxy, e) {
+                sla_outcome::SlaOutcome::Judged => {
+                    self.sla_collector.record(route_id, status, latency_ms)
+                }
+                sla_outcome::SlaOutcome::UpstreamFailure => self
+                    .sla_collector
+                    .record_upstream_failure(route_id, latency_ms),
+                sla_outcome::SlaOutcome::Excluded => {}
             }
         }
 
@@ -3209,11 +3191,107 @@ impl ProxyHttp for LoricaProxy {
     }
 }
 
+/// The response-body rewrite's share of `response_body_filter`: buffers
+/// `body` while the rewrite is active and emits the rewritten body at
+/// `end_of_stream`, or streams the rest verbatim once it overflowed.
+/// Leaves `body` alone when no rewrite runs on this response.
+fn rewrite_response_chunk(
+    body: &mut Option<bytes::Bytes>,
+    end_of_stream: bool,
+    ctx: &mut RequestCtx,
+) {
+    // Fast path: feature off for this response.
+    if ctx.response_rewrite_state.is_none() {
+        return;
+    }
+
+    // Resolve the configured cap and compiled rules. Config absent
+    // would be an engine bug (we only set state when config exists)
+    // but guard anyway so we fail open (stream unchanged).
+    let (max_body_bytes, compiled) = {
+        let route = match ctx.route_snapshot.as_ref() {
+            Some(r) => r,
+            None => {
+                ctx.response_rewrite_state = None;
+                return;
+            }
+        };
+        let cfg = match route.response_rewrite.as_ref() {
+            Some(c) => c,
+            None => {
+                ctx.response_rewrite_state = None;
+                return;
+            }
+        };
+        (cfg.max_body_bytes as usize, route.clone())
+    };
+    // Compiled rules were resolved once in response_filter and
+    // stored in ctx - a pointer clone here, no per-chunk scan.
+    let rules = ctx
+        .response_rewrite_rules
+        .clone()
+        .unwrap_or_else(|| Arc::new(Vec::new()));
+    let route_id = compiled.id.as_str();
+
+    // Accumulate or overflow.
+    let state = ctx.response_rewrite_state.take();
+    let (mut buffer, was_overflowed) = match state {
+        Some(ResponseRewriteState::Active(buf)) => (buf, false),
+        Some(ResponseRewriteState::Overflowed) => (Vec::new(), true),
+        None => return,
+    };
+
+    if was_overflowed {
+        // Already overflowed: stream chunks verbatim, state stays
+        // Overflowed until end_of_stream when we clear it.
+        if end_of_stream {
+            // no-op; drop state
+        } else {
+            ctx.response_rewrite_state = Some(ResponseRewriteState::Overflowed);
+        }
+        return;
+    }
+
+    if let Some(chunk) = body.take() {
+        if buffer.len().saturating_add(chunk.len()) > max_body_bytes {
+            tracing::debug!(
+                route_id = %route_id,
+                max = max_body_bytes,
+                "response_rewrite: body exceeded max_body_bytes, streaming verbatim"
+            );
+            // Flush what we buffered so far plus the current chunk.
+            // The downstream already received no bytes for this
+            // response (we've suppressed previous chunks), so the
+            // entire response body must be emitted now.
+            let mut flush = std::mem::take(&mut buffer);
+            flush.extend_from_slice(&chunk);
+            *body = Some(bytes::Bytes::from(flush));
+            ctx.response_rewrite_state = Some(ResponseRewriteState::Overflowed);
+            return;
+        }
+        buffer.extend_from_slice(&chunk);
+        // Suppress the chunk: we'll emit the rewritten body at
+        // end_of_stream in one go.
+        *body = None;
+    }
+
+    if end_of_stream {
+        let rewritten = apply_response_rewrites(&buffer, rules.as_slice());
+        *body = Some(bytes::Bytes::from(rewritten));
+        // Drop state; no more chunks expected.
+    } else {
+        ctx.response_rewrite_state = Some(ResponseRewriteState::Active(buffer));
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod cert_reload_commit_tests;
+
+#[cfg(test)]
+mod telemetry_clear_tests;
 
 #[cfg(test)]
 mod ai_bot_reload_tests;

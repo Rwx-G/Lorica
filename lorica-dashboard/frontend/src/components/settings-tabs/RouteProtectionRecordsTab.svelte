@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { formatDateTime } from '../../lib/format';
   import { api, type RouteProtectionRecord } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
@@ -52,13 +53,13 @@
   }
 
   function when(value: string): string {
-    return new Date(value).toLocaleString();
+    return formatDateTime(value, '-');
   }
 </script>
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Route Protection Records</h2>
+    <h2>Route protection records</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
@@ -162,12 +163,12 @@
   }
   .badge-control {
     background: var(--color-primary-subtle);
-    color: var(--color-primary);
+    color: var(--color-primary-text);
     font-family: var(--mono);
   }
   .badge-unreadable {
     background: var(--color-red);
-    color: white;
+    color: var(--color-text-on-solid);
   }
 
   .wrap-cell code {

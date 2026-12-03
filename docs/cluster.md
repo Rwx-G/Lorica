@@ -21,6 +21,55 @@ Two properties shape the whole design:
   traffic never rides on it. A node that never passes
   `--cluster-listen` exposes no cluster surface at all.
 
+## Quick Start
+
+One node is the control plane; every other node is a follower that receives
+its configuration and certificates from it and fans its logs, WAF events,
+bans and audit trail back in. Followers are read-only (a mutation answers
+`409`) until a SuperAdmin opens a bounded, audited break-glass window.
+
+```bash
+# On the control plane: generate the fleet CA (once, service stopped), then
+# serve the cluster plane. On a packaged install the two flags go in the
+# systemd drop-in (`sudo systemctl edit lorica`, see docs/installation.md).
+lorica --data-dir /var/lib/lorica cluster init
+lorica --data-dir /var/lib/lorica --cluster-listen 10.0.0.10:9444 --cluster-advertise cp.internal.example.org
+
+# Mint a token bound to the node name the route selectors will use
+# (or use the join dialog on the dashboard's Cluster page).
+lorica cluster token --node-name edge-01 --password-file /root/.lorica-admin
+
+# On the new node, service stopped: redeem it (the token never touches argv), then start.
+lorica --data-dir /var/lib/lorica cluster join \
+  --control-plane cp.internal.example.org:9444 --name edge-01 --token-file /root/join-token
+systemctl start lorica
+
+# Back on the control plane: approve it, from the Cluster page or the API.
+# Nothing flows before activation.
+curl -sk -b "lorica_session=$TOKEN" -X POST https://127.0.0.1:9443/api/v1/cluster/nodes/<node-id>/activate
+```
+
+`$TOKEN` is a management session, obtained as [api.md](api.md#a-first-backend-and-route)
+shows.
+
+Everything after enrollment is day-to-day dashboard work on the control
+plane: routes, backends, certificates, WAF and settings are edited there as
+on a single node and replicate to the fleet; the Cluster page holds the
+roster, activation, revocation, drift, replication reports, fleet bans and
+the break-glass switch. Only `join`, `leave`, `status` and `break-glass`
+belong to the node's own CLI, because they must work with the control plane
+unreachable.
+
+What every node keeps as its own: listening addresses, data directory, log
+sinks' endpoints, export zone and master key. Everything else replicates.
+`--automation-listen` (v1.8.0) belongs on the control plane: a follower
+refuses to start with it, since its configuration is replaced at the next
+replication round. Upgrade followers before the control plane (a follower whose schema is behind
+is refused at the handshake). The sections below cover the trust model (the
+control plane's `encryption.key` is the fleet's identity root), replication,
+key distribution, telemetry fan-in and its measured envelope, the audit
+trail, failure modes and how to replace a control plane.
+
 ## Ports and Listeners
 
 The control plane's cluster surface is bound via `--cluster-listen
@@ -125,7 +174,9 @@ CA-wide pass, or a certificate-signing request an attacker can enrich.
 ### Tokens
 
 A SuperAdmin mints a join token on the control plane, from the
-dashboard's join dialog, from `POST /api/v1/cluster/tokens`, or with
+dashboard's join dialog (whose join command dials the address the
+control plane advertises, `--cluster-advertise` and the operational
+port, editable when a node reaches it by another name), from `POST /api/v1/cluster/tokens`, or with
 `lorica cluster token --user <superadmin> --password-file <path>` (the
 password also comes from `--password-stdin` or `LORICA_ADMIN_PASSWORD`;
 `--password` on the command line is accepted with a warning, because it
@@ -139,6 +190,11 @@ rest and rotated with the master key); a stolen database yields no
 usable token, and a redemption is exactly one lookup and one
 constant-time verification whether or not the id exists, so the
 enrollment path cannot be turned into a CPU or memory amplifier.
+
+The Cluster page lists every token with its bound name, source, minter,
+expiry and state (`GET /api/v1/cluster/tokens`), and a SuperAdmin
+withdraws a live one there (`DELETE /api/v1/cluster/tokens/{public_id}`),
+which closes the enrollment window once no live token is left.
 
 Tokens live at most 24 hours (one hour by default). Every token is
 bound at mint time to the node name it may be redeemed under, and may
@@ -251,7 +307,11 @@ do, the revoked machine holds a valid private key for every hostname
 its routes selected. The dashboard keeps the list on screen until it is
 dismissed. On a retry of the same revocation the list is empty, because
 a revoked node is entitled to nothing; the first call's audit row has
-it.
+it. When the revocation list could not be rebuilt, the
+first answer still carries the list and says
+`revocation_list_refreshed: false`: the node is revoked, its session
+ended and the roster refuses it, but retry until the flag is `true` so
+the TLS layer refuses its certificate too.
 
 ### Leaving
 
@@ -270,6 +330,24 @@ control plane still accepts cannot be dropped from a local shell
 alone. Replicated certificate private keys arrive with
 certificate distribution (Story 9.5) and are wiped by the same
 command.
+
+A leave through the running instance (the CLI with credentials, the
+dashboard's **Leave the fleet**, or `POST /api/v1/cluster/leave`) makes
+the node standalone at once, with no restart:
+
+- `GET /api/v1/cluster/status` answers `standalone`;
+- the follower read-only gate is lifted, so the node accepts
+  configuration writes again and keeps the configuration it last
+  applied as its own;
+- the dialer and every task that worked for the fleet (heartbeat
+  readings, certificate renewal, key reconciliation, telemetry drain)
+  stop;
+- the stream plane re-binds as a standalone node, which binds every
+  enabled stream rather than only those whose selector names it;
+- the duties a follower leaves to its control plane start on the node:
+  ACME renewal and certificate expiry alerting, the
+  superseded-certificate purge, and the automation environment reaper;
+- the TLS identity is wiped, as above.
 
 ### Status
 
@@ -308,6 +386,36 @@ replication into an arbitrary-path file write on every edge. Users,
 sessions and preferences are never touched either: operator accounts
 stay node-local.
 
+A backend's health state is node-local too, though the backend row
+replicates: every node runs its own health checks, and a backend down
+from the control plane's network may be up from a follower's. The blob
+carries every backend at `unknown`; a follower applying it keeps the
+state it probed itself, and lands a backend new to it at `unknown`
+until its first probe. A probe flip therefore moves no fleet hash and
+starts no replication round. A backend's drain (`lifecycle_state`
+`closing`) does replicate: deleting a backend is the operator's
+decision, and every node stops sending it new traffic.
+
+The exact list of node-local settings is not kept in this page:
+`GET /api/v1/settings/schema` answers it as `node_local_fields`, read
+off the canonical settings type, and the dashboard labels each setting
+from it. Every setting that list does not name replicates.
+
+The client-address trust lists are node-local by the same decision:
+`trusted_proxies` and, since 1.11.0, the PROXY protocol settings of the
+HTTP and HTTPS listeners (`proxy_protocol_http`,
+`proxy_protocol_https`, `proxy_protocol_trusted_cidrs`). A replicated
+trust list would let one control-plane compromise make every edge
+accept forged client addresses from a network of the attacker's
+choosing, which would defeat every IP allowlist in the fleet at once.
+The cost is that each node is configured on its own; on a follower that
+means before enrollment, or inside a break-glass window (see
+"Follower read-only, and break-glass"). A stream's own PROXY trust list
+(`proxy_protocol_trusted_cidrs` on the stream) is the exception and
+replicates with the stream: a stream is already a replicated perimeter
+object, and a control plane that can write its trust list can as well
+open its port.
+
 Secret material is never in the blob. Certificate private keys,
 notification-channel payloads and DNS-provider credentials are carried
 as a `sha256:` digest, which moves when the secret changes (so drift
@@ -333,7 +441,8 @@ its hash, and fans out a Prepare to every connected active node under a
 per-node ten-second deadline. A node that stages it answers prepared; a
 node that refuses the blob **semantically** (an unknown field, a
 version or hash mismatch, a malformed CIDR in a replicated setting, an
-invalid `node_selector`) aborts the round fleet-wide and raises an
+invalid `node_selector`, a stream that breaks its own rules or a backend
+shared in a way the stream attachment rule forbids) aborts the round fleet-wide and raises an
 alert on the follower that refused it. A node that fails Prepare on
 **transport** is evicted from the commit set and the commit proceeds
 without it: a wedged or hostile follower cannot veto every
@@ -405,13 +514,60 @@ re-learned within one interval after a reconnect, and a figure from
 before a restart would look live while describing a process that no
 longer runs.
 
-Four kinds of payload cross the plane from a follower, and the rule
+Since 1.11.0 the heartbeat also carries the follower's reserved ports
+(`ReservedPortsReport`, tag 6): its management, HTTP and HTTPS ports,
+and its cluster, enrollment and automation ports when those listeners
+are on. They pass the rule above on size and cost, but they are not a
+gauge: the control plane checks every stream write against them,
+including for a node that is offline at that moment and after a
+control-plane restart. So they are a node fact, persisted like
+`applied_config_generation`: the session keeps the last valid report,
+and the periodic session-facts flush (every 30 seconds) writes it to
+`cluster_nodes.reserved_ports_json`. A session that has sent no report
+leaves the stored value as it was. A report holding a port of 0 or one
+above 65535 is dropped whole, never clamped or kept in part, with one
+WARN per session naming the node; the session stays up and the node
+counts as not reported until a valid report arrives. The field is not
+in the node's API view.
+
+It also carries the follower's stream plane (`StreamPlaneReport`, tag
+7): its fd limit and worker count, what its streams commit against its
+fd budget, how many bindings it holds bound, and every binding that is
+not bound (`pending`, or `failed` with its kind, OS error, port and
+since), failures first, at most 256 with `truncated` past that. Bound
+bindings are not listed, so the report does not grow with the stream
+count. Unlike the reserved ports this is session state, like the
+gauges: a bind state from before a reconnect would describe a process
+that may no longer run. The bind states are read from the node's
+registry at every beat; the committed totals need the store and are
+recomputed off the heartbeat's task on the same interval. A malformed
+report (a binding over its bounds, a control character in an OS error,
+a port above 65535) is dropped whole with one WARN per session; the
+session stays up and the node shows as not reported.
+
+The control plane uses it twice. The cluster node view gains
+`stream_plane` (Operator and above also see the fd limit and worker
+count) and `stream_ports`, every enabled stream the node binds once
+active, fleet-wide ones included: a targeted stream the node does not
+list is bound while the node is in sync, and `unknown` while it drifts
+or when its list was cut. On a pending node, `stream_ports` is the
+enrollment preview: the ports approving it opens, and the activation's
+`cluster.node.activate` row records them. And a stream write (create,
+update, config import and its preview) is checked against the fd budget
+of each targeted node with the figures its open session reported;
+`GET /api/v1/streams/budget` lists those nodes after the control
+plane's own. A targeted node with no report is not checked at the API:
+the write names it in `warnings`, and the node refuses the stream at
+bind with `fd_budget`.
+
+Five kinds of payload cross the plane from a follower, and the rule
 above sorts them. Written out so the next payload lands in a class
 rather than as an exception:
 
 | Class | Example | Channel | Progress marker | Bounded by | Loss semantics | Survives a restart |
 |-------|---------|---------|-----------------|------------|----------------|--------------------|
 | Gauge | CPU, memory, disk | heartbeat | none, replaced each beat | its own fixed shape | superseded within one beat | no, session state by design |
+| Node fact | reserved ports | heartbeat | none, replaced each beat | its own fixed shape | the last valid report stands until a newer one | yes, persisted on the node's `cluster_nodes` row |
 | Sheddable series | access rows, WAF events | fan-in, with cursors | rowid cursor, advanced per class on what was accepted | local retention, per-node quota, storage watermark | dropped and counted; the cursor holds | the cursor is persisted |
 | Durable series | audit rows | fan-in, with a cursor | rowid cursor, all-or-nothing per batch | charged to the quota but exempt from its verdict; a per-session push rate; retention by arrival time; a per-node row ceiling | never shed on the way in; past the ceiling the oldest stored rows are cut, sealed; a short count means storage failed | the cursor is persisted |
 | Live-state snapshot | bans | fan-in, no cursor | none, replaced wholesale | the storage watermark only | lossy by construction | no |
@@ -446,13 +602,55 @@ route to whoever happens to answer to the name. The management API
 refuses such an entry at write time on a control plane, and the
 replicator logs it at WARN when it encounters one anyway.
 
-What is cut per recipient: routes, route-to-backend links, backends, and
-certificates. What every payload still carries in full: global settings,
+What is cut per recipient: routes, route-to-backend links, streams,
+stream-to-backend links, backends, and certificates. A backend travels
+when a route or a stream the recipient keeps links it, so a node that
+serves only a stream still receives that stream's backends. What every
+payload still carries in full: global settings,
 WAF custom rules and disabled rule ids, certificate export ACL patterns,
 AI crawler entries, probe definitions, SLA targets, notification channels
 and DNS providers. Fleet policy stays fleet-wide on purpose. A node that
 cannot see the policy it is judged against cannot tell whether it is
 behind, and none of it names another node.
+
+**Streams are targeted like routes, and bound differently.** A stream
+(`/api/v1/streams`, since 1.11.0) carries the same `node_selector`, with
+the same rule: the management API refuses an entry that names no single
+node on a control plane, the round's WARN covers streams too, and a
+stream travels with its links only in the payloads of the nodes it
+targets. A disabled stream is cut, sent and applied exactly like an
+enabled one; `enabled` decides where it is bound, never where it is
+replicated.
+
+Where a stream is bound is decided by one function, `binds_here`
+(`lorica-config/src/models/stream.rs`), and it deliberately differs from
+where a route is served:
+
+| Node | Routes it serves | Streams it binds |
+|------|------------------|------------------|
+| Standalone | every route it holds | every enabled stream |
+| Follower | the routes its cut holds | the enabled streams its selector targets (an empty selector targets every node) |
+| Control plane | every route it holds, whatever the selector | the enabled streams with an EMPTY selector only |
+
+The control plane holds every stream, because it replicates them, and
+has no roster name a selector could name. For a route that is harmless:
+a route only answers the names clients send. A stream opens a port, so
+holding a stream to replicate it must not open that port on the control
+plane. The cost: a stream meant for the control plane itself needs an
+empty selector, which also opens it on every follower.
+
+The same function decides which nodes a stream's ports are checked on
+before it is written. A stream create, update or import is checked
+against the reserved listeners and the other streams of every active
+node its selector targets, using the ports that node reported in its
+heartbeat (see "What may ride the heartbeat"), and against this node's
+own listeners and streams whenever `binds_here` would bind it here,
+disabled streams included in both, since a disabled stream keeps its
+ports. A conflict is a `409` with `error.code` `stream_port_conflict`
+naming the node and what the port collides with. An active node that
+has never reported its ports refuses every stream targeting it until it
+connects once: accepting the stream would only defer the failure to
+that node's bind.
 
 **The hash is per node; the generation is not.** Two nodes correctly
 converged on the same generation legitimately hold different bytes, so
@@ -507,8 +705,11 @@ answers `409 Conflict` naming the control plane. What stays reachable
 is what is follower-local by design: every read, authentication,
 operator accounts, the audit log, the cluster commands the node owns
 (leave, status, break-glass), the validation and connectivity test
-endpoints, configuration export and import preview, and load-test start
-and abort.
+endpoints, configuration export and import preview, load-test start
+and abort, and, since 1.11.0, lifting one of the node's own bans
+(`DELETE /api/v1/bans/{ip}`): a ban is the node's in-memory state,
+never replicated, so the follower's own dashboard is the only place to
+lift one it holds.
 
 `lorica cluster break-glass --duration <seconds>` (max 24 hours)
 re-enables local mutations on a follower. It exists because an attacker
@@ -547,7 +748,9 @@ evicted, rejected, committed, split) and the generation in flight, so
 the dashboard can show the fleet outcome of a mutation without the
 mutation itself blocking on fleet latency. `GET /api/v1/cluster/drift`
 lists nodes whose applied generation or hash differs, with the age of
-the divergence. Drift alerts are suppressed per node by an exponential
+the divergence. The Cluster page shows both to Operators and above, in
+its **Replication and drift** panel, refreshed every ten seconds, and
+flags a node that runs another build than the control plane (`skew`). Drift alerts are suppressed per node by an exponential
 backoff, from one minute up to one hour, so a flapping node cannot
 consume the notification budget that genuine certificate-expiry and
 backend-down alerts share. Prometheus carries
@@ -598,6 +801,16 @@ Node names are unique from this version on, and enrollment refuses a
 name already taken. That is for the operator writing a route selector,
 not for the security model, which does not rest on names.
 
+**A stream that terminates TLS entitles its nodes too (1.11.0).** It
+names its certificates explicitly, `tls_terminate.certificate_ids`,
+and each one entitles the stream's `node_selector` exactly as a route's
+`certificate_id` does: the push, the pull and the node drawer read the
+same rule (`cert_key_recipients` and `certificates_entitling_node` in
+`lorica-config/src/store/cluster_nodes.rs`), and a disabled stream still
+entitles, as a disabled route does. Entitlement is not inferred from
+the names a stream's rules match: that would hand a key to every node
+of any stream whose rule happens to cover the name.
+
 ### What distribution actually means
 
 Stated plainly, because it is a real trust decision and not an
@@ -629,7 +842,8 @@ slow follower could hold up renewals for the entire fleet until
 certificates expired, which is the same veto problem the configuration
 path was designed to avoid, with a worse outcome.
 
-The control plane pushes a key when it issues or renews one. That is
+The control plane pushes a key when it issues or renews one, and when
+an operator replaces a certificate's PEM or key through Edit. That is
 the fast path and it is best effort: a node that is down, unreachable
 or not yet connected is simply not in that round, and nothing about the
 issuance fails because of it.
@@ -637,7 +851,13 @@ issuance fails because of it.
 The guarantee is the other direction. After a follower applies a
 configuration it knows exactly which certificates it holds no key for,
 because the apply just counted them, and it asks for those on the
-session it already has open. A node that was offline through an
+session it already has open. That includes a certificate whose key it
+still holds but the configuration announces as replaced: the apply
+leaves that row on its previous pair, which keeps serving, and the
+follower asks for the new key by its id. The installed row takes the
+validity, issuer and fingerprint of the new leaf at once. This list is
+held in memory, so a follower restarted between the apply and the pull
+asks again only when the next generation names the certificate. A node that was offline through an
 issuance therefore catches up at the first configuration it converges
 on, before it is asked to serve that hostname.
 
@@ -708,9 +928,20 @@ fleet at 03:14" without three SSH sessions.
 
 ### What travels, and what stamps it
 
-Access-log rows and WAF events travel; so does a snapshot of the live
-bans. Nothing else. Audit entries are Story 9.9's, and they need a
-different mechanism because the audit chain cannot simply be copied.
+Access-log rows and WAF events travel; so do stream log rows (since
+1.11.0, one per stream connection or UDP session, and the refusal rows
+the stream limiter writes) and a snapshot of the live bans. Nothing
+else. Audit entries are Story 9.9's, and they need a different
+mechanism because the audit chain cannot simply be copied.
+
+Stream rows matter on a fleet in particular: a stream targeted at
+followers by its `node_selector` carries its traffic there, so a stream
+log the control plane could not show would be blind exactly where
+streams run. They ride the same telemetry push under their own cursor,
+are admitted as access rows are (charged to the per-node quota on the
+traffic side, shed by the storage watermark, counted under the same
+drop reasons), and land in `fleet_stream_logs` in
+`cluster-telemetry.db`, under the same per-node retention.
 
 **No message carries a node identity.** The control plane stamps every
 row it stores with the `node_id` that node's mutual-TLS session
@@ -785,11 +1016,13 @@ acknowledge blocks only itself, which is what lets a follower one
 release ahead keep shipping the classes an older control plane
 understands.
 
-One loss is silent today and is stated here rather than hidden: a
-partition that outlasts the local retention window loses the rows
-retention evicted below the cursor, to the fleet view only (the node
-never had them for longer on its own), and nothing counts them yet.
-Backlog #76 names the signal to add.
+One loss remains and is stated here rather than hidden: a partition
+that outlasts the local retention window loses the rows retention
+evicted before the drain sent them, to the fleet view only (the node
+never had them for longer on its own). The follower counts them on
+`lorica_cluster_telemetry_lost_to_retention_total{kind}` and logs each
+retention pass that took some at WARN; see "What protects the control
+plane" below.
 
 ### The ceiling, stated rather than discovered
 
@@ -880,9 +1113,11 @@ OWN retention keeps trimming: rows the drain had not sent yet are
 deleted locally and will never reach the fleet view. Nothing is
 dropped at the control plane, so neither counter above moves, and a
 quiet edge reads exactly like a truncated one.
-`lorica_cluster_telemetry_lost_to_retention_total{kind}` (`access` or
-`waf`) is counted on the follower, where the delete happens, over
-exactly the rows retention took from above the drain cursor. A
+`lorica_cluster_telemetry_lost_to_retention_total{kind}` (`access`,
+`waf` or `stream`) is counted on the follower, where the delete happens, over
+exactly the rows retention took from above the drain cursor. Only a
+follower counts it: a standalone node or a control plane has no drain
+cursor, so its retention never moves the counter. A
 non-zero value means the fleet view has a hole for that node and the
 node's own log is the only place that period still exists. The
 retention pass also logs it at WARN.
@@ -892,13 +1127,21 @@ retention pass also logs it at WARN.
 ```
 GET /api/v1/cluster/logs?node=<node_id>&route=shop.example.com&from=...&to=...
 GET /api/v1/cluster/waf-events?node=<node_id>
+GET /api/v1/stream-logs?node=<node_id>&stream_id=<UUID>
 ```
 
-Both are cursor-paginated and return no total. Pass the previous
+All three are cursor-paginated and return no total. Pass the previous
 page's `next_cursor` as `before_id`; a null `next_cursor` is the last
 page. The absent total is deliberate: a `COUNT(*)` per page on an
 aggregated table is a full scan under the store lock, so a dashboard
 polling it would stall the ingest writer.
+
+The stream log read is the local one with a node filter: without
+`?node=` it answers this node's own rows, with their total; with it, on
+a control plane, the rows that follower fanned in, with the local
+read's filters, oldest first, the answer naming the node. Off a control
+plane `?node=` is a `409`. The automation plane's stream log read takes
+no `?node=`.
 
 Every fleet read (the roster, the replication and drift reports, the
 fan-in queries, the ban snapshot) sits at the **Operator** floor, and
@@ -924,17 +1167,36 @@ Operator floor, like every fleet read; a node with no session answers
 409 rather than an empty chart. Export and clear stay local to the
 node you are on.
 
+Streams have an SLA of their own since 1.11.0 (availability, and on
+TCP the backend connect latency), and it follows the same rule.
+`GET /api/v1/sla/streams`, `/api/v1/sla/streams/{id}` and its
+`/buckets` take `?node=` and pull from that follower over the same
+session, the pull naming the stream; the follower answers with the
+same computation as its local read. A follower whose release reports no
+stream SLA answers the pull without it, and the control plane says so
+with a `409` rather than an empty chart. The **targets** are a
+different matter: a stream's SLA target and connect-latency bound
+replicate with the stream, cut per recipient like it, as route SLA
+targets do, so every node that binds a stream judges it against the
+same target. An edit of either target on the control plane signals the
+configuration reload replication runs on, so it reaches the followers
+on the next round; before 1.11.0 neither edit signalled it, and a target
+changed on its own waited for the next unrelated change to travel.
+
 ### Log sinks in a fleet
 
 The syslog and OTLP log sinks are **node-local**: each node ships its
-own access logs, WAF events and audit entries to the collector it is
-configured with, stamped with its `node_id` and `node_name` in the
-syslog structured-data element and the OTLP resource attributes. The
-sink settings replicate like every other fleet-policy setting, so one
-control-plane edit points the whole fleet at the SIEM, but the
-delivery itself never crosses the cluster plane: a node's sink
-connection is its own, backs off on its own, and sheds on its own
-(`lorica_log_sink_dropped_total{sink,kind}` per node).
+own access logs, WAF events, stream log rows (since 1.11.0) and audit
+entries to the collector it is configured with, stamped with its
+`node_id` and `node_name` in the syslog structured-data element and the
+OTLP resource attributes. The sink settings themselves are node-local
+and do not replicate (every `syslog_*` and `otlp_*` field; the
+canonical settings type has no field for them): collectors and their
+credentials are per-node infrastructure, so each node is pointed at its
+SIEM on its own. The delivery never crosses the cluster plane either: a
+node's sink connection is its own, backs off on its own, and sheds on
+its own (`lorica_log_sink_dropped_total{sink,kind}` per node, and
+`lorica_log_sink_up{sink}` since 1.11.0 for whether it is connected).
 
 This is the division of labour the fan-in ceiling above implies. Fan
 in what the fleet view needs to correlate an incident (WAF events,
@@ -953,12 +1215,19 @@ POST /api/v1/cluster/bans   {"client_ip": "192.0.2.10", "duration_s": 3600}
 
 Two things about this are worth knowing before relying on it.
 
-**Automatic per-node auto-ban is not replicated.** A WAF flood or a
-rate-limit trip bans that client on the node that saw it, and nowhere
-else. Replicating it would turn one node's view of one client into a
+**Automatic per-node auto-ban is not replicated.** A WAF auto-ban or a
+rate-limit auto-ban bans that client on every worker of the node that
+saw it, and nowhere else. Replicating it would turn one node's view of one client into a
 fleet-wide outage for that client, so a false positive on the least
 trusted edge would become everyone's false positive. Fleet-wide
 banning is an operator decision, taken deliberately.
+
+**A ban is lifted on the node that holds it.** There is no fleet-wide
+unban. `DELETE /api/v1/bans/{ip}` is follower-local: a follower lifts
+its own bans from its dashboard without a break-glass window, because a
+ban is in-memory state and not replicated configuration. The dashboard
+offers the fleet-wide ban on the Security page, Bans tab, to a
+SuperAdmin on the control plane.
 
 **A fleet-wide ban is best effort and does not converge.** A node that
 was down when the ban was issued does not receive it when it comes
@@ -1142,7 +1411,7 @@ identity, role and source address where there is an operator, and a
 |---|---|---|
 | Join-token mint, revoke | `cluster.token.mint`, `.revoke` | control plane |
 | Enrolment, with its certificate | `cluster.node.enroll` | control plane |
-| Activation | `cluster.node.activate` | control plane |
+| Activation, with the stream ports it opens | `cluster.node.activate` | control plane |
 | Certificate renewal | `cluster.node.renew` | control plane |
 | Revocation | `cluster.node.revoke` | control plane |
 | Leaving the fleet | `cluster.node.leave` | both |
@@ -1151,6 +1420,7 @@ identity, role and source address where there is an operator, and a
 | Configuration apply | `cluster.config.apply` | follower |
 | Refused identity, protocol violation | `cluster.identity.refused`, `cluster.protocol.violation` | control plane |
 | A follower's audit chain cut by the per-node ceiling | `cluster.audit.cap_cut` | control plane |
+| A stream bound, released, or failing to bind | `stream.bind`, `stream.release`, `stream.bind_failed` | the node that binds it |
 
 `cluster.config.apply` records BOTH outcomes. A refusal is the more
 interesting one: it is the case where a node is knowingly serving
@@ -1159,6 +1429,13 @@ recorded only successful applies would show a converged fleet on a node
 that never converged. Because it is the follower's own row, it fans
 back up on the next drain, which is what links an operator's single
 record of a fleet-wide mutation to each node's outcome.
+
+The `stream.*` rows are written by each node's stream plane (actor
+`stream-plane`) and fan in the same way, so every bind and release is in
+the fleet's trail per node. A node that matches a stream's selector at
+enrollment starts binding it when it is activated: the control plane's
+`cluster.node.activate` row lists the streams it will bind, and the
+node's own `stream.bind` rows follow on its next drain.
 
 ## Fleet Metrics
 
@@ -1247,6 +1524,88 @@ the corpus exists to make visible. The telemetry cursors advance per
 class for the same reason: a class an older control plane does not
 know blocks only itself.
 
+**Canonical format version** does not decide whether they talk, but
+whether configuration still replicates while they differ. The decoder is strict: a blob is accepted only at exactly the version
+the receiving build stamps, and an unknown field is refused. A build
+that moves `CANONICAL_FORMAT_VERSION` therefore refuses every blob of
+the previous version, and a semantic refusal aborts the round
+fleet-wide ("The two phases"). The protocol and the schema gate do not
+see this: the sessions stay up, and only the rounds fail.
+
+### From 1.10.x to 1.11.0
+
+1.11.0 carries schema migrations 71 to 81 (streams and their backend
+links and settings, the typed health check, the reserved ports on
+`cluster_nodes`, the stream SLA tables, the subscription of
+explicitly-listed notification channels to the new stream alert types,
+and the route compression encodings and levels)
+and moves the canonical format from version 2 to 3, once for the whole
+release: the blob gains `streams`, `stream_backends` and
+`stream_sla_configs`, and every backend gains `health_check`, all of
+them unknown fields to a 1.10.x decoder. The order is the usual one, **followers first, the control
+plane last**, because the schema gate refuses a follower behind the
+control plane.
+
+What is new is the window between the two. As long as the control plane
+runs 1.10.x it stamps version 2, and every upgraded follower refuses
+that blob by version. One refusal aborts the round for the whole fleet,
+1.10.x followers included, and the pull a follower runs to catch up
+gets the same blob and the same refusal. So **from the first follower's
+upgrade to the control plane's, no configuration change reaches any
+node.** Traffic is unaffected: every node keeps serving what it applied
+last. The procedure:
+
+1. Freeze configuration changes (dashboard, API, automation tokens,
+   pipelines).
+2. Upgrade the followers, one at a time.
+3. Upgrade the control plane immediately after the last follower.
+4. Resume changes. Each follower then pulls the version 3 blob of the
+   current generation on its reconnect, and reports its reserved ports
+   in its first heartbeat; a stream targeting a follower is refused
+   until that report has been persisted (within 30 seconds, see "What
+   may ride the heartbeat").
+
+A change made during the window anyway is not lost: it is stored on the
+control plane and reaches the fleet once the control plane runs 1.11.0.
+It is the freeze that keeps the fleet from silently serving something
+other than what the dashboard shows for the length of the rollout. The 1.8.0 upgrade (version 1 to 2)
+had the same window.
+
+**Telemetry in the window.** An upgraded follower keeps pushing its
+access rows, WAF events and audit rows to the 1.10.x control plane as
+before. On a first upgrade it has no stream rows to send, since a
+1.10.x control plane holds no stream; it has some when the control
+plane was rolled back to 1.10.7 after streams existed (below). Those
+rows ride a field the old control plane ignores and never acknowledges,
+and the per-class cursors keep the stream cursor where it is while the
+others advance. **The rows wait in
+the follower's own store** and reach the fleet view once the control
+plane runs 1.11.0. Two things can still lose them for the fleet view,
+never for the follower: local retention taking them first (counted on
+`lorica_cluster_telemetry_lost_to_retention_total{kind="stream"}`), and
+a follower restart inside the window, after which a stream cursor the
+old control plane never let advance reads as "never drained" and is
+seeded at the present. The cost while the window lasts is up to one
+batch of stream rows re-sent per drain tick. Stream SLA reads with
+`?node=` are not answered by a node that does not report stream SLA
+(`409`); with followers upgraded first, a 1.11.0 control plane never
+meets one.
+
+Why the 1.11.0 decoder does not also accept version 2 as "no streams",
+which would remove the window: a control plane rolled back to 1.10.x
+would then push a configuration without streams to every 1.11.0
+follower, and each would delete its streams. A rollback of one node
+would remove listeners fleet-wide. Strict refusal keeps every follower
+on the configuration it holds instead.
+
+**Rolling the control plane alone back to 1.10.7** (a hot-upgrade
+rollback, `docs/hot-upgrade.md`) is a documented state, not an outage.
+1.10.7 opens the migrated database, keeps the stream rows it cannot
+see, and admits the 1.11.0 followers, whose schema is ahead. Every round
+then aborts on their version refusal, so configuration changes stop
+replicating again until the control plane runs 1.11.0, while every node
+keeps serving.
+
 ## Failure Modes
 
 What converges on its own, what needs an operator, and what is lost,
@@ -1257,7 +1616,7 @@ for the five things that go wrong:
 | Control plane restarts | converge by themselves: the generation is persisted, followers reconnect with backoff and pull | resumes from each follower's persisted cursors | no | the replicator's quarantine set and its last report (process memory, backlog #58) |
 | Follower restarts | converge at the handshake: the opener carries the applied generation and the control plane answers with the current one | resumes from the persisted cursors | no | the in-memory ban map (see "Bans") |
 | Partition shorter than local retention | as above, on reconnect | nothing: the rows waited locally | no | nothing |
-| Partition longer than local retention | as above | rows retention evicted below the cursor never reach the fleet view | no | those rows, uncounted today (backlog #76) |
+| Partition longer than local retention | as above | rows retention evicted before the drain sent them never reach the fleet view | no | those rows, counted on the follower by `lorica_cluster_telemetry_lost_to_retention_total{kind}` |
 | Control plane machine lost | nothing converges: no changes, no renewals, no fleet actions until it is back; traffic keeps flowing | stops | **yes**, see below | see below |
 | Node re-enrolled under a new id | the new id is a new node; the old row must be revoked first because names are unique | the old id's rows are reclaimed by the hourly pass; the new id starts at the present | yes: revoke the dead row before re-enrolling under the same name | nothing that was not already on the dead node |
 

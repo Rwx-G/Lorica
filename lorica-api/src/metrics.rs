@@ -65,6 +65,20 @@ static BACKEND_HEALTH: Lazy<GaugeVec> = Lazy::new(|| {
     )
 });
 
+/// Failed active health probes (Story 12.7, D-10), every one, whether
+/// or not it flipped the backend. Labels: `backend_id` and `reason`,
+/// the snake_case name of the health loop's closed `ProbeFailure` set:
+/// the cardinality is backends times that set, with no address and no
+/// byte read in a label. The health loop runs in the process that
+/// serves `/metrics`, as for `backend_health`.
+static BACKEND_HEALTH_PROBE_FAILURES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    lorica_metrics::register_int_counter_vec(
+        "backend_health_probe_failures_total",
+        "Failed active health probes, by backend and reason",
+        &["backend_id", "reason"],
+    )
+});
+
 /// Certificate days to expiry gauge. Labels: domain.
 static CERT_EXPIRY_DAYS: Lazy<GaugeVec> = Lazy::new(|| {
     lorica_metrics::register_gauge_vec(
@@ -306,7 +320,8 @@ static CLUSTER_TELEMETRY_LOST_TO_RETENTION_TOTAL: Lazy<IntCounterVec> = Lazy::ne
     )
 });
 
-/// Count `rows` of `kind` (`access` or `waf`) lost to local retention.
+/// Count `rows` of `kind` (`access`, `waf` or `stream`) lost to local
+/// retention.
 pub fn inc_cluster_telemetry_lost_to_retention(kind: &str, rows: u64) {
     if rows == 0 {
         return;
@@ -857,6 +872,99 @@ pub fn inc_per_ip_connection_refused() {
     PER_IP_CONNECTION_REFUSED_TOTAL.inc();
 }
 
+/// WAF violations the cross-worker auto-ban table could not count,
+/// because every slot of the client's probe window held another client
+/// (`lorica_shmem::SATURATED`). The request was blocked all the same;
+/// only its weight toward an auto-ban is missing, so a rising count
+/// means the table is past its documented capacity. Label-less: the
+/// client address would be an unbounded cardinality label.
+static WAF_AUTO_BAN_UNCOUNTED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    lorica_metrics::register_int_counter(
+        "waf_auto_ban_uncounted_total",
+        "WAF violations the shared auto-ban table refused to count (probe window full)",
+    )
+});
+
+/// Count one WAF violation the shared auto-ban table refused. Called
+/// from the worker's WAF path (multi-worker mode only; aggregated via
+/// `PER_WORKER_COUNTERS`).
+pub fn inc_waf_auto_ban_uncounted() {
+    WAF_AUTO_BAN_UNCOUNTED_TOTAL.inc();
+}
+
+/// Rate-limit violations the cross-worker counts could not record,
+/// because every slot of the client's probe window held another key
+/// (`lorica_shmem::SATURATED`). The request was refused all the same;
+/// only its weight toward a rate-limit auto-ban is missing. Label-less
+/// for the same reason as [`inc_waf_auto_ban_uncounted`].
+static RATE_LIMIT_AUTO_BAN_UNCOUNTED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    lorica_metrics::register_int_counter(
+        "rate_limit_auto_ban_uncounted_total",
+        "Rate-limit violations the shared counts refused to record (probe window full)",
+    )
+});
+
+/// Count one rate-limit violation the shared counts refused. Called
+/// from the worker's rate-limit stage (multi-worker mode only;
+/// aggregated via `PER_WORKER_COUNTERS`).
+pub fn inc_rate_limit_auto_ban_uncounted() {
+    RATE_LIMIT_AUTO_BAN_UNCOUNTED_TOTAL.inc();
+}
+
+/// PROXY protocol header reads that let the connection through, on the
+/// HTTP listeners (Story 12.8). Labels: `listener` (`http` or `https`)
+/// and `kind`, the label of an accepted `ProxyHeaderOutcome` of
+/// `lorica-core`, a closed enum: the label set is bounded by it.
+static PROXY_PROTOCOL_ACCEPTED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    lorica_metrics::register_int_counter_vec(
+        "proxy_protocol_accepted_total",
+        "Connections the PROXY protocol accept path let through, by listener and kind",
+        &["listener", "kind"],
+    )
+});
+
+/// PROXY protocol header reads that closed the connection (Story 12.8).
+/// Labels: `listener` and `reason`, the label of a refused
+/// `ProxyHeaderOutcome`. No peer address label: the peer of an
+/// `untrusted_peer` refusal is attacker-chosen, an unbounded cardinality.
+static PROXY_PROTOCOL_REFUSED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    lorica_metrics::register_int_counter_vec(
+        "proxy_protocol_refused_total",
+        "Connections the PROXY protocol accept path closed, by listener and reason",
+        &["listener", "reason"],
+    )
+});
+
+/// Count one connection the PROXY protocol accept path let through.
+/// Called from the listener policy, in the worker processes in
+/// multi-worker mode (aggregated via `PER_WORKER_COUNTERS`).
+pub fn inc_proxy_protocol_accepted(listener: &str, kind: &str) {
+    PROXY_PROTOCOL_ACCEPTED_TOTAL
+        .with_label_values(&[listener, kind])
+        .inc();
+}
+
+/// Count one connection the PROXY protocol accept path closed.
+pub fn inc_proxy_protocol_refused(listener: &str, reason: &str) {
+    PROXY_PROTOCOL_REFUSED_TOTAL
+        .with_label_values(&[listener, reason])
+        .inc();
+}
+
+/// Read back this process's `lorica_proxy_protocol_accepted_total`.
+pub fn proxy_protocol_accepted_value(listener: &str, kind: &str) -> u64 {
+    PROXY_PROTOCOL_ACCEPTED_TOTAL
+        .with_label_values(&[listener, kind])
+        .get()
+}
+
+/// Read back this process's `lorica_proxy_protocol_refused_total`.
+pub fn proxy_protocol_refused_value(listener: &str, reason: &str) -> u64 {
+    PROXY_PROTOCOL_REFUSED_TOTAL
+        .with_label_values(&[listener, reason])
+        .get()
+}
+
 static AI_BOT_RDNS_UNAVAILABLE_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
     lorica_metrics::register_int_counter(
         "ai_bot_rdns_unavailable_total",
@@ -1066,6 +1174,22 @@ pub fn set_backend_health(backend_id: &str, address: &str, health: f64) {
     BACKEND_HEALTH
         .with_label_values(&[backend_id, address])
         .set(health);
+}
+
+/// Count one failed active health probe of `backend_id`, `reason`
+/// being a word of the health loop's closed failure set.
+pub fn inc_backend_health_probe_failure(backend_id: &str, reason: &str) {
+    BACKEND_HEALTH_PROBE_FAILURES_TOTAL
+        .with_label_values(&[backend_id, reason])
+        .inc();
+}
+
+/// Read back this process's `lorica_backend_health_probe_failures_total`
+/// for one backend and reason.
+pub fn backend_health_probe_failures_value(backend_id: &str, reason: &str) -> u64 {
+    BACKEND_HEALTH_PROBE_FAILURES_TOTAL
+        .with_label_values(&[backend_id, reason])
+        .get()
 }
 
 /// Update certificate expiry metric.
@@ -1302,6 +1426,10 @@ pub const PER_WORKER_COUNTERS: &[&str] = &[
     // the worker accept loops; without aggregation the supervisor's
     // /metrics would always read 0 in multi-worker mode.
     "lorica_per_ip_connection_refused_total",
+    // PROXY protocol header reads (Story 12.8) happen in the connection
+    // tasks of the worker listeners, like the per-IP refusals above.
+    "lorica_proxy_protocol_accepted_total",
+    "lorica_proxy_protocol_refused_total",
     // Cert-resolver reload + OCSP background-refresh outcomes (Story
     // 8.5) fire inside the workers (the resolver lives there); without
     // aggregation the supervisor's /metrics never sees them.
@@ -1328,6 +1456,11 @@ pub const PER_WORKER_COUNTERS: &[&str] = &[
     // for `skipped_budget`, the fail-open series an operator is
     // supposed to alarm on.
     "lorica_waf_body_scans_total",
+    // The shared auto-ban table is written only by the workers, and a
+    // refused violation is a fail-open an operator should see.
+    "lorica_waf_auto_ban_uncounted_total",
+    // Same for the shared rate-limit violation counts.
+    "lorica_rate_limit_auto_ban_uncounted_total",
     // The automation plane's counters (`lorica_automation_*`, Story
     // 10.3 / 10.4) are absent on purpose, not forgotten: the listener,
     // the environment handlers and the reaper all run on the supervisor
@@ -1397,6 +1530,14 @@ fn resolve_per_worker_counter(
         "lorica_per_ip_connection_refused_total" => {
             Some((&[], CounterTarget::Scalar(&PER_IP_CONNECTION_REFUSED_TOTAL)))
         }
+        "lorica_proxy_protocol_accepted_total" => Some((
+            &["listener", "kind"],
+            CounterTarget::Vec(&PROXY_PROTOCOL_ACCEPTED_TOTAL),
+        )),
+        "lorica_proxy_protocol_refused_total" => Some((
+            &["listener", "reason"],
+            CounterTarget::Vec(&PROXY_PROTOCOL_REFUSED_TOTAL),
+        )),
         "lorica_cert_resolver_reload_total" => {
             Some((&["result"], CounterTarget::Vec(&CERT_RESOLVER_RELOAD_TOTAL)))
         }
@@ -1417,6 +1558,13 @@ fn resolve_per_worker_counter(
         "lorica_waf_body_scans_total" => {
             Some((&["outcome"], CounterTarget::Vec(&WAF_BODY_SCANS_TOTAL)))
         }
+        "lorica_waf_auto_ban_uncounted_total" => {
+            Some((&[], CounterTarget::Scalar(&WAF_AUTO_BAN_UNCOUNTED_TOTAL)))
+        }
+        "lorica_rate_limit_auto_ban_uncounted_total" => Some((
+            &[],
+            CounterTarget::Scalar(&RATE_LIMIT_AUTO_BAN_UNCOUNTED_TOTAL),
+        )),
         _ => None,
     }
 }
@@ -1442,6 +1590,9 @@ pub fn snapshot_per_worker_counters() -> Vec<GenericCounterTuple> {
 /// The worker's [`snapshot_log_store_up`] entry is recorded here as the
 /// gauge it is; [`resolve_per_worker_counter`] knows no such counter, so
 /// the delta machinery skips it.
+///
+/// The [`PER_WORKER_GAUGES`] entries are recorded as gauges, each by its
+/// own aggregation; the counter resolver knows none of their names.
 pub fn apply_worker_generic_counters(worker_id: u32, entries: &[GenericCounterTuple]) {
     if let Some((_, _, value)) = entries
         .iter()
@@ -1449,6 +1600,9 @@ pub fn apply_worker_generic_counters(worker_id: u32, entries: &[GenericCounterTu
         .find(|(name, _, _)| name == LOG_STORE_UP_NAME)
     {
         record_worker_log_store_up(worker_id, *value > 0);
+    }
+    for gauge in PER_WORKER_GAUGES {
+        gauge.apply_worker(worker_id, entries);
     }
     lorica_metrics::apply_worker_generic_counters(worker_id, entries, resolve_per_worker_counter);
 }
@@ -1464,11 +1618,74 @@ pub fn apply_worker_generic_counters(worker_id: u32, entries: &[GenericCounterTu
 /// Forgetting it would read as "every worker is fine" for the length of
 /// a respawn, and the log-store alerts would announce a recovery that
 /// never happened, then the outage again.
+///
+/// Each [`PER_WORKER_GAUGES`] entry forgets the worker by its own
+/// aggregation ([`lorica_metrics::GaugeAggregation::outlives_its_worker`]),
+/// and the stream collector folds the worker's stream counters into its
+/// retired totals, so they stay monotone across the respawn.
 pub fn forget_worker_generic_counters(worker_id: u32) {
     lorica_metrics::forget_worker_generic_counters(worker_id);
     if WORKER_LOG_STORE_UP.lock().contains_key(&worker_id) {
         let _ = LOG_STORE_UP.remove_label_values(&["worker", &worker_id.to_string()]);
     }
+    for gauge in PER_WORKER_GAUGES {
+        gauge.forget_worker(worker_id);
+    }
+    crate::stream_metrics::stream_metrics().forget_worker(worker_id);
+}
+
+/// The gauges whose per-process values reach the supervisor and are
+/// aggregated there (Story 12.9 D-f). Each carries its own
+/// [`lorica_metrics::GaugeAggregation`], so a name cannot be listed with
+/// the wrong one. A worker ships them through
+/// [`snapshot_per_worker_gauges`], beside the counters; a gauge name never
+/// belongs in [`PER_WORKER_COUNTERS`], whose delta machinery would read
+/// its drops as restarts.
+///
+/// `lorica_log_store_up` is not one of them: it keeps one series per
+/// process (see [`set_log_store_up`]).
+pub static PER_WORKER_GAUGES: &[&Lazy<lorica_metrics::AggregatedGauge>] = &[&LOG_SINK_UP];
+
+/// This process's [`PER_WORKER_GAUGES`] values, for its metrics report.
+/// Unlike the counters' snapshot it carries zeros: for a state, 0 is the
+/// news.
+pub fn snapshot_per_worker_gauges() -> Vec<GenericCounterTuple> {
+    PER_WORKER_GAUGES
+        .iter()
+        .flat_map(|gauge| gauge.snapshot_local())
+        .collect()
+}
+
+/// Gauge: whether a log-export sink is up (Story 12.9 AC #6), 1 up, 0
+/// down, labelled `sink`. One series per configured sink, aggregated
+/// across processes with [`lorica_metrics::GaugeAggregation::Min`]: each
+/// worker ships its own share of the rows and the supervisor the audit
+/// rows, so one process with a dead sink loses that process's share, and
+/// the node reads 0. Which process it is shows in its own warn line and
+/// in `lorica_log_sink_dropped_total`. A sink no process configures has
+/// no series.
+static LOG_SINK_UP: Lazy<lorica_metrics::AggregatedGauge> = Lazy::new(|| {
+    lorica_metrics::AggregatedGauge::register(
+        "log_sink_up",
+        "Whether a log-export sink is up on every process that ships through it (1 up, 0 down)",
+        &["sink"],
+        lorica_metrics::GaugeAggregation::Min,
+    )
+});
+
+/// Publish this process's state of the log-export `sink` (the label the
+/// sink counters use). A process calls it for every sink its
+/// configuration sets up, whatever the kind toggles, and reports 0, never
+/// nothing, for one whose consumer failed for good: a lane that
+/// disappears must not read as "not configured".
+pub fn set_log_sink_up(sink: &str, up: bool) {
+    LOG_SINK_UP.set_local(&[sink], i64::from(up));
+}
+
+/// This process no longer configures `sink`: its value leaves the
+/// aggregate.
+pub fn clear_log_sink_up(sink: &str) {
+    LOG_SINK_UP.clear_local(&[sink]);
 }
 
 /// Test-only helper that wipes the supervisor's generic-counter
@@ -1503,7 +1720,7 @@ pub fn inc_notifier_events_dropped(reason: &str, count: u64) {
 static LOG_WRITE_DROPPED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     lorica_metrics::register_int_counter_vec(
         "log_write_dropped_total",
-        "Access-log entries and WAF events dropped on log-writer queue overflow (kind=access|waf)",
+        "Access-log entries, WAF events and stream log rows dropped on log-writer queue overflow (kind=access|waf|stream)",
         &["kind"],
     )
 });
@@ -2095,12 +2312,14 @@ pub fn inc_config_reload_split_fleet() {
 /// - `"exec_failed"`: the new supervisor never came up (fork/exec failed,
 ///   staged-binary re-verify failed, or it never signalled readiness);
 ///   the old rolled back and kept serving.
-/// - `"drain_timeout"`: the old supervisor's post-handoff connection
-///   drain exceeded its window and stragglers were force-killed. This is
-///   informational, not an error, and CAN co-occur with a `completed`
-///   upgrade: pingora keeps idle upstream-keepalive connections that do
-///   not self-exit, so the drain routinely reaches the window even on a
-///   zero-drop swap. Do not alert on it alone.
+/// - `"drain_timeout"`: the outgoing generation's drain reached
+///   `worker_drain_timeout_s` with traffic still open (its drain report
+///   says `deadline` or `killed`), so what was left was closed at the
+///   deadline. Since Story 12.11 a worker ends its drain as soon as no
+///   request and no stream connection is in flight, so this counts
+///   upgrades that cut live traffic, not idle keepalives. Recorded by the
+///   NEW supervisor from the drain report it reads, beside `completed`,
+///   so it survives the old process.
 ///
 /// Bounded cardinality: five operator-controlled outcome strings, no
 /// user-derived label.
@@ -2119,25 +2338,165 @@ pub fn record_hot_upgrade(outcome: &str) {
     HOT_UPGRADE_TOTAL.with_label_values(&[outcome]).inc();
 }
 
+/// This process's `lorica_hot_upgrade_total{outcome}`, 0 when never
+/// recorded. Reading never creates a series.
+pub fn hot_upgrade_value(outcome: &str) -> u64 {
+    use lorica_metrics::prometheus::core::Collector;
+    HOT_UPGRADE_TOTAL
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .find(|m| m.get_label().iter().any(|l| l.value() == outcome))
+        .map(|m| m.get_counter().value() as u64)
+        .unwrap_or(0)
+}
+
 /// Worker connection-drain duration during a successful hot upgrade.
 ///
-/// Observed once per successful handoff: the seconds spent in
-/// `WorkerManager::shutdown_all` (SIGTERM the old workers, wait for
-/// in-flight connections to finish) on the outgoing supervisor, just
-/// before it exits. Buckets span the configurable drain window (default
-/// 30 s) so an operator can alert on drains creeping toward the timeout.
+/// Observed once per successful handoff: the seconds the outgoing
+/// generation's workers took to drain and exit, as its drain report
+/// says. The NEW supervisor observes it when the report arrives, so the
+/// figure outlives the process that measured it (Story 12.11 D-g).
+/// Buckets span the whole range of `worker_drain_timeout_s` (up to an
+/// hour) so an operator can alert on drains creeping toward the setting.
 static HOT_UPGRADE_DRAIN_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     lorica_metrics::register_histogram(
         "hot_upgrade_drain_seconds",
         "Worker connection-drain duration on a successful hot upgrade, in seconds",
-        vec![0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0],
+        vec![
+            0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 120.0, 300.0, 600.0,
+            1_200.0, 1_800.0, 3_600.0,
+        ],
     )
 });
 
 /// Observe one successful-upgrade drain duration in seconds. Called by
-/// the supervisor's handoff success path after `shutdown_all` returns.
+/// the new supervisor once the outgoing generation's drain report has
+/// arrived.
 pub fn observe_hot_upgrade_drain(seconds: f64) {
     HOT_UPGRADE_DRAIN_SECONDS.observe(seconds);
+}
+
+/// What became of a stream connection or session an upgrade marked
+/// draining: the `outcome` of
+/// `lorica_hot_upgrade_stream_connections_total` (Story 12.11 D-g).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotUpgradeStreamOutcome {
+    /// The upgrade ended it, with `drained_by_upgrade`.
+    Drained,
+    /// It ended on its own during the drain.
+    Finished,
+}
+
+impl HotUpgradeStreamOutcome {
+    /// Every outcome, the family's closed label set.
+    pub const ALL: [HotUpgradeStreamOutcome; 2] = [
+        HotUpgradeStreamOutcome::Drained,
+        HotUpgradeStreamOutcome::Finished,
+    ];
+
+    /// The `outcome` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotUpgradeStreamOutcome::Drained => "drained",
+            HotUpgradeStreamOutcome::Finished => "finished",
+        }
+    }
+}
+
+/// Counter: per stream, the connections and sessions a hot upgrade
+/// drained, by [`HotUpgradeStreamOutcome`] (Story 12.11 Resolved 1). It
+/// counts connections, never upgrades: `lorica_hot_upgrade_total` does.
+///
+/// Recorded by the NEW supervisor from the outgoing generation's drain
+/// report, so it is read from the process that survives. Cardinality:
+/// two series per stream on the node, the label being the stream id
+/// (never its name, never client-chosen); a deleted stream's series are
+/// removed by [`retain_hot_upgrade_stream_connections`] on the table
+/// change that removes it.
+static HOT_UPGRADE_STREAM_CONNECTIONS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    let outcomes: Vec<&str> = HotUpgradeStreamOutcome::ALL
+        .iter()
+        .map(|o| o.as_str())
+        .collect();
+    lorica_metrics::register_int_counter_vec(
+        "hot_upgrade_stream_connections_total",
+        &format!(
+            "Stream connections and sessions a hot upgrade drained, per stream (outcome={})",
+            outcomes.join("|")
+        ),
+        &["stream_id", "outcome"],
+    )
+});
+
+/// Add `connections` to `stream_id`'s series of `outcome`. A count of 0
+/// still creates the series, so both outcomes of a drained stream render.
+pub fn record_hot_upgrade_stream_connections(
+    stream_id: &str,
+    outcome: HotUpgradeStreamOutcome,
+    connections: u64,
+) {
+    HOT_UPGRADE_STREAM_CONNECTIONS_TOTAL
+        .with_label_values(&[stream_id, outcome.as_str()])
+        .inc_by(connections);
+}
+
+/// The stream ids `lorica_hot_upgrade_stream_connections_total` holds a
+/// series of, read without creating one.
+fn hot_upgrade_stream_connection_series() -> Vec<(String, String, u64)> {
+    use lorica_metrics::prometheus::core::Collector;
+    HOT_UPGRADE_STREAM_CONNECTIONS_TOTAL
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .map(|metric| {
+            let label = |name: &str| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|l| l.name() == name)
+                    .map(|l| l.value().to_string())
+                    .unwrap_or_default()
+            };
+            (
+                label("stream_id"),
+                label("outcome"),
+                metric.get_counter().value() as u64,
+            )
+        })
+        .collect()
+}
+
+/// This process's `lorica_hot_upgrade_stream_connections_total` for
+/// `stream_id` and `outcome`, or `None` when no such series exists.
+/// Reading never creates a series.
+pub fn hot_upgrade_stream_connections_value(
+    stream_id: &str,
+    outcome: HotUpgradeStreamOutcome,
+) -> Option<u64> {
+    hot_upgrade_stream_connection_series()
+        .into_iter()
+        .find(|(id, o, _)| id == stream_id && o == outcome.as_str())
+        .map(|(_, _, value)| value)
+}
+
+/// Remove the `lorica_hot_upgrade_stream_connections_total` series of
+/// every stream `keep` refuses: called with the node's stream table on
+/// every table change, beside the stream metrics collector's own prune.
+pub fn retain_hot_upgrade_stream_connections(keep: impl Fn(&str) -> bool) {
+    let gone: std::collections::BTreeSet<String> = hot_upgrade_stream_connection_series()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .filter(|id| !keep(id))
+        .collect();
+    for stream_id in gone {
+        for outcome in HotUpgradeStreamOutcome::ALL {
+            // `Err` means that outcome was never recorded for the
+            // stream, which is the state wanted.
+            let _ = HOT_UPGRADE_STREAM_CONNECTIONS_TOTAL
+                .remove_label_values(&[&stream_id, outcome.as_str()]);
+        }
+    }
 }
 
 // ---- Traffic capture (Story 10.1 AC #9) ----
@@ -3303,6 +3662,119 @@ mod tests {
     }
 
     #[test]
+    fn the_proxy_protocol_counters_aggregate_across_workers() {
+        // Story 12.8 D-j: the header is read in the worker listeners, so
+        // the supervisor's /metrics sees only what the workers ship. Two
+        // workers each report both counters; the supervisor holds the sum
+        // under the same labels, whatever order the wire carries them in.
+        let accepted_before = proxy_protocol_accepted_value("https", "v2");
+        let refused_before = proxy_protocol_refused_value("http", "untrusted_peer");
+        for (worker, accepted, refused) in [(41u32, 3u64, 1u64), (42u32, 4u64, 2u64)] {
+            apply_worker_generic_counters(
+                worker,
+                &[
+                    (
+                        "lorica_proxy_protocol_accepted_total".to_string(),
+                        vec![
+                            ("kind".to_string(), "v2".to_string()),
+                            ("listener".to_string(), "https".to_string()),
+                        ],
+                        accepted,
+                    ),
+                    (
+                        "lorica_proxy_protocol_refused_total".to_string(),
+                        vec![
+                            ("listener".to_string(), "http".to_string()),
+                            ("reason".to_string(), "untrusted_peer".to_string()),
+                        ],
+                        refused,
+                    ),
+                ],
+            );
+        }
+        assert_eq!(
+            proxy_protocol_accepted_value("https", "v2"),
+            accepted_before + 7
+        );
+        assert_eq!(
+            proxy_protocol_refused_value("http", "untrusted_peer"),
+            refused_before + 3
+        );
+    }
+
+    #[test]
+    fn a_worker_ships_the_proxy_protocol_counters_it_moved() {
+        // The snapshot side: a counter this process moved is on the wire
+        // under its full name, so the supervisor's apply above is fed.
+        inc_proxy_protocol_refused("https", "snapshot-test-reason");
+        let shipped = snapshot_per_worker_counters();
+        assert!(
+            shipped.iter().any(|(name, labels, value)| {
+                name == "lorica_proxy_protocol_refused_total"
+                    && *value >= 1
+                    && labels
+                        .iter()
+                        .any(|(k, v)| k == "reason" && v == "snapshot-test-reason")
+            }),
+            "{shipped:?}"
+        );
+    }
+
+    #[test]
+    fn the_waf_auto_ban_uncounted_counter_ships_and_aggregates_across_workers() {
+        // Only workers write the shared auto-ban table, so a refusal is
+        // seen on the supervisor's /metrics only through the shipped
+        // snapshot: the worker side must put it on the wire, the
+        // supervisor side must sum it across workers.
+        inc_waf_auto_ban_uncounted();
+        let shipped = snapshot_per_worker_counters();
+        assert!(
+            shipped.iter().any(|(name, labels, value)| {
+                name == "lorica_waf_auto_ban_uncounted_total" && labels.is_empty() && *value >= 1
+            }),
+            "{shipped:?}"
+        );
+        let before = WAF_AUTO_BAN_UNCOUNTED_TOTAL.get();
+        for (worker, uncounted) in [(51u32, 2u64), (52u32, 3u64)] {
+            apply_worker_generic_counters(
+                worker,
+                &[(
+                    "lorica_waf_auto_ban_uncounted_total".to_string(),
+                    Vec::new(),
+                    uncounted,
+                )],
+            );
+        }
+        assert_eq!(WAF_AUTO_BAN_UNCOUNTED_TOTAL.get(), before + 5);
+    }
+
+    #[test]
+    fn the_rate_limit_auto_ban_uncounted_counter_ships_and_aggregates_across_workers() {
+        inc_rate_limit_auto_ban_uncounted();
+        let shipped = snapshot_per_worker_counters();
+        assert!(
+            shipped.iter().any(|(name, labels, value)| {
+                name == "lorica_rate_limit_auto_ban_uncounted_total"
+                    && labels.is_empty()
+                    && *value >= 1
+            }),
+            "{shipped:?}"
+        );
+        let before = RATE_LIMIT_AUTO_BAN_UNCOUNTED_TOTAL.get();
+        for (worker, uncounted) in [(61u32, 4u64), (62u32, 1u64)] {
+            apply_worker_generic_counters(
+                worker,
+                &[(
+                    "lorica_rate_limit_auto_ban_uncounted_total".to_string(),
+                    Vec::new(),
+                    uncounted,
+                )],
+            );
+        }
+        assert_eq!(RATE_LIMIT_AUTO_BAN_UNCOUNTED_TOTAL.get(), before + 5);
+    }
+
+    #[test]
     fn test_snapshot_emits_only_non_zero() {
         // Snapshot should skip counter entries that have never
         // been incremented - that keeps the RPC payload small
@@ -3489,5 +3961,90 @@ mod tests {
         apply_worker_generic_counters(WORKER, std::slice::from_ref(&up));
         forget_worker_generic_counters(WORKER);
         assert!(!workers_without_log_store().contains(&WORKER));
+    }
+
+    // ---- Per-worker gauges (lorica_log_sink_up) ----
+
+    /// The rendered `lorica_log_sink_up` of `sink`, `None` without a
+    /// series.
+    fn rendered_log_sink_up(sink: &str) -> Option<f64> {
+        REGISTRY
+            .gather()
+            .iter()
+            .find(|family| family.name() == "lorica_log_sink_up")
+            .and_then(|family| {
+                family
+                    .get_metric()
+                    .iter()
+                    .find(|metric| {
+                        metric
+                            .get_label()
+                            .iter()
+                            .any(|pair| pair.name() == "sink" && pair.value() == sink)
+                    })
+                    .map(|metric| metric.get_gauge().value())
+            })
+    }
+
+    /// One worker's report entry for `sink`, in the wire shape a worker's
+    /// [`snapshot_per_worker_gauges`] produces.
+    fn sink_report(sink: &str, up: bool) -> GenericCounterTuple {
+        (
+            LOG_SINK_UP.name().to_string(),
+            vec![("sink".to_string(), sink.to_string())],
+            u64::from(up),
+        )
+    }
+
+    #[test]
+    fn the_sink_gauge_reads_down_when_one_process_is_down_and_a_dead_worker_stands() {
+        // A label no other test publishes, so the process-global gauge is
+        // this test's alone.
+        const SINK: &str = "c2-test-sink";
+        set_log_sink_up(SINK, true);
+        assert_eq!(rendered_log_sink_up(SINK), Some(1.0));
+        assert!(snapshot_per_worker_gauges().contains(&sink_report(SINK, true)));
+
+        apply_worker_generic_counters(9_201, &[sink_report(SINK, true)]);
+        apply_worker_generic_counters(9_202, &[sink_report(SINK, false)]);
+        assert_eq!(
+            rendered_log_sink_up(SINK),
+            Some(0.0),
+            "min across processes"
+        );
+
+        forget_worker_generic_counters(9_202);
+        assert_eq!(
+            rendered_log_sink_up(SINK),
+            Some(0.0),
+            "a dead worker's last value stands until its replacement reports"
+        );
+        apply_worker_generic_counters(9_202, &[sink_report(SINK, true)]);
+        assert_eq!(rendered_log_sink_up(SINK), Some(1.0));
+
+        set_log_sink_up(SINK, false);
+        assert_eq!(
+            rendered_log_sink_up(SINK),
+            Some(0.0),
+            "the supervisor's own"
+        );
+        assert!(snapshot_per_worker_gauges().contains(&sink_report(SINK, false)));
+
+        clear_log_sink_up(SINK);
+        apply_worker_generic_counters(9_201, &[]);
+        apply_worker_generic_counters(9_202, &[]);
+        assert_eq!(rendered_log_sink_up(SINK), None, "no process configures it");
+    }
+
+    #[test]
+    fn no_per_worker_gauge_rides_the_counter_machinery() {
+        for gauge in PER_WORKER_GAUGES {
+            assert!(
+                !PER_WORKER_COUNTERS.contains(&gauge.name()),
+                "{} is a gauge",
+                gauge.name()
+            );
+            assert!(resolve_per_worker_counter(gauge.name()).is_none());
+        }
     }
 }

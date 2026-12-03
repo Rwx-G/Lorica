@@ -81,7 +81,10 @@
 //!
 //! The fields of [`WITHHELD_ROUTE_FIELDS`] are refused from a token
 //! outright, whatever their value, each for the reason beside it there;
-//! the config tier's tools offer none of them.
+//! the config tier's tools offer none of them. A backend's custom
+//! send/expect health check is the backend side's one such value (D9 of
+//! the Epic 12 PRD): a token selects a named template, and never creates
+//! or changes a payload of its own ([`ensure_no_new_raw_payload`]).
 //!
 //! # Protections move one way
 //!
@@ -203,7 +206,8 @@ use axum::extract::{Extension, Path, Query};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use lorica_automation_policy::admin_setting;
-use lorica_config::models::{AutomationScope, Backend, ManagedBy, Route};
+use lorica_automation_policy::protections::backend as backend_rule;
+use lorica_config::models::{AutomationScope, Backend, ManagedBy, Route, Stream};
 use lorica_config::ConfigStore;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -222,7 +226,7 @@ use crate::preview::{previewed, DryRunQuery, WriteMode};
 use crate::routes::{CreateRouteRequest, UpdateRouteRequest};
 use crate::server::AppState;
 use crate::settings::{SettingsAuditTarget, UpdateSettingsRequest};
-use crate::target::{BackendGuard, CertificateGuard, RouteGuard, RouteTarget};
+use crate::target::{BackendGuard, BackendTarget, CertificateGuard, RouteGuard, RouteTarget};
 
 // The admin tier's surface is the automation policy's, declared in
 // `lorica-automation-policy` so `lorica-mcp` builds its tool from the
@@ -684,33 +688,212 @@ fn ensure_new_certificate_granted(
 
 /// The token's grant as the guard a backend write runs inside its
 /// store closure, on the row as stored and on the row as it would be,
-/// and the direction each of [`BACKEND_PROTECTIONS`] may move between
+/// the direction each of [`BACKEND_PROTECTIONS`] may move between
 /// them, a create weighed against the backend the management create
-/// stores by default. A health-check path sent back as the mask this
-/// plane answered it with keeps the stored path
+/// stores by default, and the payload rule
+/// ([`ensure_no_new_raw_payload`]). A health-check path sent back as
+/// the mask this plane answered it with keeps the stored path
 /// ([`redact::restore_health_check_path`]) before any of that is
-/// weighed.
+/// weighed; a masked payload is put back by the management write path
+/// itself, on every plane, before this guard runs
+/// ([`redact::restore_health_check_payload`]).
 fn backend_guard(principal: &AutomationPrincipal) -> BackendGuard {
     let principal = principal.clone();
+    BackendGuard::bounded(move |store, target| check_backend_target(store, &principal, target))
+        .restoring_withheld(redact::restore_health_check_path)
+}
+
+/// [`backend_guard`] for a delete: the same checks, then the refusal of
+/// a backend a stream links ([`ensure_not_unlinked_from_a_stream`]).
+///
+/// A guard of its own because the target cannot say which write it is:
+/// a delete and the first look of an update both arrive as a stored row
+/// with no row after it.
+fn backend_delete_guard(principal: &AutomationPrincipal) -> BackendGuard {
+    let principal = principal.clone();
     BackendGuard::bounded(move |store, target| {
-        if let Some(before) = target.before {
-            ensure_backend_row_granted(store, &principal, before)?;
+        check_backend_target(store, &principal, target)?;
+        match target.before {
+            Some(deleted) => ensure_not_unlinked_from_a_stream(store, &principal, deleted),
+            None => Ok(()),
         }
-        if let Some(after) = target.after {
-            ensure_backend_row_granted(store, &principal, after)?;
-            let created;
-            let before = match target.before {
-                Some(before) => before,
-                None => {
-                    created = as_created_by_default(after);
-                    &created
-                }
-            };
-            ensure_not_weakened(BACKEND_PROTECTIONS, "backend", &after.id, before, after)?;
-        }
-        Ok(())
     })
-    .restoring_withheld(redact::restore_health_check_path)
+}
+
+/// What [`backend_guard`] weighs on one target.
+fn check_backend_target(
+    store: &ConfigStore,
+    principal: &AutomationPrincipal,
+    target: BackendTarget<'_>,
+) -> Result<(), ApiError> {
+    if let Some(before) = target.before {
+        ensure_backend_row_granted(store, principal, before)?;
+    }
+    if let Some(after) = target.after {
+        ensure_backend_row_granted(store, principal, after)?;
+        ensure_no_new_raw_payload(target.before, after)?;
+        let created;
+        let before = match target.before {
+            Some(before) => before,
+            None => {
+                created = as_created_by_default(after);
+                &created
+            }
+        };
+        ensure_not_weakened(BACKEND_PROTECTIONS, "backend", &after.id, before, after)?;
+    }
+    if let (Some(before), Some(after)) = (target.before, target.after) {
+        ensure_not_moved_under_a_stream(store, principal, before, after)?;
+    }
+    Ok(())
+}
+
+/// A token may not delete a backend any stream links (Story 12.10 D-i,
+/// Resolved 1, D9 of the PRD).
+///
+/// A stream's backend set is a stream field, and no automation or MCP
+/// path writes a stream; the delete cascades the backend out of every
+/// stream that links it, which made exactly that write reachable with
+/// `backends:write`. Refused 409, the preview like the apply, listing
+/// every such stream. Run in the guard, so under the lock on the row
+/// the delete would remove and after the grant's own check on it: a
+/// token learns of these streams only for a backend its grant reaches.
+/// An operator unlinks the backend in the dashboard first; a backend no
+/// stream links is the token's to delete as before.
+///
+/// The streams are named only to a token holding `streams:read`; any
+/// other is given their ids and told which scope reads the names. A
+/// stream's name is what `streams:read` exists to reveal, and the
+/// backend reads keep it from a token without that scope (Story 12.10
+/// D-j); a refusal answered to every config-tier token must not hand it
+/// out instead.
+fn ensure_not_unlinked_from_a_stream(
+    store: &ConfigStore,
+    principal: &AutomationPrincipal,
+    backend: &Backend,
+) -> Result<(), ApiError> {
+    let mut streams: Vec<Stream> = Vec::new();
+    for stream_id in store.list_streams_for_backend(&backend.id)? {
+        streams.extend(store.get_stream(&stream_id)?);
+    }
+    if streams.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::Conflict(format!(
+        "backend `{}` serves streams {}: a stream's backends are changed in the dashboard, \
+         not with an automation token; unlink it from them there first",
+        backend.id,
+        streams_as_seen_by(principal, &streams)
+    )))
+}
+
+/// How a refusal spells `streams` to `principal`: their names, quoted
+/// and sorted, to a token holding `streams:read`; to any other, their
+/// ids and a clause naming the scope that reads the names.
+///
+/// One rule for every token-facing refusal that mentions a stream
+/// (Story 12.10 D-i and Story 12.3 D-m, both amended): a stream's name
+/// is what `streams:read` exists to reveal, and the reads keep it from
+/// a token without that scope (Story 12.10 D-j), which is every
+/// config-tier token; a refusal must not hand it out instead.
+fn streams_as_seen_by(principal: &AutomationPrincipal, streams: &[Stream]) -> String {
+    let names_visible = principal.has_scope(AutomationScope::StreamsRead);
+    let mut shown: Vec<String> = streams
+        .iter()
+        .map(|stream| {
+            let spelling = if names_visible {
+                &stream.name
+            } else {
+                &stream.id
+            };
+            format!("`{spelling}`")
+        })
+        .collect();
+    shown.sort_unstable();
+    let listed = shown.join(", ");
+    if names_visible {
+        listed
+    } else {
+        format!(
+            "{listed} (by id: this token lacks `{}`, which reads stream names)",
+            AutomationScope::StreamsRead.as_str()
+        )
+    }
+}
+
+/// D9 of the Epic 12 PRD (Story 12.7, D-7): a token never creates or
+/// changes a health check carrying bytes an operator chose
+/// ([`HealthCheck::carries_raw_payload`], the one predicate every
+/// enforcement point calls), and may leave a stored one exactly as it
+/// is, on the address it was written for.
+///
+/// Weighed on the row after the patch, never on the body: a patch of
+/// the weight alone carries the stored payload in `after`, and refusing
+/// "a payload in `after`" would lock every token edit of such a
+/// backend. The address is part of what is kept (audit finding C18):
+/// the operator chose those bytes for that destination, and a token
+/// moving the backend would send them to a host of its own choosing
+/// inside its grant. Moving away from a custom check (to a template, a
+/// connect, or checks off), in the same write as an address change
+/// included, is allowed: a health check is not an access control. The
+/// refusal names the field and the rule, never the payload.
+///
+/// [`HealthCheck::carries_raw_payload`]: lorica_config::models::HealthCheck::carries_raw_payload
+fn ensure_no_new_raw_payload(before: Option<&Backend>, after: &Backend) -> Result<(), ApiError> {
+    if !after.health_check.carries_raw_payload() {
+        return Ok(());
+    }
+    let resolution = match before.filter(|before| before.health_check == after.health_check) {
+        Some(stored) if stored.address == after.address => return Ok(()),
+        Some(_) => {
+            "a backend carrying one moves to another address in the dashboard, or with the \
+             check moved to a template in the same write"
+        }
+        None => "a custom send/expect check is set in the dashboard",
+    };
+    let rule = backend_rule::HEALTH_CHECK_PAYLOAD;
+    Err(ApiError::Forbidden(format!(
+        "{}: {}, because {}; {resolution}",
+        rule.fields.join(" / "),
+        rule.rule,
+        rule.why
+    )))
+}
+
+/// A token may not change the address of a backend any stream links
+/// (Story 12.3 D-m as amended for audit finding C4, D9 of the PRD).
+///
+/// A stream forwards raw bytes to its backends' addresses, so moving one,
+/// port included, changes what the stream forwards to exactly as the
+/// delete [`ensure_not_unlinked_from_a_stream`] refuses does: a public
+/// 5432 re-pointed at an internal Redis anywhere the token's CIDR grant
+/// reaches. No automation or MCP path writes a stream, and this is the
+/// one write through which a backend would. Management sessions are not
+/// held to it: an operator moves such a backend in the dashboard. The
+/// refusal lists every such stream as [`streams_as_seen_by`] spells them
+/// to the token, and never the address.
+fn ensure_not_moved_under_a_stream(
+    store: &ConfigStore,
+    principal: &AutomationPrincipal,
+    before: &Backend,
+    after: &Backend,
+) -> Result<(), ApiError> {
+    if before.address == after.address {
+        return Ok(());
+    }
+    let mut streams: Vec<Stream> = Vec::new();
+    for stream_id in store.list_streams_for_backend(&after.id)? {
+        streams.extend(store.get_stream(&stream_id)?);
+    }
+    if streams.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::Forbidden(format!(
+        "backend `{}` serves streams {}: the address of a stream's backend is changed in the \
+         dashboard, not with an automation token",
+        after.id,
+        streams_as_seen_by(principal, &streams)
+    )))
 }
 
 /// The token's grant as the guard a renewal runs on the certificate
@@ -925,7 +1108,9 @@ pub async fn bind_certificate(
 /// rule the environment resource applies to its backends, and an
 /// unverified upstream (`tls_skip_verify`) is refused (403), the create
 /// weighed against [`BACKEND_PROTECTIONS`] from the management create's
-/// default. With `?dry_run=true`, which needs `backends:read` (403), the
+/// default, and a custom send/expect health check is refused (403,
+/// [`ensure_no_new_raw_payload`]): a token picks a template instead.
+/// With `?dry_run=true`, which needs `backends:read` (403), the
 /// backend it would have created, and nothing created.
 ///
 /// # Errors
@@ -960,8 +1145,14 @@ pub async fn create_backend(
 /// refusal (409) included. The backend named must sit inside the
 /// token's `allowed_backend_cidrs` on its stored address and belong to
 /// no other principal's environment (403); an address the patch names
-/// is checked against the grant exactly as on create, and a control of
-/// [`BACKEND_PROTECTIONS`] may only be strengthened (403). With
+/// is checked against the grant exactly as on create, a control of
+/// [`BACKEND_PROTECTIONS`] may only be strengthened (403), and the
+/// address of a backend any stream links does not move (403 naming the
+/// streams, [`ensure_not_moved_under_a_stream`]). A custom
+/// send/expect health check is neither created nor changed (403,
+/// [`ensure_no_new_raw_payload`]); a stored one rides a patch of other
+/// fields untouched, and its payload sent back as the mask this plane
+/// answered it with keeps the stored check. With
 /// `?dry_run=true`, which needs `backends:read` (403), the backend
 /// before and after the patch, and nothing changed.
 ///
@@ -1001,7 +1192,9 @@ pub async fn update_backend(
 /// and the refusal of a backend an environment owns (409). The backend
 /// named must sit inside the token's `allowed_backend_cidrs` on its
 /// stored address and belong to no other principal's environment
-/// (403). With `?dry_run=true`, which needs `backends:read` (403), the
+/// (403), and no stream may link it (409 naming the streams,
+/// [`ensure_not_unlinked_from_a_stream`]). With `?dry_run=true`, which
+/// needs `backends:read` (403), the
 /// backend marked closing as the drain would leave it, or the row that
 /// would go at once when it is already closing, and no drain started.
 ///
@@ -1024,7 +1217,7 @@ pub async fn delete_backend(
         &actor,
         id,
         WriteMode::from(dry_run),
-        backend_guard(&principal),
+        backend_delete_guard(&principal),
     )
     .await?;
     Ok(redact::write_answer(answer, redact::backend_row))
@@ -1428,6 +1621,7 @@ mod tests {
             health_check_enabled: false,
             health_check_interval_s: 10,
             health_check_path: None,
+            health_check: lorica_config::models::HealthCheck::TcpConnect,
             lifecycle_state: lorica_config::models::LifecycleState::Normal,
             active_connections: 0,
             tls_upstream: false,
@@ -1660,6 +1854,7 @@ mod tests {
             health_check_enabled: false,
             health_check_interval_s: 10,
             health_check_path: None,
+            health_check: lorica_config::models::HealthCheck::TcpConnect,
             lifecycle_state: lorica_config::models::LifecycleState::Normal,
             active_connections: 0,
             tls_upstream: false,
@@ -1759,6 +1954,7 @@ mod tests {
             health_check_enabled: false,
             health_check_interval_s: 10,
             health_check_path: None,
+            health_check: lorica_config::models::HealthCheck::TcpConnect,
             lifecycle_state: lorica_config::models::LifecycleState::Normal,
             active_connections: 0,
             tls_upstream: false,
@@ -1926,12 +2122,22 @@ mod tests {
 
     #[test]
     fn the_retention_ceiling_is_ten_times_the_shipped_default() {
-        let defaults = lorica_config::models::GlobalSettings::default();
-        for shipped in [defaults.access_log_retention, defaults.waf_event_retention] {
-            assert_eq!(RETENTION_TIER_CEILING_ROWS, shipped * 10);
-        }
-        for name in ["access_log_retention", "waf_event_retention"] {
-            let setting = admin_setting(name).expect("allowlisted");
+        // The row-count retentions are the keys named `*_retention`; the
+        // day-count ones end in `_days` and have bounds of their own.
+        let defaults = serde_json::to_value(lorica_config::models::GlobalSettings::default())
+            .expect("the settings document serialises");
+        let row_retentions: Vec<&AdminSetting> = SETTINGS_ALLOWLIST
+            .iter()
+            .filter(|setting| setting.name.ends_with("_retention"))
+            .collect();
+        assert!(
+            !row_retentions.is_empty(),
+            "no row retention is allowlisted; the filter went blind"
+        );
+        for setting in row_retentions {
+            let name = setting.name;
+            let shipped = defaults[name].as_i64().expect("a shipped row count");
+            assert_eq!(RETENTION_TIER_CEILING_ROWS, shipped * 10, "{name}");
             assert_eq!(setting.max, RETENTION_TIER_CEILING_ROWS, "{name}");
             assert!(
                 setting

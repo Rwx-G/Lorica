@@ -40,7 +40,6 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use lorica_api::cluster::FollowerRuntime;
 use lorica_api::db::db_blocking;
 use lorica_api::error::ApiError;
 use lorica_cluster::enroll::BoxFuture;
@@ -52,6 +51,7 @@ use lorica_cluster::{
 use lorica_config::canonical::CanonicalConfig;
 use lorica_config::models::ClusterIdentity;
 use lorica_config::store::ConfigStore;
+use lorica_fleet::FollowerRuntime;
 use lorica_notify::events::{AlertEvent, AlertType};
 use lorica_notify::AlertSender;
 use tokio::sync::{watch, Mutex};
@@ -87,6 +87,15 @@ const KEY_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 /// The heartbeat interval, not something finer: a gauge refreshed
 /// faster than it is sent is work nobody sees.
 const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How often the follower recomputes what its streams commit against its
+/// fd budget for the heartbeat (Story 12.2 D-i).
+///
+/// The heartbeat interval, as for the gauges. The figures move only with
+/// a configuration change, and the control plane checks a stream write
+/// against the limit and worker count, which never move at runtime; the
+/// bind states are read fresh at every beat.
+const STREAM_USAGE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// How this process reaches its data-plane ban map (Story 9.6 AC #10).
 ///
@@ -181,6 +190,14 @@ pub(crate) struct FollowerOptions {
     /// open, where `record_with_store` writes to the sinks only and the
     /// apply goes unrecorded rather than failing.
     pub log_store: lorica_api::server::LogStoreSlot,
+    /// The ports this process's listeners hold, which the follower
+    /// reports in its heartbeat so the control plane can refuse a
+    /// stream that would collide with them (Story 12.1, D-4).
+    pub reserved_ports: crate::cli::ReservedPorts,
+    /// This process's stream plane, which the follower reports in its
+    /// heartbeat so the control plane shows its bind states and checks
+    /// stream writes against its fd budget (Story 12.2 D-i).
+    pub stream_plane: lorica_api::stream_budget::StreamPlaneState,
 }
 
 /// Live handles for a running follower.
@@ -192,7 +209,8 @@ pub(crate) struct FollowerPlane {
     dialer: Arc<std::sync::Mutex<Option<DialerHandle>>>,
     tasks: Vec<JoinHandle<()>>,
     /// Tasks adopted after construction; see [`FollowerPlane::watch`].
-    extra: StdMutex<Vec<JoinHandle<()>>>,
+    /// Shared with the leave watcher, which stops them on a leave.
+    extra: Arc<StdMutex<Vec<JoinHandle<()>>>>,
 }
 
 impl FollowerPlane {
@@ -201,8 +219,14 @@ impl FollowerPlane {
     /// The telemetry drain is spawned after the plane exists (it
     /// needs the runtime handle), so it cannot be in `tasks` at
     /// construction; handing it over here keeps `shutdown` the single
-    /// place that stops everything.
+    /// place that stops everything, and the leave watcher the single
+    /// place that stops the fleet's tasks. A task handed over after the
+    /// node left is stopped at once.
     pub fn watch(&self, task: JoinHandle<()>) {
+        if self.runtime.has_left() {
+            task.abort();
+            return;
+        }
         self.extra
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -225,6 +249,17 @@ impl FollowerPlane {
         if let Some(dialer) = self.dialer.lock().unwrap_or_else(|p| p.into_inner()).take() {
             dialer.shutdown();
         }
+    }
+}
+
+/// Stop the tasks that work for the fleet once this node has left it:
+/// `tasks` by handle, and every task adopted into `adopted`.
+fn stop_fleet_tasks(tasks: &[tokio::task::AbortHandle], adopted: &StdMutex<Vec<JoinHandle<()>>>) {
+    for task in tasks {
+        task.abort();
+    }
+    for task in adopted.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+        task.abort();
     }
 }
 
@@ -292,6 +327,16 @@ struct ReplicaHandler {
     /// refusing thousands of distinct generations has a louder problem
     /// than this map.
     alerted: StdMutex<HashSet<(u64, String)>>,
+    /// Certificates whose last applied generation announced a key this
+    /// node does not hold while it still serves the previous pair
+    /// ([`lorica_config::ReplicaOutcome::certificates_awaiting_key`]).
+    /// The key reconciler asks for them as it asks for empty keys.
+    ///
+    /// In memory: a restart between the apply and the pull forgets
+    /// them until the next generation names them again. The control
+    /// plane's push on the key change is the first delivery; this is
+    /// the fallback for a node the push missed.
+    awaiting_key: StdMutex<HashSet<String>>,
     /// Where this node's own audit entries go (Story 9.9 AC #4).
     log_store: lorica_api::server::LogStoreSlot,
     /// The last reading a background task published (Story 9.7 AC #3).
@@ -308,6 +353,20 @@ struct ReplicaHandler {
     /// `None` until the first sample lands, which the wire and the
     /// dashboard both render as unknown rather than as an idle node.
     reading: StdMutex<Option<lorica_cluster::NodeResources>>,
+    /// The ports this process's listeners hold, sent in every heartbeat
+    /// (Story 12.1, D-4). Fixed for the life of the process: a listener
+    /// moves only with a restart.
+    reserved_ports: lorica_cluster::ReservedPortsReport,
+    /// This process's stream plane: its registry is read at every
+    /// heartbeat, so a bind state reaches the control plane one
+    /// interval after it changes (Story 12.2 D-i).
+    stream_plane: lorica_api::stream_budget::StreamPlaneState,
+    /// What the streams this node binds commit against its fd budget,
+    /// published by a background task for the same reason as `reading`:
+    /// it needs the store, and the heartbeat's task must not wait on it.
+    /// `None` until the first computation lands, and the heartbeat then
+    /// carries no report.
+    stream_usage: StdMutex<Option<lorica_stream::BudgetUsage>>,
 }
 
 impl ReplicaHandler {
@@ -339,6 +398,30 @@ impl ReplicaHandler {
     /// Publish a fresh resource reading for the next heartbeat.
     fn publish_reading(&self, reading: lorica_cluster::NodeResources) {
         *self.reading.lock().unwrap_or_else(|p| p.into_inner()) = Some(reading);
+    }
+
+    /// Recompute what this node's streams commit against its fd budget
+    /// and publish it for the heartbeat (Story 12.2 D-i). A store that
+    /// cannot be read keeps the previous figures: the bind states the
+    /// heartbeat carries come from the registry either way.
+    async fn publish_stream_usage(&self) {
+        let streams = {
+            let store = self.store.lock().await;
+            store.list_streams()
+        };
+        match streams {
+            Ok(streams) => {
+                let usage = lorica_api::stream_budget::committed(
+                    &self.stream_plane,
+                    lorica_config::models::NodeRole::Follower {
+                        node_name: &self.node_name,
+                    },
+                    &streams,
+                );
+                *self.stream_usage.lock().unwrap_or_else(|p| p.into_inner()) = Some(usage);
+            }
+            Err(e) => warn!(error = %e, "follower: streams unreadable; fd budget figures kept"),
+        }
     }
 
     /// Whether an operator's break-glass window is open right now.
@@ -452,6 +535,8 @@ impl ReplicaHandler {
             break_glass: self.break_glass_active(),
         };
         *self.applied.lock().unwrap_or_else(|p| p.into_inner()) = applied.clone();
+        *self.awaiting_key.lock().unwrap_or_else(|p| p.into_inner()) =
+            outcome.certificates_awaiting_key.iter().cloned().collect();
         lorica_api::metrics::set_cluster_config_generation(&self.node_id, generation);
         // The store is the source of truth for every reload path and
         // the transaction above committed, so bumping the counter is
@@ -465,6 +550,9 @@ impl ReplicaHandler {
             backends = outcome.backends,
             certificates = outcome.certificates,
             certificates_without_key = outcome.certificates_without_key,
+            streams = outcome.streams,
+            streams_not_for_this_node = outcome.streams_skipped_by_selector,
+            stream_backends = outcome.stream_backends,
             "applied a replicated configuration"
         );
         if outcome.certificates_without_key > 0 {
@@ -576,11 +664,15 @@ impl ReplicaHandler {
                     }
                     Err(e) => return Ok(Err(e.to_string())),
                 };
-                let row = lorica_config::models::Certificate {
+                let mut row = lorica_config::models::Certificate {
                     cert_pem: bundle.cert_pem,
                     key_pem: bundle.key_pem,
                     ..existing
                 };
+                // A replaced pair arrives without the metadata the
+                // generation carried; the row must describe the leaf it
+                // now holds, not the previous one.
+                lorica_api::certificates::refresh_derived_metadata(&mut row);
                 match store.update_certificate(&row) {
                     // Encryption at rest happens on write, under THIS
                     // node's master key, which is all AC #2 means by
@@ -593,6 +685,10 @@ impl ReplicaHandler {
             .await;
             match installed {
                 Ok(Ok(row)) => {
+                    self.awaiting_key
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&cert_id);
                     self.export_installed(row).await;
                     report.installed.push(cert_id);
                 }
@@ -681,12 +777,19 @@ impl ReplicaHandler {
     /// control plane's push is the latency optimisation on top of it
     /// (decision D2).
     async fn pull_missing_certs(&self, session: &SessionHandle) {
-        let missing = db_blocking(&self.store, |store| {
+        let awaiting: Vec<String> = self
+            .awaiting_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        let missing = db_blocking(&self.store, move |store| {
             let ids: Vec<String> = store
                 .list_certificates()
                 .map_err(internal)?
                 .into_iter()
-                .filter(|c| c.key_pem.is_empty())
+                .filter(|c| c.key_pem.is_empty() || awaiting.contains(&c.id))
                 .map(|c| c.id)
                 .take(MAX_CERT_PULL_IDS)
                 .collect();
@@ -817,6 +920,18 @@ impl FollowerHandler for ReplicaHandler {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    fn reserved_ports(&self) -> Option<lorica_cluster::ReservedPortsReport> {
+        Some(self.reserved_ports)
+    }
+
+    fn stream_plane(&self) -> Option<lorica_cluster::StreamPlaneReport> {
+        let usage = (*self.stream_usage.lock().unwrap_or_else(|p| p.into_inner()))?;
+        Some(lorica_api::stream_budget::heartbeat_report(
+            &self.stream_plane,
+            usage,
+        ))
     }
 
     fn on_prepare(&self, payload: ConfigPayload) -> BoxFuture<'_, Result<(), String>> {
@@ -1092,9 +1207,13 @@ pub(crate) async fn spawn_follower(
         staged: StdMutex::new(None),
         bans: opts.bans,
         alerted: StdMutex::new(HashSet::new()),
+        awaiting_key: StdMutex::new(HashSet::new()),
         connection: std::sync::OnceLock::new(),
         reading: StdMutex::new(None),
         log_store: opts.log_store,
+        reserved_ports: reserved_ports_report(&opts.reserved_ports),
+        stream_plane: opts.stream_plane,
+        stream_usage: StdMutex::new(None),
     });
 
     let mut config = DialerConfig::new(
@@ -1182,24 +1301,16 @@ pub(crate) async fn spawn_follower(
         }
     });
 
-    // Leave watcher: the API wiped the identity; stop dialing so the
-    // control plane sees the node go and no reconnect presents a
-    // certificate this node no longer owns.
-    let leave_dialer = Arc::clone(&dialer);
-    let leave_task = tokio::spawn(async move {
-        while !*left_rx.borrow() {
-            if left_rx.changed().await.is_err() {
-                return;
-            }
+    // Stream plane figures (Story 12.2 D-i). Off the heartbeat's task
+    // because they need the store; the bind states the heartbeat carries
+    // are read from the registry at every beat and do not wait on this.
+    let usage_replica = Arc::clone(&replica);
+    let stream_usage_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(STREAM_USAGE_INTERVAL);
+        loop {
+            ticker.tick().await;
+            usage_replica.publish_stream_usage().await;
         }
-        if let Some(dialer) = leave_dialer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            dialer.shutdown();
-        }
-        warn!("follower: left the fleet; cluster session closed");
     });
 
     // Renewal task (AC #12), jittered per process.
@@ -1276,6 +1387,41 @@ pub(crate) async fn spawn_follower(
         }
     });
 
+    // Leave watcher: the API wiped the identity; stop dialing so the
+    // control plane sees the node go and no reconnect presents a
+    // certificate this node no longer owns, and stop every task that
+    // works for the fleet, so the node is standalone without a restart.
+    // The tasks adopted later (the telemetry drain) are reached through
+    // the shared `extra` list.
+    let extra: Arc<StdMutex<Vec<JoinHandle<()>>>> = Arc::new(StdMutex::new(Vec::new()));
+    let leave_dialer = Arc::clone(&dialer);
+    let leave_extra = Arc::clone(&extra);
+    let fleet_tasks: Vec<tokio::task::AbortHandle> = [
+        &sampler_task,
+        &stream_usage_task,
+        &renewal_task,
+        &key_reconciler,
+    ]
+    .into_iter()
+    .map(JoinHandle::abort_handle)
+    .collect();
+    let leave_task = tokio::spawn(async move {
+        while !*left_rx.borrow() {
+            if left_rx.changed().await.is_err() {
+                return;
+            }
+        }
+        if let Some(dialer) = leave_dialer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            dialer.shutdown();
+        }
+        stop_fleet_tasks(&fleet_tasks, &leave_extra);
+        warn!("follower: left the fleet; cluster session closed and fleet tasks stopped, this node is standalone");
+    });
+
     warn!(
         node_id = %identity.node_id,
         node_name = %identity.node_name,
@@ -1295,8 +1441,14 @@ pub(crate) async fn spawn_follower(
     Ok(Some(FollowerPlane {
         runtime,
         dialer,
-        tasks: vec![sampler_task, leave_task, renewal_task, key_reconciler],
-        extra: StdMutex::new(Vec::new()),
+        tasks: vec![
+            sampler_task,
+            stream_usage_task,
+            leave_task,
+            renewal_task,
+            key_reconciler,
+        ],
+        extra,
     }))
 }
 
@@ -1344,9 +1496,93 @@ async fn renew_once(
     Ok((ack.cert_pem, key_pem, not_after))
 }
 
+/// The wire form of this process's reserved ports. Destructured, so a
+/// listener added to `ReservedPorts` fails to compile here until the
+/// report carries it.
+fn reserved_ports_report(ports: &crate::cli::ReservedPorts) -> lorica_cluster::ReservedPortsReport {
+    let crate::cli::ReservedPorts {
+        management,
+        http,
+        https,
+        cluster,
+        enrollment,
+        automation,
+    } = *ports;
+    lorica_cluster::ReservedPortsReport::from(lorica_cluster::ReportedPorts {
+        management,
+        http,
+        https,
+        cluster,
+        enrollment,
+        automation,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn leaving_stops_the_fleet_tasks_and_the_adopted_ones() {
+        let forever = || tokio::spawn(std::future::pending::<()>());
+        let own = forever();
+        let adopted = StdMutex::new(vec![forever()]);
+        stop_fleet_tasks(&[own.abort_handle()], &adopted);
+        assert!(own.await.expect_err("stopped").is_cancelled());
+        assert!(
+            adopted.lock().expect("list").is_empty(),
+            "every adopted task was taken and stopped"
+        );
+    }
+
+    #[test]
+    fn the_heartbeat_reports_every_reserved_listener_of_this_process() {
+        // Each listener on its own port, so a field mapped onto another
+        // comes back as a different value rather than passing by
+        // coincidence.
+        let ports = crate::cli::ReservedPorts {
+            management: 9443,
+            http: 8080,
+            https: 8443,
+            cluster: Some(9444),
+            enrollment: Some(9445),
+            automation: Some(9446),
+        };
+        let lorica_cluster::ReportedPorts {
+            management,
+            http,
+            https,
+            cluster,
+            enrollment,
+            automation,
+        } = reserved_ports_report(&ports)
+            .checked()
+            .expect("a process's own ports are ports");
+        assert_eq!(
+            crate::cli::ReservedPorts {
+                management,
+                http,
+                https,
+                cluster,
+                enrollment,
+                automation,
+            },
+            ports
+        );
+
+        let plane_off = crate::cli::ReservedPorts {
+            cluster: None,
+            enrollment: None,
+            automation: None,
+            ..ports
+        };
+        let report = reserved_ports_report(&plane_off);
+        assert_eq!(
+            (report.cluster, report.enrollment, report.automation),
+            (None, None, None),
+            "a listener that is off is absent, never zero"
+        );
+    }
 
     #[test]
     fn renewal_lead_stays_inside_the_jitter_band() {

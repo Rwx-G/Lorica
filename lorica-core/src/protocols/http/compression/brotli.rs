@@ -77,6 +77,8 @@ impl Encode for Decompressor {
 
 pub struct Compressor {
     compress: Option<CompressorWriter<Vec<u8>>>,
+    // Lorica: see `flushing`.
+    flush_each_write: bool,
     total_in: usize,
     total_out: usize,
     duration: Duration,
@@ -87,9 +89,21 @@ impl Compressor {
         Compressor {
             // buf_size:4096 , lgwin:19 TODO: fine tune these
             compress: Some(CompressorWriter::new(vec![], 4096, level, 19)),
+            flush_each_write: false,
             total_in: 0,
             total_out: 0,
             duration: Duration::new(0, 0),
+        }
+    }
+
+    /// Lorica: a compressor that flushes after every non-empty input, so
+    /// each call returns everything written so far in a form a decoder
+    /// can already read. The default holds data until a block fills or
+    /// the input ends, which stalls a stream.
+    pub fn flushing(level: u32) -> Self {
+        Compressor {
+            flush_each_write: true,
+            ..Compressor::new(level)
         }
     }
 }
@@ -114,6 +128,11 @@ impl Encode for Compressor {
             .or_err(COMPRESSION_ERROR, "while compress Brotli")?;
         // write to vec will never fail.
         if !end {
+            if self.flush_each_write && !input.is_empty() {
+                compress
+                    .flush()
+                    .or_err(COMPRESSION_ERROR, "while flushing Brotli")?;
+            }
             self.total_out += compress.get_ref().len();
             self.duration += start.elapsed();
             return Ok(std::mem::take(compress.get_mut()).into()); // into() Bytes will drop excess capacity
@@ -209,5 +228,29 @@ mod tests_stream {
         let mut compressor = Compressor::new(5);
         let compressed = compressor.encode(b"", true).unwrap();
         assert_strict_roundtrip(&compressed, b"");
+    }
+}
+
+/// Lorica: a flushing compressor hands over every chunk as it comes.
+#[cfg(test)]
+mod tests_flushing {
+    use super::*;
+
+    #[test]
+    fn each_chunk_is_readable_before_the_body_ends() {
+        let mut compressor = Compressor::flushing(5);
+        let mut decompressor = Decompressor::new();
+        let mut encoded = Vec::new();
+        for chunk in [&b"first event\n"[..], &b"second event\n"[..]] {
+            let out = compressor.encode(chunk, false).unwrap();
+            assert!(!out.is_empty(), "the chunk is not held");
+            assert_eq!(&decompressor.encode(&out, false).unwrap()[..], chunk);
+            encoded.extend_from_slice(&out);
+        }
+        encoded.extend_from_slice(&compressor.encode(b"", true).unwrap());
+        let mut decoded = Vec::new();
+        brotli::BrotliDecompress(&mut &encoded[..], &mut decoded)
+            .expect("the flushed chunks and the end form one complete stream");
+        assert_eq!(&decoded[..], b"first event\nsecond event\n");
     }
 }

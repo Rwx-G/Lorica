@@ -17,8 +17,9 @@
 > Automation paths never appear in `openapi.yaml`: that document declares
 > one server and one security scheme (the session cookie), which is false
 > of the automation plane. A reader who checks only the first misses the
-> entire automation surface. The README "REST API Reference" is the
-> human-readable summary of the management plane.
+> entire automation surface. [docs/api.md](../api.md) is the
+> human-readable summary of the management plane: authentication,
+> conventions and areas, with the endpoint list left to `openapi.yaml`.
 
 ## API Integration Strategy
 
@@ -59,6 +60,7 @@ its live shape is `lorica-api/openapi-automation.yaml`:
 - `PUT /automation/v1/environments/{name}` (`environments:write`) - one idempotent create-or-replace covering a route, its backends, a certificate binding and a lifetime, applied in a single transaction.
 - `DELETE /automation/v1/environments/{name}` (`environments:write`) - also done by the reaper once `expires_at` has passed.
 - The read surface (`logs:read`, `waf:read`, `sla:read`, `cluster:read`, `backends:read`, `routes:read`, `certificates:read`), the write surface (`routes:write`, `backends:write`, `certificates:write`), `PUT /automation/v1/settings` (`settings:write`) and `POST /automation/v1/mcp` (any live token) - v1.9.0, listed with their scopes in `openapi-automation.yaml`.
+- `GET /automation/v1/streams` and `GET /automation/v1/streams/status` (`streams:read`), and `GET /automation/v1/stream-logs` (`streams:read` and `logs:read`) - v1.11.0, in the read tier and behind the MCP read tools `lorica_streams`, `lorica_stream_status` and `lorica_stream_logs`. Streams are read on this plane and never written: there is no stream write scope, and only `GET` is declared on these paths (`docs/automation.md`).
 
 ### Authentication
 
@@ -80,7 +82,7 @@ its live shape is `lorica-api/openapi-automation.yaml`:
 ```
 
 **PUT /api/v1/auth/password**
-- **Purpose:** Change admin password (required on first login)
+- **Purpose:** Change the signed-in user's own password (any role). Required on first login and after an admin reset; since v1.11.0 the server refuses every other call of such a session with `403 password_change_required`
 - **Request:**
 ```json
 {
@@ -127,7 +129,7 @@ its live shape is `lorica-api/openapi-automation.yaml`:
   "path_prefix": "/",
   "backend_ids": ["uuid1"],
   "certificate_id": "uuid",
-  "load_balancing": "round_robin",
+  "load_balancing": "round_robin"
 }
 ```
 - **Response:** Created route object (201)

@@ -75,6 +75,8 @@ impl Encode for Decompressor {
 pub struct Compressor {
     // TODO: enum for other compression algorithms
     compress: GzEncoder<Vec<u8>>,
+    // Lorica: see `flushing`.
+    flush_each_write: bool,
     total_in: usize,
     total_out: usize,
     duration: Duration,
@@ -84,9 +86,21 @@ impl Compressor {
     pub fn new(level: u32) -> Compressor {
         Compressor {
             compress: GzEncoder::new(vec![], flate2::Compression::new(level)),
+            flush_each_write: false,
             total_in: 0,
             total_out: 0,
             duration: Duration::new(0, 0),
+        }
+    }
+
+    /// Lorica: a compressor that sync-flushes after every non-empty
+    /// input, so each call returns everything written so far in a form a
+    /// decoder can already read. The default holds data until deflate
+    /// fills a block or the input ends, which stalls a stream.
+    pub fn flushing(level: u32) -> Compressor {
+        Compressor {
+            flush_each_write: true,
+            ..Compressor::new(level)
         }
     }
 }
@@ -104,6 +118,10 @@ impl Encode for Compressor {
         self.write_all(input).unwrap(); // write to vec, should never fail
         if end {
             self.try_finish().unwrap(); // write to vec, should never fail
+        } else if self.flush_each_write && !input.is_empty() {
+            self.compress
+                .flush()
+                .or_err(COMPRESSION_ERROR, "while flushing gzip")?;
         }
         self.total_out += self.compress.get_ref().len();
         self.duration += start.elapsed();
@@ -180,5 +198,49 @@ mod tests_stream {
         assert_eq!(decompressor.total_out, decompressed.len());
 
         assert!(decompressor.get_ref().is_empty());
+    }
+}
+
+/// Lorica: a flushing compressor hands over every chunk as it comes.
+#[cfg(test)]
+mod tests_flushing {
+    use super::*;
+
+    #[test]
+    fn each_chunk_is_readable_before_the_body_ends() {
+        let mut compressor = Compressor::flushing(6);
+        // flate2's write-side decoder keeps what it decoded until its next
+        // write or a flush, which `Decompressor` only does at the end: it
+        // is flushed here after every chunk, as a client's decoder hands
+        // over what it decoded as it comes.
+        let mut decoder = GzDecoder::new(Vec::new());
+        let mut encoded = Vec::new();
+        let mut expected = Vec::new();
+        for chunk in [&b"first event\n"[..], &b"second event\n"[..]] {
+            let out = compressor.encode(chunk, false).unwrap();
+            assert!(
+                out.ends_with(&[0, 0, 0xff, 0xff]),
+                "the chunk ends on a sync flush"
+            );
+            decoder.write_all(&out).unwrap();
+            decoder.flush().unwrap();
+            expected.extend_from_slice(chunk);
+            assert_eq!(&decoder.get_ref()[..], &expected[..]);
+            encoded.extend_from_slice(&out);
+        }
+        encoded.extend_from_slice(&compressor.encode(b"", true).unwrap());
+        let mut decompressor = Decompressor::new();
+        assert_eq!(
+            &decompressor.encode(&encoded, true).unwrap()[..],
+            &expected[..],
+            "the flushed chunks and the end form one complete stream"
+        );
+    }
+
+    #[test]
+    fn an_empty_chunk_adds_nothing() {
+        let mut compressor = Compressor::flushing(6);
+        compressor.encode(b"data", false).unwrap();
+        assert!(compressor.encode(b"", false).unwrap().is_empty());
     }
 }

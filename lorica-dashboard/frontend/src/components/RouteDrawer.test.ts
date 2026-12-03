@@ -1,0 +1,172 @@
+import { render, screen, fireEvent } from '@testing-library/svelte';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+import { api, type RouteResponse, type RouteProtectionRecord, type GlobalSettingsResponse } from '../lib/api';
+import { auth } from '../lib/auth';
+import RouteDrawer from './RouteDrawer.svelte';
+
+function route(overrides: Partial<RouteResponse> = {}): RouteResponse {
+  return {
+    id: 'route-1',
+    hostname: 'shop.example.com',
+    path_prefix: '/',
+    backends: [],
+    certificate_id: null,
+    load_balancing: 'round_robin',
+    waf_enabled: false,
+    waf_mode: 'detection',
+    enabled: true,
+    force_https: false,
+    redirect_hostname: null,
+    redirect_to: null,
+    hostname_aliases: [],
+    proxy_headers: {},
+    response_headers: {},
+    security_headers: 'moderate',
+    connect_timeout_s: 5,
+    read_timeout_s: 60,
+    send_timeout_s: 60,
+    strip_path_prefix: null,
+    add_path_prefix: null,
+    path_rewrite_pattern: null,
+    path_rewrite_replacement: null,
+    access_log_enabled: true,
+    proxy_headers_remove: [],
+    response_headers_remove: [],
+    max_request_body_bytes: null,
+    waf_body_scan_max_bytes: null,
+    websocket_enabled: true,
+    rate_limit_rps: null,
+    rate_limit_burst: null,
+    ip_allowlist: [],
+    ip_denylist: [],
+    cors_allowed_origins: [],
+    cors_allowed_methods: [],
+    cors_max_age_s: null,
+    compression_enabled: false,
+    compression_encodings: ['gzip', 'br', 'zstd'],
+    compression_gzip_level: 6,
+    compression_brotli_level: 6,
+    compression_zstd_level: 6,
+    retry_attempts: null,
+    cache_enabled: false,
+    cache_ttl_s: 300,
+    cache_max_bytes: 52_428_800,
+    max_connections: null,
+    slowloris_threshold_ms: 5000,
+    auto_ban_threshold: null,
+    auto_ban_duration_s: 3600,
+    path_rules: [],
+    return_status: null,
+    sticky_session: false,
+    basic_auth_username: null,
+    stale_while_revalidate_s: 10,
+    stale_if_error_s: 60,
+    retry_on_methods: [],
+    maintenance_mode: false,
+    error_page_html: null,
+    cache_vary_headers: [],
+    header_rules: [],
+    traffic_splits: [],
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function record(hostname: string): RouteProtectionRecord {
+  return {
+    id: `rec-${hostname}`,
+    route_id: 'gone',
+    hostname,
+    hostname_aliases: [],
+    path_prefix: '/',
+    deleted_by: 'token',
+    deleted_at: '2026-11-01T00:00:00Z',
+    controls: [],
+    readable: true,
+  };
+}
+
+function drawer(props: Partial<{ editing: RouteResponse | null; readOnly: boolean }> = {}) {
+  return render(RouteDrawer, {
+    props: {
+      open: true,
+      editing: props.editing ?? route(),
+      readOnly: props.readOnly ?? false,
+      backends: [],
+      certificates: [],
+      onsave: () => {},
+      onclose: () => {},
+    },
+  });
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  vi.spyOn(api, 'getSettings').mockResolvedValue({
+    data: { custom_security_presets: [] } as unknown as GlobalSettingsResponse,
+  });
+  vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: {} });
+  vi.spyOn(api, 'listRouteProtectionRecords').mockResolvedValue({ data: { records: [] } });
+  auth.set({ status: 'authenticated', username: 'op', role: 'operator' });
+});
+
+afterEach(() => {
+  auth.set({ status: 'unauthenticated' });
+});
+
+describe('RouteDrawer read-only view', () => {
+  it('opens a route to read it with every control disabled and no Save', () => {
+    drawer({ readOnly: true });
+    expect(screen.getByRole('heading', { name: 'Route' })).toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent('Read-only');
+    expect(screen.queryByRole('button', { name: 'Update' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
+    expect(document.getElementById('hostname')).toBeDisabled();
+  });
+
+  it('does not read the protection records for a read-only view', () => {
+    drawer({ readOnly: true });
+    expect(api.listRouteProtectionRecords).not.toHaveBeenCalled();
+  });
+});
+
+describe('RouteDrawer protection records', () => {
+  it('says a save clears the record holding the route name', async () => {
+    vi.spyOn(api, 'listRouteProtectionRecords').mockResolvedValue({
+      data: { records: [record('shop.example.com'), record('elsewhere.example.com')] },
+    });
+    drawer();
+    expect(await screen.findByText(/Saving this route clears the record/)).toHaveTextContent(
+      'shop.example.com',
+    );
+    expect(screen.getByRole('button', { name: 'Review in Settings' })).toBeInTheDocument();
+  });
+
+  it('says nothing when no record names the route', async () => {
+    drawer();
+    await vi.waitFor(() => expect(api.listRouteProtectionRecords).toHaveBeenCalled());
+    expect(screen.queryByText(/Route protection record/)).not.toBeInTheDocument();
+  });
+});
+
+describe('RouteDrawer validation banner', () => {
+  it('jumps to the Routing tab for a path-rule error, never to a blank body', async () => {
+    drawer({
+      editing: route({
+        path_rules: [{ path: '/api', match_type: 'prefix', return_status: 42 }],
+      }),
+    });
+    const jump = screen.getByRole('button', { name: 'Go to Routing' });
+    await fireEvent.click(jump);
+    expect(screen.getByRole('button', { name: /^Routing/ })).toHaveClass('active');
+  });
+});
+
+describe('RouteDrawer header chips', () => {
+  it('shows Basic auth only when a password is stored or entered', () => {
+    drawer({ editing: route({ basic_auth_username: 'alice' }) });
+    expect(screen.getByText('Basic auth', { selector: '.chip' })).toBeInTheDocument();
+  });
+});

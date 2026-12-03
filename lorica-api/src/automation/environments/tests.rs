@@ -179,6 +179,10 @@ async fn seed_manual_route(state: &AppState, id: &str, hostname: &str, aliases: 
         cors_allowed_methods: Vec::new(),
         cors_max_age_s: None,
         compression_enabled: false,
+        compression_encodings: lorica_config::models::default_compression_encodings(),
+        compression_gzip_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_brotli_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_zstd_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
         retry_attempts: None,
         cache_enabled: false,
         cache_ttl_s: 300,
@@ -429,6 +433,37 @@ async fn create_returns_201_and_an_identical_put_returns_200_with_the_same_route
     assert_eq!(counts.backends, 1, "the replaced backends are gone");
     assert_eq!(counts.joins, 1);
     assert_eq!(counts.environments, 1);
+}
+
+#[tokio::test]
+async fn environment_backends_get_the_default_health_check_interval_of_their_put() {
+    let state = crate::tests::test_state().await.0;
+    seed_wildcard(&state).await;
+    let token = writer(&state, "acme-ci").await;
+    let stored_intervals = |state: AppState| async move {
+        let store = state.store.lock().await;
+        store
+            .list_backends()
+            .expect("backends read")
+            .iter()
+            .map(|backend| backend.health_check_interval_s)
+            .collect::<Vec<_>>()
+    };
+
+    crate::tests::set_default_health_check_interval(&state, 30).await;
+    let response = put(&state, &token, "pr-42", env_body()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(stored_intervals(state.clone()).await, vec![30]);
+
+    // The setting is read when a row is written, never applied to one.
+    crate::tests::set_default_health_check_interval(&state, 45).await;
+    assert_eq!(stored_intervals(state.clone()).await, vec![30]);
+
+    // A PUT replaces the environment's backend rows, so the new rows
+    // take the setting of that PUT.
+    let response = put(&state, &token, "pr-42", env_body()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(stored_intervals(state.clone()).await, vec![45]);
 }
 
 // ---- Inheritance from the route an environment displaces ----
@@ -848,6 +883,67 @@ async fn a_hostname_outside_the_token_allowlist_is_refused() {
     assert_no_rows(&row_counts(&state).await);
 }
 
+// ---- Story 12.10 D-f: the environment resource stays HTTP-only ----
+
+#[tokio::test]
+async fn an_environment_body_naming_streams_is_refused_and_writes_nothing() {
+    // The request type denies unknown fields, so a stream cannot ride in
+    // on an environment however the body spells it; 12.1's attachment
+    // rule 3 already keeps an environment's backend off every stream.
+    let state = crate::tests::test_state().await.0;
+    seed_wildcard(&state).await;
+    let token = writer(&state, "acme-ci").await;
+    for (key, value) in [
+        ("streams", serde_json::json!([{ "port_first": 5432 }])),
+        ("protocol", serde_json::json!("tcp")),
+        ("port_first", serde_json::json!(5432)),
+    ] {
+        let mut body = env_body();
+        body[key] = value;
+        let response = put(&state, &token, "pr-42", body).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{key}");
+        assert_no_rows(&row_counts(&state).await);
+    }
+}
+
+#[test]
+fn the_documented_environment_request_names_no_stream_property() {
+    // The contract half of the same pin: the two schemas a pipeline
+    // writes an environment with, read off the automation document,
+    // carry nothing a stream is made of, and admit nothing undeclared.
+    let document = include_str!("../../../openapi-automation.yaml");
+    for schema in ["EnvironmentRequest", "EnvironmentBackendRequest"] {
+        let body: Vec<&str> = document
+            .lines()
+            .skip_while(|line| line.trim_end() != format!("    {schema}:"))
+            .skip(1)
+            .take_while(|line| line.trim().is_empty() || line.starts_with("     "))
+            .collect();
+        assert!(!body.is_empty(), "{schema} is not in the document");
+        assert!(
+            body.iter()
+                .any(|line| line.trim() == "additionalProperties: false"),
+            "{schema} admits undeclared properties"
+        );
+        let properties: Vec<&str> = body
+            .iter()
+            .filter(|line| line.starts_with("        ") && !line.starts_with("         "))
+            .filter_map(|line| line.trim().strip_suffix(':'))
+            .collect();
+        assert!(!properties.is_empty(), "{schema}: the parse went blind");
+        // Whole words of the property, so `tls_upstream` is not read as
+        // naming a stream.
+        for property in properties {
+            for stream_word in ["stream", "streams", "port", "protocol", "listen"] {
+                assert!(
+                    !property.split('_').any(|word| word == stream_word),
+                    "{schema} documents `{property}`"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_wildcard_hostname_is_refused() {
     let state = crate::tests::test_state().await.0;
@@ -1013,6 +1109,41 @@ async fn a_ttl_over_the_token_ceiling_is_refused() {
         assert!(message.contains("ttl_seconds"), "{message}");
     }
     assert_no_rows(&row_counts(&state).await);
+}
+
+#[tokio::test]
+async fn an_environment_backend_takes_no_health_check_and_so_no_payload() {
+    // Story 12.7 D-7: the environment resource builds its backends with a
+    // TCP connect check and its backend body has no check field at all,
+    // so neither a custom payload nor a template reaches a backend here.
+    let state = crate::tests::test_state().await.0;
+    seed_wildcard(&state).await;
+    let token = writer(&state, "acme-ci").await;
+    for check in [
+        serde_json::json!({ "kind": "tcp_send_expect", "send": { "text": "PING\r\n" },
+                            "expect": [{ "match": "prefix", "bytes": { "text": "+PONG" } }] }),
+        serde_json::json!({ "kind": "tcp_template", "template": "redis_ping" }),
+    ] {
+        let mut body = env_body();
+        body["backends"][0]["health_check"] = check.clone();
+        let response = put(&state, &token, "pr-42", body).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{check}"
+        );
+    }
+    assert_no_rows(&row_counts(&state).await);
+
+    let response = put(&state, &token, "pr-42", env_body()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let store = state.store.lock().await;
+    let backends = store.list_backends().expect("store read");
+    assert_eq!(backends.len(), 1);
+    assert_eq!(
+        backends[0].health_check,
+        lorica_config::models::HealthCheck::TcpConnect
+    );
 }
 
 #[tokio::test]

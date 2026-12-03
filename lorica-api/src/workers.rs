@@ -136,6 +136,24 @@ pub struct CaptureGauges {
     pub inflight_bytes: u64,
 }
 
+/// A one-off instruction the management API hands every worker, through
+/// the supervisor's per-worker command tasks.
+///
+/// Supervisor mode only: there the ban map and the IP blocklist the
+/// data plane consults live in each worker, so an operator action on
+/// them has to reach every worker rather than this process's copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerDirective {
+    /// Drop this client IP from the worker's ban map.
+    Unban(String),
+    /// Fetch the IP blocklist again now, if the worker has it enabled.
+    RefreshBlocklist,
+}
+
+/// How many directives may wait for a slow worker before it starts
+/// missing them. An operator issues them one click at a time.
+pub const WORKER_DIRECTIVE_CAPACITY: usize = 64;
+
 #[derive(Debug, Clone)]
 struct WorkerSnapshot {
     cache_hits: u64,
@@ -312,6 +330,21 @@ impl AggregatedMetrics {
             .collect()
     }
 
+    /// Drop `ip` from every worker's last reported ban list, so the
+    /// listing stops showing a ban the operator just lifted before the
+    /// workers' next report says so. Returns whether any worker had
+    /// reported it.
+    pub async fn forget_ban(&self, ip: &str) -> bool {
+        let mut map = self.inner.write().await;
+        let mut found = false;
+        for w in map.values_mut() {
+            let before = w.ban_entries.len();
+            w.ban_entries.retain(|(banned, ..)| banned != ip);
+            found |= w.ban_entries.len() < before;
+        }
+        found
+    }
+
     /// Sum of active connections per backend across all workers.
     pub async fn merged_backend_connections(&self) -> HashMap<String, u64> {
         let map = self.inner.read().await;
@@ -378,6 +411,57 @@ pub async fn get_workers(
     let total = workers.len();
     Ok(json_data(WorkersResponse { workers, total }))
 }
+
+/// What a clear asks every worker to hand over or drop before the
+/// supervisor clears the store.
+///
+/// Under `--workers` each worker batches its access-log rows and holds
+/// its open SLA minutes in memory. A clear made on the supervisor alone
+/// is undone a moment later when those land, so the clear handlers ask
+/// the workers first ([`clear_worker_telemetry`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerTelemetryClear {
+    /// Flush the access-log writer.
+    pub access_logs: bool,
+    /// Drop the unflushed SLA minutes of this route.
+    pub sla_route_id: Option<String>,
+    /// Drop the unflushed SLA minutes of this stream.
+    pub sla_stream_id: Option<String>,
+}
+
+/// Type-erased fan-out of a [`WorkerTelemetryClear`] to every worker,
+/// wired by the supervisor over the pipelined RPC (it lives in the
+/// `lorica` binary, which depends on `lorica-command`). Resolves to the
+/// ids of the workers that did not confirm in time.
+pub type WorkerTelemetryClearer = std::sync::Arc<
+    dyn Fn(WorkerTelemetryClear) -> futures_util::future::BoxFuture<'static, Vec<u32>>
+        + Send
+        + Sync,
+>;
+
+/// Ask every worker to hand over or drop `request`'s telemetry and wait
+/// for them; a no-op outside supervisor mode, where the API's own
+/// process holds everything there is.
+///
+/// A worker that does not confirm is logged and the clear goes on: a
+/// stuck worker must not leave the operator unable to clear at all,
+/// and the worst it does is bring back its own last rows.
+pub async fn clear_worker_telemetry(state: &AppState, request: WorkerTelemetryClear) {
+    let Some(clearer) = state.worker_telemetry_clearer() else {
+        return;
+    };
+    let unconfirmed = clearer(request.clone()).await;
+    if !unconfirmed.is_empty() {
+        tracing::warn!(
+            workers = ?unconfirmed,
+            request = ?request,
+            "workers did not confirm the telemetry clear; their last rows may come back"
+        );
+    }
+}
+
+#[cfg(test)]
+mod clear_tests;
 
 #[cfg(test)]
 mod tests {

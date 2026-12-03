@@ -43,9 +43,12 @@ export function sanitizeFilenameFromHeader(
 import type {
   ClusterNodeResponse,
   ClusterStatus,
+  DriftReport,
   FleetAccessRow,
   FleetBanRow,
   FleetWafRow,
+  JoinTokenResponse,
+  ReplicationStatus,
   RevokeNodeResponse,
 } from './cluster';
 import type {
@@ -54,8 +57,11 @@ import type {
   AdoptionUnavailableReason,
   CertificateSource,
 } from './adcs.generated';
+import type { MatchAnchor, TcpCheckTemplateName } from './health-check-templates.generated';
+import type { CompressionEncoding } from './compression.generated';
 
 export type { AdcsKeyType, AdcsSubjectField, CertificateSource };
+export type { MatchAnchor, TcpCheckTemplateName };
 
 export interface ApiError {
   code: string;
@@ -165,16 +171,63 @@ export interface ApiResponse<T> {
   error?: ApiError;
 }
 
+/**
+ * The header that marks a request no user action caused, so the server
+ * checks the session without renewing it (`BACKGROUND_REQUEST_HEADER`
+ * in `lorica-api/src/middleware/auth.rs`). Without it every poll slid
+ * the 30-minute idle window and a tab left open never signed out.
+ */
+export const BACKGROUND_REQUEST_HEADER = 'X-Lorica-Background';
+
+/**
+ * How long after a click or a key press a request still counts as the
+ * user's. A page a click opens fetches at once, and a save answers and
+ * reloads within a few seconds; a timer that fires later is a poll.
+ */
+export const USER_ACTIVITY_WINDOW_MS = 10_000;
+
+let lastUserActivity = Number.NEGATIVE_INFINITY;
+
+/** Record a user action now; the requests of the next few seconds renew the session. */
+export function markUserActivity(now: number = Date.now()): void {
+  lastUserActivity = now;
+}
+
+/** Whether a request sent at `now` is a background one. */
+export function isBackgroundRequest(now: number = Date.now()): boolean {
+  return now - lastUserActivity > USER_ACTIVITY_WINDOW_MS;
+}
+
+/**
+ * Listen for the user's clicks and key presses on `target`, so a
+ * request sent shortly after one renews the session and a poll does
+ * not. Returns the function that stops listening.
+ */
+export function trackUserActivity(target: EventTarget = window): () => void {
+  const mark = () => markUserActivity();
+  target.addEventListener('pointerdown', mark, { capture: true });
+  target.addEventListener('keydown', mark, { capture: true });
+  return () => {
+    target.removeEventListener('pointerdown', mark, { capture: true });
+    target.removeEventListener('keydown', mark, { capture: true });
+  };
+}
+
+/** The `code` of the 403 a session owing a password change gets anywhere else. */
+export const PASSWORD_CHANGE_REQUIRED = 'password_change_required';
+
 async function request<T>(
   method: string,
   path: string,
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<ApiResponse<T>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (isBackgroundRequest()) headers[BACKGROUND_REQUEST_HEADER] = '1';
   const opts: RequestInit = {
     method,
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
   };
   if (body !== undefined) {
     opts.body = JSON.stringify(body);
@@ -191,17 +244,15 @@ async function request<T>(
     return { error: { code: 'network_error', message: 'Unable to reach the server. Is Lorica running?' } };
   }
 
-  // Session expired or invalid - redirect to login
+  // Session expired or invalid - back to the sign-in screen, which
+  // says why. A wrong current password on a password change is a 400,
+  // so a typo there does not land here.
   if (res.status === 401 && path !== '/auth/login') {
     const { auth } = await import('./auth');
-    auth.set({ status: 'unauthenticated' });
-    return { error: { code: 'unauthorized', message: 'Session expired. Please log in again.' } };
-  }
-
-  // Insufficient role (Story 8.3): surface a toast, keep the session.
-  if (res.status === 403) {
-    const { showToast } = await import('./toast');
-    showToast('Your role does not allow this action.', 'error');
+    auth.set({ status: 'unauthenticated', reason: 'expired' });
+    return {
+      error: { code: 'unauthorized', message: 'Session expired. Please sign in again.', status: 401 },
+    };
   }
 
   let json: Record<string, unknown>;
@@ -222,9 +273,34 @@ async function request<T>(
     const err = json.error && typeof json.error === 'object' && 'code' in json.error
       ? (json.error as ApiError)
       : { code: 'unknown', message: res.statusText };
+    if (res.status === 403) return { error: await forbidden(err) };
     return { error: { ...err, status: res.status } };
   }
   return { data: json.data as T };
+}
+
+/**
+ * A 403, as the page that asked shows it.
+ *
+ * A session that owes a password change is sent to the change screen:
+ * the server refuses it everything else. A role refusal keeps the
+ * server's reason (which role the action needs) in the message the
+ * page toasts; there is no second, generic toast on top of it, and a
+ * background poll a Viewer cannot make stays silent.
+ */
+async function forbidden(err: ApiError): Promise<ApiError> {
+  if (err.code === PASSWORD_CHANGE_REQUIRED) {
+    const { auth } = await import('./auth');
+    auth.set({ status: 'must_change_password' });
+    return { ...err, status: 403 };
+  }
+  const reason = err.message.replace(/^forbidden:\s*/, '');
+  // The authorize layer's refusal reads `requires <role> role`; any
+  // other 403 keeps its own reason.
+  const message = reason.startsWith('requires ')
+    ? `Your role does not allow this action: it ${reason}.`
+    : reason || 'This action is not allowed.';
+  return { ...err, message, status: 403 };
 }
 
 export interface LoginRequest {
@@ -241,10 +317,23 @@ export interface LoginResponse {
   session_expires_at: string;
 }
 
+/** The policy a new password must meet, as `/auth/me` serves it. */
+export interface PasswordPolicy {
+  /** Fewest characters (code points). */
+  min_length: number;
+  /** Most bytes of UTF-8. */
+  max_length_bytes: number;
+  /** Upper, lower, digit and symbol required. */
+  require_complexity: boolean;
+}
+
 export interface MeResponse {
   username: string;
   role: Role;
   session_expires_at: string;
+  /** Every call but the change, `me` and logout answers 403 while set. */
+  must_change_password: boolean;
+  password_policy: PasswordPolicy;
 }
 
 export interface UserResponse {
@@ -367,6 +456,11 @@ export interface RouteResponse {
   cors_allowed_methods: string[];
   cors_max_age_s: number | null;
   compression_enabled: boolean;
+  /// The codings compression may use, most preferred first.
+  compression_encodings: CompressionEncoding[];
+  compression_gzip_level: number;
+  compression_brotli_level: number;
+  compression_zstd_level: number;
   retry_attempts: number | null;
   cache_enabled: boolean;
   cache_ttl_s: number;
@@ -408,6 +502,8 @@ export interface RouteResponse {
   /// Free-form classification label (prod / staging / homelab / ...).
   /// Empty string = ungrouped. Mirrors `Backend.group_name`.
   group_name?: string;
+  /// Cluster node names the route is pinned to. Empty = every node.
+  node_selector?: string[];
   /// Set when the automation API owns the row. The dashboard badges it
   /// and refuses in-place edits, so a manual fix is not silently
   /// overwritten by the next pipeline `PUT`.
@@ -489,12 +585,19 @@ export interface ForwardAuthConfigResponse {
   address: string;
   timeout_ms: number;
   response_headers: string[];
+  /** How long an `Allow` verdict is cached, in ms. 0 = not cached. */
+  verdict_cache_ttl_ms?: number;
 }
 
 export interface ForwardAuthConfigRequest {
   address: string;
   timeout_ms: number;
   response_headers: string[];
+  /**
+   * Sent on every save: the API reads an absent value as 0, so leaving
+   * it out would switch the cache off.
+   */
+  verdict_cache_ttl_ms: number;
 }
 
 export interface MirrorConfigResponse {
@@ -584,9 +687,15 @@ export interface CreateRouteRequest {
   ip_denylist?: string[];
   cors_allowed_origins?: string[];
   cors_allowed_methods?: string[];
-  cors_max_age_s?: number;
+  /** `null` or absent: the header is not sent. */
+  cors_max_age_s?: number | null;
   compression_enabled?: boolean;
-  retry_attempts?: number;
+  compression_encodings?: CompressionEncoding[];
+  compression_gzip_level?: number;
+  compression_brotli_level?: number;
+  compression_zstd_level?: number;
+  /** `null` or absent: the proxy default. */
+  retry_attempts?: number | null;
   cache_enabled?: boolean;
   cache_ttl_s?: number;
   cache_max_bytes?: number;
@@ -619,6 +728,7 @@ export interface CreateRouteRequest {
   serve_robots_txt?: boolean;
   case_insensitive_paths?: boolean;
   group_name?: string;
+  node_selector?: string[];
 }
 
 
@@ -658,9 +768,15 @@ export interface UpdateRouteRequest {
   ip_denylist?: string[];
   cors_allowed_origins?: string[];
   cors_allowed_methods?: string[];
-  cors_max_age_s?: number;
+  /** 0 is a value (preflight not cached); `null` clears it. */
+  cors_max_age_s?: number | null;
   compression_enabled?: boolean;
-  retry_attempts?: number;
+  compression_encodings?: CompressionEncoding[];
+  compression_gzip_level?: number;
+  compression_brotli_level?: number;
+  compression_zstd_level?: number;
+  /** 0 is "never retry"; `null` clears the setting. */
+  retry_attempts?: number | null;
   cache_enabled?: boolean;
   cache_ttl_s?: number;
   cache_max_bytes?: number;
@@ -695,6 +811,8 @@ export interface UpdateRouteRequest {
   bot_protection_disable?: boolean;
   ai_bot_policy?: AiBotPolicy;
   ai_bot_spoofed_fallback?: AiBotSpoofedFallback | null;
+  /** `true` drops a stored spoofed-bot override (inherit the global). */
+  ai_bot_spoofed_fallback_inherit?: boolean;
   serve_robots_txt?: boolean;
   case_insensitive_paths?: boolean;
   /// Free-form operator classification (prod / staging / homelab / ...).
@@ -702,7 +820,40 @@ export interface UpdateRouteRequest {
   /// unchanged (follows the same missing-= no-op rule as every other
   /// UpdateRouteRequest field).
   group_name?: string;
+  /** Replaced whole; empty widens the route back to every node. */
+  node_selector?: string[];
 }
+
+/// Bytes on the wire of a custom check, in exactly one spelling: the
+/// UTF-8 bytes of `text`, or `hex` digits for bytes a JSON string cannot
+/// carry as themselves (Story 12.7, `Payload` in `lorica-config`).
+export type HealthCheckPayload = { text: string } | { hex: string };
+
+/// One answer a custom check accepts (`Expectation` in `lorica-config`).
+export interface HealthCheckExpectation {
+  match: MatchAnchor;
+  bytes: HealthCheckPayload;
+}
+
+/// What one active probe of a backend is, tagged by `kind` (Story 12.1,
+/// `HealthCheck` in `lorica-config`). A later release adds a kind as a
+/// new member of this union.
+export type HealthCheck =
+  /// An HTTP GET of `path`; a 2xx answer is healthy. HTTP routes only.
+  | { kind: 'http'; path: string }
+  /// A TCP connection that completes is healthy.
+  | { kind: 'tcp_connect' }
+  /// A protocol check the release ships, by name (Story 12.7).
+  | { kind: 'tcp_template'; template: TcpCheckTemplateName; timeout_ms?: number }
+  /// Bytes of the operator's own to send, and the answers that make the
+  /// probe healthy. A Viewer session reads `send` as
+  /// `{ text: '[redacted]' }`; sent back unchanged it keeps the stored one.
+  | {
+      kind: 'tcp_send_expect';
+      send?: HealthCheckPayload;
+      expect: HealthCheckExpectation[];
+      timeout_ms?: number;
+    };
 
 export interface BackendResponse {
   id: string;
@@ -715,6 +866,8 @@ export interface BackendResponse {
   active_connections: number;
   health_check_enabled: boolean;
   health_check_interval_s: number;
+  health_check: HealthCheck;
+  /** @deprecated since 1.11.0: `health_check`'s path when it is an `http` check. Read `health_check`. */
   health_check_path: string | null;
   tls_upstream: boolean;
   tls_skip_verify: boolean;
@@ -832,6 +985,114 @@ export interface LogsQuery {
   after_id?: number;
 }
 
+/**
+ * One stream access-log row (`StreamLogEntry`, Story 12.9): a TCP
+ * connection or UDP session at its end, an admitted refusal, or a count
+ * of refusals held back. Word fields carry their enums' words as the
+ * server wrote them; a word a later release wrote reads back as it is.
+ */
+export interface StreamLogEntry {
+  id: number;
+  timestamp: string;
+  /** `ended`, or `refusals_suppressed` for a count of held-back refusals. */
+  entry: string;
+  stream_id: string;
+  stream_name: string;
+  protocol: string;
+  /** 0 on a `refusals_suppressed` row. */
+  listen_port: number;
+  client_ip: string;
+  client_port: number;
+  /** The socket peer when a PROXY header replaced it, else empty. */
+  proxied_from: string;
+  backend_id: string;
+  /** The address connected, else empty. */
+  backend_address: string;
+  attempts: number;
+  bytes_upload: number;
+  bytes_download: number;
+  /** Null on TCP. */
+  datagrams_upload: number | null;
+  datagrams_download: number | null;
+  duration_ms: number;
+  /** Null when nothing connected. */
+  connect_ms: number | null;
+  /** Empty on refusal and suppressed rows. */
+  tls_mode: string;
+  sni: string;
+  alpn: string;
+  /** Null when the stream does not verify client certificates. */
+  client_cert: string | null;
+  detected_protocol: string | null;
+  end_reason: string;
+  /** The refusal word when `end_reason` is `refused`, else empty. */
+  refusal_reason: string;
+  /** The count on a `refusals_suppressed` row, else 0. */
+  suppressed: number;
+}
+
+/** `GET /api/v1/stream-logs`: the newest page matching the filters, oldest first. */
+export interface StreamLogsResponse {
+  entries: StreamLogEntry[];
+  total: number;
+}
+
+/** The filters of `GET /api/v1/stream-logs`, which its export shares. */
+export interface StreamLogsFilter {
+  stream_id?: string;
+  /** An end reason word; an unknown one is a 400 naming the words accepted. */
+  end_reason?: string;
+  /** A refusal reason word; an unknown one is a 400 naming the words accepted. */
+  refusal_reason?: string;
+  /** Client address prefix. */
+  client_ip?: string;
+  /** RFC 3339, inclusive. */
+  from?: string;
+  to?: string;
+}
+
+export interface StreamLogsQuery extends StreamLogsFilter {
+  limit?: number;
+  after_id?: number;
+  before_id?: number;
+}
+
+/**
+ * `GET /api/v1/stream-logs?node=`: the rows one follower fanned in, the
+ * newest page oldest first, ids being the fan-in store's. No count, as
+ * every fan-in page.
+ */
+export interface NodeStreamLogsResponse {
+  node: string;
+  entries: StreamLogEntry[];
+}
+
+/** The query string of a stream log read or export, every unset filter omitted. */
+export function streamLogsQuery(
+  params: StreamLogsQuery & { format?: 'csv' | 'json'; node?: string },
+): string {
+  const query = new URLSearchParams();
+  for (const key of [
+    'stream_id',
+    'end_reason',
+    'refusal_reason',
+    'client_ip',
+    'from',
+    'to',
+    'format',
+    'node',
+  ] as const) {
+    const value = params[key];
+    if (value) query.set(key, value);
+  }
+  for (const key of ['limit', 'after_id', 'before_id'] as const) {
+    const value = params[key];
+    if (value !== undefined) query.set(key, String(value));
+  }
+  const qs = query.toString();
+  return qs ? `?${qs}` : '';
+}
+
 // --- Audit log (Story 8.9) ---
 
 /// One hash-chained operator-action record. `chain_hash` is the
@@ -937,9 +1198,13 @@ export interface HostMetrics {
   disk_data: DiskUsage | null;
 }
 
+/** Lorica's own usage, summed over the API's process and, under `--workers`, every worker. */
 export interface ProcessMetrics {
   memory_bytes: number;
+  /** Summed over the processes and over cores: 100 is one core fully busy. */
   cpu_usage_percent: number;
+  /** How many processes the figures cover. */
+  process_count: number;
 }
 
 export interface ProxyInfo {
@@ -975,6 +1240,37 @@ export interface UpgradeStageResult {
   handoff: UpgradeHandoff;
 }
 
+/// What a hot upgrade does to a stream's open connections or sessions
+/// (Story 12.11 D-c, D-e): `drain` serves them until they end or the
+/// drain delay runs out, `relay_in_flight` relays the UDP responses
+/// already owed then ends each session, `close` ends every session at
+/// once.
+export type UpgradePolicy = 'drain' | 'relay_in_flight' | 'close';
+
+/// One stream this node binds, in an upgrade preview.
+export interface UpgradePreviewStream {
+  stream_id: string;
+  name: string;
+  protocol: StreamProtocol;
+  /// Connections (TCP) or sessions (UDP) open on this node now.
+  established: number;
+  on_upgrade: UpgradePolicy;
+  drains_on_upgrade: boolean;
+}
+
+/// `GET /api/v1/system/upgrade/preview` (Story 12.11 D-f): what an
+/// upgrade started now would do on the node that answers.
+export interface UpgradePreview {
+  /// The stored `worker_drain_timeout_s`, the drain the old binary applies.
+  drain_timeout_s: number;
+  /// False in single-process mode: the upload only stages the binary.
+  handoff_available: boolean;
+  /// An earlier generation still draining from the previous upgrade.
+  previous_generation: { pid: number } | null;
+  streams: UpgradePreviewStream[];
+  as_of: string;
+}
+
 /// A detached Ed25519 signature is the 64-byte sig hex-encoded, i.e.
 /// exactly 128 lower/upper-case hex characters. Validate client-side so
 /// the operator gets immediate feedback before the multipart upload.
@@ -986,6 +1282,14 @@ export interface SecurityHeaderPreset {
   name: string;
   headers: Record<string, string>;
 }
+
+/**
+ * Whether a listener reads a PROXY protocol header from the trusted
+ * peers (Story 12.8): `required` closes a trusted peer that sends none,
+ * `optional` serves it on its socket address (load balancer health
+ * checks).
+ */
+export type ProxyProtocolMode = 'off' | 'required' | 'optional';
 
 export interface GlobalSettingsResponse {
   management_port: number;
@@ -1002,6 +1306,10 @@ export interface GlobalSettingsResponse {
   header_timeout_s: number;
   // Downstream idle timeout (s), HTTP/1.1 keepalive and HTTP/2. Default 75; never 0.
   downstream_idle_timeout_s: number;
+  // Drain given to connections a stop or a stream removal ends (s), 1 to 3600 (Story 12.2).
+  worker_drain_timeout_s: number;
+  // Listening sockets the streams of one node may hold, 1 to 16384 (Story 12.2).
+  stream_listen_socket_cap: number;
   waf_ban_threshold: number;
   waf_ban_duration_s: number;
   // Process-wide ceiling on the bytes the WAF holds in body-scan
@@ -1009,6 +1317,8 @@ export interface GlobalSettingsResponse {
   waf_body_scan_max_inflight_bytes: number;
   access_log_retention: number;
   waf_event_retention: number;
+  // Stream access-log rows kept, 0 unlimited (Story 12.9). Replicated.
+  stream_access_log_retention: number;
   sla_purge_enabled: boolean;
   sla_purge_retention_days: number;
   sla_purge_schedule: string;
@@ -1020,6 +1330,11 @@ export interface GlobalSettingsResponse {
   loadtest_max_rps: number;
   custom_security_presets?: SecurityHeaderPreset[];
   trusted_proxies: string[];
+  // PROXY protocol on the HTTP and HTTPS listeners (Story 12.8).
+  // Node-local, never replicated.
+  proxy_protocol_http: ProxyProtocolMode;
+  proxy_protocol_https: ProxyProtocolMode;
+  proxy_protocol_trusted_cidrs: string[];
   waf_whitelist_ips: string[];
   connection_deny_cidrs: string[];
   connection_allow_cidrs: string[];
@@ -1075,6 +1390,29 @@ export interface GlobalSettingsResponse {
   otlp_logs_waf_enabled?: boolean;
   otlp_logs_audit_enabled?: boolean;
   otlp_logs_capture_enabled?: boolean;
+  // Stream access-log rows on each sink (Story 12.9); node-local,
+  // default true server-side.
+  syslog_stream_enabled?: boolean;
+  otlp_logs_stream_enabled?: boolean;
+  // AI crawler global policy (Story 8.2): what a crawler whose
+  // verification fails is answered, and whether a verified one is
+  // announced to the backend in headers.
+  ai_bot_treat_spoofed_as: AiBotSpoofedFallback;
+  ai_bot_inject_headers: boolean;
+  // Ed25519 verifying key file of the hot binary upgrade (Story 8.4);
+  // null = upgrade disabled.
+  upgrade_signing_pubkey_path: string | null;
+  // `/metrics` access (Story 8.8 AC #4). SECRET: the token comes back
+  // as "**REDACTED**" when one is stored.
+  metrics_require_auth: boolean;
+  prometheus_scrape_token: string | null;
+  // Operator certificate of the management listener (Story 8.8 AC #2),
+  // read when the listener starts.
+  management_cert_pem_path: string | null;
+  management_key_pem_path: string | null;
+  // Password policy applied where a password is set (Story 8.3 AC #8).
+  password_min_length: number;
+  password_require_complexity: boolean;
 }
 
 export interface UpdateSettingsRequest {
@@ -1089,11 +1427,14 @@ export interface UpdateSettingsRequest {
   flood_strict_rps?: number;
   header_timeout_s?: number;
   downstream_idle_timeout_s?: number;
+  worker_drain_timeout_s?: number;
+  stream_listen_socket_cap?: number;
   waf_ban_threshold?: number;
   waf_ban_duration_s?: number;
   waf_body_scan_max_inflight_bytes?: number;
   access_log_retention?: number;
   waf_event_retention?: number;
+  stream_access_log_retention?: number;
   sla_purge_enabled?: boolean;
   sla_purge_retention_days?: number;
   sla_purge_schedule?: string;
@@ -1103,6 +1444,11 @@ export interface UpdateSettingsRequest {
   loadtest_max_rps?: number;
   custom_security_presets?: SecurityHeaderPreset[];
   trusted_proxies?: string[];
+  // The server refuses a `/0` in the list, and a mode other than off
+  // while the list is empty, on the merged settings.
+  proxy_protocol_http?: ProxyProtocolMode;
+  proxy_protocol_https?: ProxyProtocolMode;
+  proxy_protocol_trusted_cidrs?: string[];
   waf_whitelist_ips?: string[];
   connection_deny_cidrs?: string[];
   connection_allow_cidrs?: string[];
@@ -1151,6 +1497,20 @@ export interface UpdateSettingsRequest {
   otlp_logs_waf_enabled?: boolean;
   otlp_logs_audit_enabled?: boolean;
   otlp_logs_capture_enabled?: boolean;
+  syslog_stream_enabled?: boolean;
+  otlp_logs_stream_enabled?: boolean;
+  ai_bot_treat_spoofed_as?: AiBotSpoofedFallback;
+  ai_bot_inject_headers?: boolean;
+  // "" clears the path, which disables hot binary upgrade.
+  upgrade_signing_pubkey_path?: string;
+  metrics_require_auth?: boolean;
+  // "" clears the token; the "**REDACTED**" sentinel leaves it unchanged.
+  prometheus_scrape_token?: string;
+  // "" clears a path.
+  management_cert_pem_path?: string;
+  management_key_pem_path?: string;
+  password_min_length?: number;
+  password_require_complexity?: boolean;
 }
 
 /**
@@ -1167,11 +1527,26 @@ export interface SettingsFieldSchema {
   choices?: string[];
 }
 
+/** Field name -> bounds: what the settings forms render constraints from. */
+export type SettingsFieldBounds = Record<string, SettingsFieldSchema>;
+
+/** A security header preset the server ships, as the schema publishes it. */
+export interface BuiltinSecurityPreset {
+  name: string;
+  headers: Record<string, string>;
+}
+
 /**
- * `GET /settings/schema` payload: field name -> bounds. Consumed by the
- * settings forms to render input constraints from the server.
+ * `GET /settings/schema` payload: field name -> bounds, beside two
+ * lists the dashboard reads instead of restating them: the built-in
+ * security header presets, and the settings that are node-local (never
+ * replicated). Split by `splitSettingsSchema` in `lib/settings-form.ts`.
  */
-export type SettingsSchemaResponse = Record<string, SettingsFieldSchema>;
+export interface SettingsSchemaResponse {
+  [field: string]: SettingsFieldSchema | BuiltinSecurityPreset[] | string[] | undefined;
+  builtin_security_presets?: BuiltinSecurityPreset[];
+  node_local_fields?: string[];
+}
 
 export interface CertExportAclResponse {
   id: string;
@@ -1464,15 +1839,25 @@ export interface SettingChange {
   new_value: string;
 }
 
+/// What `POST /config/import/preview` answers: `ConfigDiff` in
+/// `lorica-config/src/diff.rs`, one `EntityDiff` per table, flattened
+/// beside `warnings`. The dashboard renders every `EntityDiff` it finds
+/// in the answer rather than a list of its own, so a table the diff
+/// gains is shown without a dashboard change.
 export interface ImportDiffResponse {
   routes: EntityDiff;
   backends: EntityDiff;
   certificates: EntityDiff;
   route_backends: EntityDiff;
+  streams: EntityDiff;
+  stream_backends: EntityDiff;
   notification_configs: EntityDiff;
   user_preferences: EntityDiff;
   users: EntityDiff;
   global_settings: { changes: SettingChange[] };
+  /// The nodes whose fd budget the preview could not check, which the
+  /// import would report too. Absent when there is none.
+  warnings?: string[];
 }
 
 /// Result of an applied import. `warnings` lists what the import
@@ -1595,9 +1980,6 @@ export const api = {
 
   listClusterNodes: () => request<ClusterNodeResponse[]>('GET', '/cluster/nodes'),
 
-  getClusterNode: (id: string) =>
-    request<ClusterNodeResponse>('GET', `/cluster/nodes/${encodeURIComponent(id)}`),
-
   activateClusterNode: (id: string) =>
     request<ClusterNodeResponse>(
       'POST',
@@ -1609,6 +1991,19 @@ export const api = {
 
   mintClusterToken: (body: MintTokenRequest) =>
     request<MintedTokenResponse>('POST', '/cluster/tokens', body),
+
+  /** Every join token's public facts, newest first (SuperAdmin, control plane). */
+  listClusterTokens: () => request<JoinTokenResponse[]>('GET', '/cluster/tokens'),
+
+  /** Withdraw an unused join token (SuperAdmin, control plane). */
+  revokeClusterToken: (publicId: string) =>
+    request<void>('DELETE', `/cluster/tokens/${encodeURIComponent(publicId)}`),
+
+  /** The last replication round and the generation in flight (Operator+, control plane). */
+  getClusterReplication: () => request<ReplicationStatus>('GET', '/cluster/replication'),
+
+  /** The nodes whose applied configuration differs (Operator+, control plane). */
+  getClusterDrift: () => request<DriftReport>('GET', '/cluster/drift'),
 
   /**
    * The fleet's access logs (Story 9.6 AC #9).
@@ -1632,9 +2027,6 @@ export const api = {
    * are how an operator gets out of read-only mode, so gating them on
    * read-only mode would lock the door from the inside.
    */
-  getBreakGlass: () =>
-    request<BreakGlassState>('GET', '/cluster/break-glass'),
-
   openBreakGlass: (duration_s: number) =>
     request<BreakGlassState>('POST', '/cluster/break-glass', { duration_s }),
 
@@ -1644,6 +2036,14 @@ export const api = {
   /** Leave the fleet (SuperAdmin, follower only, Story 9.3 AC #13). */
   leaveCluster: () =>
     request<LeaveFleetResult>('POST', '/cluster/leave'),
+
+  /**
+   * Ban a client on every active node (SuperAdmin, control plane,
+   * Story 9.6 AC #10). Best effort: `unreachable` names the nodes that
+   * did not take it, and they do not receive it later.
+   */
+  banAcrossFleet: (body: FleetBanRequest) =>
+    request<FleetBanResult>('POST', '/cluster/bans', body),
 
   /** Every node's live bans, as last reported (Story 9.6 AC #10). */
   getFleetBans: (node?: string) =>
@@ -1681,8 +2081,9 @@ export const api = {
   deleteRoute: (id: string) =>
     request<{ message: string }>('DELETE', `/routes/${id}`),
 
+  /** Empties the whole response cache (keys are not per route); 503 under `--workers`. */
   purgeRouteCache: (id: string) =>
-    request<{ message: string }>('DELETE', `/cache/routes/${id}`),
+    request<{ message: string; entries_cleared: number }>('DELETE', `/cache/routes/${id}`),
 
   listBackends: () =>
     request<{ backends: BackendResponse[] }>('GET', '/backends'),
@@ -1776,6 +2177,45 @@ export const api = {
   clearLogs: () =>
     request<{ message: string }>('DELETE', '/logs'),
 
+  // Stream access log (Story 12.9): Viewer reads, Operator clears.
+  getStreamLogs: (params: StreamLogsQuery = {}) =>
+    request<StreamLogsResponse>('GET', `/stream-logs${streamLogsQuery(params)}`),
+
+  /**
+   * The stream rows one follower fanned in (Story 12.9 D-i), on a
+   * control plane, Operator and above. One follower per read: the server
+   * has no all-followers aggregate for stream rows.
+   */
+  getFleetStreamLogs: (node: string, params: StreamLogsQuery = {}) =>
+    request<NodeStreamLogsResponse>('GET', `/stream-logs${streamLogsQuery({ ...params, node })}`),
+
+  clearStreamLogs: () =>
+    request<{ message: string }>('DELETE', '/stream-logs'),
+
+  /** The download URL of the rows matching `filter`. */
+  streamLogsExportUrl: (filter: StreamLogsFilter, format: 'csv' | 'json') =>
+    `${BASE}/stream-logs/export${streamLogsQuery({ ...filter, format })}`,
+
+  /** Every stream's bind state per node and this node's live counters (Story 12.10). */
+  getStreamStatus: () =>
+    request<{ streams: StreamStatus[] }>('GET', '/streams/status'),
+
+  // Streams (Story 12.1): Viewer reads, Operator writes.
+  listStreams: () =>
+    request<{ streams: StreamReadResponse[] }>('GET', '/streams'),
+
+  getStream: (id: string) =>
+    request<StreamReadResponse>('GET', `/streams/${id}`),
+
+  createStream: (body: CreateStreamRequest) =>
+    request<StreamWriteResponse>('POST', '/streams', body),
+
+  updateStream: (id: string, body: UpdateStreamRequest) =>
+    request<StreamWriteResponse>('PUT', `/streams/${id}`, body),
+
+  deleteStream: (id: string) =>
+    request<{ message: string }>('DELETE', `/streams/${id}`),
+
   // Audit log (Story 8.9)
   listAudit: (params: AuditQuery) => {
     const query = new URLSearchParams();
@@ -1856,6 +2296,10 @@ export const api = {
     }
     return { data: json.data as UpgradeStageResult };
   },
+
+  // Story 12.11 D-f, SuperAdmin like the upload it previews.
+  getUpgradePreview: () =>
+    request<UpgradePreview>('GET', '/system/upgrade/preview'),
 
   // Settings
   getSettings: () =>
@@ -2019,6 +2463,11 @@ export const api = {
   getWorkers: () =>
     request<{ workers: WorkerStatus[]; total: number }>('GET', '/workers'),
 
+  // Operator and above: a Viewer is refused, and a refusal raises the
+  // role toast, so callers gate on the role before asking.
+  getStreamBudget: () =>
+    request<StreamBudgetView>('GET', '/streams/budget'),
+
   // WAF
   getWafEvents: (params?: { limit?: number; category?: string }) => {
     const query = new URLSearchParams();
@@ -2045,14 +2494,14 @@ export const api = {
     request<BlocklistStatus>('GET', '/waf/blocklist'),
 
   toggleBlocklist: (enabled: boolean) =>
-    request<{ enabled: boolean; ip_count: number }>('PUT', '/waf/blocklist', { enabled }),
+    request<BlocklistToggleResult>('PUT', '/waf/blocklist', { enabled }),
 
   reloadBlocklist: () =>
     request<{ reloaded: boolean; ip_count: number; source: string }>('POST', '/waf/blocklist/reload'),
 
   // WAF Custom Rules
   listCustomRules: () =>
-    request<{ rules: CustomWafRule[]; total: number }>('GET', '/waf/rules/custom'),
+    request<CustomWafRulesResponse>('GET', '/waf/rules/custom'),
 
   createCustomRule: (body: CreateCustomRuleRequest) =>
     request<{ id: number; description: string; created: boolean }>('POST', '/waf/rules/custom', body),
@@ -2086,8 +2535,13 @@ export const api = {
   updateBackend: (id: string, body: UpdateBackendRequest) =>
     request<BackendResponse>('PUT', `/backends/${id}`, body),
 
+  /**
+   * A backend in service is drained first: the answer then carries
+   * `lifecycle_state: 'closing'` and the row stays until its connections
+   * end. One already closing or closed is removed at once.
+   */
   deleteBackend: (id: string) =>
-    request<{ message: string }>('DELETE', `/backends/${id}`),
+    request<{ message: string; lifecycle_state?: string }>('DELETE', `/backends/${id}`),
 
   // SLA
   getSlaOverview: (node?: string) =>
@@ -2121,10 +2575,51 @@ export const api = {
   clearRouteSla: (routeId: string) =>
     request<{ route_id: string; deleted_buckets: number }>('DELETE', `/sla/routes/${routeId}/data`),
 
-  exportSla: (routeId: string, format: 'json' | 'csv' = 'json') => {
-    const url = `${BASE}/sla/routes/${routeId}/export?format=${format}`;
-    return fetch(url, { credentials: 'same-origin' });
+  /** Where one route's passive SLA export downloads from; fetched with `downloadFrom`, which reports a refusal. */
+  slaExportUrl: (routeId: string, format: 'json' | 'csv') =>
+    `${BASE}/sla/routes/${encodeURIComponent(routeId)}/export?format=${format}`,
+
+  /** Where this node's access-log export downloads from, with the filters and the window given. */
+  logsExportUrl: (params: LogsQuery & { format: 'csv' | 'json' }) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== '') query.set(key, String(value));
+    }
+    return `${BASE}/logs/export?${query}`;
   },
+
+  // Stream SLA (Story 12.9). The three reads take `node` as the route
+  // reads do, a follower's own figures read over its session; the
+  // configuration, export and clear act on this node only.
+  /** The 1h and 24h summaries of every stream with a target or data. */
+  getStreamSlaOverview: (node?: string) =>
+    request<StreamSlaSummary[]>('GET', `/sla/streams${nodeQuery(node)}`),
+
+  /** One stream's summaries over every standard window. */
+  getStreamSla: (streamId: string, node?: string) =>
+    request<StreamSlaSummary[]>('GET', `/sla/streams/${streamId}${nodeQuery(node)}`),
+
+  /** Raw minute buckets, the last 24 hours unless `from` and `to` say otherwise. */
+  getStreamSlaBuckets: (streamId: string, params?: { from?: string; to?: string; node?: string }) => {
+    const query = new URLSearchParams();
+    if (params?.from) query.set('from', params.from);
+    if (params?.to) query.set('to', params.to);
+    if (params?.node) query.set('node', params.node);
+    const qs = query.toString();
+    return request<StreamSlaBucket[]>('GET', `/sla/streams/${streamId}/buckets${qs ? `?${qs}` : ''}`);
+  },
+
+  getStreamSlaConfig: (streamId: string) =>
+    request<StreamSlaConfig>('GET', `/sla/streams/${streamId}/config`),
+
+  updateStreamSlaConfig: (streamId: string, body: UpdateStreamSlaConfigRequest) =>
+    request<StreamSlaConfig>('PUT', `/sla/streams/${streamId}/config`, body),
+
+  clearStreamSla: (streamId: string) =>
+    request<{ stream_id: string; deleted_buckets: number }>('DELETE', `/sla/streams/${streamId}/data`),
+
+  exportStreamSla: (streamId: string, format: 'json' | 'csv') =>
+    fetch(`${BASE}/sla/streams/${streamId}/export?format=${format}`, { credentials: 'same-origin' }),
 
   // Probes
   listProbes: () =>
@@ -2385,6 +2880,7 @@ export type AutomationScope =
   | 'sla:read'
   | 'cluster:read'
   | 'backends:read'
+  | 'streams:read'
   | 'routes:write'
   | 'backends:write'
   | 'certificates:write'
@@ -2486,6 +2982,34 @@ export interface WafRulesResponse {
   rules: WafRuleSummary[];
   total: number;
   enabled: number;
+  /** Every category a WAF event can carry, by its wire name. */
+  categories: string[];
+}
+
+export interface CustomWafRulesResponse {
+  rules: CustomWafRule[];
+  total: number;
+  /** The categories a custom rule can take. */
+  categories: string[];
+}
+
+export interface BlocklistToggleResult {
+  enabled: boolean;
+  ip_count: number;
+  /** Why the list could not be fetched when it was turned on. */
+  load_error?: string;
+}
+
+/** Body of `POST /api/v1/cluster/bans`. */
+export interface FleetBanRequest {
+  client_ip: string;
+  duration_s: number;
+}
+
+/** Which nodes took a fleet-wide ban. */
+export interface FleetBanResult {
+  applied: string[];
+  unreachable: string[];
 }
 
 export interface CustomWafRule {
@@ -2536,6 +3060,8 @@ export interface AcmeDnsManualRequest {
   domain: string;
   staging?: boolean;
   contact_email?: string;
+  /** A manual DNS-01 certificate to renew in place. */
+  certificate_id?: string;
 }
 
 export interface AcmeDnsManualConfirmRequest {
@@ -2578,6 +3104,135 @@ export interface WorkerStatus {
   last_heartbeat_ms: number;
   last_heartbeat_ago_s: number;
   healthy: boolean;
+}
+
+// --- Stream plane (Story 12.2) ---
+
+export type StreamProtocol = 'tcp' | 'udp';
+
+/**
+ * A stream's bind state on one node. `unknown` is the control plane's
+ * answer for a node whose state it cannot vouch for: the node drifts
+ * from its configuration, or its report was cut.
+ */
+export type StreamBindStateKind = 'pending' | 'bound' | 'failed' | 'unknown';
+
+/** Why a bind failed (`StreamBindFailureKind` in `openapi.yaml`). */
+export type StreamBindFailureKind =
+  | 'address_in_use'
+  | 'permission_denied'
+  | 'address_not_available'
+  | 'reserved_port'
+  | 'fd_budget'
+  | 'source_ports'
+  | 'other';
+
+/** One stream's share of a node's fd budget. */
+export interface StreamBudgetShare {
+  id: string;
+  name: string;
+  protocol: StreamProtocol;
+  /** One per port. */
+  listen_sockets: number;
+  /**
+   * The connection cap of a TCP stream or the session ceiling of a UDP
+   * one. `null` only for a UDP stream stored without its settings, which
+   * validation never stores: both engines declare a ceiling. Not a
+   * ceiling of 0; such a stream counts only its listening sockets.
+   */
+  ceiling: number | null;
+  /** Fds each connection or session holds; `null` as `ceiling`. */
+  fds_per_unit: number | null;
+  /** `listen_sockets + ceiling x fds_per_unit`, what the stream costs one worker. */
+  fds_committed: number;
+  bind_state: StreamBindStateKind;
+}
+
+/** One node's stream fd budget, `GET /api/v1/streams/budget`. */
+export interface NodeStreamBudget {
+  /** `null` for a node with no roster row: standalone, or the control plane itself. */
+  node_id: string | null;
+  node_name: string | null;
+  reported_at: string;
+  /** The process's soft `RLIMIT_NOFILE`; 0 when it could not be read. */
+  fd_limit: number;
+  base_reserve: number;
+  http_reserve: number;
+  stream_budget: number;
+  worker_count: number;
+  listen_socket_cap: number;
+  listen_sockets_used: number;
+  worker_fds_committed: number;
+  supervisor_fds_committed: number;
+  worker_drain_timeout_s: number;
+  /**
+   * The UDP source ports one source address can use (Story 12.5 D-e);
+   * `null` when the node could not read its range or has not reported
+   * it, which leaves its writes checked on fds alone.
+   */
+  usable_source_ports: number | null;
+  /** The UDP sessions the node can hold across its UDP streams. */
+  session_ceiling: number;
+  /** The limit that set `session_ceiling`, `fd_budget` on a tie. */
+  session_ceiling_bound_by: 'fd_budget' | 'source_ports';
+  /** The UDP streams' shares added up, each its `udp.max_sessions`. */
+  udp_sessions_committed: number;
+  /** Committed sessions past the ceiling or a pool's ports: writes that raise the demand are refused. */
+  over_ceiling: boolean;
+  source_pools: StreamSourcePool[];
+  streams: StreamBudgetShare[];
+}
+
+/** The UDP sessions leaving from one source address, or `default` for streams without one. */
+export interface StreamSourcePool {
+  pool: string;
+  committed: number;
+  /** `usable_source_ports`, `null` as there. */
+  usable: number | null;
+}
+
+export interface StreamBudgetView {
+  nodes: NodeStreamBudget[];
+}
+
+/** A stream a node binds once active (the enrollment preview's `stream_ports`). */
+export interface StreamPortsEntry {
+  id: string;
+  name: string;
+  protocol: StreamProtocol;
+  listen_address: string;
+  port_first: number;
+  port_last: number;
+}
+
+/** One binding a node holds that is not bound. The `failed` fields are absent otherwise. */
+export interface NodeStreamBinding {
+  stream_id: string;
+  /**
+   * The stream's name in this control plane's configuration; `null` for
+   * a stream it no longer holds, which a node may still report.
+   */
+  stream_name: string | null;
+  state: Exclude<StreamBindStateKind, 'bound'>;
+  kind?: StreamBindFailureKind;
+  os_error?: string;
+  port?: number;
+  since?: string;
+}
+
+/**
+ * A node's stream plane as its heartbeat last reported it, on the
+ * cluster node view. A stream of the node's `stream_ports` absent from
+ * `bindings` is bound. `fd_limit` and `worker_count` are withheld from
+ * Viewers.
+ */
+export interface NodeStreamPlane {
+  bound_count: number;
+  listen_sockets_used: number;
+  bindings: NodeStreamBinding[];
+  truncated: boolean;
+  fd_limit?: number;
+  worker_count?: number;
 }
 
 // --- SLA ---
@@ -2633,6 +3288,284 @@ export interface UpdateSlaConfigRequest {
   success_status_max?: number;
 }
 
+/**
+ * One stream's passive SLA over one window (Story 12.9). A stream judges
+ * connections, not bytes; a UDP stream has no connect, so its latency
+ * fields are `null`, as are a TCP stream's while nothing connected.
+ */
+export interface StreamSlaSummary {
+  stream_id: string;
+  window: string;
+  judged_count: number;
+  success_count: number;
+  failure_count: number;
+  /** Percent of the judged connections that succeeded; 0 when none was judged. */
+  sla_pct: number;
+  avg_connect_latency_ms: number | null;
+  p50_connect_latency_ms: number | null;
+  p95_connect_latency_ms: number | null;
+  p99_connect_latency_ms: number | null;
+  target_pct: number;
+  meets_target: boolean;
+}
+
+/** One stream's judged connections over one minute. */
+export interface StreamSlaBucket {
+  id: number | null;
+  stream_id: string;
+  bucket_start: string;
+  source: string;
+  judged_count: number;
+  success_count: number;
+  failure_count: number;
+  /** The judged connections that connected: the sample count behind the latencies. */
+  connected_count: number;
+  connect_latency_sum_ms: number | null;
+  connect_latency_min_ms: number | null;
+  connect_latency_max_ms: number | null;
+  connect_latency_p50_ms: number | null;
+  connect_latency_p95_ms: number | null;
+  connect_latency_p99_ms: number | null;
+  cfg_target_pct: number;
+  cfg_max_connect_latency_ms: number;
+}
+
+/** A stream's SLA target, the shipped default until one is written. */
+export interface StreamSlaConfig {
+  stream_id: string;
+  target_pct: number;
+  /** A TCP connection connecting slower than this is a failure; UDP never reads it. */
+  max_connect_latency_ms: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** `PUT /api/v1/sla/streams/{id}/config`: only the fields sent change. */
+export interface UpdateStreamSlaConfigRequest {
+  target_pct?: number;
+  max_connect_latency_ms?: number;
+}
+
+// --- Streams (Stories 12.1 to 12.6, 12.10) ---
+
+/** The PROXY protocol header a stream sends its backends after connect. */
+export type StreamProxyProtocol = 'off' | 'v1' | 'v2';
+
+export type StreamLoadBalancing = 'round_robin' | 'consistent_hash' | 'random' | 'peak_ewma' | 'least_conn';
+
+/** How a TCP stream treats TLS (Story 12.4). */
+export type StreamTlsMode = 'none' | 'passthrough' | 'terminate';
+
+/** A country allow or deny list, as on a route. */
+export interface StreamGeoIp {
+  mode: GeoIpMode;
+  countries: string[];
+}
+
+/** A ClientHello naming one of `server_names`. */
+export interface StreamTlsMatcher {
+  kind: 'tls';
+  server_names: string[];
+  alpn?: string[];
+}
+
+/** A ClientHello naming no server, which `no_sni_acknowledged` or a source allowlist admits. */
+export interface StreamNoSniMatcher {
+  kind: 'no_sni';
+  alpn?: string[];
+}
+
+export type StreamMatcher = StreamTlsMatcher | StreamNoSniMatcher;
+
+/** One rule of a TLS stream and the backends serving it. */
+export interface StreamMatchRule {
+  name: string;
+  matcher: StreamMatcher;
+  backend_ids?: string[];
+  backup_backend_ids?: string[];
+  backend_max_active?: Record<string, number>;
+}
+
+export interface StreamClientAuth {
+  ca_cert_pem: string;
+  required?: boolean;
+  allowed_organizations?: string[];
+}
+
+/** What a terminating stream presents and verifies. */
+export interface StreamTlsTerminate {
+  certificate_ids: string[];
+  client_auth?: StreamClientAuth | null;
+}
+
+export type StreamUpstreamServerName =
+  | { mode: 'backend_address' }
+  | { mode: 'client' }
+  | { mode: 'fixed'; name: string };
+
+/** TLS from Lorica to the stream's backends. */
+export interface StreamUpstreamTls {
+  server_name?: StreamUpstreamServerName;
+  ca_cert_pem?: string | null;
+  skip_verify?: boolean;
+  client_certificate_id?: string | null;
+  alpn?: string[];
+}
+
+/** The settings of a UDP stream (Story 12.5), every cap per node. */
+export interface StreamUdpSettings {
+  max_sessions: number;
+  source_session_cap: number | null;
+  requests_per_session: number | null;
+  responses_per_request: number;
+  response_bytes_ratio: number;
+  unbounded_responses: boolean;
+  source_datagram_rate: number;
+  source_byte_rate: number;
+  max_datagram_bytes: number;
+}
+
+/** The `udp` object of a write: an absent setting keeps the value it is written over. */
+export type StreamUdpSettingsInput = Partial<StreamUdpSettings>;
+
+/** A stream as the API stores it (`StreamResponse`). */
+export interface StreamResponse {
+  id: string;
+  name: string;
+  group_name: string;
+  protocol: StreamProtocol;
+  enabled: boolean;
+  listen_address: string;
+  port_first: number;
+  port_last: number;
+  node_selector: string[];
+  load_balancing: StreamLoadBalancing;
+  connect_timeout_ms: number;
+  idle_timeout_s: number;
+  total_timeout_s: number | null;
+  max_connect_attempts: number;
+  backend_keepalive: boolean;
+  backend_keepalive_idle_s: number;
+  close_on_backend_down: boolean;
+  proxy_protocol_send: StreamProxyProtocol;
+  proxy_protocol_accept: boolean;
+  proxy_protocol_trusted_cidrs: string[];
+  source_addresses: string[];
+  allow_local_backend: boolean;
+  upload_rate_bps: number | null;
+  download_rate_bps: number | null;
+  max_connections: number;
+  source_max_connections: number | null;
+  max_pending_connections: number;
+  source_allow_cidrs: string[];
+  source_deny_cidrs: string[];
+  geoip: StreamGeoIp | null;
+  source_open_rate: number | null;
+  open_rate: number | null;
+  /** `null` on a TCP stream. */
+  udp: StreamUdpSettings | null;
+  tls_mode: StreamTlsMode;
+  match_rules: StreamMatchRule[];
+  no_sni_acknowledged: boolean;
+  clienthello_timeout_ms: number | null;
+  tls_terminate: StreamTlsTerminate | null;
+  upstream_tls: StreamUpstreamTls | null;
+  /** Read-only: the stream terminates or originates TLS, so a hot upgrade drains it for good. */
+  drains_on_upgrade: boolean;
+  /** Empty on a TLS stream, whose backends are listed per rule. */
+  backend_ids: string[];
+  backup_backend_ids: string[];
+  backend_max_active: Record<string, number>;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A stream as the reads answer it, with this node's bind state of it. */
+export interface StreamReadResponse extends StreamResponse {
+  bind: StreamBindState | null;
+}
+
+/** A stream as a create or an update answers it. */
+export interface StreamWriteResponse extends StreamResponse {
+  warnings?: string[];
+}
+
+/**
+ * The settable fields of a stream: every one optional in an update,
+ * and `name`, `protocol`, `listen_address` and `port_first` required in
+ * a create. A field left out keeps its stored value, or the server
+ * default on a create.
+ */
+export type StreamWritableFields = Omit<
+  StreamResponse,
+  'id' | 'drains_on_upgrade' | 'created_at' | 'updated_at' | 'udp'
+> & { udp: StreamUdpSettingsInput | null };
+
+export type UpdateStreamRequest = Partial<StreamWritableFields>;
+
+export type CreateStreamRequest = UpdateStreamRequest &
+  Pick<StreamWritableFields, 'name' | 'protocol' | 'listen_address' | 'port_first'>;
+
+// --- Stream status (Story 12.10) ---
+
+/** A stream's bind state on the answering node (`StreamBindState`). */
+export interface StreamBindState {
+  state: Exclude<StreamBindStateKind, 'unknown'>;
+  /** `bound` only. */
+  workers_serving?: number;
+  workers?: number;
+  /** `failed` only, as the four below. */
+  kind?: StreamBindFailureKind;
+  os_error?: string;
+  port?: number;
+  since?: string;
+}
+
+/** One node's bind state of a stream, on a control plane. */
+export interface StreamNodeState {
+  node_id: string;
+  node_name: string;
+  state: StreamBindStateKind;
+  kind?: StreamBindFailureKind;
+  os_error?: string;
+  port?: number;
+  since?: string;
+}
+
+/** A count under one reason word of the metric family its field names. */
+export interface StreamReasonCount {
+  reason: string;
+  count: number;
+}
+
+/** One stream's counters on the answering node, as its `/metrics` renders them. */
+export interface StreamLiveCounters {
+  /** The answering node's name on a follower; `null` standalone and on a control plane. */
+  node_name: string | null;
+  active: number;
+  pending: number;
+  accepted_total: number;
+  bytes_upload_total: number;
+  bytes_download_total: number;
+  /** Non-zero reasons only. */
+  refused: StreamReasonCount[];
+  ended: StreamReasonCount[];
+  datagrams_dropped: StreamReasonCount[];
+}
+
+/** One entry of `GET /api/v1/streams/status`. */
+export interface StreamStatus {
+  id: string;
+  name: string;
+  protocol: StreamProtocol;
+  /** This node's state; `null` when this node does not bind the stream. */
+  bind: StreamBindState | null;
+  /** On a control plane, every active node binding the stream; `null` elsewhere. */
+  nodes: StreamNodeState[] | null;
+  /** `null` while nothing has counted the stream on this node. */
+  counters: StreamLiveCounters | null;
+}
+
 // --- Probes ---
 
 export interface ProbeConfigResponse {
@@ -2644,6 +3577,11 @@ export interface ProbeConfigResponse {
   interval_s: number;
   timeout_ms: number;
   enabled: boolean;
+  /**
+   * Whether this node's probe scheduler runs it: enabled, and within the
+   * `max_active_probes` setting.
+   */
+  running: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -2719,6 +3657,7 @@ export interface UpdateLoadTestRequest {
   requests_per_second?: number;
   duration_s?: number;
   error_threshold_pct?: number;
+  /** A 5-field cron in UTC; the empty string clears it (manual runs only). */
   schedule_cron?: string;
   enabled?: boolean;
 }
@@ -2742,7 +3681,14 @@ export interface LoadTestResultResponse {
   abort_reason: string | null;
 }
 
+/**
+ * The run holding the engine. `active` stays true until the run's result
+ * is stored, an aborted run included: `aborted` and `abort_reason` say
+ * why it stops.
+ */
 export interface LoadTestProgress {
+  config_id: string;
+  config_name: string;
   total_requests: number;
   successful_requests: number;
   failed_requests: number;
@@ -2771,6 +3717,8 @@ export interface CreateBackendRequest {
   weight?: number;
   health_check_enabled?: boolean;
   health_check_interval_s?: number;
+  health_check?: HealthCheck;
+  /** @deprecated since 1.11.0: send `health_check`. Sent beside it, it must be the same path. */
   health_check_path?: string;
   tls_upstream?: boolean;
   tls_skip_verify?: boolean;
@@ -2785,6 +3733,8 @@ export interface UpdateBackendRequest {
   weight?: number;
   health_check_enabled?: boolean;
   health_check_interval_s?: number;
+  health_check?: HealthCheck;
+  /** @deprecated since 1.11.0: send `health_check`. Sent beside it, it must be the same path. */
   health_check_path?: string;
   tls_upstream?: boolean;
   tls_skip_verify?: boolean;

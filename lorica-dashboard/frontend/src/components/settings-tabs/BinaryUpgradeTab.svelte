@@ -1,21 +1,50 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { isSuperAdmin } from '../../lib/auth';
+  import { validateAbsolutePath } from '../../lib/validators';
+  import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
+  import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import ScopeBadge from '../settings/ScopeBadge.svelte';
   import {
     api,
     isValidUpgradeSignatureHex,
     type ProxyInfo,
+    type UpgradePolicy,
+    type UpgradePreview,
     type UpgradeStageResult,
   } from '../../lib/api';
   import { formatBytes } from '../../lib/format';
-  import ConfirmDialog from '../ConfirmDialog.svelte';
+  import { modalFocus } from '../../lib/modal-focus';
+
+  /** The one global setting this section edits: the verifying key file. */
+  interface SigningKeyForm {
+    upgrade_signing_pubkey_path: string;
+  }
 
   interface Props {
     expanded: boolean;
     toggleSection: () => void;
+    /** The settings form, or null while the settings are not loaded. */
+    settingsForm?: SigningKeyForm | null;
+    settingsSaving?: boolean;
+    settingsError?: string;
+    dirty?: boolean;
+    onSave?: () => void | Promise<void>;
   }
 
-  let { expanded, toggleSection }: Props = $props();
+  let {
+    expanded,
+    toggleSection,
+    settingsForm = $bindable(null),
+    settingsSaving = false,
+    settingsError = '',
+    dirty = false,
+    onSave = () => {},
+  }: Props = $props();
+
+  const keyPathErr = $derived(
+    settingsForm ? validateAbsolutePath(settingsForm.upgrade_signing_pubkey_path) : null,
+  );
 
   let proxy: ProxyInfo | null = $state(null);
   let proxyError = $state('');
@@ -62,13 +91,58 @@
 
   let canSubmit = $derived(binaryFile !== null && signatureReady && !uploading);
 
+  // The node's upgrade preview, read each time the confirm dialog opens
+  // (Story 12.11 D-f).
+  let preview = $state<UpgradePreview | null>(null);
+  let previewLoading = $state(false);
+  let previewError = $state('');
+  // A preview answered after its dialog closed, or after a newer one
+  // opened, is dropped.
+  let previewRequest = 0;
+
+  let openStreams = $derived(preview ? preview.streams.filter((s) => s.established > 0) : []);
+
+  function onUpgradeLabel(policy: UpgradePolicy, drainS: number): string {
+    switch (policy) {
+      case 'drain':
+        return `Served for up to ${drainS} s, then closed`;
+      case 'relay_in_flight':
+        return 'Owed responses relayed, then closed';
+      case 'close':
+        return 'Closed at once';
+    }
+  }
+
+  async function loadPreview() {
+    const request = ++previewRequest;
+    preview = null;
+    previewError = '';
+    previewLoading = true;
+    const res = await api.getUpgradePreview();
+    if (request !== previewRequest) return;
+    if (res.error) {
+      previewError = res.error.message;
+    } else if (res.data) {
+      preview = res.data;
+    }
+    previewLoading = false;
+  }
+
   function requestUpgrade() {
     if (!canSubmit) return;
     confirming = true;
+    void loadPreview();
+  }
+
+  function onConfirmKeydown(e: KeyboardEvent) {
+    // Enter deliberately does not confirm: the upgrade replaces this
+    // process and cannot be undone from the dashboard.
+    if (e.key === 'Escape') cancelUpgrade();
   }
 
   async function confirmUpgrade() {
     confirming = false;
+    previewRequest++;
     if (binaryFile === null) return;
     uploading = true;
     result = null;
@@ -95,26 +169,28 @@
 
   function cancelUpgrade() {
     confirming = false;
+    previewRequest++;
   }
 </script>
 
 <section class="settings-section">
   <button class="settings-collapsible-header" class:open={expanded} aria-expanded={expanded} onclick={toggleSection}>
-    <h2>Binary Upgrade</h2>
+    <h2>Binary upgrade</h2>
     <span class="settings-chevron" class:expanded></span>
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="section-hint">
+      <p class="settings-hint">
         Upload a new, signed <code>lorica</code> executable to upgrade in
         place with no downtime. The server verifies the detached Ed25519
         signature against the configured signing key before staging the
-        binary, then hands off to the supervisor: in-flight connections
-        drain over up to 30 seconds while the replacement process takes
-        over the listening sockets.
+        binary, then hands off to the supervisor: the replacement process
+        takes over the listening sockets while the old one drains its open
+        connections for up to the drain timeout (Settings). The confirmation
+        shows this node's delay and the streams holding connections.
       </p>
 
-      <h3>Running version</h3>
+      <h3 class="settings-subheading">Running version</h3>
       {#if proxyError}
         <div class="settings-form-error">{proxyError}</div>
       {:else if proxy}
@@ -126,15 +202,46 @@
         <p class="hint">Loading...</p>
       {/if}
 
+      {#if settingsForm}
+        <h3 class="settings-subheading">Signing key</h3>
+        {#if $settingsReadOnlyReason}
+          <p class="settings-readonly-note" role="note">{$settingsReadOnlyReason}</p>
+        {/if}
+        <fieldset class="settings-form-fieldset" disabled={$settingsReadOnlyReason !== null}>
+          <legend class="sr-only">Signing key</legend>
+        <div class="settings-form-row">
+          <div class="settings-field-head">
+            <label for="upgrade-signing-key">Verifying key path</label>
+            <ScopeBadge field="upgrade_signing_pubkey_path" />
+          </div>
+          <input
+            id="upgrade-signing-key"
+            type="text"
+            bind:value={settingsForm.upgrade_signing_pubkey_path}
+            placeholder="/etc/lorica/upgrade-signing.pub"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          {#if keyPathErr}<span class="field-error" role="alert">{keyPathErr}</span>{/if}
+          <span class="hint">
+            Absolute path to the file holding the 64-hex-character Ed25519
+            verifying key every uploaded binary is checked against. Empty
+            disables hot binary upgrade: every upload is refused.
+          </span>
+        </div>
+        </fieldset>
+        <SettingsSaveBar saving={settingsSaving} error={settingsError} {dirty} blocked={keyPathErr !== null} {onSave} />
+      {/if}
+
       {#if $isSuperAdmin}
-      <h3>New binary</h3>
+      <h3 class="settings-subheading">New binary</h3>
       <div class="settings-form-row">
         <label for="upgrade-binary">Binary file</label>
         <input id="upgrade-binary" type="file" onchange={onBinaryChange} />
         <span class="hint">The new <code>lorica</code> executable.</span>
       </div>
 
-      <h3>Signature</h3>
+      <h3 class="settings-subheading">Signature</h3>
       <div class="settings-form-row">
         <div class="mode-toggle" role="radiogroup" aria-label="Signature input mode">
           <label>
@@ -178,9 +285,8 @@
           {uploadError}
           {#if noSigningKey}
             <p class="key-hint">
-              Set <code>upgrade_signing_pubkey_path</code> in the Lorica
-              configuration to the file holding the 64-hex-char Ed25519
-              verifying key, then reload, before staging an upgrade.
+              Set the verifying key path under Signing key above and save it,
+              then stage the upgrade again.
             </p>
           {/if}
         </div>
@@ -225,35 +331,89 @@
 </section>
 
 {#if confirming}
-  <ConfirmDialog
-    title="Start binary upgrade?"
-    message="The server will verify the signature, stage the new binary, then replace this process. In-flight traffic drains over up to 30 seconds while the new process takes over. This cannot be undone from the dashboard."
-    confirmLabel="Start upgrade"
-    confirmStyle="warning"
-    onconfirm={confirmUpgrade}
-    oncancel={cancelUpgrade}
-  />
+  <div
+    class="overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="upgrade-confirm-title"
+    tabindex="-1"
+    onclick={(e) => { if (e.target === e.currentTarget) cancelUpgrade(); }}
+    onkeydown={onConfirmKeydown}
+    {@attach modalFocus}
+  >
+    <div class="modal upgrade-confirm" role="document" data-testid="upgrade-confirm">
+      <h2 id="upgrade-confirm-title">Start binary upgrade?</h2>
+      <p class="confirm-text">
+        The server will verify the signature, stage the new binary, then
+        replace this process. This cannot be undone from the dashboard.
+      </p>
+
+      {#if previewLoading}
+        <p class="hint" role="status">Reading this node's open connections...</p>
+      {:else if previewError}
+        <p class="hint" data-testid="upgrade-preview-error">
+          The upgrade preview could not be read ({previewError}). The upgrade
+          can still start.
+        </p>
+      {:else if preview}
+        {#if preview.previous_generation}
+          <p class="upgrade-warning" role="note" data-testid="upgrade-previous-generation">
+            An earlier generation (PID {preview.previous_generation.pid}) is
+            still draining from the previous upgrade. Upgrading again is
+            allowed: it keeps its connections until its own deadline, beside
+            this process and the new one.
+          </p>
+        {/if}
+        {#if preview.handoff_available}
+          <p class="confirm-text" data-testid="upgrade-drain">
+            Open connections drain for up to
+            <strong>{preview.drain_timeout_s} seconds</strong> (the drain
+            timeout in Settings) while the new process takes over, then the
+            old process closes what is still open.
+          </p>
+        {:else}
+          <p class="confirm-text" data-testid="upgrade-staged-only">
+            This node runs in single-process mode: the binary is staged and
+            takes effect on the next restart, with no live handoff.
+          </p>
+        {/if}
+        {#if openStreams.length > 0}
+          <div class="table-wrapper">
+            <table data-testid="upgrade-streams">
+              <thead>
+                <tr>
+                  <th>Stream</th>
+                  <th>Open</th>
+                  <th>On upgrade</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each openStreams as stream (stream.stream_id)}
+                  <tr>
+                    <td>{stream.name} <span class="protocol">{stream.protocol.toUpperCase()}</span></td>
+                    <td>{stream.established}</td>
+                    <td>{onUpgradeLabel(stream.on_upgrade, preview.drain_timeout_s)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {:else if preview.streams.length > 0}
+          <p class="hint">No stream holds an open connection on this node.</p>
+        {/if}
+      {/if}
+
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={cancelUpgrade} data-autofocus>Cancel</button>
+        <button class="btn btn-warning" onclick={confirmUpgrade} disabled={previewLoading}>
+          Start upgrade
+        </button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 <style>
-  .section-hint {
-    color: var(--color-text-muted, #666);
-    font-size: 0.9em;
-    margin: 0 0 1rem;
-  }
-  .hint {
-    display: block;
-    font-size: 0.75rem;
-    color: var(--color-text-muted);
-    margin-top: 0.25rem;
-  }
-  h3 {
-    margin: var(--space-4) 0 var(--space-2);
-    font-size: var(--text-md);
-    color: var(--color-text-heading);
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-4);
-  }
   .running-info {
     display: flex;
     gap: var(--space-6);
@@ -275,7 +435,7 @@
     font-weight: 600;
   }
   .mono {
-    font-family: var(--font-mono, ui-monospace, monospace);
+    font-family: var(--mono);
     font-weight: 400;
     word-break: break-all;
   }
@@ -290,14 +450,8 @@
     font-size: var(--text-sm);
     color: var(--color-text-muted);
   }
-  .field-error {
-    display: block;
-    color: var(--color-red);
-    font-size: var(--text-xs);
-    margin-top: 0.25rem;
-  }
   .stage-success {
-    border: 1px solid var(--color-green, #16a34a);
+    border: 1px solid var(--color-green);
     border-radius: 0.5rem;
     padding: 0.75rem 1rem;
     margin-top: var(--space-3);
@@ -308,5 +462,33 @@
   .key-hint {
     margin: 0.5rem 0 0;
     font-size: 0.8125rem;
+  }
+  .confirm-text {
+    color: var(--color-text-muted);
+    font-size: 0.875rem;
+    line-height: 1.5;
+    margin: 0 0 0.75rem;
+  }
+  /* The warning toast's pair (Toast.svelte, held at WCAG AA by
+     app-contrast.test.ts): the -text colour on the -subtle tint over the
+     elevated surface, which is the modal's own background. */
+  .upgrade-warning {
+    background-color: var(--color-bg-elevated);
+    background-image: linear-gradient(var(--color-orange-subtle), var(--color-orange-subtle));
+    color: var(--color-orange-text);
+    border: 1px solid var(--color-orange);
+    border-radius: var(--radius-md);
+    padding: 0.5rem 0.75rem;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    margin: 0 0 0.75rem;
+  }
+  .upgrade-confirm td {
+    font-size: var(--text-sm);
+  }
+  .protocol {
+    font-size: var(--text-xs);
+    color: var(--color-text-muted);
+    margin-left: 0.25rem;
   }
 </style>

@@ -12,7 +12,9 @@
 # `docker compose restart` finds it and the caller starts straight away.
 #
 # The login body and the cookie go through 0600 files, never argv, for
-# the reason entrypoint-cluster-follower.sh gives.
+# the reason entrypoint-cluster-follower.sh gives. The bootstrap password
+# is rotated first (rotate-bootstrap-password.sh): a first-run session
+# may not write settings.
 #
 # The caller provides:
 #   DATA_DIR                  the node's data directory
@@ -51,7 +53,12 @@ seed_automation_allowlist() {
     done
 
     seed_ok=0
-    if cidrs=$(automation_allowed_cidrs) && [ -n "$cidrs" ]; then
+    # A first-run session may do nothing but change its password, so the
+    # settings write below needs the rotated one.
+    . /rotate-bootstrap-password.sh
+    if ! rotate_bootstrap_password https://127.0.0.1:19443; then
+        cidrs=""
+    elif cidrs=$(automation_allowed_cidrs) && [ -n "$cidrs" ]; then
         cidrs_json=$(printf '%s\n' $cidrs | awk 'BEGIN{ORS=""; print "["} NR>1{print ","} {print "\"" $0 "\""} END{print "]"}')
         (
             umask 077

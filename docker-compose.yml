@@ -7,7 +7,7 @@ services:
     # publishing (-p / ports:) cannot reach the dashboard. Host networking
     # makes https://127.0.0.1:9443 reachable from the host directly (TLS with
     # a self-signed cert on first boot). See the "Run with Docker" section in
-    # README.md.
+    # docs/installation.md.
     network_mode: host
     volumes:
       - lorica-data:/var/lib/lorica

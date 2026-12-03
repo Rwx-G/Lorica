@@ -78,7 +78,10 @@
 
 use std::sync::OnceLock;
 
-use lorica_automation_policy::{AutomationScope, SETTINGS_ALLOWLIST, SETTINGS_ALLOWLIST_NAMES};
+use lorica_automation_policy::protections::backend::HEALTH_CHECK_PAYLOAD;
+use lorica_automation_policy::{
+    AutomationScope, SETTINGS_ALLOWLIST, SETTINGS_ALLOWLIST_NAMES, TCP_CHECK_TEMPLATES,
+};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
 
@@ -275,7 +278,20 @@ pub struct Nested {
     pub fields: &'static [&'static str],
     /// The fields among [`Self::fields`] that are objects themselves.
     pub nested: &'static [Nested],
+    /// Keys the object's request type accepts that this tier withholds,
+    /// each with the reason a refusal gives. Refused by name, which is
+    /// this crate's word and never the caller's, so a model learns why
+    /// rather than reading a typo refusal.
+    pub withheld: &'static [(&'static str, &'static str)],
+    /// The fields among [`Self::fields`] whose value is one of a closed
+    /// set of names, each with the set, rendered as the field's `enum`
+    /// when the schema is built.
+    pub choices: &'static [(&'static str, Choices)],
 }
+
+/// The closed set of names a field of a [`Nested`] object takes, read
+/// when the schema is built so it is the set the release ships.
+pub type Choices = fn() -> Vec<&'static str>;
 
 /// One mutation of the write surface, as a tool carries it.
 #[derive(Debug, Clone, Copy)]
@@ -551,7 +567,7 @@ impl ToolSpec {
         }
         let mut required: Vec<&str> = self.resource.iter().map(|param| param.name).collect();
         if let Some(body) = self.body() {
-            let fields = field_schemas(body.fields, body.nested);
+            let fields = field_schemas(body.fields, body.nested, &[]);
             properties.insert(
                 body.argument.to_string(),
                 json!({
@@ -715,11 +731,16 @@ impl ToolSpec {
 }
 
 /// The schema of each field in `fields`: `{}` for a field whose value
-/// the plane alone judges, and for a field `nested` declares an object
-/// (or an array of objects) listing its own fields the same way,
-/// admitting nothing undeclared, so a client reads where an object's
-/// keys are declared and [`keys_declared`] refuses the same thing.
-fn field_schemas(fields: &[&str], nested: &[Nested]) -> Map<String, Value> {
+/// the plane alone judges, the `enum` of a field `choices` closes, and
+/// for a field `nested` declares an object (or an array of objects)
+/// listing its own fields the same way, admitting nothing undeclared,
+/// so a client reads where an object's keys are declared and
+/// [`keys_declared`] refuses the same thing.
+fn field_schemas(
+    fields: &[&str],
+    nested: &[Nested],
+    choices: &[(&str, Choices)],
+) -> Map<String, Value> {
     fields
         .iter()
         .map(|field| {
@@ -727,7 +748,7 @@ fn field_schemas(fields: &[&str], nested: &[Nested]) -> Map<String, Value> {
                 Some(entry) => {
                     let object = json!({
                         "type": "object",
-                        "properties": field_schemas(entry.fields, entry.nested),
+                        "properties": field_schemas(entry.fields, entry.nested, entry.choices),
                         "additionalProperties": false,
                     });
                     if entry.list {
@@ -736,11 +757,55 @@ fn field_schemas(fields: &[&str], nested: &[Nested]) -> Map<String, Value> {
                         object
                     }
                 }
-                None => json!({}),
+                None => match choices.iter().find(|(name, _)| name == field) {
+                    Some((_, names)) => json!({ "enum": names() }),
+                    None => json!({}),
+                },
             };
             ((*field).to_string(), schema)
         })
         .collect()
+}
+
+/// The first object under `value` carrying a key a [`Nested`] under
+/// `nested` withholds, at any depth: every such key it carries, by its
+/// dotted path from `path`, and the reason the first of them gives.
+fn first_withheld(
+    value: &Value,
+    nested: &[Nested],
+    path: &str,
+) -> Option<(Vec<String>, &'static str)> {
+    let object = value.as_object()?;
+    nested.iter().find_map(|entry| {
+        let inner = object.get(entry.field)?;
+        let here = format!("{path}.{}", entry.field);
+        let items: Vec<&Value> = match inner {
+            Value::Array(items) if entry.list => items.iter().collect(),
+            other => vec![other],
+        };
+        items.into_iter().find_map(|item| {
+            let carried: Vec<&(&str, &'static str)> = item
+                .as_object()
+                .map(|keys| {
+                    entry
+                        .withheld
+                        .iter()
+                        .filter(|(key, _)| keys.contains_key(*key))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match carried.first() {
+                Some((_, why)) => Some((
+                    carried
+                        .iter()
+                        .map(|(key, _)| format!("`{here}.{key}`"))
+                        .collect(),
+                    *why,
+                )),
+                None => first_withheld(item, entry.nested, &here),
+            }
+        })
+    })
 }
 
 /// Whether every key of `value` is in `fields`, and the same for every
@@ -769,10 +834,11 @@ fn keys_declared(value: &Value, fields: &[&str], nested: &[Nested]) -> bool {
 /// The body argument, checked for shape and size and nothing else.
 ///
 /// The values are the plane's to judge (Story 11.2 AC #5). What this
-/// refuses is a key the handler behind the path does not deserialise,
-/// at the top level and inside every object the body declares, which
-/// the plane would silently drop, and a weight the listener would
-/// refuse with a 413 in its own words.
+/// refuses is a key the tier withholds ([`Nested::withheld`], which the
+/// plane refuses too), a key the handler behind the path does not
+/// deserialise, at the top level and inside every object the body
+/// declares, which the plane would silently drop, and a weight the
+/// listener would refuse with a 413 in its own words.
 fn checked_body(body: &Body, value: Option<&Value>) -> Result<Value, ToolInputError> {
     let Some(value) = value else {
         return Err(ToolInputError::new(format!(
@@ -784,6 +850,18 @@ fn checked_body(body: &Body, value: Option<&Value>) -> Result<Value, ToolInputEr
         return Err(ToolInputError::new(format!(
             "`{}` takes an object",
             body.argument
+        )));
+    }
+    // A withheld key is this crate's own word, so it is named, with the
+    // reason: a model told only "undeclared" would retry its spelling.
+    if let Some((paths, why)) = first_withheld(value, body.nested, body.argument) {
+        return Err(ToolInputError::new(format!(
+            "{} not this tool's to set: {why}",
+            if paths.len() == 1 {
+                format!("{} is", paths[0])
+            } else {
+                format!("{} are", paths.join(" and "))
+            }
         )));
     }
     // The field name is the caller's text and is not repeated back.
@@ -1003,6 +1081,38 @@ pub const READS: &[ToolSpec] = &[
         tier: Tier::Read,
     },
     ToolSpec {
+        name: "lorica_sla_stream",
+        title: "SLA for one stream",
+        summary: "Read one TCP or UDP stream's passive availability windows over 1 hour, 24 \
+                  hours, 7 days and 30 days: the connections judged, how many met the \
+                  target, and for TCP the time to connect to a backend. A UDP stream has no \
+                  connect, so its latency fields are null. The answer names the stream by \
+                  its id only.",
+        scope: AutomationScope::SlaRead,
+        path: "/automation/v1/sla/streams",
+        resource: Some(STREAM_ID),
+        filters: &[],
+        paginated: true,
+        kind: Kind::Read,
+        tier: Tier::Read,
+    },
+    ToolSpec {
+        name: "lorica_sla_streams",
+        title: "SLA overview of streams",
+        summary: "Read the passive 1 hour and 24 hour availability windows of every TCP or UDP \
+                  stream this node holds that has an SLA target or recorded data: the \
+                  connections judged, how many met the target, and for TCP the time to \
+                  connect to a backend. Each row names its stream by id only; \
+                  `lorica_sla_stream` reads one stream over every window.",
+        scope: AutomationScope::SlaRead,
+        path: "/automation/v1/sla/streams",
+        resource: None,
+        filters: &[],
+        paginated: true,
+        kind: Kind::Read,
+        tier: Tier::Read,
+    },
+    ToolSpec {
         name: "lorica_cluster_status",
         title: "Cluster status",
         summary: "Read this node's cluster role, build, applied configuration generation and \
@@ -1021,8 +1131,11 @@ pub const READS: &[ToolSpec] = &[
         name: "lorica_backends",
         title: "Backends",
         summary: "Read every configured backend with its health, its open connection count \
-                  and its live EWMA score. Every query value of a `health_check_path` reads \
-                  as `[redacted]`.",
+                  and its live EWMA score. The active check is `health_check`, by `kind`; \
+                  `health_check_path` is its deprecated twin. Every query value of the probe \
+                  path, in `health_check.path` and `health_check_path` alike, reads as \
+                  `[redacted]`, and so does the whole `send` of a custom send/expect check; its \
+                  `expect` and a template's name are shown.",
         scope: AutomationScope::BackendsRead,
         path: "/automation/v1/backends",
         resource: None,
@@ -1068,12 +1181,152 @@ pub const READS: &[ToolSpec] = &[
         kind: Kind::Read,
         tier: Tier::Read,
     },
+    ToolSpec {
+        name: "lorica_streams",
+        title: "Streams",
+        summary: "Read every TCP and UDP stream: its listen address and ports, the backends \
+                  it forwards to, every setting, and this node's bind state of it. Nothing is \
+                  withheld. Four fields widen what a stream accepts and are flags to read as \
+                  such: `udp.unbounded_responses` lifts the response bounds that keep a UDP \
+                  stream from amplifying, a match rule of kind `no_sni` admits clients that \
+                  name no server, `allow_local_backend` lets the stream forward to this \
+                  node's own addresses, and `drains_on_upgrade` says a hot upgrade drains \
+                  its connections. Streams are created and changed on the management API \
+                  only; no tool changes one.",
+        scope: AutomationScope::StreamsRead,
+        path: "/automation/v1/streams",
+        resource: None,
+        filters: STREAM_FILTERS,
+        paginated: true,
+        kind: Kind::Read,
+        tier: Tier::Read,
+    },
+    ToolSpec {
+        name: "lorica_stream_status",
+        title: "Stream status",
+        summary: "Read every stream's bind state: on this node, and on a control plane on \
+                  every active node that binds it, by node name, with the failure kind, port \
+                  and OS error of a node that failed to bind. Also this node's live counters \
+                  of each stream: active and pending connections or sessions, totals, and \
+                  counts per refusal, end and drop reason. The counters are this node's \
+                  traffic only; `lorica_sla_stream` is the fleet-wide view.",
+        scope: AutomationScope::StreamsRead,
+        path: "/automation/v1/streams/status",
+        resource: None,
+        filters: STREAM_FILTERS,
+        paginated: true,
+        kind: Kind::Read,
+        tier: Tier::Read,
+    },
+    ToolSpec {
+        name: "lorica_stream_logs",
+        title: "Stream log",
+        summary: "Read rows of the stream log, newest first: one row per TCP connection or \
+                  UDP session that ended, with its stream, client, backend, byte counts, \
+                  duration, TLS details and end reason, and one per refused connection. The \
+                  token needs `logs:read` beside `streams:read`. To walk back in time, send \
+                  the answer's `page.next_cursor` as `before_id` with the same filters.",
+        scope: AutomationScope::StreamsRead,
+        path: "/automation/v1/stream-logs",
+        resource: None,
+        filters: &[
+            Param {
+                name: "stream_id",
+                doc: "Only rows of this stream id, as `lorica_streams` reports it.",
+                kind: ParamKind::Text {
+                    max_bytes: FREE_TEXT_MAX_BYTES,
+                },
+            },
+            Param {
+                name: "end_reason",
+                doc: "Only rows with this end reason, spelled as the rows spell it; a word \
+                      the node does not know is refused with the words it takes.",
+                kind: ParamKind::Text { max_bytes: 64 },
+            },
+            Param {
+                name: "refusal_reason",
+                doc: "Only rows with this refusal reason, spelled as the rows spell it; a \
+                      word the node does not know is refused with the words it takes.",
+                kind: ParamKind::Text { max_bytes: 64 },
+            },
+            Param {
+                name: "client_ip",
+                doc: "Only rows whose client address starts with this.",
+                kind: ParamKind::Text {
+                    max_bytes: FREE_TEXT_MAX_BYTES,
+                },
+            },
+            Param {
+                name: "from",
+                doc: "Only rows at or after this RFC 3339 timestamp.",
+                kind: ParamKind::Text { max_bytes: 64 },
+            },
+            Param {
+                name: "to",
+                doc: "Only rows at or before this RFC 3339 timestamp.",
+                kind: ParamKind::Text { max_bytes: 64 },
+            },
+            Param {
+                name: "after_id",
+                doc: "Only rows recorded after this row id.",
+                kind: ParamKind::Count {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            },
+            Param {
+                name: "before_id",
+                doc: "Only rows recorded before this row id: the cursor that walks back in \
+                      time. Send the previous answer's `page.next_cursor`.",
+                kind: ParamKind::Count {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            },
+        ],
+        paginated: true,
+        kind: Kind::Read,
+        tier: Tier::Read,
+    },
+];
+
+/// The filters both stream listings take, each an exact match.
+const STREAM_FILTERS: &[Param] = &[
+    Param {
+        name: "group",
+        doc: "Only streams in this group.",
+        kind: ParamKind::Text {
+            max_bytes: FREE_TEXT_MAX_BYTES,
+        },
+    },
+    Param {
+        name: "protocol",
+        doc: "Only streams of this protocol, spelled as a stream's `protocol` field spells \
+              it.",
+        kind: ParamKind::Text { max_bytes: 16 },
+    },
+    Param {
+        name: "name",
+        doc: "Only the stream of exactly this name.",
+        kind: ParamKind::Text {
+            max_bytes: FREE_TEXT_MAX_BYTES,
+        },
+    },
 ];
 
 /// The one argument naming a route.
 const ROUTE_ID: Param = Param {
     name: "id",
     doc: "The route id, as `lorica_routes` reports it.",
+    kind: ParamKind::Text {
+        max_bytes: FREE_TEXT_MAX_BYTES,
+    },
+};
+
+/// The one argument naming a stream.
+const STREAM_ID: Param = Param {
+    name: "id",
+    doc: "The stream id, as `lorica_streams` reports it.",
     kind: ParamKind::Text {
         max_bytes: FREE_TEXT_MAX_BYTES,
     },
@@ -1131,7 +1384,11 @@ const ROUTE_CREATE_FIELDS: &[&str] = &[
     "cache_vary_headers",
     "case_insensitive_paths",
     "certificate_id",
+    "compression_brotli_level",
     "compression_enabled",
+    "compression_encodings",
+    "compression_gzip_level",
+    "compression_zstd_level",
     "connect_timeout_s",
     "cors_allowed_methods",
     "cors_allowed_origins",
@@ -1214,7 +1471,11 @@ const ROUTE_UPDATE_FIELDS: &[&str] = &[
     "cache_vary_headers",
     "case_insensitive_paths",
     "certificate_id",
+    "compression_brotli_level",
     "compression_enabled",
+    "compression_encodings",
+    "compression_gzip_level",
+    "compression_zstd_level",
     "connect_timeout_s",
     "cors_allowed_methods",
     "cors_allowed_origins",
@@ -1328,31 +1589,43 @@ const ROUTE_NESTED: &[Nested] = &[
             list: false,
             fields: BOT_BYPASS_FIELDS,
             nested: &[],
+            withheld: &[],
+            choices: &[],
         }],
+        withheld: &[],
+        choices: &[],
     },
     Nested {
         field: "geoip",
         list: false,
         fields: GEOIP_FIELDS,
         nested: &[],
+        withheld: &[],
+        choices: &[],
     },
     Nested {
         field: "header_rules",
         list: true,
         fields: HEADER_RULE_FIELDS,
         nested: &[],
+        withheld: &[],
+        choices: &[],
     },
     Nested {
         field: "path_rules",
         list: true,
         fields: PATH_RULE_FIELDS,
         nested: &[],
+        withheld: &[],
+        choices: &[],
     },
     Nested {
         field: "rate_limit",
         list: false,
         fields: RATE_LIMIT_FIELDS,
         nested: &[],
+        withheld: &[],
+        choices: &[],
     },
     Nested {
         field: "response_rewrite",
@@ -1363,13 +1636,19 @@ const ROUTE_NESTED: &[Nested] = &[
             list: true,
             fields: RESPONSE_REWRITE_RULE_FIELDS,
             nested: &[],
+            withheld: &[],
+            choices: &[],
         }],
+        withheld: &[],
+        choices: &[],
     },
     Nested {
         field: "traffic_splits",
         list: true,
         fields: TRAFFIC_SPLIT_FIELDS,
         nested: &[],
+        withheld: &[],
+        choices: &[],
     },
 ];
 
@@ -1382,6 +1661,7 @@ const BACKEND_FIELDS: &[&str] = &[
     "address",
     "group_name",
     "h2_upstream",
+    "health_check",
     "health_check_enabled",
     "health_check_interval_s",
     "health_check_path",
@@ -1391,6 +1671,39 @@ const BACKEND_FIELDS: &[&str] = &[
     "tls_upstream",
     "weight",
 ];
+
+/// The fields of a backend's `health_check` this tier offers: those of
+/// every kind whose bytes ship with the release. A custom send/expect
+/// check's own fields are [`HEALTH_CHECK_PAYLOAD_FIELDS`], withheld.
+const HEALTH_CHECK_FIELDS: &[&str] = &["kind", "path", "template", "timeout_ms"];
+
+/// The fields only a custom send/expect check has, which a token may
+/// not author (`HEALTH_CHECK_PAYLOAD` in `lorica-automation-policy`):
+/// refused here by name, and by the plane whatever the caller.
+const HEALTH_CHECK_PAYLOAD_FIELDS: &[(&str, &str)] = &[
+    ("expect", HEALTH_CHECK_PAYLOAD.why),
+    ("send", HEALTH_CHECK_PAYLOAD.why),
+];
+
+/// The names a `tcp_template` check may reference, read from the
+/// release's catalogue when the schema is built.
+fn template_names() -> Vec<&'static str> {
+    TCP_CHECK_TEMPLATES
+        .iter()
+        .map(|template| template.name)
+        .collect()
+}
+
+/// The nested object of a backend body, on the create and on the update
+/// alike.
+const BACKEND_NESTED: &[Nested] = &[Nested {
+    field: "health_check",
+    list: false,
+    fields: HEALTH_CHECK_FIELDS,
+    nested: &[],
+    withheld: HEALTH_CHECK_PAYLOAD_FIELDS,
+    choices: &[("template", template_names)],
+}];
 
 /// The mutations of the config tier (Story 11.2), one per write path
 /// of that tier the automation plane mounts, each declared once.
@@ -1521,7 +1834,14 @@ pub const MUTATIONS: &[Mutation] = &[
         summary: "Create a backend, as the dashboard's backend form would. The address must \
                   be an ip:port inside the token's allowed_backend_cidrs; a name cannot be \
                   checked against a CIDR and is refused. `tls_skip_verify` may not be set: an \
-                  upstream a token creates verifies its certificate whenever TLS is on.",
+                  upstream a token creates verifies its certificate whenever TLS is on. The \
+                  active check is `health_check`: `{\"kind\": \"http\", \"path\": \"/healthz\"}`, \
+                  `{\"kind\": \"tcp_connect\"}`, or a protocol check the release ships, \
+                  `{\"kind\": \"tcp_template\", \"template\": ...}` with a `template` its schema \
+                  lists (plaintext TCP, so not on a backend with `tls_upstream` on). A custom \
+                  send/expect check, bytes of the caller's own, is set in the dashboard and \
+                  refused here. `health_check_path` is deprecated; sent beside `health_check`, \
+                  it must be the same path.",
         scope: AutomationScope::BackendsWrite,
         verb: Verb::Post,
         path: "/automation/v1/backends",
@@ -1531,7 +1851,7 @@ pub const MUTATIONS: &[Mutation] = &[
             argument: "backend",
             schema: "CreateBackendRequest",
             fields: BACKEND_FIELDS,
-            nested: &[],
+            nested: BACKEND_NESTED,
             doc: "The backend to create: `address` is required, every other field falls back \
                   to the management API's default.",
         }),
@@ -1546,10 +1866,19 @@ pub const MUTATIONS: &[Mutation] = &[
                   Upstream TLS moves one way only: `tls_upstream` on, never off; \
                   `tls_skip_verify` off, never on, a create included; `tls_sni` left unchanged \
                   while the upstream certificate is verified. A write in the other direction is \
-                  refused, preview included; it is made in the dashboard. A \
-                  `health_check_path` sent back exactly as read, its `[redacted]` values \
-                  included, keeps the stored path; any other path carrying `[redacted]` is \
-                  refused.",
+                  refused, preview included; it is made in the dashboard. The active check is \
+                  `health_check`, by `kind` (`http` with a `path`, `tcp_connect`, or \
+                  `tcp_template` with a `template` its schema lists), replaced whole; \
+                  `health_check_path` is deprecated and, sent beside it, must be the same \
+                  path. A probe path sent back exactly as read, in either shape, its \
+                  `[redacted]` values included, keeps the stored path; any other path carrying \
+                  `[redacted]` is refused. A custom send/expect check is set in the dashboard: \
+                  this tool refuses its `send` and `expect` keys, so it cannot send one back, \
+                  even exactly as read; a patch that leaves `health_check` out keeps it, on \
+                  the backend's current address only: moving such a backend needs the same \
+                  patch to move it to a template or a connect, which is allowed. The address \
+                  of a backend any stream uses does not move through this tool; it is moved in \
+                  the dashboard.",
         scope: AutomationScope::BackendsWrite,
         verb: Verb::Put,
         path: "/automation/v1/backends",
@@ -1559,7 +1888,7 @@ pub const MUTATIONS: &[Mutation] = &[
             argument: "backend",
             schema: "UpdateBackendRequest",
             fields: BACKEND_FIELDS,
-            nested: &[],
+            nested: BACKEND_NESTED,
             doc: "The fields to change; a field absent leaves the backend's value alone.",
         }),
     },
@@ -1571,7 +1900,10 @@ pub const MUTATIONS: &[Mutation] = &[
                   runs: no new request is routed to it, and the row leaves once its \
                   connections are gone or after a minute. The backend named must be inside \
                   the token's allowed_backend_cidrs on its stored address. A backend an \
-                  environment owns is refused.",
+                  environment owns is refused, and so is a backend any TCP or UDP stream \
+                  uses: the refusal lists those streams by id (a token of this tier \
+                  cannot read stream names), and an operator unlinks the backend from them \
+                  in the dashboard first.",
         scope: AutomationScope::BackendsWrite,
         verb: Verb::Delete,
         path: "/automation/v1/backends",
@@ -1818,6 +2150,111 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_health_check_payload_is_refused_by_the_tool_naming_it_and_a_template_passes() {
+        // Story 12.7 D-7 at the tool: `send` and `expect` are what a
+        // custom send/expect check is made of, and no token authors one.
+        // Refused before a request leaves, by name and with the policy's
+        // reason, on every backend write tool, previews included.
+        let mut tools = 0usize;
+        for spec in catalogue() {
+            let Some(body) = spec.body().filter(|body| body.argument == "backend") else {
+                continue;
+            };
+            tools += 1;
+            let arguments = |check: Value| {
+                let mut arguments = minimal_arguments(spec);
+                arguments[body.argument] = json!({ "health_check": check });
+                arguments
+            };
+            for (key, check) in [
+                (
+                    "send",
+                    json!({ "kind": "tcp_send_expect", "send": { "text": "PING\r\n" },
+                            "expect": [{ "match": "prefix", "bytes": { "text": "+PONG" } }] }),
+                ),
+                (
+                    "expect",
+                    json!({ "kind": "tcp_send_expect",
+                            "expect": [{ "match": "prefix", "bytes": { "text": "220" } }] }),
+                ),
+                // The check exactly as a read answers it: the plane would
+                // keep the stored payload, and the tool still refuses it,
+                // which is what `lorica_backend_update`'s summary says.
+                (
+                    "send",
+                    json!({ "kind": "tcp_send_expect", "send": { "text": "[redacted]" },
+                            "expect": [{ "match": "prefix", "bytes": { "text": "+PONG" } }],
+                            "timeout_ms": 2000 }),
+                ),
+            ] {
+                let refused = spec
+                    .call_for(&arguments(check))
+                    .expect_err("a payload never leaves the tool");
+                assert!(
+                    refused
+                        .message
+                        .contains(&format!("`backend.health_check.{key}`")),
+                    "{}: {}",
+                    spec.name,
+                    refused.message
+                );
+                assert!(
+                    refused.message.contains(HEALTH_CHECK_PAYLOAD.why),
+                    "{}: {}",
+                    spec.name,
+                    refused.message
+                );
+                assert!(!refused.message.contains("PING"), "{}", refused.message);
+            }
+            for template in TCP_CHECK_TEMPLATES {
+                let check = json!({ "kind": "tcp_template", "template": template.name,
+                                    "timeout_ms": 2000 });
+                let call = spec
+                    .call_for(&arguments(check.clone()))
+                    .expect("a template is the tier's to set");
+                assert_eq!(
+                    call.body.as_ref().map(|body| &body["health_check"]),
+                    Some(&check)
+                );
+            }
+        }
+        assert_eq!(tools, 4, "the create, the update and their previews");
+    }
+
+    #[test]
+    fn the_health_check_schema_offers_the_catalogue_s_templates_and_no_payload() {
+        let names: Vec<&str> = TCP_CHECK_TEMPLATES.iter().map(|t| t.name).collect();
+        assert!(!names.is_empty());
+        for tool in ["lorica_backend_create", "lorica_backend_update"] {
+            let spec = spec(tool);
+            let schema = spec.input_schema();
+            let check = &schema["properties"]["backend"]["properties"]["health_check"];
+            assert_eq!(check["additionalProperties"], json!(false), "{tool}");
+            assert_eq!(
+                check["properties"]["template"]["enum"],
+                json!(names),
+                "{tool}: the enum is the catalogue's"
+            );
+            let offered: BTreeSet<&str> = check["properties"]
+                .as_object()
+                .expect("the check lists its fields")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let body = spec.body().expect("a body");
+            for entry in body.nested {
+                for (withheld, _) in entry.withheld {
+                    assert!(
+                        !entry.fields.contains(withheld) && !offered.contains(withheld),
+                        "{tool}: `{withheld}` is both withheld and offered"
+                    );
+                }
+            }
+            assert!(!offered.contains("send") && !offered.contains("expect"));
+        }
+    }
+
+    #[test]
     fn a_nested_typo_is_refused_at_the_tool_and_a_declared_nested_key_passes() {
         // The plane's request structs ignore an unknown key at every
         // depth, so a key mistyped inside `path_rules[]` or
@@ -1916,6 +2353,61 @@ mod tests {
     }
 
     #[test]
+    fn the_stream_tools_are_reads_of_the_read_tier_and_no_tool_changes_a_stream() {
+        // Story 12.10 D-g, PRD D9. A stream is a listener, so every tool
+        // that touches one reads it, and the read tier owns them all.
+        let streams = AutomationScope::StreamsRead;
+        let behind: Vec<&ToolSpec> = catalogue()
+            .iter()
+            .filter(|spec| spec.scope == streams)
+            .collect();
+        assert!(!behind.is_empty(), "no tool sits behind {streams}");
+        for spec in &behind {
+            assert!(matches!(spec.kind, Kind::Read), "{}", spec.name);
+            assert_eq!(spec.tier, Tier::Read, "{}", spec.name);
+            assert!(spec.paginated, "{} is not paginated", spec.name);
+        }
+        for name in [
+            "lorica_streams",
+            "lorica_stream_status",
+            "lorica_stream_logs",
+        ] {
+            assert!(
+                behind.iter().any(|spec| spec.name == name),
+                "{name} is not a read behind {streams}"
+            );
+        }
+        // No tool of any kind but a read has a path on a stream, the
+        // collection, anything under it or the stream log.
+        for spec in catalogue() {
+            let on_a_stream = spec.path.starts_with("/automation/v1/streams")
+                || spec.path.starts_with("/automation/v1/stream-logs");
+            if on_a_stream {
+                assert!(
+                    matches!(spec.kind, Kind::Read),
+                    "{} changes a stream",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_stream_log_tool_says_which_second_scope_it_needs() {
+        // The plane demands `logs:read` beside the tool's own scope on
+        // the stream log; a model reading the tool learns it before the
+        // first refusal does. `lorica-api` holds the plane's side.
+        let logs = spec("lorica_stream_logs");
+        assert_eq!(logs.scope, AutomationScope::StreamsRead);
+        assert!(
+            logs.summary
+                .contains(&format!("`{}`", AutomationScope::LogsRead.as_str())),
+            "{}",
+            logs.summary
+        );
+    }
+
+    #[test]
     fn the_settings_body_offers_the_allowlist_and_states_each_bound_the_plane_enforces() {
         // Built from the allowlist rather than pinned against it, so
         // this checks the rendering: every key, in the body and in the
@@ -1935,6 +2427,42 @@ mod tests {
                 }
                 assert!(body.doc.contains(&stated), "{}: {stated}", spec.name);
             }
+        }
+    }
+
+    #[test]
+    fn no_admin_tool_offers_or_carries_a_proxy_protocol_setting() {
+        // Story 12.8 AC #6: the PROXY protocol listener settings are in the
+        // trusted proxies' family, out of the admin tier. No admin tool
+        // declares a key of the family, and a body naming one is refused
+        // here, before a request leaves. Which keys the family holds is
+        // derived from `GlobalSettings` in `lorica-api`'s admin tier
+        // tests, which this crate cannot see; the key below stands for
+        // any of them.
+        let admin: Vec<&ToolSpec> = catalogue()
+            .iter()
+            .filter(|spec| spec.tier == Tier::Admin)
+            .collect();
+        assert!(!admin.is_empty());
+        for spec in admin {
+            let body = spec.body().expect("the admin tool carries the settings");
+            assert!(
+                body.fields
+                    .iter()
+                    .all(|field| !field.starts_with("proxy_protocol_")),
+                "{} offers a PROXY protocol setting",
+                spec.name
+            );
+            let refused = spec
+                .call_for(
+                    &json!({ body.argument: { "proxy_protocol_trusted_cidrs": ["192.0.2.0/24"] } }),
+                )
+                .expect_err("a PROXY protocol setting is refused");
+            assert!(
+                refused.message.contains(&format!("`{}`", body.argument)),
+                "{}",
+                refused.message
+            );
         }
     }
 
@@ -2559,6 +3087,54 @@ mod tests {
                     spec.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn no_tool_writes_a_stream_or_offers_the_local_backend_flag() {
+        // Story 12.3 D-m: `allow_local_backend` is never settable from
+        // MCP. No tool that changes something calls a stream path (the
+        // one read that names a stream is its SLA, Story 12.9, figures
+        // and no field), none declares the field at any depth of its
+        // input schema, and a body naming it is refused here, before a
+        // request leaves. `lorica-api` proves the plane mounts no stream
+        // write path either, and refuses a token moving a backend that a
+        // stream with the flag forwards to; the backend tool below is
+        // the request that reaches that refusal.
+        const FLAG: &str = "allow_local_backend";
+        for spec in catalogue() {
+            assert!(
+                spec.write().is_none() || !spec.path.contains("stream"),
+                "{} calls {}",
+                spec.name,
+                spec.path
+            );
+            let mut names = Vec::new();
+            property_names(&spec.input_schema(), &mut names);
+            assert!(
+                names.iter().all(|name| name != FLAG),
+                "{} offers {FLAG}",
+                spec.name
+            );
+            if let Some(body) = spec.body() {
+                let mut arguments = minimal_arguments(spec);
+                arguments[body.argument] = json!({ FLAG: true });
+                assert!(
+                    spec.call_for(&arguments).is_err(),
+                    "{} carries {FLAG}",
+                    spec.name
+                );
+            }
+        }
+        for (tool, query) in [
+            ("lorica_backend_update", ""),
+            ("lorica_backend_update_preview", "?dry_run=true"),
+        ] {
+            let call = spec(tool)
+                .call_for(&json!({ "id": "b-1", "backend": { "address": "192.0.2.10:80" } }))
+                .expect("a backend update builds");
+            assert_eq!(call.verb, Verb::Put);
+            assert_eq!(call.path, format!("/automation/v1/backends/b-1{query}"));
         }
     }
 }

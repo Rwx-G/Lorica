@@ -43,6 +43,14 @@ pub struct AcmeDnsManualRequest {
     pub staging: bool,
     /// Contact email for the Let's Encrypt account.
     pub contact_email: Option<String>,
+    /// The manual DNS-01 certificate to renew in place: the confirm
+    /// step writes the new leaf onto that row, so its id and every
+    /// route and stream naming it survive. Absent, a new certificate
+    /// is issued. A manual DNS-01 certificate cannot be renewed by
+    /// `POST /certificates/{id}/renew`, and re-running this flow without
+    /// it left a second row the routes did not use.
+    #[serde(default)]
+    pub certificate_id: Option<String>,
 }
 
 /// A single TXT record entry for the manual DNS-01 response.
@@ -104,6 +112,20 @@ pub async fn provision_dns_manual(
     }
     let primary_domain = domains[0].clone();
 
+    if let Some(cert_id) = body.certificate_id.clone() {
+        let renewed = db_blocking(&state.store, move |store| {
+            store
+                .get_certificate(&cert_id)?
+                .ok_or_else(|| ApiError::NotFound(format!("certificate {cert_id}")))
+        })
+        .await?;
+        if renewed.acme_method.as_deref() != Some("dns01-manual") {
+            return Err(ApiError::BadRequest(
+                "certificate_id must name a manual DNS-01 certificate".into(),
+            ));
+        }
+    }
+
     let config = AcmeConfig {
         staging: body.staging,
         contact_email: body.contact_email.clone(),
@@ -112,6 +134,7 @@ pub async fn provision_dns_manual(
     info!(
         domains = ?domains,
         staging = config.staging,
+        renews = ?body.certificate_id,
         "starting manual DNS-01 challenge (step 1)"
     );
 
@@ -156,6 +179,7 @@ pub async fn provision_dns_manual(
         staging: body.staging,
         contact_email: body.contact_email.clone(),
         created_at: Instant::now(),
+        certificate_id: body.certificate_id.clone(),
     };
 
     state
@@ -351,44 +375,32 @@ pub async fn provision_dns_manual_confirm(
         domains,
     )
     .await?;
-    let cert_pem = issued.cert_pem;
-    let key_pem = issued.key_pem;
 
-    // Store certificate in database
-    let now = chrono::Utc::now();
-    let cert_id = uuid::Uuid::new_v4().to_string();
-    let fingerprint = format!("acme-dns-manual:{}", domains.join(","));
-
-    let cert = lorica_config::models::Certificate {
-        id: cert_id.clone(),
-        domain: primary_domain.clone(),
-        san_domains: domains.clone(),
-        fingerprint,
-        cert_pem,
-        key_pem,
-        issuer: if pending.staging {
-            "(STAGING) Let's Encrypt".to_string()
-        } else {
-            "Let's Encrypt".to_string()
-        },
-        not_before: now,
-        not_after: now + chrono::Duration::days(90),
-        is_acme: true,
-        acme_auto_renew: false, // manual mode cannot auto-renew
-        created_at: now,
-        acme_method: Some("dns01-manual".into()),
-
-        acme_dns_provider_id: None,
-        adcs_authority_id: None,
-        adcs_template: None,
-        adcs_template_oid: None,
-        adcs_request_id: None,
-    };
+    // Store certificate in database, on the row it renews when there is
+    // one (`update_certificate` keeps `created_at`). Manual mode cannot
+    // auto-renew.
+    let is_renewal = pending.certificate_id.is_some();
+    let cert_id = pending
+        .certificate_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let cert = super::issued_certificate(
+        cert_id.clone(),
+        domains,
+        issued.cert_pem,
+        issued.key_pem,
+        "dns01-manual",
+        None,
+        false,
+    );
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
-        store
-            .create_certificate(&cert)
-            .map_err(|e| ApiError::Internal(format!("failed to store certificate: {e}")))?;
+        let stored = if is_renewal {
+            store.update_certificate(&cert)
+        } else {
+            store.create_certificate(&cert)
+        };
+        stored.map_err(|e| ApiError::Internal(format!("failed to store certificate: {e}")))?;
         let snapshot = crate::cert_export::snapshot_export_inputs(store);
         Ok::<_, ApiError>((cert, snapshot))
     })
@@ -413,10 +425,14 @@ pub async fn provision_dns_manual_confirm(
         status: "provisioned".into(),
         domain: primary_domain,
         staging: pending.staging,
-        message: format!(
-            "Certificate provisioned via manual DNS-01 for {} domain(s) (id: {cert_id})",
-            domains.len()
-        ),
+        message: if is_renewal {
+            format!("Certificate renewed in place via manual DNS-01 (id: {cert_id})")
+        } else {
+            format!(
+                "Certificate provisioned via manual DNS-01 for {} domain(s) (id: {cert_id})",
+                domains.len()
+            )
+        },
     };
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);

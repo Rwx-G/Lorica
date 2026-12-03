@@ -386,3 +386,45 @@ describe('AutomationTokensTab role gating', () => {
     expect(screen.queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument();
   });
 });
+
+describe('AutomationTokensTab lifetime and TTL ceiling', () => {
+  async function openForm() {
+    vi.spyOn(api, 'listAutomationTokens').mockResolvedValue({ data: { tokens: [] } });
+    const create = vi.spyOn(api, 'createAutomationToken').mockResolvedValue({
+      data: { ...token(), token: FULL_TOKEN },
+    });
+    render(AutomationTokensTab, { props: props() });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Create Token' })).toBeInTheDocument(),
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Create Token' }));
+    await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'nightly' } });
+    return create;
+  }
+
+  it('mints with both number fields filled, sending them as numbers', async () => {
+    // Bound to number inputs, these reached `create()` as numbers and
+    // its `.trim()` threw after "Creating..." was set, so the button
+    // stayed stuck and nothing was sent.
+    const create = await openForm();
+    await fireEvent.input(screen.getByLabelText('Lifetime (days)'), { target: { value: '30' } });
+    await fireEvent.input(screen.getByLabelText('Environment TTL ceiling (seconds)'), {
+      target: { value: '3600' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    expect(create.mock.calls[0][0]).toMatchObject({ lifetime_days: 30, max_ttl_seconds: 3600 });
+    await waitFor(() => expect(screen.getByTestId('minted-token')).toBeInTheDocument());
+  });
+
+  it('refuses a value that is not a whole number, without sending', async () => {
+    const create = await openForm();
+    await fireEvent.input(screen.getByLabelText('Lifetime (days)'), { target: { value: '3.5' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+    expect(await screen.findByText(/take a whole number/)).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled();
+  });
+});

@@ -30,6 +30,7 @@ use nix::unistd::{execv, fork, ForkResult, Pid};
 use tracing::{info, warn};
 
 use crate::fd_passing::{self, FdEntry, FdKind};
+use crate::stream_ctl;
 use crate::WorkerError;
 
 /// Maximum backoff delay between restarts.
@@ -59,6 +60,10 @@ pub struct WorkerConfig {
     pub log_file: Option<String>,
     /// Path to upstream CRL file (passed to worker via CLI).
     pub upstream_crl_file: Option<String>,
+    /// The node's reserved listener ports, as the supervisor encodes
+    /// them (passed to worker via CLI as `--reserved-ports`). The
+    /// worker's stream engine never connects to them on this node.
+    pub reserved_ports: Option<String>,
 }
 
 impl WorkerConfig {
@@ -93,6 +98,11 @@ pub struct WorkerHandle {
     /// token-bucket sync, verdict cache, breaker state, etc. `None`
     /// after the FD has been taken via [`take_rpc_fd`].
     rpc_fd: Option<OwnedFd>,
+    /// Supervisor end of the `SOCK_SEQPACKET` stream control channel
+    /// ([`crate::stream_ctl`]), over which stream sockets are attached
+    /// and detached at runtime. `None` after the FD has been taken via
+    /// [`take_stream_ctl_fd`](Self::take_stream_ctl_fd).
+    stream_ctl_fd: Option<OwnedFd>,
     /// When this worker was last spawned (for backoff calculation).
     spawned_at: Instant,
     /// Consecutive restart count (resets after stable run).
@@ -120,6 +130,12 @@ impl WorkerHandle {
     /// Returns `None` if already taken.
     pub fn take_rpc_fd(&mut self) -> Option<OwnedFd> {
         self.rpc_fd.take()
+    }
+
+    /// Take ownership of the stream control channel FD.
+    /// Returns `None` if already taken.
+    pub fn take_stream_ctl_fd(&mut self) -> Option<OwnedFd> {
+        self.stream_ctl_fd.take()
     }
 }
 
@@ -278,15 +294,18 @@ impl WorkerManager {
 
     /// Fork+exec a single worker process and send it the listening FDs.
     fn spawn_worker(&mut self, id: u32, restart_count: u32) -> Result<(), WorkerError> {
-        // Two socketpairs per worker: the legacy `cmd` channel and the
-        // new pipelined `rpc` channel. Each side retains one end.
+        // Three socketpairs per worker: the legacy `cmd` channel, the
+        // pipelined `rpc` channel and the `SOCK_SEQPACKET` stream control
+        // channel. Each side retains one end.
         let (supervisor_cmd, worker_cmd) = fd_passing::create_socketpair()?;
         let (supervisor_rpc, worker_rpc) = fd_passing::create_socketpair()?;
+        let (supervisor_stream_ctl, worker_stream_ctl) = stream_ctl::create_seqpacket_pair()?;
 
         match unsafe { fork() }.map_err(WorkerError::Fork)? {
             ForkResult::Parent { child } => {
-                // Parent: close worker ends, send FDs (both listener + the
-                // worker's RPC end) via SCM_RIGHTS, record handle.
+                // Parent: close worker ends, send FDs (listeners, the
+                // worker's RPC end and its stream control end) via
+                // SCM_RIGHTS, record handle.
                 drop(worker_cmd);
 
                 let mut entries: Vec<FdEntry> = Vec::new();
@@ -300,6 +319,10 @@ impl WorkerManager {
                     fd: worker_rpc.as_raw_fd(),
                     kind: FdKind::Rpc,
                 });
+                entries.push(FdEntry {
+                    fd: worker_stream_ctl.as_raw_fd(),
+                    kind: FdKind::StreamCtl,
+                });
                 for (fd, addr) in self.listen_fds.iter().zip(&self.listen_addrs) {
                     entries.push(FdEntry {
                         fd: *fd,
@@ -307,9 +330,11 @@ impl WorkerManager {
                     });
                 }
                 fd_passing::send_worker_fds(supervisor_cmd.as_raw_fd(), &entries)?;
-                // Supervisor no longer needs its copy of the worker's RPC
-                // FD - it was duplicated into the worker's table via SCM_RIGHTS.
+                // Supervisor no longer needs its copies of the worker's
+                // ends - they were duplicated into the worker's table via
+                // SCM_RIGHTS.
                 drop(worker_rpc);
+                drop(worker_stream_ctl);
 
                 info!(worker_id = id, pid = child.as_raw(), "worker spawned");
 
@@ -318,6 +343,7 @@ impl WorkerManager {
                     pid: child,
                     cmd_fd: Some(supervisor_cmd),
                     rpc_fd: Some(supervisor_rpc),
+                    stream_ctl_fd: Some(supervisor_stream_ctl),
                     spawned_at: Instant::now(),
                     restart_count,
                 });
@@ -326,12 +352,14 @@ impl WorkerManager {
             }
             ForkResult::Child => {
                 // Child: close supervisor ends, prepare for exec. The worker's
-                // RPC FD is received via SCM_RIGHTS (inside `recv_worker_fds`),
-                // so the direct `worker_rpc` handle here is redundant - drop it
-                // so the child's fd table stays clean.
+                // RPC and stream control FDs are received via SCM_RIGHTS
+                // (inside `recv_worker_fds`), so the direct handles here are
+                // redundant - drop them so the child's fd table stays clean.
                 drop(supervisor_cmd);
                 drop(supervisor_rpc);
+                drop(supervisor_stream_ctl);
                 drop(worker_rpc);
+                drop(worker_stream_ctl);
 
                 // Clear CLOEXEC on the worker socketpair FD so it survives exec
                 let cmd_fd_raw = worker_cmd.into_raw_fd();
@@ -365,6 +393,10 @@ impl WorkerManager {
                     args_strings.push("--upstream-crl-file".to_string());
                     args_strings.push(crl.clone());
                 }
+                if let Some(ref reserved) = self.config.reserved_ports {
+                    args_strings.push("--reserved-ports".to_string());
+                    args_strings.push(reserved.clone());
+                }
 
                 let c_args: Vec<CString> = args_strings
                     .iter()
@@ -373,9 +405,9 @@ impl WorkerManager {
                 let c_arg_refs: Vec<&std::ffi::CStr> = c_args.iter().map(AsRef::as_ref).collect();
 
                 let exe_cstr = CString::new(exe_str).expect("CString conversion failed");
-                execv(&exe_cstr, &c_arg_refs).map_err(WorkerError::Exec)?;
-
-                unreachable!()
+                // execv returns only on failure: its Ok type is uninhabited.
+                let Err(errno) = execv(&exe_cstr, &c_arg_refs);
+                Err(WorkerError::Exec(errno))
             }
         }
     }
@@ -437,6 +469,11 @@ impl WorkerManager {
     /// only carried the cmd_fd, so the supervisor never re-registered
     /// the respawned worker's RPC endpoint and subsequent two-phase
     /// config reloads silently skipped it).
+    ///
+    /// The new worker's stream control end is not returned: it stays on
+    /// its [`WorkerHandle`] for the caller to take with
+    /// [`WorkerHandle::take_stream_ctl_fd`] (through
+    /// [`Self::workers_mut`]) before replaying the live stream bindings.
     ///
     /// **The caller must sleep `self.restart_backoff(id)` BEFORE
     /// calling this function** - audit M-26 closure. The previous
@@ -535,24 +572,30 @@ impl WorkerManager {
 
     /// Send SIGTERM to all workers for graceful shutdown.
     /// Graceful shutdown: send SIGTERM so workers stop accepting new connections
-    /// and drain active ones. After the drain timeout, send SIGKILL to any
+    /// and drain active ones. After `drain`, send SIGKILL to any
     /// workers still alive. Follows the Sozu soft-stop pattern.
-    pub fn shutdown_all(&self) {
-        self.shutdown_all_with_timeout(Duration::from_secs(30));
+    ///
+    /// `drain` is the stop's own bound (the drain setting plus a margin,
+    /// Story 12.2 D-f): a worker's drain watcher ends it as soon as its
+    /// traffic is gone, so the SIGKILL only meets a worker whose watcher
+    /// failed. Returns as soon as every worker has exited.
+    pub fn shutdown_all(&self, drain: Duration) {
+        self.shutdown_all_with_timeout(drain);
     }
 
-    /// Drain workers for a hot upgrade and report whether the drain
-    /// finished cleanly within the timeout.
+    /// Drain workers for a hot upgrade and report whether every worker
+    /// exited by itself within `drain`.
     ///
-    /// Same SIGTERM-then-wait-then-SIGKILL sequence as [`Self::shutdown_all`]
-    /// but returns `true` when every worker exited on its own (all
-    /// in-flight connections completed) and `false` when the drain window
-    /// elapsed and stragglers were force-killed. The supervisor's
-    /// handoff success path records `lorica_hot_upgrade_total{outcome=
-    /// "drain_timeout"}` on `false` and observes the elapsed time into
-    /// `lorica_hot_upgrade_drain_seconds` regardless.
-    pub fn drain_for_handoff(&self) -> bool {
-        self.shutdown_all_with_timeout(Duration::from_secs(30))
+    /// Same SIGTERM-then-wait-then-SIGKILL sequence as [`Self::shutdown_all`].
+    /// `drain` is the upgrade's bound: `worker_drain_timeout_s`, read once
+    /// at the handoff, plus the kill margin (Story 12.11 D-b). The workers
+    /// were quiesced for the upgrade before the SIGTERM, so each one's
+    /// drain watcher ends it as soon as its traffic is gone, or at the
+    /// setting with what is left closed; the SIGKILL past `drain` only
+    /// meets a worker whose watcher failed. Returns `false` when one had
+    /// to be killed, which the generation's drain report says as `killed`.
+    pub fn drain_for_handoff(&self, drain: Duration) -> bool {
+        self.shutdown_all_with_timeout(drain)
     }
 
     fn shutdown_all_with_timeout(&self, drain_timeout: Duration) -> bool {
@@ -569,14 +612,21 @@ impl WorkerManager {
             );
         }
 
-        // Wait for workers to drain active connections and exit
+        // Wait for workers to drain active connections and exit. An
+        // exited worker is a zombie until it is reaped, and `kill(pid, 0)`
+        // succeeds on a zombie: probing with it waited out the whole
+        // timeout on every stop. `child_exited` reaps instead, which is
+        // safe here because the monitor that reaps otherwise is stopped
+        // before any drain starts.
+        let mut exited = vec![false; self.workers.len()];
         let deadline = Instant::now() + drain_timeout;
         loop {
-            let all_dead = self
-                .workers
-                .iter()
-                .all(|h| signal::kill(h.pid, None).is_err());
-            if all_dead {
+            for (gone, handle) in exited.iter_mut().zip(&self.workers) {
+                if !*gone {
+                    *gone = crate::hot_upgrade::child_exited(handle.pid);
+                }
+            }
+            if exited.iter().all(|gone| *gone) {
                 info!("all workers exited after draining connections");
                 return true;
             }
@@ -586,11 +636,13 @@ impl WorkerManager {
             std::thread::sleep(Duration::from_millis(200));
         }
 
-        // Drain timeout exceeded - force kill remaining workers
+        // Drain timeout exceeded - force kill remaining workers. A reaped
+        // pid is never signalled: the kernel may have reused it.
         warn!("drain timeout exceeded, sending SIGKILL to remaining workers");
-        for handle in &self.workers {
-            if signal::kill(handle.pid, None).is_ok() {
+        for (gone, handle) in exited.iter().zip(&self.workers) {
+            if !*gone {
                 let _ = signal::kill(handle.pid, Signal::SIGKILL);
+                let _ = waitpid(handle.pid, None);
                 warn!(worker_id = handle.id, "SIGKILL sent to worker");
             }
         }
@@ -653,6 +705,7 @@ mod tests {
             https_addr: None,
             https_port: 0,
             upstream_crl_file: None,
+            reserved_ports: None,
         };
         let mgr = WorkerManager::new(config);
         assert_eq!(mgr.worker_count(), 0);
@@ -671,6 +724,7 @@ mod tests {
             https_addr: None,
             https_port: 0,
             upstream_crl_file: None,
+            reserved_ports: None,
         };
         let mut mgr = WorkerManager::new(config);
         mgr.create_listen_sockets().expect("create sockets failed");
@@ -690,6 +744,7 @@ mod tests {
             https_addr: Some("127.0.0.1:0".to_string()),
             https_port: 443,
             upstream_crl_file: None,
+            reserved_ports: None,
         };
         let mut mgr = WorkerManager::new(config);
         mgr.create_listen_sockets().expect("create sockets failed");
@@ -709,6 +764,7 @@ mod tests {
             https_addr: None,
             https_port: 0,
             upstream_crl_file: None,
+            reserved_ports: None,
         };
         let mgr = WorkerManager::new(config);
         let events = mgr.check_workers();
@@ -730,5 +786,47 @@ mod tests {
         assert_eq!(backoff(4), 16);
         assert_eq!(backoff(5), 30);
         assert_eq!(backoff(6), 30);
+    }
+
+    #[test]
+    // The child is left un-waited on purpose: it stands for a worker,
+    // and reaping it is what `shutdown_all` is under test for.
+    #[allow(clippy::zombie_processes)]
+    fn shutdown_returns_once_the_workers_exited_without_waiting_out_the_bound() {
+        // A worker that has exited stays a zombie until reaped, and a
+        // zombie answers `kill(pid, 0)`: the probe the drain used to rely
+        // on, which made every stop wait the whole bound.
+        let config = WorkerConfig {
+            worker_count: 1,
+            data_dir: "/tmp".to_string(),
+            log_level: "info".to_string(),
+            log_format: "json".to_string(),
+            log_file: None,
+            http_addr: "127.0.0.1:0".to_string(),
+            https_addr: None,
+            https_port: 0,
+            upstream_crl_file: None,
+            reserved_ports: None,
+        };
+        let mut mgr = WorkerManager::new(config);
+        let child = std::process::Command::new("true")
+            .spawn()
+            .expect("test setup: spawn a short-lived child");
+        mgr.workers.push(WorkerHandle {
+            id: 0,
+            pid: Pid::from_raw(child.id() as i32),
+            cmd_fd: None,
+            rpc_fd: None,
+            stream_ctl_fd: None,
+            spawned_at: Instant::now(),
+            restart_count: 0,
+        });
+        let start = Instant::now();
+        mgr.shutdown_all(Duration::from_secs(20));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "shutdown waited {:?} for a worker that had exited",
+            start.elapsed()
+        );
     }
 }

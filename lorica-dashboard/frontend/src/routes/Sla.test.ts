@@ -1,9 +1,11 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
+import { get } from 'svelte/store';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { api, type SlaSummary } from '../lib/api';
 import { auth } from '../lib/auth';
 import { clusterStatus, type ClusterNodeResponse, type ClusterStatus } from '../lib/cluster';
+import { toasts } from '../lib/toast';
 import Sla from './Sla.svelte';
 
 const ROUTE_ID = 'route-1';
@@ -11,7 +13,7 @@ const ROUTE_ID = 'route-1';
 function controlPlane(): ClusterStatus {
   return {
     role: 'control_plane',
-    build_version: '1.10.9',
+    build_version: '1.11.0',
     node_id: 'cp',
     node_name: 'control',
     control_plane: null,
@@ -28,7 +30,7 @@ function follower(id: string, name: string): ClusterNodeResponse {
     node_id: id,
     name,
     status: 'active',
-    version: '1.10.9',
+    version: '1.11.0',
     schema_version: 1,
     applied_config_generation: 4,
     applied_config_hash: 'abc',
@@ -44,6 +46,8 @@ function follower(id: string, name: string): ClusterNodeResponse {
     selected_for_hostnames: [],
     certificate_ids: [],
     resources: null,
+    stream_plane: null,
+    stream_ports: [],
   };
 }
 
@@ -87,6 +91,8 @@ beforeEach(() => {
       updated_at: '2026-11-18T10:00:00Z',
     },
   });
+  vi.spyOn(api, 'getStreamSlaOverview').mockResolvedValue({ data: [] });
+  vi.spyOn(api, 'getStreamStatus').mockResolvedValue({ data: { streams: [] } });
 });
 
 afterEach(() => {
@@ -134,5 +140,120 @@ describe('Sla page', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(screen.getByText('42.00%')).toBeInTheDocument();
     expect(screen.queryByText('11.00%')).toBeNull();
+  });
+
+  it('reads the picked follower, and this node again once the session can no longer read fleet', async () => {
+    render(Sla);
+    const card = (await screen.findByText(ROUTE_ID)).closest('button') as HTMLElement;
+    await fireEvent.click(card);
+    await screen.findByRole('option', { name: 'edge-b' });
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by node' }), {
+      target: { value: 'node-b' },
+    });
+    await waitFor(() => expect(api.getRouteSla).toHaveBeenLastCalledWith(ROUTE_ID, 'node-b'));
+    expect(api.getStreamSlaOverview).toHaveBeenLastCalledWith('node-b');
+
+    // The filter goes with `canReadFleet`; the follower choice must go
+    // too, and the figures on screen with it.
+    auth.set({ status: 'authenticated', username: 'user01', role: 'viewer' });
+    await waitFor(() => expect(api.getRouteSla).toHaveBeenLastCalledWith(ROUTE_ID, undefined));
+    expect(api.getSlaOverview).toHaveBeenLastCalledWith(undefined);
+    expect(api.getStreamSlaOverview).toHaveBeenLastCalledWith(undefined);
+    expect(screen.queryByRole('combobox', { name: 'Filter by node' })).toBeNull();
+  });
+});
+
+describe('Sla page refresh and errors', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('refreshes in place, without taking the stream section and its dialog off screen', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(Sla);
+    const section = await screen.findByRole('heading', { name: 'Streams' });
+    const overviewReads = vi.mocked(api.getSlaOverview).mock.calls.length;
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await waitFor(() => expect(vi.mocked(api.getSlaOverview).mock.calls.length).toBeGreaterThan(overviewReads));
+    expect(screen.queryByText('Loading SLA data...')).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Streams' })).toBe(section);
+  });
+
+  it("says a failed overview read failed and drops the previous node's figures", async () => {
+    vi.mocked(api.getSlaOverview)
+      .mockResolvedValueOnce({ data: [{ ...summary('24h'), sla_pct: 42 }] })
+      .mockResolvedValue({ error: { code: 'conflict', message: 'node node-b: no session', status: 409 } });
+    render(Sla);
+    await screen.findByText('42.00%');
+
+    await screen.findByRole('option', { name: 'edge-b' });
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by node' }), {
+      target: { value: 'node-b' },
+    });
+    expect(await screen.findByText('node node-b: no session')).toBeInTheDocument();
+    expect(screen.queryByText('42.00%')).toBeNull();
+  });
+
+  it("empties a route's figures when its read fails rather than keep the last ones", async () => {
+    vi.mocked(api.getRouteSla)
+      .mockResolvedValueOnce({ data: [summary('24h')] })
+      .mockResolvedValue({ error: { code: 'conflict', message: 'node node-b: refused', status: 409 } });
+    render(Sla);
+    const card = (await screen.findByText(ROUTE_ID)).closest('button') as HTMLElement;
+    await fireEvent.click(card);
+    expect(await screen.findByText('1,000')).toBeInTheDocument();
+
+    await screen.findByRole('option', { name: 'edge-b' });
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by node' }), {
+      target: { value: 'node-b' },
+    });
+    expect(await screen.findByText('node node-b: refused')).toBeInTheDocument();
+    expect(screen.queryByText('1,000')).toBeNull();
+    expect(screen.getByText('No passive SLA data.')).toBeInTheDocument();
+  });
+
+  it('says there is no data when every window is empty, and leaves its cells uncoloured', async () => {
+    vi.mocked(api.getRouteSla).mockResolvedValue({
+      data: ['1h', '24h', '7d', '30d'].map((w) => ({ ...summary(w), total_requests: 0, successful_requests: 0, sla_pct: 0 })),
+    });
+    vi.mocked(api.getRouteSlaActive).mockResolvedValue({
+      data: ['1h', '24h'].map((w) => ({ ...summary(w), total_requests: 0, successful_requests: 0, sla_pct: 0 })),
+    });
+    render(Sla);
+    const card = (await screen.findByText(ROUTE_ID)).closest('button') as HTMLElement;
+    await fireEvent.click(card);
+    expect(await screen.findByText('No passive SLA data.')).toBeInTheDocument();
+    expect(screen.getByText(/No probe results yet/)).toBeInTheDocument();
+  });
+
+  it('keeps the dialog open with the reason when the configuration is refused', async () => {
+    vi.spyOn(api, 'updateSlaConfig').mockResolvedValue({
+      error: { code: 'bad_request', message: 'success_status_min must not exceed success_status_max', status: 400 },
+    });
+    render(Sla);
+    const card = (await screen.findByText(ROUTE_ID)).closest('button') as HTMLElement;
+    await fireEvent.click(card);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText('success_status_min must not exceed success_status_max')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'SLA Configuration' })).toBeInTheDocument();
+  });
+
+  it('says why an export was refused instead of saving the error as the file', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: { code: 'not_found', message: 'route route-1' } }), { status: 404 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    render(Sla);
+    const card = (await screen.findByText(ROUTE_ID)).closest('button') as HTMLElement;
+    await fireEvent.click(card);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
+
+    await waitFor(() =>
+      expect(get(toasts).map((t) => t.message)).toContain('Export failed: route route-1'),
+    );
+    vi.unstubAllGlobals();
   });
 });

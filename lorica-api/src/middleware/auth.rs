@@ -33,6 +33,13 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     /// Expiry timestamp ; requests past this point are rejected 401.
     pub expires_at: DateTime<Utc>,
+    /// Whether the account must change its password before anything
+    /// else (first run, or an admin reset). Read from the account, not
+    /// stored with the session: a session restored after a restart
+    /// carries the account's flag as it is now. While it is set the
+    /// authorize layer admits only the password change and `me`
+    /// ([`super::authorize::password_change_admits`]).
+    pub must_change_password: bool,
 }
 
 /// Session store backed by SQLite with an in-memory cache for fast lookups.
@@ -78,9 +85,23 @@ impl SessionStore {
         // Load persisted sessions from SQLite
         {
             let store = db.lock().await;
+            // A read failure here fails closed: every restored session
+            // is treated as owing a password change, which the next
+            // login or the change itself clears.
+            let must_change: Option<std::collections::HashSet<String>> =
+                store.list_users().ok().map(|users| {
+                    users
+                        .into_iter()
+                        .filter(|u| u.must_change_password)
+                        .map(|u| u.id)
+                        .collect()
+                });
             match store.load_all_sessions() {
                 Ok(rows) => {
                     for (id, user_id, username, role, created_at, expires_at) in rows {
+                        let must_change_password = must_change
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&user_id));
                         cache.insert(
                             id,
                             Session {
@@ -89,6 +110,7 @@ impl SessionStore {
                                 role,
                                 created_at,
                                 expires_at,
+                                must_change_password,
                             },
                         );
                     }
@@ -119,6 +141,27 @@ impl SessionStore {
 
     /// Create a new session and return the session ID.
     pub async fn create(&self, user_id: String, username: String, role: Role) -> String {
+        self.create_session(user_id, username, role, false).await
+    }
+
+    /// Create a session for an account that must change its password
+    /// first: the authorize layer admits nothing else on it.
+    pub async fn create_requiring_password_change(
+        &self,
+        user_id: String,
+        username: String,
+        role: Role,
+    ) -> String {
+        self.create_session(user_id, username, role, true).await
+    }
+
+    async fn create_session(
+        &self,
+        user_id: String,
+        username: String,
+        role: Role,
+        must_change_password: bool,
+    ) -> String {
         let session_id = Uuid::new_v4().to_string();
         let now = Utc::now();
         let session = Session {
@@ -127,6 +170,7 @@ impl SessionStore {
             role,
             created_at: now,
             expires_at: now + Duration::minutes(SESSION_TIMEOUT_MINUTES),
+            must_change_password,
         };
 
         // Persist to SQLite (blocking pool: a contended WAL must not
@@ -182,12 +226,19 @@ impl SessionStore {
             Ok::<_, ApiError>(match store.get_session(&sid) {
                 Ok(Some((user_id, username, role, created_at, expires_at))) => {
                     if expires_at > Utc::now() {
+                        // Fails closed like the startup load.
+                        let must_change_password = store
+                            .get_user(&user_id)
+                            .ok()
+                            .flatten()
+                            .is_none_or(|u| u.must_change_password);
                         Some(Session {
                             user_id,
                             username,
                             role,
                             created_at,
                             expires_at,
+                            must_change_password,
                         })
                     } else {
                         let _ = store.delete_session(&sid);
@@ -304,13 +355,13 @@ impl SessionStore {
         purged
     }
 
-    /// Spawn a background task that purges expired sessions at a fixed interval.
+    /// Spawn a background task that purges expired sessions at a fixed
+    /// interval, until the process's shutdown begins ([`crate::shutdown`]).
     pub fn spawn_gc(self, interval: std::time::Duration) -> tokio::task::JoinHandle<()> {
         let tracker = self.task_tracker.clone();
         tracker.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
-            loop {
-                ticker.tick().await;
+            while crate::shutdown::tick(&mut ticker).await {
                 let purged = self.purge_expired().await;
                 if purged > 0 {
                     tracing::debug!(purged, "session GC: removed expired sessions");
@@ -342,6 +393,18 @@ pub fn clear_session_cookie() -> String {
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=0")
 }
 
+/// The header a client sets on a request no user action caused: a
+/// poll, a refresh on a timer. The session is checked as usual and not
+/// renewed, so an idle dashboard tab lets its session expire on time.
+pub const BACKGROUND_REQUEST_HEADER: &str = "x-lorica-background";
+
+/// Whether `req` carries [`BACKGROUND_REQUEST_HEADER`] set to `1`.
+fn is_background_request(req: &Request) -> bool {
+    req.headers()
+        .get(BACKGROUND_REQUEST_HEADER)
+        .is_some_and(|v| v.as_bytes() == b"1")
+}
+
 /// Axum middleware that requires a valid session.
 pub async fn require_auth(req: Request, next: Next) -> Result<Response, ApiError> {
     let session_store = req
@@ -358,8 +421,12 @@ pub async fn require_auth(req: Request, next: Next) -> Result<Response, ApiError
         .await
         .ok_or_else(|| ApiError::Unauthorized("invalid or expired session".into()))?;
 
-    // Sliding window: renew session expiry on every authenticated request
-    session_store.renew(&session_id).await;
+    // Sliding window: a request the user made renews the session. One
+    // the dashboard made on its own (a poll) does not, or a tab left
+    // open would keep its session alive forever (backlog #96).
+    if !is_background_request(&req) {
+        session_store.renew(&session_id).await;
+    }
 
     let mut req = req;
     req.extensions_mut().insert(session);
@@ -431,6 +498,7 @@ mod tests {
             role: Role::SuperAdmin,
             created_at: Utc::now() - Duration::minutes(60),
             expires_at: Utc::now() - Duration::minutes(1),
+            must_change_password: false,
         };
         store.sessions.lock().await.insert(sid.clone(), expired);
         assert!(store.get(&sid).await.is_none());
@@ -455,6 +523,7 @@ mod tests {
             role: Role::SuperAdmin,
             created_at: Utc::now() - Duration::minutes(60),
             expires_at: Utc::now() - Duration::minutes(1),
+            must_change_password: false,
         };
         store
             .sessions
@@ -516,6 +585,108 @@ mod tests {
         let session = store2.get(&sid).await;
         assert!(session.is_some());
         assert_eq!(session.expect("test setup").user_id, "user-1");
+    }
+
+    #[tokio::test]
+    async fn a_restored_session_carries_the_accounts_password_change_flag() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let owes_change = lorica_config::models::User {
+            id: "user-1".into(),
+            username: "admin".into(),
+            password_hash: String::new(),
+            role: Role::SuperAdmin,
+            must_change_password: true,
+            created_at: Utc::now(),
+            last_login_at: None,
+            disabled_at: None,
+            created_by: None,
+        };
+        db.lock()
+            .await
+            .create_user(&owes_change)
+            .expect("test setup");
+        let store1 = SessionStore::new(db.clone()).await;
+        let owing = store1
+            .create_requiring_password_change("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+        let free = store1
+            .create("user-2".into(), "other".into(), Role::Viewer)
+            .await;
+        assert!(store1.get(&owing).await.expect("live").must_change_password);
+        drop(store1);
+
+        // A restart: the flag comes back from the account, not from a
+        // session column, so it cannot be lost or forged by one.
+        let store2 = SessionStore::new(db.clone()).await;
+        assert!(
+            store2
+                .get(&owing)
+                .await
+                .expect("restored")
+                .must_change_password
+        );
+        assert!(
+            !store2
+                .get(&free)
+                .await
+                .expect("restored")
+                .must_change_password
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_request_is_checked_and_does_not_renew_the_session() {
+        let store = test_store().await;
+        let sid = store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+        let near = Utc::now() + Duration::minutes(1);
+        store
+            .sessions
+            .lock()
+            .await
+            .get_mut(&sid)
+            .expect("live")
+            .expires_at = near;
+        let call = |background: bool| {
+            let mut builder = Request::builder()
+                .uri("/api/v1/cluster/status")
+                .header(http::header::COOKIE, format!("{SESSION_COOKIE_NAME}={sid}"));
+            if background {
+                builder = builder.header(BACKGROUND_REQUEST_HEADER, "1");
+            }
+            let mut req = builder.body(axum::body::Body::empty()).expect("request");
+            req.extensions_mut().insert(store.clone());
+            req
+        };
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/cluster/status",
+                axum::routing::get(|| async { "ok" }),
+            )
+            .layer(axum::middleware::from_fn(require_auth));
+
+        use tower::ServiceExt;
+        let resp = router.clone().oneshot(call(true)).await.expect("answer");
+        assert_eq!(
+            resp.status(),
+            http::StatusCode::OK,
+            "the session is still checked"
+        );
+        assert_eq!(
+            store.expires_at(&sid).await,
+            Some(near),
+            "a poll renews nothing"
+        );
+
+        let resp = router.oneshot(call(false)).await.expect("answer");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert!(
+            store.expires_at(&sid).await.expect("live") > near,
+            "a user's request still renews"
+        );
     }
 
     #[test]
@@ -595,6 +766,7 @@ mod tests {
                     role: Role::SuperAdmin,
                     created_at: Utc::now() - Duration::hours(2),
                     expires_at: Utc::now() - Duration::hours(1),
+                    must_change_password: false,
                 },
             );
         }

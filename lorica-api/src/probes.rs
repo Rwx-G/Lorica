@@ -27,15 +27,44 @@ use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
+/// `probes` as the API answers them: each configuration with `running`,
+/// whether this node's probe scheduler runs it (enabled, and within
+/// `max_active_probes`; see `lorica_bench::active_probes::running_probe_ids`).
+fn probe_views(
+    store: &lorica_config::ConfigStore,
+    probes: Vec<ProbeConfig>,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let running = lorica_bench::active_probes::running_probe_ids(store)?;
+    probes
+        .into_iter()
+        .map(|probe| {
+            let is_running = running.contains(&probe.id);
+            let mut view = serde_json::to_value(probe)
+                .map_err(|e| ApiError::Internal(format!("probe encode: {e}")))?;
+            view["running"] = serde_json::Value::Bool(is_running);
+            Ok(view)
+        })
+        .collect()
+}
+
+/// Refuse a probe [`ProbeConfig::validate`] refuses.
+fn check_probe(probe: &ProbeConfig) -> Result<(), ApiError> {
+    probe.validate().map_err(ApiError::BadRequest)
+}
+
+/// `method` as stored: uppercase, so `get` reads as `GET`.
+fn stored_method(method: &str) -> String {
+    method.trim().to_ascii_uppercase()
+}
+
 /// GET /api/v1/probes
-/// List all probe configurations.
+/// List all probe configurations, each with `running` (see [`probe_views`]).
 pub async fn list_probes(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let probes = db_blocking(&state.store, move |store| {
-        store
-            .list_probe_configs()
-            .map_err(|e| ApiError::Internal(e.to_string()))
+        let probes = store.list_probe_configs()?;
+        probe_views(store, probes)
     })
     .await?;
     Ok(json_data(probes))
@@ -51,9 +80,8 @@ pub async fn list_probes_for_route(
         store
             .get_route(&route_id)?
             .ok_or_else(|| ApiError::NotFound(format!("route {route_id}")))?;
-        store
-            .list_probes_for_route(&route_id)
-            .map_err(|e| ApiError::Internal(e.to_string()))
+        let probes = store.list_probes_for_route(&route_id)?;
+        probe_views(store, probes)
     })
     .await?;
     Ok(json_data(probes))
@@ -77,6 +105,9 @@ pub struct CreateProbe {
 }
 
 /// POST /api/v1/probes - create a new active probe attached to a route.
+///
+/// Refused with 400 when a field is out of the bounds of
+/// [`ProbeConfig::validate`].
 pub async fn create_probe(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -94,7 +125,10 @@ pub async fn create_probe(
         let probe = ProbeConfig {
             id: new_id(),
             route_id: body.route_id,
-            method: body.method.unwrap_or_else(|| "GET".to_string()),
+            method: body
+                .method
+                .as_deref()
+                .map_or_else(|| "GET".to_string(), stored_method),
             path: body.path.unwrap_or_else(|| "/".to_string()),
             expected_status: body.expected_status.unwrap_or(200),
             interval_s: body.interval_s.unwrap_or(30),
@@ -104,17 +138,11 @@ pub async fn create_probe(
             updated_at: now,
         };
 
-        if probe.interval_s < 5 {
-            return Err(ApiError::BadRequest(
-                "interval_s must be at least 5 seconds".into(),
-            ));
-        }
+        check_probe(&probe)?;
 
-        store
-            .create_probe_config(&probe)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        store.create_probe_config(&probe)?;
 
-        Ok(probe)
+        Ok::<_, ApiError>(probe)
     })
     .await?;
 
@@ -156,6 +184,8 @@ pub struct UpdateProbe {
 }
 
 /// PUT /api/v1/probes/:id - patch fields on an existing probe configuration.
+///
+/// The patched probe is held to the rules of [`create_probe`].
 pub async fn update_probe(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -172,7 +202,7 @@ pub async fn update_probe(
         let before_probe = probe.clone();
 
         if let Some(method) = body.method {
-            probe.method = method;
+            probe.method = stored_method(&method);
         }
         if let Some(path) = body.path {
             probe.path = path;
@@ -181,11 +211,6 @@ pub async fn update_probe(
             probe.expected_status = status;
         }
         if let Some(interval) = body.interval_s {
-            if interval < 5 {
-                return Err(ApiError::BadRequest(
-                    "interval_s must be at least 5 seconds".into(),
-                ));
-            }
             probe.interval_s = interval;
         }
         if let Some(timeout) = body.timeout_ms {
@@ -195,12 +220,11 @@ pub async fn update_probe(
             probe.enabled = enabled;
         }
         probe.updated_at = Utc::now();
+        check_probe(&probe)?;
 
-        store
-            .update_probe_config(&probe)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        store.update_probe_config(&probe)?;
 
-        Ok((before_probe, probe))
+        Ok::<_, ApiError>((before_probe, probe))
     })
     .await?;
 
@@ -223,7 +247,8 @@ pub async fn update_probe(
 }
 
 /// DELETE /api/v1/probes/:id
-/// Delete a probe configuration.
+/// Delete a probe configuration; `404` for an unknown id. The audit row
+/// carries the probe as it was.
 pub async fn delete_probe(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -232,21 +257,24 @@ pub async fn delete_probe(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_id = id.clone();
-    db_blocking(&state.store, move |store| {
-        store
-            .delete_probe_config(&db_id)
-            .map_err(|e| ApiError::Internal(e.to_string()))
+    let before_probe = db_blocking(&state.store, move |store| {
+        let before = store
+            .get_probe_config(&db_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("probe {db_id}")))?;
+        store.delete_probe_config(&db_id)?;
+        Ok::<_, ApiError>(before)
     })
     .await?;
     state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let before = serde_json::to_value(&before_probe).ok();
     crate::audit::record(
         &state,
         &audit_ctx,
         "probe.delete",
         ("probe", &id),
-        None,
+        before.as_ref(),
         None,
     )
     .await;
@@ -322,3 +350,6 @@ pub async fn get_active_sla(
 
     Ok(json_data(summaries))
 }
+
+#[cfg(test)]
+mod tests;

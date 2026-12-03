@@ -229,6 +229,10 @@ fn test_route(rewrite: Option<ResponseRewriteConfig>) -> Route {
         cors_allowed_methods: Vec::new(),
         cors_max_age_s: None,
         compression_enabled: false,
+        compression_encodings: lorica_config::models::default_compression_encodings(),
+        compression_gzip_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_brotli_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_zstd_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
         retry_attempts: None,
         cache_enabled: false,
         cache_ttl_s: 300,
@@ -281,6 +285,7 @@ fn test_backend(id: &str, addr: SocketAddr) -> Backend {
         health_check_enabled: false,
         health_check_interval_s: 10,
         health_check_path: None,
+        health_check: lorica_config::models::HealthCheck::TcpConnect,
         lifecycle_state: LifecycleState::Normal,
         active_connections: 0,
         tls_upstream: false,
@@ -950,5 +955,220 @@ async fn rewrite_does_not_buffer_sse_event_stream() {
     assert!(
         body.contains("data: 1") && body.contains("data: 2") && body.contains("data: 3"),
         "SSE body must contain all three events, got {body:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Route compression beside the rewrite (backlog #98).
+// ---------------------------------------------------------------------------
+
+/// A compression context set to decompress gzip, the proxy's own, so the
+/// tests need no decoder of their own.
+fn gzip_decoder() -> lorica_core::protocols::http::compression::ResponseCompressionCtx {
+    let mut ctx =
+        lorica_core::protocols::http::compression::ResponseCompressionCtx::new(0, true, false);
+    ctx.request_filter(&lorica_http::RequestHeader::build("GET", b"/", None).unwrap());
+    let mut resp = lorica_http::ResponseHeader::build(200, None).unwrap();
+    resp.insert_header("content-encoding", "gzip").unwrap();
+    ctx.response_header_filter(&mut resp, false);
+    ctx
+}
+
+/// `encoded`, a whole gzip body, decoded.
+fn gunzip(encoded: &[u8]) -> Vec<u8> {
+    gzip_decoder()
+        .response_body_filter(Some(&bytes::Bytes::copy_from_slice(encoded)), true)
+        .expect("a gzip body")
+        .to_vec()
+}
+
+/// What `encoded`, the start of a gzip body cut where the encoder
+/// sync-flushed, decodes to so far.
+///
+/// The gzip decoder of `lorica-core` hands over what one write decoded
+/// only on its next write, or at the end, so the prefix alone decodes to
+/// nothing. The empty stored block a sync flush ends with is written
+/// after it to push that out: at a flush boundary it is a valid
+/// continuation that adds no output. A prefix cut anywhere else may
+/// decode to an error or to garbage, which is why a caller compares the
+/// result with what it expects rather than looking for any byte.
+fn gunzip_prefix(encoded: &[u8]) -> Vec<u8> {
+    const EMPTY_STORED_BLOCK: [u8; 5] = [0x00, 0x00, 0x00, 0xff, 0xff];
+    if encoded.is_empty() {
+        return Vec::new();
+    }
+    let mut decoder = gzip_decoder();
+    let mut decoded = Vec::new();
+    for input in [encoded, &EMPTY_STORED_BLOCK[..]] {
+        match decoder.response_body_filter(Some(&bytes::Bytes::copy_from_slice(input)), false) {
+            Some(out) => decoded.extend_from_slice(&out),
+            None => return Vec::new(),
+        }
+    }
+    decoded
+}
+
+fn compressing(mut route: Route) -> Route {
+    route.compression_enabled = true;
+    route.compression_encodings = vec![CompressionEncoding::Gzip];
+    route
+}
+
+async fn harness_for(route: Route, origin: SocketAddr) -> ProxyHarness {
+    let config = ProxyConfig::from_store(
+        vec![route],
+        vec![test_backend("b1", origin)],
+        vec![],
+        vec![("r-rw".into(), "b1".into())],
+        ProxyConfigGlobals::default(),
+    );
+    ProxyHarness::start(Arc::new(ArcSwap::from_pointee(config))).await
+}
+
+fn plain_client() -> reqwest::Client {
+    lorica_tls::http_client::client_builder(lorica_tls::http_client::public().expect("trust roots"))
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+fn content_encoding(resp: &reqwest::Response) -> Option<&str> {
+    resp.headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewritten_body_is_compressed_after_the_rewrite() {
+    let origin = spawn_scripted_origin(Arc::new(|_req| {
+        static_response(
+            "text/html; charset=utf-8",
+            b"<html><body>backend at http://internal.svc:8080/api, again http://internal.svc:8080/</body></html>",
+        )
+    }))
+    .await;
+    let route = compressing(test_route(Some(simple_cfg(vec![literal(
+        "http://internal.svc:8080",
+        "https://api.example.com",
+    )]))));
+    let harness = harness_for(route, origin).await;
+
+    let resp = plain_client()
+        .get(harness.url())
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(content_encoding(&resp), Some("gzip"));
+    assert!(resp
+        .headers()
+        .get("vary")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")));
+    assert!(resp.headers().get("content-length").is_none());
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(
+        String::from_utf8(gunzip(&body)).unwrap(),
+        "<html><body>backend at https://api.example.com/api, again https://api.example.com/</body></html>"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewritten_body_for_a_client_without_accept_encoding_stays_plain() {
+    let origin = spawn_scripted_origin(Arc::new(|_req| {
+        static_response(
+            "text/html",
+            b"<p>see http://internal.svc:8080 for the details</p>",
+        )
+    }))
+    .await;
+    let route = compressing(test_route(Some(simple_cfg(vec![literal(
+        "http://internal.svc:8080",
+        "https://api.example.com",
+    )]))));
+    let harness = harness_for(route, origin).await;
+
+    let resp = plain_client().get(harness.url()).send().await.unwrap();
+    assert_eq!(content_encoding(&resp), None);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        "<p>see https://api.example.com for the details</p>"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_the_rewrite_does_not_target_is_compressed_as_usual() {
+    const JSON: &[u8] = br#"{"backend":"http://internal.svc:8080","items":[1,2,3,4,5,6,7,8,9]}"#;
+    let origin =
+        spawn_scripted_origin(Arc::new(|_req| static_response("application/json", JSON))).await;
+    // The rewrite targets text/ only, so the JSON is compressed before
+    // it, and left as the backend wrote it.
+    let route = compressing(test_route(Some(simple_cfg(vec![literal(
+        "http://internal.svc:8080",
+        "https://api.example.com",
+    )]))));
+    let harness = harness_for(route, origin).await;
+
+    let resp = plain_client()
+        .get(harness.url())
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(content_encoding(&resp), Some("gzip"));
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(gunzip(&body), JSON.to_vec());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compressed_body_without_content_length_reaches_the_client_chunk_by_chunk() {
+    // A long poll or a log tail: JSON lines, chunked, with a pause. The
+    // first line must reach the client decodable before the second is
+    // sent, where an encoder holding its block would deliver nothing
+    // until the end.
+    const FIRST_LINE: &[u8] = b"{\"line\":1,\"text\":\"the first line of the tail\"}\n";
+    let between = Duration::from_millis(400);
+    let origin = spawn_streaming_origin(
+        "application/json",
+        vec![
+            FIRST_LINE.to_vec(),
+            b"{\"line\":2,\"text\":\"the second line of the tail\"}\n".to_vec(),
+        ],
+        between,
+    )
+    .await;
+    let harness = harness_for(compressing(test_route(None)), origin).await;
+
+    let start = std::time::Instant::now();
+    let mut resp = plain_client()
+        .get(harness.url())
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(content_encoding(&resp), Some("gzip"));
+    let mut received = Vec::new();
+    while gunzip_prefix(&received) != FIRST_LINE {
+        let chunk = resp
+            .chunk()
+            .await
+            .unwrap()
+            .expect("the first line arrives before the body ends");
+        received.extend_from_slice(&chunk);
+    }
+    let first_line_after = start.elapsed();
+    assert!(
+        first_line_after < between,
+        "the first line arrived after {first_line_after:?}: the encoder held it"
+    );
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+        received.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(gunzip(&received)).unwrap();
+    assert!(
+        body.contains("\"line\":1") && body.contains("\"line\":2"),
+        "{body}"
     );
 }

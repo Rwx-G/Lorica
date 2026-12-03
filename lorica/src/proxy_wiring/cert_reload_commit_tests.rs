@@ -95,6 +95,10 @@ fn make_route_referencing(
         cors_allowed_methods: Vec::new(),
         cors_max_age_s: None,
         compression_enabled: false,
+        compression_encodings: lorica_config::models::default_compression_encodings(),
+        compression_gzip_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_brotli_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
+        compression_zstd_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
         retry_attempts: None,
         cache_enabled: false,
         cache_ttl_s: 300,
@@ -199,6 +203,7 @@ async fn handle_config_reload_commit_reloads_cert_resolver() {
         connection_allow_cidrs: vec![],
         connection_deny_cidrs: vec![],
         connection_limits_per_ip: None,
+        proxy_protocol: None,
         mtls_fingerprint_drift: None,
     };
     let pending = Arc::new(parking_lot::Mutex::new(Some(PendingProxyConfig {
@@ -329,6 +334,7 @@ async fn handle_config_reload_commit_unreferenced_cert_stays_unloaded() {
         connection_allow_cidrs: vec![],
         connection_deny_cidrs: vec![],
         connection_limits_per_ip: None,
+        proxy_protocol: None,
         mtls_fingerprint_drift: None,
     };
     let pending = Arc::new(parking_lot::Mutex::new(Some(PendingProxyConfig {
@@ -434,6 +440,7 @@ async fn handle_config_reload_commit_stale_generation_replies_error_and_skips_re
             connection_allow_cidrs: vec![],
             connection_deny_cidrs: vec![],
             connection_limits_per_ip: None,
+            proxy_protocol: None,
             mtls_fingerprint_drift: None,
         },
     })));

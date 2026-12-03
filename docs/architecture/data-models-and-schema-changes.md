@@ -46,19 +46,23 @@
 >   trips through serde for the API. Field names match the column
 >   names ; field doc-comments explain when each was added.
 > - `lorica-config/src/canonical.rs` - the cluster replication blob.
->   `CANONICAL_FORMAT_VERSION` is `2`; it moved from 1 to 2 during the
->   v1.8.0 cycle and the whole of that release rides the same number,
->   guarded by a shape digest rather than by the integer alone.
+>   `CANONICAL_FORMAT_VERSION` is `3`; it moved from 1 to 2 during the
+>   v1.8.0 cycle and to 3 in v1.11.0 (streams, their backend links and
+>   the typed backend health check). The number moves once per release,
+>   not once per field, guarded by a shape digest rather than by the
+>   integer alone.
 >
 > Two further SQLite databases exist outside `lorica-config` and are
 > not migrated by `MIGRATIONS`. They create their tables with
 > `CREATE TABLE IF NOT EXISTS` at open time:
 >
 > - `access-log.db` via `lorica-api/src/log_store.rs`: `access_logs`,
->   `waf_events`, `notification_history`, `audit_log`, `audit_log_meta`.
-> - `cluster-telemetry.db` via `lorica-api/src/cluster_telemetry_store.rs`
+>   `waf_events`, `notification_history`, `audit_log`, `audit_log_meta`,
+>   `audit_log_fanned_in_backup`, and since v1.11.0
+>   `stream_access_logs` (created by `lorica-api/src/stream_logs.rs`).
+> - `cluster-telemetry.db` via `lorica-fleet/src/telemetry_store.rs`
 >   on a control-plane node: `fleet_access_logs`, `fleet_waf_events`,
->   `fleet_bans`.
+>   `fleet_bans`, and since v1.11.0 `fleet_stream_logs`.
 >
 > ## Notable additions since v1.0, by cycle
 >
@@ -101,6 +105,23 @@
 >   again, now that the canonical form writes a bracketed IPv6 literal
 >   in its RFC 5952 spelling, with 68's policy for two routes holding
 >   spellings of one address.
+> - v1.11.0 (migrations 71-81, layer-4 streams): `streams` and
+>   `stream_backends` (71), the link table to the backends routes use,
+>   both cascading; `backends.health_check_json` (72), the typed health
+>   check beside the legacy `health_check_path`, which 1.11.0 keeps
+>   writing for a rollback; `cluster_nodes.reserved_ports_json` (73),
+>   the listener ports a follower last reported in its heartbeat; the
+>   stream engine (75), UDP (76), TLS (77) and protection (78) settings
+>   as columns of `streams`, with `stream_backends.backup`, `rule` and
+>   `max_active`; `stream_sla_configs` and `stream_sla_buckets` (79);
+>   the stream alert subscriptions for channels saved with an explicit
+>   type list (74, 80); and `routes.compression_encodings` (a JSON list,
+>   default every coding, gzip first) with
+>   `routes.compression_gzip_level`, `compression_brotli_level` and
+>   `compression_zstd_level` (81, default 6), replicated with the
+>   route. Every one is additive, so 1.10.7 still opens the database
+>   after a rollback (`docs/hot-upgrade.md`, "Rollback"). The column
+>   sets are the `STREAM_*_COLUMNS` constants beside the migrations.
 >
 > The `Route` table grew from 9 columns to 30+ (basic-auth,
 > stale-while-revalidate, rate-limit struct, geoip, mTLS, forward-auth,

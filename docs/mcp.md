@@ -208,7 +208,8 @@ blast radius. Pass a shorter one when the task is shorter: a read-tier
 token for as long as the client is meant to exist, a config-tier token
 for the change, an admin-tier token for the task. **A token carrying
 `settings:write` has a ceiling the node enforces**,
-`AUTOMATION_SETTINGS_WRITE_MAX_LIFETIME_DAYS` in `lorica-config`:
+`AUTOMATION_SETTINGS_WRITE_MAX_LIFETIME_DAYS` in
+`lorica-automation-policy/src/scope.rs`:
 `AutomationToken::validate` refuses a longer one with a `422` naming it,
 whichever surface mints it (this command, `lorica automation token
 create`, the dashboard or the management API), and a test holds the
@@ -222,7 +223,7 @@ A token's hostname and backend grants (`allowed_hostnames`,
 `allowed_backend_cidrs`) bound what a write may claim and reach. Only
 the grant-bounded scopes consult them, and which scopes those are is
 decided in one place, `AutomationScope::is_grant_bounded` in
-`lorica-config`: the config tier's write scopes, which a test pins
+`lorica-automation-policy/src/scope.rs`: the config tier's write scopes, which a test pins
 against the tier table. The rule is typed absence
 ([automation.md](automation.md#static-tokens)):
 
@@ -284,11 +285,37 @@ pipeline calls the automation paths themselves.
 
 The read tier is one tool per read the automation plane serves: the
 access log with the filters the dashboard offers, WAF events and their
-aggregate counts, the SLA summary and one route's SLA windows, this
+aggregate counts, the SLA summaries of routes and of streams, one
+route's and one stream's SLA windows, this
 node's cluster status, and the route, backend and certificate listings.
 Each tool sits behind the read scope of its family. The catalogue is
 `READS` in `lorica-mcp/src/tools.rs`; `lorica mcp token create --tier
 read` prints it with each tool's scope, and `tools/list` answers it.
+
+**Streams (v1.11.0) are in this tier and in no other.** `streams:read`
+registers `lorica_streams` (every stream with its listen endpoint,
+backends, settings and this node's bind state, the flags an operator
+must notice named as such: unbounded UDP responses, a rule serving
+clients without SNI, `allow_local_backend`, `drains_on_upgrade`) and
+`lorica_stream_status` (on a control plane the bind state on every
+active node that binds the stream, named, and this node's live
+counters), both paginated and
+capped like the other reads, filtered by group, protocol and name, and
+`lorica_stream_logs`, the stream log rows, which the plane answers only
+to a token that also holds `logs:read` (a token minted with `--tier
+read` holds both). Nothing about a stream is withheld, and `streams:read` reveals
+the names of the nodes that bind streams. No tier has a stream
+mutation, and the config and admin tiers do not tolerate
+`streams:read`: a stream opens a port, which stays a management-plane
+decision ([automation.md](automation.md#the-read-surface)). Stream names
+and group names are operator-authored text and arrive through the same
+untrusted-data fence as every answer.
+
+**A read-tier token minted before 1.11.0 does not see streams.** It
+carries no `streams:read`, so the stream tools are simply not
+registered for it, and no migration adds a scope an operator never
+wrote down. Mint a new read-tier token (`lorica mcp token create --tier
+read`), which carries it, and revoke the old one.
 
 Over stdio which tools register is decided once, at startup, from the
 token the server was started with: a server whose token carries a
@@ -317,7 +344,10 @@ sees that a route sends one), the match `value` of each of a route's
 `header_rules` (where a secret shared between a client and its canary
 goes; the header name, match type and backends stay), the userinfo and
 query values of a route's `forward_auth` address, the query values of a
-backend's `health_check_path`, and the query values and fragment of an
+backend's probe path in both shapes (the typed `health_check.path` and
+the deprecated `health_check_path`), the whole `send` of a backend's
+custom send/expect check, read as `{"text": "[redacted]"}` (its
+`expect` and a template's name are shown), and the query values and fragment of an
 access-log row's `path`. It does so wherever it answers such a row: the
 listings, every write answer and every preview. A preview's list of
 changed fields is computed on the masked views, so a change confined to
@@ -328,12 +358,16 @@ back, and a rule returned with the `[redacted]` value it was read with
 keeps the value stored for the rule at the same position with the same
 header name and match type; a marker the node cannot place that way, on
 a rule added, moved, renamed or retyped, is refused and names the rule
-by position, and the marker is never stored. A backend's
-`health_check_path` read back with its `[redacted]` query values and
-sent unchanged keeps the stored path; one whose masked form differs
-from the stored path's is refused, and a create carrying the marker is
-refused, so a read-modify-write cannot replace a probe credential with
-the marker. The environment a route or
+by position, and the marker is never stored. A backend's probe path,
+`health_check.path` or `health_check_path`, read back with its
+`[redacted]` query values and sent unchanged keeps the stored path in
+both fields; one whose masked form differs from the stored path's is
+refused, and a create carrying the marker is refused, so a
+read-modify-write cannot replace a probe credential with the marker. A
+custom send/expect check cannot be sent back at all through the tools,
+which refuse its `send` and `expect` keys by name: a model keeps one by
+leaving `health_check` out of its patch, and the payload is never
+replaced by the marker. The environment a route or
 backend belongs to (its `managed_by` mark) is named only to a token the
 environment endpoint would answer for that environment; every other
 token reads the mark with the name `[redacted]`, so the row still says
@@ -427,6 +461,30 @@ a mistyped nested key that reached the plane would be dropped there
 with nothing said. The one query the plane reads on a write,
 `?dry_run`, is strict on its side: a key it does not declare is a 400,
 so `?dryrun=true` typed into a direct client is not an apply.
+
+A backend's `health_check` is a nested object the tools declare: its
+keys are `kind`, `path`, `template` and `timeout_ms`, and the schema's
+`enum` for `template` is rendered from the release's catalogue
+(`TCP_CHECK_TEMPLATES`) when the schema is built, so a model reads the
+template names the node accepts. That is `{"kind": "http", "path":
+"..."}`, `{"kind": "tcp_connect"}` or `{"kind": "tcp_template",
+"template": "..."}` (`docs/health-checks.md`). The keys of a custom
+send/expect check, `send` and `expect`, are refused by the tool by name,
+with the reason the policy gives, before the call leaves; the node
+refuses the same check on its own (next section), whatever the client.
+The values are the node's to judge: an unknown kind or template, or a
+key the kind does not have, is a `422`. The deprecated
+`health_check_path` is still accepted beside it and must then be the
+same path.
+
+No config-tier tool names a stream (v1.11.0), and a backend tool does
+not reach one either: deleting a backend a stream uses is refused with
+a `409`, preview included, and changing the address of a backend any
+stream uses with a `403`, whether or not the stream sets
+`allow_local_backend`. Since the tier
+rule keeps `streams:read` off a config-tier token, both refusals list
+the streams by id, not by name; unlink the backend, or move it, in the
+dashboard.
 
 **The token's grants bound what a write claims and what it targets.**
 A hostname and every alias a route write claims must be inside the
@@ -549,6 +607,23 @@ route already admits and is on the list of what not to delegate below;
 the AI-crawler policy, a content policy toward clients that declare
 themselves, which a hostile client does not; and the routing fields,
 where a request goes, bounded by the hostname and CIDR grants.
+
+**A custom health-check payload has no direction: a token never writes
+one.** Beside the table, and not in it, since it is not a control that
+strengthens one way: `HEALTH_CHECK_PAYLOAD`
+(`lorica-automation-policy/src/protections.rs`) says that a check whose
+bytes ship with the release, a template included, is set freely, and a
+stored custom send/expect check may be kept exactly as it is, on the
+address it was written for, or replaced, but never created, changed or
+moved to another address by a token. A custom check makes
+the node send bytes an operator chose to the backend's address on every
+probe (PRD D9), so a model that read attacker text must not be the one
+choosing them; the template set is the whole of what a token can make
+the node send, and the CIDR grant bounds where. The plane holds the
+rule in the guard of every backend write, preview included, with a
+`403` naming `health_check` and echoing no byte, on both MCP bindings
+and on a direct automation client alike; the tools refuse the keys
+before that.
 
 **A deleted route is still weighed.** The rule would bound a write in
 place and not a sequence of them if a token could delete a protected
@@ -819,17 +894,18 @@ the same cross-field checks, the same reload. What makes it a tier and
 not the management API behind a different door is the list of keys it
 accepts, and how far it lets each one move:
 
-| Setting | Tier bound | Reach | Takes effect |
-|---|---|---|---|
-| `access_log_retention` | raise-only, 1..=1000000 | fleet | live |
-| `waf_event_retention` | raise-only, 1..=1000000 | fleet | live |
-| `sla_purge_retention_days` | raise-only, 1..=3650 | fleet | live |
-| `cert_warning_days` | 14..=365 | fleet | live |
-| `cert_critical_days` | 3..=365 | fleet | live |
-| `waf_ban_threshold` | 3..=100 | fleet | live |
-| `waf_ban_duration_s` | 60..=86400 | fleet | live |
-| `default_health_check_interval_s` | 5..=60 | fleet | live |
-| `health_max_concurrent_probes` | 16..=512 | fleet | live |
+| Setting | Tier bound | Management API | Reach | Takes effect |
+|---|---|---|---|---|
+| `access_log_retention` | raise-only, 1..=1000000 | 0.. | fleet | live |
+| `stream_access_log_retention` | raise-only, 1..=1000000 | 0.. | fleet | live |
+| `waf_event_retention` | raise-only, 1..=1000000 | 0.. | fleet | live |
+| `sla_purge_retention_days` | raise-only, 1..=3650 | 1..=3650 | fleet | live |
+| `cert_warning_days` | 14..=365 | 1.. | fleet | live |
+| `cert_critical_days` | 3..=365 | 1.. | fleet | live |
+| `waf_ban_threshold` | 3..=100 | 0.. | fleet | live |
+| `waf_ban_duration_s` | 60..=86400 | 0..=2592000 | fleet | live |
+| `default_health_check_interval_s` | 5..=60 | 1..=3600 | fleet | live |
+| `health_max_concurrent_probes` | 16..=512 | 1..=512 | fleet | live |
 
 The list is `SETTINGS_ALLOWLIST` in
 `lorica-automation-policy/src/settings.rs`, where each entry carries the
@@ -840,9 +916,19 @@ description states are built from it. This table and the
 test pins each of them against the constant, so none of them can
 drift from what the node enforces.
 
+The tier bound is what an automation token may set, through
+`PUT /automation/v1/settings` or `lorica_settings_update`. The
+"Management API" column is what `PUT /api/v1/settings`, the dashboard's
+settings page, accepts from a session, as `GET /api/v1/settings/schema`
+publishes it; `0..` and `1..` have no upper bound. The same test pins
+that column against the schema. Each tier bound sits inside the
+management range, so a value a token may set is always one the
+dashboard accepts, and a value only the dashboard accepts is set
+there.
+
 **Every key has a safe direction and a bound.** A key is on the list
 only when a model reading attacker-authored text can move it in a
-direction that harms nothing. The three retentions only go up: a
+direction that harms nothing. The retentions only go up: a
 retention lowered deletes rows that setting it back does not bring
 back, and 0, which means unlimited, is refused because the table then
 grows until the disk fills. The certificate alert thresholds cannot go
@@ -878,7 +964,11 @@ run there.
 where it is used, by the reload or by the loop that uses it on its
 next run: the retention loop on its next hourly pass, the certificate
 expiry check on its next run, the WAF auto-ban on the next ban, the
-health loop on its next cycle.
+health loop on its next cycle. `default_health_check_interval_s` is
+the exception in kind rather than in timing: since 1.11.0 it is the
+interval a backend created without one stores, read at that create, and
+it changes no stored backend's interval (each backend is probed at its
+own).
 
 **Every setting on the list is undone from the dashboard.** Each is an
 editable field of the dashboard's settings form, written through the
@@ -893,8 +983,10 @@ the story that built the tier names every field:
 
 - **Anything that can lock the operator out of the management plane**:
   the management port and its TLS pair, the connection allow and deny
-  lists, the automation listener's own allowlist, the trusted proxies.
-  A wrong value there ends the session that would have fixed it.
+  lists, the automation listener's own allowlist, the trusted proxies
+  and the PROXY protocol listener settings. A wrong value there ends the
+  session that would have fixed it, or makes the edge accept forged
+  client addresses.
 - **Credentials and trust anchors**: the bot-protection HMAC secret,
   the metrics scrape credential and its switch, the upgrade signing
   key, the whole certificate export family, which writes key material

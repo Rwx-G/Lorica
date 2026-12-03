@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 
+use super::breaker_reports::{send_probe_success, HeldSuccesses};
 use super::CircuitBreaker;
 
 /// Circuit-breaker admission result. The worker uses this to know
@@ -52,6 +53,11 @@ pub enum BreakerEngine {
     Rpc {
         endpoint: lorica_command::RpcEndpoint,
         timeout: Duration,
+        /// The reports [`BreakerEngine::record_detached`] sends without
+        /// waiting, shared by every clone of the engine. The answers to
+        /// [`BreakerEngine::admit`] tell it which circuits have left
+        /// Closed.
+        reports: Arc<HeldSuccesses>,
     },
 }
 
@@ -61,7 +67,11 @@ impl BreakerEngine {
     }
 
     pub fn rpc(endpoint: lorica_command::RpcEndpoint, timeout: Duration) -> Self {
-        Self::Rpc { endpoint, timeout }
+        Self::Rpc {
+            endpoint,
+            timeout,
+            reports: Arc::new(HeldSuccesses::default()),
+        }
     }
 
     /// Query admission for `(route, backend)`. Fails open on transport
@@ -83,7 +93,11 @@ impl BreakerEngine {
                     BreakerAdmission::Deny
                 }
             }
-            BreakerEngine::Rpc { endpoint, timeout } => {
+            BreakerEngine::Rpc {
+                endpoint,
+                timeout,
+                reports,
+            } => {
                 let payload =
                     lorica_command::command::Payload::BreakerQuery(lorica_command::BreakerQuery {
                         route_id: route_id.to_string(),
@@ -95,16 +109,28 @@ impl BreakerEngine {
                 {
                     Ok(resp) => match resp.payload {
                         Some(lorica_command::response::Payload::BreakerResult(r)) => {
-                            match lorica_command::BreakerDecision::from_i32(r.decision) {
-                                lorica_command::BreakerDecision::Allow => BreakerAdmission::Allow,
-                                lorica_command::BreakerDecision::Deny => BreakerAdmission::Deny,
-                                lorica_command::BreakerDecision::AllowProbe => {
-                                    BreakerAdmission::Probe
-                                }
-                                lorica_command::BreakerDecision::Unspecified => {
-                                    BreakerAdmission::Allow
-                                }
-                            }
+                            let admission =
+                                match lorica_command::BreakerDecision::from_i32(r.decision) {
+                                    lorica_command::BreakerDecision::Allow => {
+                                        BreakerAdmission::Allow
+                                    }
+                                    lorica_command::BreakerDecision::Deny => BreakerAdmission::Deny,
+                                    lorica_command::BreakerDecision::AllowProbe => {
+                                        BreakerAdmission::Probe
+                                    }
+                                    lorica_command::BreakerDecision::Unspecified => {
+                                        return BreakerAdmission::Allow;
+                                    }
+                                };
+                            // The registry's own answer says whether the
+                            // circuit has left Closed; the fail-open
+                            // `Allow`s of this function say nothing.
+                            reports.observe(
+                                route_id,
+                                backend,
+                                admission != BreakerAdmission::Allow,
+                            );
+                            admission
                         }
                         _ => BreakerAdmission::Allow,
                     },
@@ -122,10 +148,52 @@ impl BreakerEngine {
         }
     }
 
-    /// Report request outcome. `was_probe` must be `true` if the
-    /// prior `admit()` returned `BreakerAdmission::Probe`; the Local
-    /// variant ignores the flag (its state machine handles probe
-    /// transitions internally).
+    /// Report the outcome of an HTTP request and return at once
+    /// (backlog #99). `was_probe` must be `true` if the prior `admit()`
+    /// returned `BreakerAdmission::Probe`.
+    ///
+    /// The local breaker of single-process mode records inline, as
+    /// [`BreakerEngine::record`] does. Over RPC (worker mode) the report
+    /// leaves from a task of its own, through the engine's
+    /// [`HeldSuccesses`], by the rules the stream engines report by: a
+    /// probe's success is sent at once, a non-probe success is coalesced
+    /// per circuit within
+    /// [`SUCCESS_REPORT_WINDOW`](super::breaker_reports::SUCCESS_REPORT_WINDOW),
+    /// and every failure is sent, after the success of the same circuit
+    /// held back before it. A held success is dropped while the last
+    /// answer to an admission of its circuit by this engine was open or
+    /// half-open.
+    /// The request never waits for the supervisor, whose answer to a
+    /// report changes nothing for it.
+    ///
+    /// In worker mode it must be called from within a Tokio runtime.
+    pub fn record_detached(&self, route_id: &str, backend: &str, success: bool, was_probe: bool) {
+        match self {
+            BreakerEngine::Local(b) => {
+                if success {
+                    b.record_success(route_id, backend);
+                } else {
+                    b.record_failure(route_id, backend);
+                }
+            }
+            BreakerEngine::Rpc { reports, .. } => {
+                let circuit = (route_id.to_string(), backend.to_string());
+                match (success, was_probe) {
+                    (true, true) => send_probe_success(self, circuit),
+                    (true, false) => reports.record_success(self, circuit),
+                    (false, _) => {
+                        tokio::spawn(reports.record_failure(self, circuit, was_probe));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Report request outcome and wait for the supervisor's answer.
+    /// `was_probe` must be `true` if the prior `admit()` returned
+    /// `BreakerAdmission::Probe`; the Local variant ignores the flag (its
+    /// state machine handles probe transitions internally). HTTP reports
+    /// through [`BreakerEngine::record_detached`].
     pub async fn record(&self, route_id: &str, backend: &str, success: bool, was_probe: bool) {
         match self {
             BreakerEngine::Local(b) => {
@@ -135,7 +203,9 @@ impl BreakerEngine {
                     b.record_failure(route_id, backend);
                 }
             }
-            BreakerEngine::Rpc { endpoint, timeout } => {
+            BreakerEngine::Rpc {
+                endpoint, timeout, ..
+            } => {
                 let payload = lorica_command::command::Payload::BreakerReport(
                     lorica_command::BreakerReport {
                         route_id: route_id.to_string(),
@@ -359,5 +429,126 @@ mod tests {
             Some(0),
             "a drained bucket still being hit must not be evicted into a full one"
         );
+    }
+
+    /// The HTTP outcome report of backlog #99.
+    mod http_reports {
+        use super::super::*;
+        use crate::proxy_wiring::{LoricaProxy, ProxyConfig};
+        use arc_swap::ArcSwap;
+        use lorica_api::logs::LogBuffer;
+        use lorica_bench::SlaCollector;
+        use lorica_core::protocols::l4::stream::Stream as L4Stream;
+        use lorica_error::{Error, ErrorType};
+        use lorica_proxy::{ProxyHttp, Session};
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::AsyncWriteExt;
+
+        const ROUTE_ID: &str = "route-1";
+        const BACKEND: &str = "192.0.2.10:8080";
+
+        #[test]
+        fn single_process_records_inline() {
+            let engine = BreakerEngine::local(2, 60);
+            engine.record_detached(ROUTE_ID, BACKEND, false, false);
+            engine.record_detached(ROUTE_ID, BACKEND, false, false);
+            let BreakerEngine::Local(breaker) = &engine else {
+                unreachable!("a local engine");
+            };
+            assert!(
+                !breaker.is_available(ROUTE_ID, BACKEND),
+                "the second failure opened the circuit before the call returned"
+            );
+        }
+
+        /// An RPC engine whose supervisor end receives every request and
+        /// answers none, recording each report's `success`.
+        fn unanswering_rpc_engine(
+            timeout: Duration,
+        ) -> (BreakerEngine, Arc<parking_lot::Mutex<Vec<bool>>>) {
+            let (worker_end, supervisor_end) =
+                tokio::net::UnixStream::pair().expect("test setup: UnixStream::pair");
+            let (endpoint, _worker_incoming) = lorica_command::RpcEndpoint::new(worker_end);
+            let (supervisor, mut incoming) = lorica_command::RpcEndpoint::new(supervisor_end);
+            let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&received);
+            tokio::spawn(async move {
+                let _supervisor = supervisor;
+                let mut unanswered = Vec::new();
+                while let Some(request) = incoming.recv().await {
+                    if let Some(lorica_command::command::Payload::BreakerReport(r)) =
+                        &request.command().payload
+                    {
+                        recorded.lock().push(r.success);
+                    }
+                    unanswered.push(request);
+                }
+            });
+            (BreakerEngine::rpc(endpoint, timeout), received)
+        }
+
+        /// An HTTP/1 session over a loopback socket, its request read. The
+        /// client half is returned so the socket stays open.
+        async fn session() -> (Session, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("test setup: bind");
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().expect("addr"))
+                .await
+                .expect("test setup: connect");
+            let (server, _peer) = listener.accept().await.expect("test setup: accept");
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .await
+                .expect("test setup: write");
+            let mut session = Session::new_h1(Box::new(L4Stream::from(server)));
+            assert!(session
+                .downstream_session
+                .read_request()
+                .await
+                .expect("test setup: a request"));
+            (session, client)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn logging_returns_while_the_supervisor_never_answers_a_report() {
+            // Long enough that a `logging()` waiting on the report would
+            // blow the bound below many times over.
+            const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+            const BOUND: Duration = Duration::from_secs(2);
+            let (engine, received) = unanswering_rpc_engine(RPC_TIMEOUT);
+            let mut proxy = LoricaProxy::new(
+                Arc::new(ArcSwap::from_pointee(ProxyConfig::default())),
+                Arc::new(LogBuffer::new(8)),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(SlaCollector::new()),
+            );
+            proxy.circuit_breaker_engine = engine;
+            let refused = Error::new(ErrorType::ConnectRefused);
+
+            // A failed request, then a successful one, on the same circuit.
+            for error in [Some(&*refused), None] {
+                let (mut session, _client) = session().await;
+                let mut ctx = proxy.new_ctx();
+                ctx.route_id = Some(ROUTE_ID.to_string());
+                ctx.backend_addr = Some(BACKEND.to_string());
+                tokio::time::timeout(BOUND, proxy.logging(&mut session, error, &mut ctx))
+                    .await
+                    .expect("logging() waited for the supervisor's answer");
+            }
+
+            // The failure still reached the supervisor; the success waits
+            // behind it, for an answer that never comes.
+            let deadline = tokio::time::Instant::now() + BOUND;
+            while received.lock().is_empty() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the failure report never left"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(*received.lock(), [false]);
+        }
     }
 }

@@ -147,8 +147,8 @@ impl AdminSetting {
     }
 }
 
-/// The highest row retention the admin tier may raise either persistent
-/// buffer to: ten times the shipped default of 100000 rows.
+/// The highest row retention the admin tier may raise any persistent
+/// log buffer to: ten times the shipped default of 100000 rows.
 ///
 /// A raise-only retention is safe only up to a size a human chose the
 /// disk for. An access-log row weighs about 500 bytes once its four
@@ -181,7 +181,8 @@ pub const RETENTION_TIER_CEILING_ROWS: i64 = 1_000_000;
 /// (`docs/stories/story-11.3-admin-tier.md`) and in `docs/mcp.md`, by
 /// family: anything that can lock the operator out of the management
 /// plane (its port, its TLS pair, the connection and automation
-/// allowlists, the trusted proxies); credentials and trust anchors
+/// allowlists, the trusted proxies and the PROXY protocol listener
+/// settings); credentials and trust anchors
 /// (the bot HMAC secret, the scrape token and its switch, the upgrade
 /// signing key, the certificate export family); identity policy;
 /// data-plane capacity and mirroring concurrency, which are reversible
@@ -220,6 +221,19 @@ pub const SETTINGS_ALLOWLIST: &[AdminSetting] = &[
               and 0 (unlimited) is refused because the table then grows until the disk fills; \
               no higher than RETENTION_TIER_CEILING_ROWS, about half a gigabyte of rows, for \
               the same reason",
+        min: 1,
+        max: RETENTION_TIER_CEILING_ROWS,
+        direction: Direction::RaiseOnly,
+        reach: Reach::Fleet,
+        takes_effect: TakesEffect::Live,
+        validator_also: None,
+    },
+    AdminSetting {
+        name: "stream_access_log_retention",
+        why: "retention of the persistent stream access-log buffer, kept apart from the HTTP \
+              one so neither evicts the other; raised, it keeps more history, and 0 \
+              (unlimited) is refused; no higher than RETENTION_TIER_CEILING_ROWS, for the \
+              disk's sake",
         min: 1,
         max: RETENTION_TIER_CEILING_ROWS,
         direction: Direction::RaiseOnly,
@@ -297,9 +311,9 @@ pub const SETTINGS_ALLOWLIST: &[AdminSetting] = &[
     },
     AdminSetting {
         name: "default_health_check_interval_s",
-        why: "the fallback health-check interval; a probe budget read on every cycle, bounded \
-              far below the dashboard's own ceiling because a dead backend keeps its traffic \
-              for three probes of whatever interval is set",
+        why: "the health-check interval a backend created without one gets, bounded far \
+              below the dashboard's own ceiling because a dead backend keeps its traffic for \
+              three probes of its interval",
         min: 5,
         max: 60,
         direction: Direction::Either,
@@ -337,9 +351,7 @@ const fn sorted_setting_names() -> [&'static str; SETTINGS_ALLOWLIST.len()] {
     while sorted < names.len() {
         let mut at = sorted;
         while at > 0 && precedes(names[at], names[at - 1]) {
-            let moved = names[at];
-            names[at] = names[at - 1];
-            names[at - 1] = moved;
+            names.swap(at, at - 1);
             at -= 1;
         }
         sorted += 1;
@@ -389,6 +401,22 @@ mod tests {
             assert_eq!(admin_setting(setting.name), Some(setting));
         }
         assert_eq!(admin_setting("log_level"), None);
+    }
+
+    #[test]
+    fn no_allowlisted_key_belongs_to_the_proxy_protocol_family() {
+        // Story 12.8 AC #6. Whether a listener reads a PROXY header, and
+        // from which peers, decides which client address every control
+        // judges: a model moving it could make every edge accept forged
+        // addresses. The family is held out by its prefix, so a later
+        // setting of it stays out under whatever name it is given.
+        for setting in SETTINGS_ALLOWLIST {
+            assert!(
+                !setting.name.starts_with("proxy_protocol_"),
+                "{} belongs to the PROXY protocol family, which no automation token may write",
+                setting.name
+            );
+        }
     }
 
     #[test]

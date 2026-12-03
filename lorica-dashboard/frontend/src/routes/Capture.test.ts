@@ -84,3 +84,25 @@ describe('Capture page role gating', () => {
     expect(screen.queryByRole('button', { name: 'Disable checkout 5xx' })).toBeNull();
   });
 });
+
+describe('Capture page reads', () => {
+  it('says the read failed rather than that there is no rule', async () => {
+    vi.spyOn(api, 'listCaptureRules').mockResolvedValue({ error: { code: 'internal', message: 'store busy' } });
+    loginAs('operator');
+    render(Capture);
+    expect(await screen.findByText('store busy')).toBeInTheDocument();
+    expect(screen.queryByText('No capture rule on this node.')).toBeNull();
+  });
+
+  it('re-reads the counters every tick but the routes only once', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    loginAs('operator');
+    render(Capture);
+    await screen.findByText('checkout 5xx');
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    expect(vi.mocked(api.listCaptureRules).mock.calls.length).toBeGreaterThan(2);
+    expect(api.listRoutes).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+});

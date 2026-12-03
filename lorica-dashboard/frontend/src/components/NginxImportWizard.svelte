@@ -13,7 +13,8 @@
   import Step4Results from './nginx-wizard/Step4Results.svelte';
   import { CHECK_ICON, CLOSE_ICON, WIZARD_STEP_LABELS } from './nginx-wizard/maps';
   import type { ApplyResult, BackendCheck, CertEntry, IncludeEntry } from './nginx-wizard/types';
-  import { runImport } from './nginx-wizard/import-pipeline';
+  import { importedBackendTls, runImport } from './nginx-wizard/import-pipeline';
+  import { isSuperAdmin } from '../lib/auth';
   import './nginx-wizard/wizard.css';
 
   interface Props {
@@ -40,16 +41,11 @@
   // Derived: blocking errors (unresolved includes)
   let hasBlockingErrors = $derived(unresolvedIncludes.length > 0);
 
-  // Derived: backend addresses that need TLS skip verify
-  let tlsSkipVerifyAddressesPreview = $derived.by(() => {
-    const addrs = new SvelteSet<string>();
-    for (const route of importRoutes) {
-      if (route._backendTlsSkipVerify) {
-        for (const addr of route.backend_addresses) addrs.add(addr);
-      }
-    }
-    return addrs;
-  });
+  // Derived: backend addresses reached over TLS, and those whose
+  // certificate goes unchecked
+  let backendTlsPreview = $derived(importedBackendTls(importRoutes));
+  let tlsSkipVerifyAddressesPreview = $derived(backendTlsPreview.skipVerify);
+  let tlsAddressesPreview = $derived(backendTlsPreview.tls);
 
   function escapeRegex(s: string): string {
     return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -190,7 +186,9 @@
   // Step 3 -> Step 4: apply
   async function applyImport() {
     applying = true;
-    applyResults = await runImport(importRoutes, backendChecks, certEntries);
+    applyResults = await runImport(importRoutes, backendChecks, certEntries, {
+      canCreatePresets: $isSuperAdmin,
+    });
     applying = false;
     step = 4;
   }
@@ -250,6 +248,7 @@
             bind:certEntries
             bind:backendChecks
             {tlsSkipVerifyAddressesPreview}
+            {tlsAddressesPreview}
             {hasBlockingErrors}
             onReparse={reparseWithIncludes}
             onBack={() => { step = 1; }}

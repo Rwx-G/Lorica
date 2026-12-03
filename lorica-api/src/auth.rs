@@ -57,7 +57,8 @@ pub struct LoginResponse {
 
 /// Payload of `GET /api/v1/auth/me`: the identity behind the
 /// current session cookie. The dashboard boot probe uses it to
-/// restore the role after a page refresh.
+/// restore the role after a page refresh, and to send an account that
+/// owes a password change to the change screen.
 #[derive(Serialize)]
 pub struct MeResponse {
     /// Username of the session owner.
@@ -66,6 +67,37 @@ pub struct MeResponse {
     pub role: lorica_config::models::Role,
     /// RFC 3339 expiry timestamp of the current session.
     pub session_expires_at: String,
+    /// `true` while the account must change its password: every other
+    /// call of this session answers 403 `password_change_required`.
+    pub must_change_password: bool,
+    /// The policy a new password must meet, so a client checks it
+    /// before sending. Served here rather than read from
+    /// `GET /api/v1/settings` because a session that owes a password
+    /// change may read nothing else.
+    pub password_policy: PasswordPolicy,
+}
+
+/// The password policy as `PUT /api/v1/auth/password` enforces it
+/// ([`crate::password_policy::validate_password`]).
+#[derive(Serialize)]
+pub struct PasswordPolicy {
+    /// Fewest characters (Unicode scalar values) a password may have.
+    pub min_length: u32,
+    /// Most bytes of UTF-8 a password may have, whatever the settings.
+    pub max_length_bytes: u32,
+    /// Whether an uppercase letter, a lowercase letter, an ASCII digit
+    /// and a character that is neither letter nor digit are required.
+    pub require_complexity: bool,
+}
+
+impl PasswordPolicy {
+    fn of(settings: &lorica_config::models::GlobalSettings) -> Self {
+        PasswordPolicy {
+            min_length: settings.password_min_length,
+            max_length_bytes: lorica_config::models::GlobalSettings::PASSWORD_MAX_LENGTH,
+            require_complexity: settings.password_require_complexity,
+        }
+    }
 }
 
 /// JSON body for `PUT /api/v1/auth/password`.
@@ -153,9 +185,17 @@ pub async fn login(
     })
     .await?;
 
-    let session_id = session_store
-        .create(user.id.clone(), user.username.clone(), user.role)
-        .await;
+    // An account that owes a password change gets a session good for
+    // that change and nothing else (enforced by the authorize layer).
+    let session_id = if user.must_change_password {
+        session_store
+            .create_requiring_password_change(user.id.clone(), user.username.clone(), user.role)
+            .await
+    } else {
+        session_store
+            .create(user.id.clone(), user.username.clone(), user.role)
+            .await
+    };
     let expires_at = session_store
         .expires_at(&session_id)
         .await
@@ -255,13 +295,25 @@ pub async fn logout(
 /// Protected route: `require_auth` has already validated the cookie
 /// and injected the [`Session`] extension. The dashboard calls this
 /// on boot to restore `{username, role}` after a page refresh
-/// (Story 8.3 AC #4/#7).
-pub async fn me(Extension(session): Extension<Session>) -> impl IntoResponse {
-    json_data(MeResponse {
+/// (Story 8.3 AC #4/#7), and reads `must_change_password` there so a
+/// refresh lands on the change screen rather than past it.
+pub async fn me(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
+) -> Result<impl IntoResponse, ApiError> {
+    let settings = db_blocking(&state.store, |store| {
+        store
+            .get_global_settings()
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    })
+    .await?;
+    Ok(json_data(MeResponse {
         username: session.username.clone(),
         role: session.role,
         session_expires_at: session.expires_at.to_rfc3339(),
-    })
+        must_change_password: session.must_change_password,
+        password_policy: PasswordPolicy::of(&settings),
+    }))
 }
 
 /// PUT /api/v1/auth/password - rotate the current user's password.
@@ -290,8 +342,12 @@ pub async fn change_password(
     // verify + re-hash previously ran under the guard, so they stay
     // inside the closure (on the blocking pool). The policy check
     // needs `GlobalSettings`, so it also runs inside the closure
-    // (single store acquisition, current-password check first so a
-    // wrong current password reads as 401 not 400).
+    // (single store acquisition, current-password check first).
+    //
+    // A wrong current password is a 400, not a 401: the session is
+    // valid, the request is not, and a client that reads 401 as "the
+    // session ended" (the dashboard does) would sign the user out for
+    // a typo.
     let user_id = session.user_id.clone();
     db_blocking(&state.store, move |store| {
         let user = store
@@ -300,7 +356,7 @@ pub async fn change_password(
             .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
 
         verify_password(&body.current_password, &user.password_hash)
-            .map_err(|_| ApiError::Unauthorized("current password is incorrect".into()))?;
+            .map_err(|_| ApiError::BadRequest("current password is incorrect".into()))?;
 
         let settings = store
             .get_global_settings()

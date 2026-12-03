@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount } from 'svelte';
   import { api, type CaptureRuleResponse, type RouteResponse } from '../lib/api';
   import { canWrite, isSuperAdmin } from '../lib/auth';
   import { describeEmit, formatTimeUntil, isExpired, remainingBudget } from '../lib/capture';
   import { showToast } from '../lib/toast';
+  import { visibleInterval } from '../lib/visible-interval';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import CaptureRuleForm from '../components/capture/CaptureRuleForm.svelte';
   import RecentCaptures from '../components/capture/RecentCaptures.svelte';
 
@@ -22,7 +24,6 @@
   let loading = $state(true);
   let error = $state('');
   let now = $state(new Date());
-  let timer: ReturnType<typeof setInterval> | undefined;
   /** Bumped once per tick; the recent-captures table refreshes off it. */
   let refreshKey = $state(0);
 
@@ -30,8 +31,9 @@
   let editing: CaptureRuleResponse | null = $state(null);
   let deleting: CaptureRuleResponse | null = $state(null);
 
+  /** The rules and their counters: what changes between two ticks. */
   async function loadData() {
-    const [rulesRes, routesRes] = await Promise.all([api.listCaptureRules(), api.listRoutes()]);
+    const rulesRes = await api.listCaptureRules();
     loading = false;
     now = new Date();
     if (rulesRes.error) {
@@ -40,19 +42,24 @@
     }
     error = '';
     rules = rulesRes.data?.rules ?? [];
-    if (routesRes.data) routes = routesRes.data.routes;
+  }
+
+  /**
+   * The routes, for the rule labels and the form's picker. Read when the
+   * page opens and when the form opens, not on every counter tick.
+   */
+  async function loadRoutes() {
+    const res = await api.listRoutes();
+    if (res.data) routes = res.data.routes;
   }
 
   onMount(() => {
     void loadData();
-    timer = setInterval(() => {
+    void loadRoutes();
+    return visibleInterval(() => {
       refreshKey += 1;
       void loadData();
     }, POLL_MS);
-  });
-
-  onDestroy(() => {
-    if (timer) clearInterval(timer);
   });
 
   function routeLabel(routeId: string): string {
@@ -63,11 +70,13 @@
   function openCreate() {
     editing = null;
     showForm = true;
+    void loadRoutes();
   }
 
   function openEdit(rule: CaptureRuleResponse) {
     editing = rule;
     showForm = true;
+    void loadRoutes();
   }
 
   async function disable(rule: CaptureRuleResponse) {
@@ -106,9 +115,11 @@
   </div>
   <p class="hint">
     A capture rule keeps the full request and response for a subset of traffic on one route. The
-    record joins the access log on <span class="mono">request_id</span>; credentials in headers and
-    named query parameters are redacted, bodies are not. See docs/capture.md.
+    record joins the access log on <span class="mono">request_id</span>. The authorization and
+    cookie headers are always redacted, and so are the other headers and the query parameters the
+    rule names; any other header is kept as sent, and bodies are never redacted. See docs/capture.md.
   </p>
+  <ThisNodeNote />
 
   {#if error}
     <div class="error-banner">{error}</div>
@@ -116,7 +127,7 @@
 
   {#if loading}
     <p class="loading">Loading capture rules...</p>
-  {:else if rules.length === 0}
+  {:else if rules.length === 0 && !error}
     <div class="empty-state">
       <p>No capture rule on this node.</p>
       {#if $isSuperAdmin && routes.length > 0}
@@ -125,7 +136,7 @@
         <p class="text-muted small">Create a route first: a rule records exactly one.</p>
       {/if}
     </div>
-  {:else}
+  {:else if rules.length > 0}
     <div class="table-wrapper">
       <table>
         <thead>

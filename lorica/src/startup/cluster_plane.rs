@@ -56,13 +56,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use lorica_api::audit::{record_with_store, AuditContext};
-use lorica_api::cluster::runtime::MAX_BREAK_GLASS_SECS;
-use lorica_api::cluster::runtime::{
-    detached, detached_audited, publish_token_liveness, refresh_control_plane, revoke_node,
-    OwedAudit,
-};
-use lorica_api::cluster::{ControlPlaneRuntime, BREAK_GLASS_OPEN_ACTION, LEAVE_ACTION};
-use lorica_api::cluster_telemetry_store::ClusterTelemetryStore;
+use lorica_api::cluster::boundary::{detached_audited, OwedAudit};
+use lorica_api::cluster::{BREAK_GLASS_OPEN_ACTION, LEAVE_ACTION};
 use lorica_api::db::db_blocking;
 use lorica_api::error::ApiError;
 use lorica_api::log_store::LogStore;
@@ -75,12 +70,18 @@ use lorica_cluster::IngestQuota;
 use lorica_cluster::{
     token, AppliedConfig, CertBundle, ClusterCa, ConfigPayload, ConfigVersion, ControlPlane,
     EnrollmentHandle, EnrollmentListener, EnrollmentStats, FleetHooks, HandshakeConfig, IssuedLeaf,
-    OperationalConfig, OperationalHandle, OperationalListener, OperationalStats, PayloadSource,
-    PreAuthBudgets, SwappableAcceptor,
+    LiveSessionSnapshot, OperationalConfig, OperationalHandle, OperationalListener,
+    OperationalStats, PayloadSource, PreAuthBudgets, ReportedPorts, SwappableAcceptor,
 };
 use lorica_config::canonical::{restrict_for_recipient, CanonicalConfig, SelectorResolution};
 use lorica_config::models::{ClusterNode, NodeStatus};
 use lorica_config::store::{ConfigStore, LiveNodeFacts};
+use lorica_fleet::ingest::{ChargedBatch, IngestOutcome, IngestStats};
+use lorica_fleet::runtime::{
+    cert_bundle, detached, drift_report, publish_token_liveness, refresh_control_plane,
+    revoke_node, MAX_BREAK_GLASS_SECS,
+};
+use lorica_fleet::{ClusterTelemetryStore, ControlPlaneRuntime};
 use lorica_notify::events::{AlertEvent, AlertType};
 use lorica_notify::AlertSender;
 use tokio::sync::{watch, Mutex};
@@ -201,6 +202,10 @@ pub(crate) struct ClusterPlane {
     handoff_listener: std::net::TcpListener,
     /// The operational bind, the key the handoff table uses.
     operational_bind: std::net::SocketAddr,
+    /// The enrollment bind, held even while the listener is closed (no
+    /// live token): it binds again on the next token, so its port stays
+    /// reserved.
+    enrollment_bind: std::net::SocketAddr,
 }
 
 impl ClusterPlane {
@@ -218,6 +223,12 @@ impl ClusterPlane {
     /// validator can refuse to share it (`ReservedPorts::cluster`).
     pub fn operational_port(&self) -> u16 {
         self.operational_bind.port()
+    }
+
+    /// The enrollment bind's port, reserved like the operational one
+    /// (`ReservedPorts::enrollment`).
+    pub fn enrollment_port(&self) -> u16 {
+        self.enrollment_bind.port()
     }
 
     /// Stop both listeners, every established session and the
@@ -465,6 +476,7 @@ pub(crate) async fn redeem_with_store(
         applied_config_hash: String::new(),
         cert_not_after: issued.not_after,
         revoked_at: None,
+        reserved_ports: None,
     };
     db_blocking(store, move |store| {
         store.create_cluster_node(&row).map_err(internal)
@@ -479,87 +491,6 @@ pub(crate) async fn redeem_with_store(
         status: status.as_str().to_string(),
         cert_not_after: issued.not_after.to_rfc3339(),
     })
-}
-
-/// Roughly what a batch will cost on disk, for the byte side of the
-/// ingest quota (Story 9.6 AC #8).
-///
-/// Estimated from the decoded payload rather than measured from the
-/// frame: the frame is gone by the time this runs, and what the quota
-/// is protecting is disk, not bandwidth. The fixed addend per row
-/// stands in for the row overhead SQLite adds on top of the strings.
-/// What a batch's audit rows will cost on disk (Story 9.9).
-///
-/// Separate from [`estimated_bytes`] because the audit rows are taken
-/// out of the batch before the quota is computed: they are exempt from
-/// the shedding verdict, not from the accounting, and a node that
-/// pushes only audit rows must still be charged for the work.
-fn audit_bytes(rows: &[lorica_cluster::TelemetryAuditRow]) -> u64 {
-    const ROW_OVERHEAD: u64 = 64;
-    rows.iter()
-        .map(|r| {
-            ROW_OVERHEAD
-                + (r.timestamp.len()
-                    + r.operator_username.len()
-                    + r.operator_role.len()
-                    + r.action.len()
-                    + r.target_type.len()
-                    + r.target_id.len()
-                    + r.before_payload_hash.len()
-                    + r.after_payload_hash.len()
-                    + r.ip.len()
-                    + r.user_agent.len()
-                    + r.prev_chain_hash.len()
-                    + r.chain_hash.len()) as u64
-        })
-        .sum()
-}
-
-fn estimated_bytes(batch: &lorica_cluster::TelemetryPush) -> u64 {
-    const ROW_OVERHEAD: u64 = 64;
-    // Bans are counted too. They replace rather than append, so they
-    // cannot grow the database without bound, but each snapshot is a
-    // DELETE plus up to 256 INSERTs under the store lock: the WORK is
-    // unbounded even where the storage is not, and a node sending
-    // only bans would otherwise pay nothing for it.
-    let bans: u64 = batch
-        .bans
-        .iter()
-        .map(|b| ROW_OVERHEAD + (b.client_ip.len() + b.reason.len()) as u64)
-        .sum();
-    let access: u64 = batch
-        .access
-        .iter()
-        .map(|r| {
-            ROW_OVERHEAD
-                + (r.timestamp.len()
-                    + r.method.len()
-                    + r.path.len()
-                    + r.host.len()
-                    + r.backend.len()
-                    + r.error.len()
-                    + r.client_ip.len()
-                    + r.xff_proxy_ip.len()
-                    + r.source.len()
-                    + r.request_id.len()) as u64
-        })
-        .sum();
-    let waf: u64 = batch
-        .waf
-        .iter()
-        .map(|r| {
-            ROW_OVERHEAD
-                + (r.description.len()
-                    + r.category.len()
-                    + r.matched_field.len()
-                    + r.matched_value.len()
-                    + r.timestamp.len()
-                    + r.client_ip.len()
-                    + r.route_hostname.len()
-                    + r.action.len()) as u64
-        })
-        .sum();
-    access + waf + bans
 }
 
 /// How large the fan-in database and its write-ahead log currently
@@ -877,7 +808,6 @@ impl SessionHandler for FleetHandlers {
         batch: lorica_cluster::TelemetryPush,
     ) -> BoxFuture<'_, Result<lorica_cluster::TelemetryPushAck, String>> {
         let node_id = node_id.to_string();
-        let mut batch = batch;
         Box::pin(async move {
             let Some(telemetry) = self.telemetry.as_ref() else {
                 // Refused rather than silently accepted: a control
@@ -887,13 +817,12 @@ impl SessionHandler for FleetHandlers {
             };
 
             // Audit rows first, and outside every shedding decision
-            // below (Story 9.9 AC #2). Losing an access row costs a
-            // line of traffic; losing an audit row costs the record of
-            // an operator action, on the one table whose entire purpose
-            // is that the record exists. The watermark's own comment
-            // already says audit writes keep the volume when telemetry
-            // is dropped; this is that rule applied to the rows that
-            // arrive over the fan-in rather than only to local ones.
+            // below (Story 9.9 AC #2): charged against the quota, never
+            // shed by it, see `lorica_fleet::ingest`. The watermark's
+            // own comment already says audit writes keep the volume
+            // when telemetry is dropped; this is that rule applied to
+            // the rows that arrive over the fan-in rather than only to
+            // local ones.
             //
             // They land in `audit_log` beside the local rows, not in
             // the telemetry database: verify and retention operate on
@@ -901,17 +830,7 @@ impl SessionHandler for FleetHandlers {
             //
             // Bounded on the wire by `MAX_TELEMETRY_AUDIT`, so exempt
             // from shedding is not the same as unbounded.
-            // Measured BEFORE the take, because the quota is computed
-            // from what remains in the batch. Without this the node
-            // pays nothing for audit rows, which is not what the doc,
-            // the proto comment and this story all say: they are
-            // counted against the quota and exempt from its VERDICT,
-            // which are different things. Charging them is what makes a
-            // node flooding audit get a `retry_after_s` even though its
-            // rows are stored.
-            let audit_charge = audit_bytes(&batch.audit);
-            let audit_count = batch.audit.len();
-            let audit_rows = std::mem::take(&mut batch.audit);
+            let (batch, audit_rows) = ChargedBatch::take_audit(batch);
             let accepted_audit = if audit_rows.is_empty() {
                 0
             } else {
@@ -964,85 +883,61 @@ impl SessionHandler for FleetHandlers {
                 .map_err(|e| format!("the audit fan-in task failed: {e}"))??
             };
 
-            // The storage watermark, which overrides every per-node
-            // budget: when the disk is short, a node well inside its
-            // quota is shed too. Telemetry is the first thing dropped
-            // so configuration and audit writes are the last (AC #8).
-            // Off the executor with the rest of the blocking work:
-            // two stats are cheap, but this handler is careful to
-            // offload everything else and an inconsistency here is a
-            // regression magnet.
+            // The storage watermark's input. Off the executor with the
+            // rest of the blocking work: two stats are cheap, but this
+            // handler is careful to offload everything else and an
+            // inconsistency here is a regression magnet.
             let data_dir = self.data_dir.clone();
             let used = tokio::task::spawn_blocking(move || telemetry_db_bytes(&data_dir))
                 .await
                 .map_err(|e| format!("the storage watermark task failed: {e}"))?;
-            let storage =
-                lorica_cluster::storage_verdict(used, lorica_cluster::DEFAULT_STORAGE_CAP_BYTES);
-            if matches!(storage, lorica_cluster::IngestVerdict::Shed { .. }) {
-                warn!(
-                    node_id,
-                    used_bytes = used,
-                    cap_bytes = lorica_cluster::DEFAULT_STORAGE_CAP_BYTES,
-                    bans_shed = batch.bans.len(),
-                    "shedding telemetry fleet-wide: the fan-in database is at its cap, which means retention is not keeping up. Configuration and audit writes keep the rest of the volume. The ban snapshot is shed too, so the fleet ban view goes stale until this clears"
-                );
-                // Bans are counted in the drop metric like everything
-                // else. They ARE shed here, and saying nothing would
-                // leave the fleet ban view silently stale during
-                // exactly the incident this watermark fires in.
+            let stats = IngestStats {
+                storage_used_bytes: used,
+                storage_cap_bytes: lorica_cluster::DEFAULT_STORAGE_CAP_BYTES,
+            };
+            let outcome = lorica_fleet::ingest::admit(&batch, &node_id, &stats, &self.quota);
+            if let Some((reason, dropped)) = outcome.dropped() {
                 lorica_api::metrics::inc_cluster_telemetry_dropped(
                     &node_id,
-                    "storage_watermark",
-                    (batch.access.len() + batch.waf.len() + batch.bans.len()) as u64,
+                    reason.label(),
+                    dropped,
                 );
-                return Ok(lorica_cluster::TelemetryPushAck {
-                    retry_after_s: storage.retry_after_s(),
-                    // Already stored: the watermark sheds telemetry,
-                    // never the audit trail.
-                    accepted_audit,
-                    audit_cursor: batch.audit_cursor,
-                    ..Default::default()
-                });
             }
-
-            // Bytes are estimated from the decoded payload rather than
-            // the frame, because the frame is gone by now and what
-            // matters is what this will cost on disk.
-            let bytes = estimated_bytes(&batch) + audit_charge;
-            // Bans are part of what the node offered, so they are
-            // part of what it is charged for.
-            let verdict = self.quota.admit(
-                &node_id,
-                batch.access.len(),
-                batch.waf.len() + batch.bans.len() + audit_count,
-                bytes,
-            );
-            let take_access = verdict.access_allowance(batch.access.len());
-            let take_waf = verdict.waf_allowance(batch.waf.len());
-            let shed = (batch.access.len() - take_access) + (batch.waf.len() - take_waf);
-            if shed > 0 {
+            let mut batch = batch.into_batch();
+            let admission = match outcome {
+                IngestOutcome::StorageShed { retry_after_s, .. } => {
+                    warn!(
+                        node_id,
+                        used_bytes = used,
+                        cap_bytes = lorica_cluster::DEFAULT_STORAGE_CAP_BYTES,
+                        bans_shed = batch.bans.len(),
+                        "shedding telemetry fleet-wide: the fan-in database is at its cap, which means retention is not keeping up. Configuration and audit writes keep the rest of the volume. The ban snapshot is shed too, so the fleet ban view goes stale until this clears"
+                    );
+                    return Ok(lorica_cluster::TelemetryPushAck {
+                        retry_after_s,
+                        // Already stored: the watermark sheds telemetry,
+                        // never the audit trail.
+                        accepted_audit,
+                        audit_cursor: batch.audit_cursor,
+                        stream_cursor: batch.stream_cursor,
+                        ..Default::default()
+                    });
+                }
+                IngestOutcome::Admitted(admission) => admission,
+            };
+            if admission.quota_dropped > 0 {
                 warn!(
                     node_id,
-                    shed,
-                    offered = batch.access.len() + batch.waf.len(),
+                    shed = admission.quota_dropped,
+                    offered = batch.access.len() + batch.waf.len() + batch.stream.len(),
                     "the node is over its telemetry ingest quota; the excess is dropped and counted"
-                );
-                lorica_api::metrics::inc_cluster_telemetry_dropped(
-                    &node_id,
-                    "node_quota",
-                    shed as u64,
                 );
             }
 
             // The ban snapshot is authoritative for the node that sent
             // it: an address absent from it is no longer banned there
             // (decision D3).
-            // A node whose quota is exhausted does NOT get its
-            // snapshot applied, so ban spam cannot buy an unbounded
-            // amount of work under the store lock.
-            let ban_count = if matches!(verdict, lorica_cluster::IngestVerdict::Shed { .. }) {
-                0
-            } else {
+            let ban_count = if admission.apply_bans {
                 let telemetry_for_bans = Arc::clone(telemetry);
                 let bans = std::mem::take(&mut batch.bans);
                 let ban_node = node_id.clone();
@@ -1051,33 +946,46 @@ impl SessionHandler for FleetHandlers {
                 })
                 .await
                 .map_err(|e| format!("the ban snapshot task failed: {e}"))??
+            } else {
+                0
             };
 
             let store = Arc::clone(telemetry);
             let stamped = node_id.clone();
-            let access: Vec<_> = batch.access.into_iter().take(take_access).collect();
-            let waf: Vec<_> = batch.waf.into_iter().take(take_waf).collect();
+            let access: Vec<_> = batch
+                .access
+                .into_iter()
+                .take(admission.take_access)
+                .collect();
+            let waf: Vec<_> = batch.waf.into_iter().take(admission.take_waf).collect();
+            let stream: Vec<_> = batch
+                .stream
+                .into_iter()
+                .take(admission.take_stream)
+                .collect();
             let outcome = tokio::task::spawn_blocking(move || {
                 // `stamped` is the id the SESSION proved. Nothing in
                 // the batch names a node (decision D2).
-                store.ingest(&stamped, &access, &waf, &[])
+                store.ingest(&stamped, &access, &waf, &stream)
             })
             .await
             .map_err(|e| format!("the telemetry ingest task failed: {e}"))??;
 
             lorica_api::metrics::inc_cluster_telemetry_ingested(
                 &node_id,
-                outcome.access + outcome.waf,
+                outcome.access + outcome.waf + outcome.stream,
             );
             Ok(lorica_cluster::TelemetryPushAck {
                 accepted_access: outcome.access,
                 accepted_waf: outcome.waf,
                 accepted_bans: ban_count,
-                retry_after_s: verdict.retry_after_s(),
+                retry_after_s: admission.retry_after_s,
                 access_cursor: batch.access_cursor,
                 waf_cursor: batch.waf_cursor,
                 accepted_audit,
                 audit_cursor: batch.audit_cursor,
+                accepted_stream: outcome.stream,
+                stream_cursor: batch.stream_cursor,
             })
         })
     }
@@ -1115,7 +1023,7 @@ impl SessionHandler for FleetHandlers {
                     if cert.key_pem.is_empty() {
                         continue;
                     }
-                    out.push(lorica_api::cluster::runtime::cert_bundle(&cert));
+                    out.push(cert_bundle(&cert));
                 }
                 Ok::<_, ApiError>(out)
             })
@@ -1616,6 +1524,19 @@ impl FleetPayloads {
                 );
             }
         }
+        // Streams are cut by the same resolution (Story 12.1), so an
+        // entry naming nobody is the same silent gap: a listener no
+        // node ever opens through it.
+        for stream in &config.streams {
+            for name in resolution.unresolvable(&stream.node_selector) {
+                warn!(
+                    stream_id = %stream.id,
+                    stream_name = %stream.name,
+                    selector_entry = %name,
+                    "node_selector entry resolves to no single node; this stream is delivered to nobody through it"
+                );
+            }
+        }
         Self {
             generation,
             fleet_hash,
@@ -1743,7 +1664,7 @@ fn spawn_drift_watch(
         };
         loop {
             tokio::time::sleep(DRIFT_CHECK_INTERVAL).await;
-            let report = match lorica_api::cluster::runtime::drift_report(&runtime, &store).await {
+            let report = match drift_report(&runtime, &store).await {
                 Ok(report) => report,
                 Err(e) => {
                     error!(error = %e, "cluster drift evaluation failed");
@@ -1842,10 +1763,81 @@ fn spawn_liveness_publisher(
     })
 }
 
+/// The facts one flush persists for each live session.
+fn live_node_facts(sessions: Vec<LiveSessionSnapshot>) -> Vec<LiveNodeFacts> {
+    sessions
+        .into_iter()
+        .map(|s| LiveNodeFacts {
+            node_id: s.node_id,
+            address: s.peer_addr.to_string(),
+            version: s.build_version,
+            schema_version: i64::from(s.schema_version),
+            // Story 9.4: the generation each node reports is
+            // persisted here too, so the drift view survives a
+            // control-plane restart and a disconnected node
+            // still has a last-known applied version.
+            applied_config_generation: i64::try_from(s.applied.generation).unwrap_or(i64::MAX),
+            applied_config_hash: s.applied.hash,
+            last_seen_at: DateTime::<Utc>::from_timestamp(
+                i64::try_from(s.last_seen_unix).unwrap_or(0),
+                0,
+            )
+            .unwrap_or_else(Utc::now),
+            // Story 12.1 D-4: a node fact the stream conflict check
+            // reads for a node that is offline too. `None`, a session
+            // that has not reported this time, keeps the stored value
+            // (`COALESCE`).
+            reserved_ports: s.reserved_ports.map(reserved_ports_of),
+        })
+        .collect()
+}
+
+/// A follower's validated report as the store and the conflict check
+/// hold it. Destructured, so a listener added to the report fails to
+/// compile here until `ReservedPorts` carries it.
+fn reserved_ports_of(report: ReportedPorts) -> ReservedPorts {
+    let ReportedPorts {
+        management,
+        http,
+        https,
+        cluster,
+        enrollment,
+        automation,
+    } = report;
+    ReservedPorts {
+        management,
+        http,
+        https,
+        cluster,
+        enrollment,
+        automation,
+    }
+}
+
+/// One flush: persist every live session's facts in one transaction
+/// and prune revoked serials whose certificate expired. Returns how
+/// many serials were pruned.
+async fn flush_session_facts(
+    runtime: &ControlPlaneRuntime,
+    store: &Arc<Mutex<ConfigStore>>,
+) -> Result<u32, ApiError> {
+    let facts = live_node_facts(runtime.control.sessions.snapshot());
+    db_blocking(store, move |store| {
+        if !facts.is_empty() {
+            store.touch_cluster_nodes(&facts).map_err(internal)?;
+        }
+        store
+            .prune_cluster_revoked_serials(Utc::now())
+            .map_err(internal)
+    })
+    .await
+}
+
 /// Persist live-session facts every [`FLUSH_INTERVAL`] in one
 /// transaction (AC #9's `last_seen_at`, `address`, `version`,
-/// `schema_version`) and prune revoked serials whose certificate
-/// expired (the CRL stays bounded by the live certificates).
+/// `schema_version`, Story 12.1's reserved ports) and prune revoked
+/// serials whose certificate expired (the CRL stays bounded by the
+/// live certificates).
 fn spawn_session_flush(
     runtime: Arc<ControlPlaneRuntime>,
     store: Arc<Mutex<ConfigStore>>,
@@ -1853,40 +1845,7 @@ fn spawn_session_flush(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(FLUSH_INTERVAL).await;
-            let facts: Vec<LiveNodeFacts> = runtime
-                .control
-                .sessions
-                .snapshot()
-                .into_iter()
-                .map(|s| LiveNodeFacts {
-                    node_id: s.node_id,
-                    address: s.peer_addr.to_string(),
-                    version: s.build_version,
-                    schema_version: i64::from(s.schema_version),
-                    // Story 9.4: the generation each node reports is
-                    // persisted here too, so the drift view survives a
-                    // control-plane restart and a disconnected node
-                    // still has a last-known applied version.
-                    applied_config_generation: i64::try_from(s.applied.generation)
-                        .unwrap_or(i64::MAX),
-                    applied_config_hash: s.applied.hash,
-                    last_seen_at: DateTime::<Utc>::from_timestamp(
-                        i64::try_from(s.last_seen_unix).unwrap_or(0),
-                        0,
-                    )
-                    .unwrap_or_else(Utc::now),
-                })
-                .collect();
-            let flushed = db_blocking(&store, move |store| {
-                if !facts.is_empty() {
-                    store.touch_cluster_nodes(&facts).map_err(internal)?;
-                }
-                store
-                    .prune_cluster_revoked_serials(Utc::now())
-                    .map_err(internal)
-            })
-            .await;
-            match flushed {
+            match flush_session_facts(&runtime, &store).await {
                 Ok(pruned) if pruned > 0 => {
                     info!(pruned, "expired revoked serials pruned from the CRL source");
                     if let Err(e) = runtime.refresh(&store).await {
@@ -2048,17 +2007,24 @@ pub(crate) async fn spawn_cluster_plane(
     let acceptor = Arc::new(SwappableAcceptor::new(Arc::new(operational_config)));
     let fleet_size = Arc::new(AtomicU32::new(0));
     let (token_liveness, liveness_rx) = watch::channel(0u32);
-    let control = Arc::new(ControlPlane::new(
-        ca,
-        &server_cert,
-        &server_key,
-        Arc::clone(&acceptor),
-        Arc::clone(&fleet_size),
-        token_liveness,
-        opts.auto_activate,
-        host,
-        env!("CARGO_PKG_VERSION"),
-    ));
+    let control = Arc::new(
+        ControlPlane::new(
+            ca,
+            &server_cert,
+            &server_key,
+            Arc::clone(&acceptor),
+            Arc::clone(&fleet_size),
+            token_liveness,
+            opts.auto_activate,
+            host,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_join_endpoints(lorica_cluster::JoinEndpoints::of(
+            host,
+            binds.operational.port(),
+            binds.enrollment.port(),
+        )),
+    );
     refresh_control_plane(&control, store)
         .await
         .map_err(|e| format!("cluster plane: {e}"))?;
@@ -2175,6 +2141,7 @@ pub(crate) async fn spawn_cluster_plane(
         tasks,
         handoff_listener,
         operational_bind: binds.operational,
+        enrollment_bind: binds.enrollment,
     }))
 }
 
@@ -2579,6 +2546,7 @@ mod tests {
             applied_config_hash: String::new(),
             cert_not_after: now + chrono::Duration::days(30),
             revoked_at: None,
+            reserved_ports: None,
         }
     }
 
@@ -2756,6 +2724,67 @@ mod tests {
             "the fleet identity is not any recipient's cut"
         );
         drop((a, b));
+    }
+
+    /// Story 12.1 D-4: the flush persists the reserved ports a session
+    /// holds, and a session that has not reported keeps the stored
+    /// value rather than erasing it, so a control-plane restart or a
+    /// reconnect never turns a reported node back into one the
+    /// conflict check refuses as unreported.
+    #[tokio::test]
+    async fn the_flush_persists_reported_ports_and_a_silent_session_keeps_them() {
+        let store = store_with_key();
+        let control = test_control(false);
+        let runtime = ControlPlaneRuntime::new(Arc::clone(&control));
+        add_node(&store, "id-a", "edge-a").await;
+        async fn stored_ports(store: &Arc<Mutex<ConfigStore>>) -> Option<ReservedPorts> {
+            store
+                .lock()
+                .await
+                .get_cluster_node("id-a")
+                .expect("read")
+                .expect("row")
+                .reserved_ports
+        }
+
+        let (session, far) = spawn_scripted_follower(&control, "id-a");
+        flush_session_facts(&runtime, &store).await.expect("flush");
+        assert_eq!(
+            stored_ports(&store).await,
+            None,
+            "nothing reported, nothing stored"
+        );
+
+        session.entry().record_reserved_ports(ReportedPorts {
+            management: 9443,
+            http: 8080,
+            https: 8443,
+            cluster: None,
+            enrollment: None,
+            automation: Some(9446),
+        });
+        flush_session_facts(&runtime, &store).await.expect("flush");
+        let expected = ReservedPorts {
+            management: 9443,
+            http: 8080,
+            https: 8443,
+            cluster: None,
+            enrollment: None,
+            automation: Some(9446),
+        };
+        assert_eq!(stored_ports(&store).await, Some(expected));
+
+        // A reconnect: the new session has not beaten yet.
+        drop((session, far));
+        let (session, far) = spawn_scripted_follower(&control, "id-a");
+        assert_eq!(session.entry().reserved_ports(), None);
+        flush_session_facts(&runtime, &store).await.expect("flush");
+        assert_eq!(
+            stored_ports(&store).await,
+            Some(expected),
+            "a session without a report keeps the stored ports"
+        );
+        drop((session, far));
     }
 
     /// The security half of the revocation contract under cancellation:

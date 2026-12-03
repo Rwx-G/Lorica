@@ -17,6 +17,9 @@ use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
+use lorica_config::models::{
+    default_compression_encodings, CompressionEncoding, DEFAULT_COMPRESSION_LEVEL,
+};
 use lorica_config::route_selection::{
     canonical_hostname, same_name, validate_hostname_syntax, HostnameShape, ROUTE_ALIAS_SHAPE,
     ROUTE_HOSTNAME_SHAPE, ROUTE_REDIRECT_HOSTNAME_SHAPE,
@@ -68,54 +71,13 @@ pub const BOT_CAPTCHA_ALPHABET_MAX: usize = 128;
 /// "single broad config can DoS the proxy" territory.
 pub const BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY: usize = 500;
 
-/// Validate a per-route `GeoIpConfig` for API acceptance. Country
-/// codes must be ISO 3166-1 alpha-2 (two ASCII letters, normalised to
-/// upper). Duplicates are collapsed. Allowlist mode rejects empty
-/// lists so an operator cannot accidentally block everything by
-/// leaving the country list blank after switching modes.
+/// Validate a per-route `GeoIpConfig` for API acceptance:
+/// [`GeoIpConfig::normalised`](lorica_config::models::GeoIpConfig::normalised),
+/// the rule streams are held to as well, its refusal a 400.
 fn validate_geoip(
     cfg: &lorica_config::models::GeoIpConfig,
 ) -> Result<lorica_config::models::GeoIpConfig, ApiError> {
-    use lorica_config::models::GeoIpMode;
-
-    let mut normalised: Vec<String> = Vec::with_capacity(cfg.countries.len());
-    for raw in &cfg.countries {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
-            return Err(ApiError::BadRequest(format!(
-                "geoip.countries: '{trimmed}' is not a valid ISO 3166-1 alpha-2 code"
-            )));
-        }
-        let upper = trimmed.to_ascii_uppercase();
-        if !normalised.contains(&upper) {
-            normalised.push(upper);
-        }
-    }
-
-    if cfg.mode == GeoIpMode::Allowlist && normalised.is_empty() {
-        return Err(ApiError::BadRequest(
-            "geoip.countries: allowlist mode with empty country list would block every request. \
-             Use denylist mode or add at least one country"
-                .into(),
-        ));
-    }
-
-    // Upper bound on the country list so an operator cannot paste a
-    // huge blob. 300 covers every ISO code twice over.
-    const MAX_COUNTRIES: usize = 300;
-    if normalised.len() > MAX_COUNTRIES {
-        return Err(ApiError::BadRequest(format!(
-            "geoip.countries: at most {MAX_COUNTRIES} entries allowed"
-        )));
-    }
-
-    Ok(lorica_config::models::GeoIpConfig {
-        mode: cfg.mode,
-        countries: normalised,
-    })
+    cfg.normalised().map_err(ApiError::BadRequest)
 }
 
 /// Validate a `BotProtectionConfig` for API acceptance (v1.4.0 Epic
@@ -427,7 +389,7 @@ pub(crate) fn validate_group_name(raw: &str) -> Result<String, ApiError> {
 /// happily and then deliver the route to no node at all.
 ///
 /// Returns the normalised list.
-fn validate_node_selector(
+pub(crate) fn validate_node_selector(
     raw: &[String],
     roster: Option<&[lorica_config::models::ClusterNode]>,
 ) -> Result<Vec<String>, ApiError> {
@@ -478,7 +440,7 @@ fn validate_node_selector(
 /// An operator also legitimately pins a route before the node it names
 /// has enrolled, and the control plane is the one place where "not in
 /// the roster" really means "nobody".
-async fn selector_roster(
+pub(crate) async fn selector_roster(
     state: &AppState,
 ) -> Result<Option<Vec<lorica_config::models::ClusterNode>>, ApiError> {
     if !matches!(
@@ -516,6 +478,7 @@ mod node_selector_validation_tests {
             applied_config_hash: String::new(),
             cert_not_after: now,
             revoked_at: None,
+            reserved_ports: None,
         }
     }
 
@@ -3035,6 +2998,14 @@ pub struct RouteResponse {
     pub cors_max_age_s: Option<i32>,
     /// Mirror of `Route.compression_enabled`.
     pub compression_enabled: bool,
+    /// Mirror of `Route.compression_encodings`, most preferred first.
+    pub compression_encodings: Vec<CompressionEncoding>,
+    /// Mirror of `Route.compression_gzip_level`.
+    pub compression_gzip_level: u32,
+    /// Mirror of `Route.compression_brotli_level`.
+    pub compression_brotli_level: u32,
+    /// Mirror of `Route.compression_zstd_level`.
+    pub compression_zstd_level: u32,
     /// Mirror of `Route.retry_attempts`.
     pub retry_attempts: Option<u32>,
     /// Mirror of `Route.cache_enabled`.
@@ -3250,8 +3221,18 @@ pub struct CreateRouteRequest {
     pub cors_allowed_methods: Option<Vec<String>>,
     /// CORS `Access-Control-Max-Age` (s).
     pub cors_max_age_s: Option<i32>,
-    /// Enable gzip / deflate response compression.
+    /// Compress eligible responses (`Route.compression_enabled`).
+    /// Default `false`.
     pub compression_enabled: Option<bool>,
+    /// The codings compression may use, most preferred first
+    /// (`Route.compression_encodings`). Default every coding, gzip first.
+    pub compression_encodings: Option<Vec<CompressionEncoding>>,
+    /// `Route.compression_gzip_level`. Default 6.
+    pub compression_gzip_level: Option<u32>,
+    /// `Route.compression_brotli_level`. Default 6.
+    pub compression_brotli_level: Option<u32>,
+    /// `Route.compression_zstd_level`. Default 6.
+    pub compression_zstd_level: Option<u32>,
     /// Idempotent-method retry count.
     pub retry_attempts: Option<u32>,
     /// Enable in-proxy response cache.
@@ -3337,6 +3318,66 @@ pub struct CreateRouteRequest {
     pub managed_by: Option<serde_json::Value>,
 }
 
+/// Refuse an IP allow or deny list holding an entry that is not an IP
+/// address or a CIDR. The proxy drops such an entry when it compiles the
+/// list, so a typo in a denylist would leave that client admitted.
+fn validate_ip_list(entries: &[String], field: &str) -> Result<(), ApiError> {
+    for entry in entries {
+        lorica_config::connection_filter::parse_cidr(entry)
+            .map_err(|reason| ApiError::BadRequest(format!("{field}: {reason}")))?;
+    }
+    Ok(())
+}
+
+/// Refuse a `security_headers` value that names no preset, built-in or
+/// custom. The proxy sends no security header at all for a name it
+/// cannot find, so a typo would silently strip them.
+async fn validate_security_headers_preset(state: &AppState, name: &str) -> Result<(), ApiError> {
+    if lorica_config::models::builtin_security_presets()
+        .iter()
+        .any(|preset| preset.name == name)
+    {
+        return Ok(());
+    }
+    let settings = db_blocking(&state.store, |store| store.get_global_settings()).await?;
+    if settings
+        .custom_security_presets
+        .iter()
+        .any(|preset| preset.name == name)
+    {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "security_headers: `{name}` names no built-in or custom security header preset"
+    )))
+}
+
+/// Refuse a route whose Basic auth names a user but holds no password
+/// hash. The proxy enforces Basic auth only with both, so such a row
+/// would show as protected while it lets every request through.
+fn validate_basic_auth_pair(route: &lorica_config::models::Route) -> Result<(), ApiError> {
+    if route.basic_auth_username.is_some() && route.basic_auth_password_hash.is_none() {
+        return Err(ApiError::BadRequest(
+            "basic_auth_password is required when basic_auth_username is set; clear the username to turn Basic auth off"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read a route patch field that tells an absent key from a JSON
+/// `null`: with `#[serde(default)]` an absent key stays `None`, and
+/// this makes a present key `Some`, `null` included (`Some(None)`).
+/// For the fields where 0 is a value in its own right, so it cannot
+/// also be the "clear" sentinel the other numeric fields use.
+fn absent_or_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// JSON body for `PUT /api/v1/routes/:id`. Only supplied fields are
 /// mutated ; every field is optional. Semantics mirror the matching
 /// [`lorica_config::models::Route`] field.
@@ -3419,12 +3460,26 @@ pub struct UpdateRouteRequest {
     pub cors_allowed_origins: Option<Vec<String>>,
     /// CORS `Access-Control-Allow-Methods` values.
     pub cors_allowed_methods: Option<Vec<String>>,
-    /// CORS `Access-Control-Max-Age` (s).
-    pub cors_max_age_s: Option<i32>,
-    /// Enable gzip / deflate response compression.
+    /// CORS `Access-Control-Max-Age` (s). Absent leaves it alone,
+    /// `null` clears it and `0` stores 0 (preflight not cached).
+    #[serde(default, deserialize_with = "absent_or_nullable")]
+    pub cors_max_age_s: Option<Option<i32>>,
+    /// Compress eligible responses (`Route.compression_enabled`).
+    /// `None` leaves alone.
     pub compression_enabled: Option<bool>,
-    /// Idempotent-method retry count.
-    pub retry_attempts: Option<u32>,
+    /// `Route.compression_encodings`, replaced whole. `None` leaves
+    /// alone.
+    pub compression_encodings: Option<Vec<CompressionEncoding>>,
+    /// `Route.compression_gzip_level`. `None` leaves alone.
+    pub compression_gzip_level: Option<u32>,
+    /// `Route.compression_brotli_level`. `None` leaves alone.
+    pub compression_brotli_level: Option<u32>,
+    /// `Route.compression_zstd_level`. `None` leaves alone.
+    pub compression_zstd_level: Option<u32>,
+    /// Retries after a failed attempt (`Route.retry_attempts`). Absent
+    /// leaves it alone, `null` clears it and `0` stores "never retry".
+    #[serde(default, deserialize_with = "absent_or_nullable")]
+    pub retry_attempts: Option<Option<u32>>,
     /// Enable in-proxy response cache.
     pub cache_enabled: Option<bool>,
     /// Default cache TTL (s).
@@ -3580,6 +3635,10 @@ pub(crate) fn route_to_response(
         cors_allowed_methods: route.cors_allowed_methods.clone(),
         cors_max_age_s: route.cors_max_age_s,
         compression_enabled: route.compression_enabled,
+        compression_encodings: route.compression_encodings.clone(),
+        compression_gzip_level: route.compression_gzip_level,
+        compression_brotli_level: route.compression_brotli_level,
+        compression_zstd_level: route.compression_zstd_level,
         retry_attempts: route.retry_attempts,
         cache_enabled: route.cache_enabled,
         cache_ttl_s: route.cache_ttl_s,
@@ -3947,6 +4006,15 @@ pub(crate) async fn create_route_as(
             validate_http_method(m.trim(), "cors_allowed_methods")?;
         }
     }
+    if let Some(ref entries) = body.ip_allowlist {
+        validate_ip_list(entries, "ip_allowlist")?;
+    }
+    if let Some(ref entries) = body.ip_denylist {
+        validate_ip_list(entries, "ip_denylist")?;
+    }
+    if let Some(ref preset) = body.security_headers {
+        validate_security_headers_preset(state, preset).await?;
+    }
     validate_route_numeric_bounds(
         body.connect_timeout_s,
         body.read_timeout_s,
@@ -3984,8 +4052,10 @@ pub(crate) async fn create_route_as(
     // On the blocking pool: an Argon2id hash on this worker would stall
     // every task scheduled on it for as long as the hash takes.
     let basic_auth_password_hash = match body.basic_auth_password.clone() {
-        Some(password) => Some(crate::auth::hash_password_off_worker(password).await?),
-        None => None,
+        Some(password) if !password.is_empty() => {
+            Some(crate::auth::hash_password_off_worker(password).await?)
+        }
+        _ => None,
     };
 
     let now = Utc::now();
@@ -4049,6 +4119,18 @@ pub(crate) async fn create_route_as(
         cors_allowed_methods: body.cors_allowed_methods.unwrap_or_default(),
         cors_max_age_s: body.cors_max_age_s,
         compression_enabled: body.compression_enabled.unwrap_or(false),
+        compression_encodings: body
+            .compression_encodings
+            .unwrap_or_else(default_compression_encodings),
+        compression_gzip_level: body
+            .compression_gzip_level
+            .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
+        compression_brotli_level: body
+            .compression_brotli_level
+            .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
+        compression_zstd_level: body
+            .compression_zstd_level
+            .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
         retry_attempts: body.retry_attempts,
         cache_enabled: body.cache_enabled.unwrap_or(false),
         cache_ttl_s: body.cache_ttl_s.unwrap_or(300),
@@ -4060,7 +4142,10 @@ pub(crate) async fn create_route_as(
         path_rules,
         return_status: body.return_status.filter(|&v| v != 0),
         sticky_session: body.sticky_session.unwrap_or(false),
-        basic_auth_username: body.basic_auth_username.clone(),
+        basic_auth_username: body
+            .basic_auth_username
+            .clone()
+            .filter(|username| !username.is_empty()),
         basic_auth_password_hash,
         stale_while_revalidate_s: body.stale_while_revalidate_s.unwrap_or(10),
         stale_if_error_s: body.stale_if_error_s.unwrap_or(60),
@@ -4153,6 +4238,10 @@ pub(crate) async fn create_route_as(
         updated_at: now,
     };
 
+    route
+        .validate_compression()
+        .map_err(ApiError::Unprocessable)?;
+    validate_basic_auth_pair(&route)?;
     route.canonicalise_names();
     guard.restore_withheld(None, &mut route)?;
     let backend_ids = body.backend_ids.unwrap_or_default();
@@ -4315,6 +4404,9 @@ pub(crate) async fn update_route_as(
     guard: crate::target::RouteGuard,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     refuse_client_managed_by(body.managed_by.as_ref())?;
+    if let Some(ref preset) = body.security_headers {
+        validate_security_headers_preset(state, preset).await?;
+    }
     // Read before the update closure takes the store lock, and only
     // when the patch actually touches the pinning.
     let node_roster = if body.node_selector.is_some() {
@@ -4520,10 +4612,10 @@ fn apply_route_patch(
         body.auto_ban_threshold,
         body.auto_ban_duration_s,
         body.return_status,
-        body.retry_attempts,
+        body.retry_attempts.flatten(),
         body.stale_while_revalidate_s,
         body.stale_if_error_s,
-        body.cors_max_age_s,
+        body.cors_max_age_s.flatten(),
         body.max_request_body_bytes,
     )?;
     validate_rate_limit_bounds(body.rate_limit_rps, body.rate_limit_burst)?;
@@ -4681,9 +4773,11 @@ fn apply_route_patch(
         };
     }
     if let Some(ip_allowlist) = body.ip_allowlist {
+        validate_ip_list(&ip_allowlist, "ip_allowlist")?;
         route.ip_allowlist = ip_allowlist;
     }
     if let Some(ip_denylist) = body.ip_denylist {
+        validate_ip_list(&ip_denylist, "ip_denylist")?;
         route.ip_denylist = ip_denylist;
     }
     if let Some(cors_allowed_origins) = body.cors_allowed_origins {
@@ -4699,21 +4793,25 @@ fn apply_route_patch(
         route.cors_allowed_methods = cors_allowed_methods;
     }
     if let Some(cors_max_age_s) = body.cors_max_age_s {
-        route.cors_max_age_s = if cors_max_age_s == 0 {
-            None
-        } else {
-            Some(cors_max_age_s)
-        };
+        route.cors_max_age_s = cors_max_age_s;
     }
     if let Some(compression_enabled) = body.compression_enabled {
         route.compression_enabled = compression_enabled;
     }
+    if let Some(encodings) = body.compression_encodings {
+        route.compression_encodings = encodings;
+    }
+    if let Some(level) = body.compression_gzip_level {
+        route.compression_gzip_level = level;
+    }
+    if let Some(level) = body.compression_brotli_level {
+        route.compression_brotli_level = level;
+    }
+    if let Some(level) = body.compression_zstd_level {
+        route.compression_zstd_level = level;
+    }
     if let Some(retry_attempts) = body.retry_attempts {
-        route.retry_attempts = if retry_attempts == 0 {
-            None
-        } else {
-            Some(retry_attempts)
-        };
+        route.retry_attempts = retry_attempts;
     }
     if let Some(cache_enabled) = body.cache_enabled {
         route.cache_enabled = cache_enabled;
@@ -4764,8 +4862,15 @@ fn apply_route_patch(
             Some(username.clone())
         };
     }
+    let basic_auth_patched =
+        body.basic_auth_username.is_some() || basic_auth_password_hash.is_some();
     if let Some(hash) = basic_auth_password_hash {
         route.basic_auth_password_hash = hash;
+    }
+    // Checked only when the patch touches Basic auth, so a row stored
+    // before the check existed can still take an unrelated edit.
+    if basic_auth_patched {
+        validate_basic_auth_pair(&route)?;
     }
     if let Some(swr) = body.stale_while_revalidate_s {
         route.stale_while_revalidate_s = swr;
@@ -4913,6 +5018,9 @@ fn apply_route_patch(
     if let Some(b) = body.case_insensitive_paths {
         route.case_insensitive_paths = b;
     }
+    route
+        .validate_compression()
+        .map_err(ApiError::Unprocessable)?;
     // Names the patch left as stored stay as stored, so the twin of a
     // name another route holds can still be switched off and edited
     // (`ConfigStore::update_route`); names it changed are canonical.

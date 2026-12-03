@@ -6,9 +6,14 @@ Thank you for considering contributing to Lorica! This document explains how to 
 
 ### Prerequisites
 
-- Rust 1.99.1. `rust-toolchain.toml` pins it for local builds and CI both, and rustup installs it on first use; do not override it locally, a version skew is exactly what the pin exists to prevent
+- Rust 1.100.1. `rust-toolchain.toml` pins it for local builds and CI both, and rustup installs it on first use; do not override it locally, a version skew is exactly what the pin exists to prevent
 - Node.js 22+ (for dashboard frontend; Vite 8 rejects Node 18)
 - Linux x86_64 (native builds) or Docker (for development on other platforms)
+- The GSS-API headers and libclang, for the AD CS client's bindings:
+  `libkrb5-dev` and `libclang-dev` (Debian/Ubuntu), `krb5-devel` and
+  `clang-devel` (Fedora/RHEL)
+- A C toolchain, `cmake` and `pkg-config`, for the crates that build native
+  code. CI's `Build binaries` job installs the full list, on AlmaLinux 9.
 
 ### Building
 
@@ -18,26 +23,89 @@ cd Lorica
 cargo build --release
 ```
 
-The Svelte frontend is compiled automatically during `cargo build` via `build.rs`.
+The binary is at `target/release/lorica`. The Svelte frontend is compiled
+automatically during `cargo build` via `build.rs`.
 
 ### Running Tests
 
 ```bash
-# All Rust tests, the product crates and the Pingora-forked ones
-# alike (README.md, "Running tests", gives the per-step figures; a
-# count written here would be stale by the next merge)
-cargo test
+# Every Rust test in the workspace
+cargo test --workspace
 
-# CI's test steps one by one, product crates, binary crate, forked
-# crates and their rustls build: the crate lists live in the workflow
+# The CI `Test` job's steps: the product crates, the binary crate with
+# `otel`, the Pingora-forked crates, and the forked crates' rustls build.
+# The crate lists live in the workflow; print them rather than copy them.
 grep -E '^\s+run: cargo test' .github/workflows/ci.yml
 
-# Frontend tests (Vitest)
-cd lorica-dashboard/frontend && npx vitest run
+# The cluster crate's integration binaries, including the frozen v1.7.0
+# wire corpus (every message's encoding, pinned)
+cargo test -p lorica-cluster --tests
+
+# Frontend and its gates
+cd lorica-dashboard/frontend && pnpm install --frozen-lockfile && pnpm run check && pnpm run lint && pnpm exec vitest run
 
 # E2E tests (Docker required)
 cd tests-e2e-docker && ./run.sh --build
 ```
+
+At 1.11.0 the two product-crate steps run 5005 Rust tests and the
+forked-crate step 939; the rustls build runs 605 more, most of them the
+default-feature tests of `lorica-core` and `lorica-lb` again with TLS on,
+so they are left out of the forked figure. The frontend suite is 1435
+Vitest cases across 94 files.
+
+The `lorica` binary crate carries 35 end-to-end binaries under
+`lorica/tests/` that drive a real Pingora `Server` against mock backends
+(mTLS, the certificate for a client dialing an IP, response rewriting, mirroring, forward auth, stale-while-revalidate,
+the connection pre-filter, canary and header routing, config reload, rate
+limits and their cross-worker sync, the circuit breaker, the downstream
+idle timeout, the timeouts of an upgraded tunnel, the RPC plane, PROXY
+protocol on the HTTP listeners and the TCP, UDP and TLS stream engines). They run as part of `cargo test -p lorica`.
+
+### Docker end-to-end suites
+
+`tests-e2e-docker/` spins Lorica up against real backend containers and
+drives every profile through the actual network stack. `./run.sh --build`
+runs them all in sequence; each `--skip-<profile>` flag drops one.
+
+| Profile | Assertions | What it proves |
+|---|---|---|
+| base (single-process) | 372 | routing, TLS, WAF, rate limits, cache, SLA, load tests, ACME challenge path, `/metrics` gated by default |
+| workers | 91 | the same under `--workers 2`: two-phase reload, cross-worker breaker, shmem auto-ban, metrics pull-on-scrape, forward-auth cache |
+| cert-export | 39 | PEM disk export, ACL, reapply, orphans |
+| ai-bot, ai-bot-workers | 52, 49 | AI crawler verdicts, robots.txt, verified-bot headers, in both modes |
+| rbac, rbac-workers | 37, 37 | per-role 403 matrix, user CRUD, session invalidation |
+| audit | 17 | the hash chain, tamper localisation, role floors |
+| hot-upgrade | 29 | signature verification, socket handover, rollback of a failing binary |
+| log-sinks | 23 | RFC 5424 syslog over TCP and OTLP logs, delivered to real collectors |
+| log-sinks-workers | 21 | the same sinks under `--workers 2`: frames from both worker PIDs reach the collector, and the supervisor's sent, truncated and dropped counters are the sum across workers |
+| acme | 15 | HTTP-01 and manual DNS-01 issuance against the Pebble fixture |
+| capture | 163 | two-phase matching from two source addresses, a 10 MiB body truncated at the cap while the upstream still receives all of it, credential headers and named query parameters redacted on every sink, a binary body round-tripping through base64, the per-rule budget and the TTL each self-disabling their rule, the recent-captures ring, and an `output.dir` that is read-only and then writable |
+| capture-workers | 160 + 50 | the same profile under `--workers 2`, sharing the 163 assertions above behind a flag rather than forking them (three become ranges, because a budget is spent per worker), plus what only worker mode can show: the per-rule budget overshooting its total by at most the worker count, the recent-captures ring answering 503 rather than an empty 200, all four sinks fed from inside a worker, and the counters aggregating across workers on `/metrics` |
+| cluster | 66 | a control plane and two followers (one in workers mode): enrollment, activation, replication, an HTTP-01 order validated through the selected follower, need-to-know key distribution, telemetry and audit fan-in, a load phase at 300 rps per follower, per-node SLA reads, break-glass, revocation |
+| automation | 104 | on the same fleet fixture, since the listener belongs to the control plane: the source allowlist refusing a foreign address before the TLS handshake, bearer-only authentication and the scope gate, the idempotent environment `PUT` with `If-Match`, hostname and backend-CIDR grants, the TTL reaper, the management API refusing to edit a managed row, GitLab ID tokens against a local issuer fixture with a replayed `jti` refused, and a follower refusing to open the listener at all |
+| cluster mcp phase | 13 | on the same fleet: a config-tier token minted by `lorica mcp token create --tier config` drives a route create and a route update through `lorica-mcp` on the control plane, each lands its audit row, and both followers converge on the route and on the changed WAF flag |
+| cluster restart + revocation | 22 | the same fleet across a process boundary: a follower re-opens its session unaided and keeps its generation, SLA history and served certificate; a restarted control plane reports its policy-state reset, takes its followers back and clears the flag after a round; then revocation, last because it is terminal for a node |
+| mcp | 53 | `lorica-mcp` spawned over stdio for each tier, with tokens minted by the real `lorica mcp token create --tier`: the tool list of each tier, one mutation and one refusal per mutating tier with their audit rows, a revocation mid-session, a token spanning two tiers refused at start (exit 78), and the audit chain verified at the end |
+| bot, bot-workers, geoip, rdns, otel, otel-workers | 29, 29, 16, 7, 16, 16 | bot challenges, country policy, rDNS bypass, OTLP traces; run individually with `docker compose --profile <name> run --rm <name>-smoke` |
+
+The two intentional gaps in the Docker harness are:
+
+- **mTLS client-cert handshake** (495 / 496 / 200 based on the
+  presented cert). The e2e container starts without any TLS certs
+  pre-loaded so the HTTPS listener on port 8443 is never built -
+  driving `curl --cert` needs a staged environment. The config
+  surface (CA PEM validation, `required` + `allowed_organizations`
+  hot-reload) is covered.
+- **Connection pre-filter TCP drop** (scanner IP refused at
+  `accept()` before TLS). The test-runner sits on the same Docker
+  network as Lorica, so any CIDR that would cover a real scanner
+  also covers the runner - asserting the drop from inside would be
+  self-blocking. The config round-trip (valid CIDR accepted, garbage
+  rejected 400) is covered.
+
+Validate both manually on staging when touching the surrounding
+code paths.
 
 ## Development Workflow
 
@@ -101,7 +169,7 @@ If your change adds a feature, fixes a bug, or changes behavior, update `CHANGEL
 
 ## Architecture
 
-Lorica is a Rust workspace with 34 crates. See [FORK.md](FORK.md) for the Pingora fork lineage and [README.md](README.md) for the architecture overview.
+Lorica is a Rust workspace with 36 crates. See [FORK.md](FORK.md) for the Pingora fork lineage and [docs/architecture/source-tree.md](docs/architecture/source-tree.md) for what each crate does.
 
 ### Key Directories
 

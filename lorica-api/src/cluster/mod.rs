@@ -1,18 +1,20 @@
 //! Cluster registry endpoints (Story 9.3 AC #5/#10/#13/#14, plus the
 //! token-minting surface Story 9.7's dialog needs). The fleet runtime
 //! rule (store first, serialized refresh, then the session registry)
-//! lives in [`runtime`], a public module the control-plane binary
-//! imports by name; the handlers here only call it and audit.
+//! lives in `lorica_fleet::runtime`, which the control-plane binary
+//! composes too; the handlers here only call it and audit, and
+//! [`boundary`] holds what this crate adds around it.
 //!
 //! Role floors live in the authorize middleware: token endpoints and
 //! every node mutation are SuperAdmin, `status` is Viewer+, and every
 //! other read is Operator+ (fleet reads carry cross-node data).
 
-pub mod runtime;
+pub mod boundary;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,17 +23,25 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use lorica_cluster::{leaf_spki_sha256, token, ClusterRequest, ControlPlane, LiveSessionSnapshot};
-use lorica_config::models::{ClusterNode, JoinToken, NodeStatus, Role, TokenState};
+use lorica_cluster::{
+    leaf_spki_sha256, token, ClusterRequest, ControlPlane, LiveSessionSnapshot, StreamPlaneReport,
+    MAX_STREAM_PLANE_BINDINGS,
+};
+use lorica_config::models::{
+    binds_here, ClusterNode, JoinToken, NodeRole, NodeStatus, Role, Stream, StreamProtocol,
+    TokenState,
+};
+use lorica_stream::{BindFailureKind, BindStateKind};
 use serde::{Deserialize, Serialize};
 
-use crate::cluster_telemetry_store::{FleetQuery, DEFAULT_PAGE, MAX_PAGE};
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
+use crate::stream_budget::{listed_state, ReportedBindings};
+use lorica_fleet::telemetry_store::{FleetQuery, DEFAULT_PAGE, MAX_PAGE};
 
-pub use runtime::{ClusterRuntime, ControlPlaneRuntime, FollowerRuntime};
+pub use lorica_fleet::{ClusterRuntime, ControlPlaneRuntime, FollowerRuntime};
 
 /// Default join-token lifetime.
 pub const DEFAULT_TOKEN_TTL_S: u64 = 3600;
@@ -62,19 +72,32 @@ pub(crate) fn control_plane_for_reads(state: &AppState) -> Result<Arc<ControlPla
     control_plane(state)
 }
 
+/// The fan-in database, for a fleet read elsewhere in the crate (the
+/// stream log takes `?node=`, Story 12.9 D-i): 409 off a control plane,
+/// 500 when the database could not be opened, as the fan-in endpoints
+/// here answer.
+pub(crate) fn fleet_telemetry_for_reads(
+    state: &AppState,
+) -> Result<Arc<lorica_fleet::telemetry_store::ClusterTelemetryStore>, ApiError> {
+    control_plane_runtime(state)?
+        .telemetry
+        .clone()
+        .ok_or_else(|| ApiError::Internal("the cluster telemetry database is not open".into()))
+}
+
 fn control_plane(state: &AppState) -> Result<Arc<ControlPlane>, ApiError> {
     Ok(Arc::clone(&control_plane_runtime(state)?.control))
 }
 
 /// The audit row a detached unit owes its change if it panics; see
-/// [`runtime::OwedAudit`].
+/// [`boundary::OwedAudit`].
 fn owed_audit(
     state: &AppState,
     ctx: &crate::audit::AuditContext,
     action: &'static str,
     target: (&'static str, String),
-) -> runtime::OwedAudit {
-    runtime::OwedAudit {
+) -> boundary::OwedAudit {
+    boundary::OwedAudit {
         log_store: state.log_store.clone(),
         ctx: ctx.clone(),
         action,
@@ -179,7 +202,7 @@ pub async fn mint_token(
     // kind of hole, because it is a credential.
     const ACTION: &str = "cluster.token.mint";
     let owed = owed_audit(&state, &audit_ctx, ACTION, ("cluster_token", String::new()));
-    let response = runtime::detached_audited("token mint", owed, async move {
+    let response = boundary::detached_audited("token mint", owed, async move {
         let bound_node_name = body.node_name.clone();
         let bound_source_cidr = body.source_cidr.clone();
         let minted = db_blocking(&state.store, move |store| {
@@ -205,7 +228,7 @@ pub async fn mint_token(
         })
         .await?;
 
-        let live = runtime::publish_token_liveness(&control, &state.store).await;
+        let live = lorica_fleet::runtime::publish_token_liveness(&control, &state.store).await;
         if let Ok(live) = &live {
             tracing::warn!(
                 public_id = %minted.public_id,
@@ -281,7 +304,7 @@ pub async fn revoke_token(
         ACTION,
         ("cluster_token", public_id.clone()),
     );
-    runtime::detached_audited("token revocation", owed, async move {
+    boundary::detached_audited("token revocation", owed, async move {
         let id = public_id.clone();
         let revoked = db_blocking(&state.store, move |store| {
             store
@@ -294,7 +317,7 @@ pub async fn revoke_token(
                 "no unused token with this public id".into(),
             ));
         }
-        let live = runtime::publish_token_liveness(&control, &state.store).await;
+        let live = lorica_fleet::runtime::publish_token_liveness(&control, &state.store).await;
         crate::audit::record(
             &state,
             &audit_ctx,
@@ -348,6 +371,339 @@ impl From<&lorica_cluster::NodeResources> for NodeResourcesResponse {
     }
 }
 
+/// A stream a node binds once it is active (Story 12.2 D-i): the
+/// enrollment preview's `stream_ports`, and the stream list the fleet
+/// view's bind states are read against.
+///
+/// `port_first` and `port_last`, as the stream resource carries them,
+/// rather than a list of ports: a range is up to 1,024 ports and its
+/// two ends say all of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StreamPortsEntry {
+    /// The stream's id.
+    pub id: String,
+    /// The stream's name.
+    pub name: String,
+    /// `tcp` or `udp`.
+    pub protocol: StreamProtocol,
+    /// The address the node will listen on.
+    pub listen_address: IpAddr,
+    /// First port of the range.
+    pub port_first: u16,
+    /// Last port of the range, `port_first` for a single port.
+    pub port_last: u16,
+}
+
+impl StreamPortsEntry {
+    fn of(stream: &Stream) -> Self {
+        StreamPortsEntry {
+            id: stream.id.clone(),
+            name: stream.name.clone(),
+            protocol: stream.protocol,
+            listen_address: stream.listen_address,
+            port_first: stream.port_first,
+            port_last: stream.port_last,
+        }
+    }
+}
+
+/// Every stream `node` binds once active: the enabled streams its
+/// selector names and the fleet-wide ones, by `binds_here`, the rule
+/// the node's own stream plane binds by. Empty for a revoked node,
+/// which binds nothing the fleet gives it.
+///
+/// Fleet-wide streams are listed, unlike in `selected_for_hostnames`:
+/// a port a node opens is a perimeter change whether one node or all of
+/// them open it, and that is what an operator approving a node decides.
+pub(crate) fn stream_ports(node: &ClusterNode, streams: &[Stream]) -> Vec<StreamPortsEntry> {
+    if node.status == NodeStatus::Revoked {
+        return Vec::new();
+    }
+    let role = NodeRole::Follower {
+        node_name: &node.name,
+    };
+    streams
+        .iter()
+        .filter(|s| binds_here(s, role))
+        .map(StreamPortsEntry::of)
+        .collect()
+}
+
+/// One stream's bind state on one node, as the control plane reads it
+/// from the node's report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeBindState {
+    /// `pending` or `failed` as the node reported it, `bound` for a
+    /// targeted stream an in-sync node did not list, `unknown` for one
+    /// it did not list while it drifts or after its list was cut, for a
+    /// node that has not reported, or for a state only a newer node
+    /// knows.
+    pub state: BindStateKind,
+    /// `failed` only: why. A kind this build does not know is `other`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// `failed` only: the OS error's text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_error: Option<String>,
+    /// `failed` only: the port that failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// `failed` only: when the binding entered the failed state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+}
+
+impl NodeBindState {
+    fn without_detail(state: BindStateKind) -> Self {
+        NodeBindState {
+            state,
+            kind: None,
+            os_error: None,
+            port: None,
+            since: None,
+        }
+    }
+
+    fn listed(binding: &lorica_cluster::StreamBindingReport) -> Self {
+        let state = listed_state(binding);
+        if state != BindStateKind::Failed {
+            return Self::without_detail(state);
+        }
+        NodeBindState {
+            state,
+            kind: Some(
+                BindFailureKind::from_name(&binding.kind)
+                    .unwrap_or(BindFailureKind::Other)
+                    .as_str(),
+            ),
+            os_error: Some(binding.os_error.clone()),
+            port: u16::try_from(binding.port).ok().filter(|p| *p != 0),
+            since: i64::try_from(binding.failed_since_ms)
+                .ok()
+                .and_then(DateTime::<Utc>::from_timestamp_millis),
+        }
+    }
+}
+
+/// The state of `stream_id`, a stream this control plane expects the
+/// node to bind, from the node's `report` (`None` before one) and its
+/// drift verdict (Story 12.10 D-d). The one rule the fleet view's
+/// bindings and `GET /api/v1/streams/status` read a node by: a listed
+/// binding is in the state listed; an unlisted one is bound while the
+/// node is in sync and its list whole, as [`ReportedBindings`] reads it;
+/// without a report nothing can be vouched for.
+pub(crate) fn node_bind_state(
+    report: Option<&StreamPlaneReport>,
+    drifted: bool,
+    stream_id: &str,
+) -> NodeBindState {
+    let Some(report) = report else {
+        return NodeBindState::without_detail(BindStateKind::Unknown);
+    };
+    let reported = ReportedBindings::new(report, drifted);
+    match reported.listed(stream_id) {
+        Some(binding) => NodeBindState::listed(binding),
+        None => NodeBindState::without_detail(reported.state_of(stream_id)),
+    }
+}
+
+/// One binding that is not bound on a node, as the fleet view shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeStreamBinding {
+    /// The stream's id.
+    pub stream_id: String,
+    /// The stream's name in this control plane's configuration, `null`
+    /// for a stream it no longer holds (a node still reporting one
+    /// deleted since).
+    pub stream_name: Option<String>,
+    /// The binding's state.
+    #[serde(flatten)]
+    pub bind: NodeBindState,
+}
+
+/// A node's stream plane as the fleet view shows it (Story 12.2 D-i,
+/// Story 12.10 AC #4): with `stream_ports`, each stream's bind state on
+/// the node. A stream of `stream_ports` absent from `bindings` is bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeStreamPlane {
+    /// Bindings the node holds bound.
+    pub bound_count: u32,
+    /// The node's stream listening sockets, one per port.
+    pub listen_sockets_used: u64,
+    /// Every binding that is not bound, at most
+    /// [`MAX_STREAM_PLANE_BINDINGS`]: what the node reported, and while
+    /// the node drifts, `unknown` for each stream it should bind and
+    /// did not list.
+    pub bindings: Vec<NodeStreamBinding>,
+    /// More bindings were not bound than `bindings` holds.
+    pub truncated: bool,
+    /// The node's fd limit; withheld from Viewers, like `resources`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fd_limit: Option<u64>,
+    /// Workers on the node; withheld from Viewers, like `resources`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_count: Option<u32>,
+}
+
+/// The fleet view of a node's `report`, against the streams this
+/// control plane expects it to bind (`targeted`, its `stream_ports`),
+/// `drifted` its drift verdict, as `role` may see it. `names` holds
+/// the name of every stream this control plane stores, by id: a node
+/// may list a binding for a stream it no longer targets, or one
+/// deleted since.
+///
+/// Under drift a targeted stream the node did not list cannot be
+/// vouched for: the node may not hold it yet. It is listed `unknown`
+/// rather than read as bound.
+pub(crate) fn stream_plane_view(
+    report: &StreamPlaneReport,
+    targeted: &[StreamPortsEntry],
+    names: &HashMap<&str, &str>,
+    drifted: bool,
+    role: Role,
+) -> NodeStreamPlane {
+    let reported = ReportedBindings::new(report, drifted);
+    let named = |stream_id: &str, bind: NodeBindState| NodeStreamBinding {
+        stream_id: stream_id.to_string(),
+        stream_name: names.get(stream_id).map(|name| (*name).to_string()),
+        bind,
+    };
+    let mut bindings: Vec<NodeStreamBinding> = report
+        .bindings
+        .iter()
+        .map(|binding| named(&binding.stream_id, NodeBindState::listed(binding)))
+        .collect();
+    if drifted {
+        bindings.extend(
+            targeted
+                .iter()
+                .filter(|s| reported.listed(&s.id).is_none())
+                .map(|s| named(&s.id, node_bind_state(Some(report), drifted, &s.id))),
+        );
+    }
+    let truncated = report.truncated || bindings.len() > MAX_STREAM_PLANE_BINDINGS;
+    bindings.truncate(MAX_STREAM_PLANE_BINDINGS);
+    let budget = role >= Role::Operator;
+    NodeStreamPlane {
+        bound_count: report.bound_count,
+        listen_sockets_used: report.listen_sockets_used,
+        bindings,
+        truncated,
+        fd_limit: budget.then_some(report.fd_limit),
+        worker_count: budget.then_some(report.worker_count),
+    }
+}
+
+/// The stored streams, for the fleet view and the enrollment preview.
+///
+/// A read failure degrades both to "no stream" rather than failing the
+/// roster, as `selected_hostnames` does, and says so in the journal,
+/// since an empty `stream_ports` reads as a node that opens no port.
+fn streams_for_review(store: &lorica_config::ConfigStore) -> Vec<Stream> {
+    store.list_streams().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "cluster roster: streams unreadable; stream_ports shown empty");
+        Vec::new()
+    })
+}
+
+/// The control plane's open sessions, by node id.
+fn live_sessions(control: &ControlPlane) -> HashMap<String, LiveSessionSnapshot> {
+    control
+        .sessions
+        .snapshot()
+        .into_iter()
+        .map(|s| (s.node_id.clone(), s))
+        .collect()
+}
+
+/// The drift verdict of `node`, from its open session when it has one.
+fn drift_of(
+    control: &ControlPlane,
+    node: &ClusterNode,
+    session: Option<&LiveSessionSnapshot>,
+) -> lorica_fleet::runtime::DriftVerdict {
+    lorica_fleet::runtime::evaluate_drift(
+        &control.expected_config_version(&node.node_id),
+        node.applied_config_generation,
+        &node.applied_config_hash,
+        session.map(|s| &s.applied),
+    )
+}
+
+/// One node's bind state of one stream, as `GET /api/v1/streams/status`
+/// lists it (Story 12.10 D-d).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StreamNodeState {
+    /// The node's id.
+    pub node_id: String,
+    /// The node's name.
+    pub node_name: String,
+    /// The stream's state on the node.
+    #[serde(flatten)]
+    pub bind: NodeBindState,
+}
+
+/// What this control plane holds of an enrolled node's stream plane.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NodeStreamSight<'a> {
+    /// The node's roster row.
+    pub(crate) node: &'a ClusterNode,
+    /// The report its open session last carried, `None` while it has
+    /// none (offline, or connected and not reported yet).
+    pub(crate) report: Option<&'a StreamPlaneReport>,
+    /// Its drift verdict.
+    pub(crate) drifted: bool,
+}
+
+/// Each stream's state on every active node that binds it, by stream id
+/// and each list by node name: the nodes of `stream_ports`, read by
+/// [`node_bind_state`]. A pending node binds nothing yet and a revoked
+/// one nothing at all, so neither is listed.
+pub(crate) fn stream_node_states(
+    sights: &[NodeStreamSight<'_>],
+    streams: &[Stream],
+) -> HashMap<String, Vec<StreamNodeState>> {
+    let mut active: Vec<&NodeStreamSight<'_>> = sights
+        .iter()
+        .filter(|s| s.node.status == NodeStatus::Active)
+        .collect();
+    active.sort_by(|a, b| a.node.name.cmp(&b.node.name));
+    let mut states: HashMap<String, Vec<StreamNodeState>> = HashMap::new();
+    for sight in active {
+        for target in stream_ports(sight.node, streams) {
+            let bind = node_bind_state(sight.report, sight.drifted, &target.id);
+            states.entry(target.id).or_default().push(StreamNodeState {
+                node_id: sight.node.node_id.clone(),
+                node_name: sight.node.name.clone(),
+                bind,
+            });
+        }
+    }
+    states
+}
+
+/// [`stream_node_states`] over the roster `nodes`, each read from its
+/// open session on `control`.
+pub(crate) fn fleet_stream_states(
+    control: &ControlPlane,
+    nodes: &[ClusterNode],
+    streams: &[Stream],
+) -> HashMap<String, Vec<StreamNodeState>> {
+    let live = live_sessions(control);
+    let sights: Vec<NodeStreamSight<'_>> = nodes
+        .iter()
+        .map(|node| {
+            let session = live.get(&node.node_id);
+            NodeStreamSight {
+                node,
+                report: session.and_then(|s| s.stream_plane.as_ref()),
+                drifted: drift_of(control, node, session).drifted,
+            }
+        })
+        .collect();
+    stream_node_states(&sights, streams)
+}
+
 /// JSON shape of a registered node: the registry row plus the live
 /// session facts.
 #[derive(Debug, Serialize)]
@@ -369,7 +725,7 @@ pub struct NodeResponse {
     /// one for a divergence that kept the generation and changed the
     /// hash (backlog #71).
     #[serde(flatten)]
-    pub drift: crate::cluster::runtime::DriftVerdict,
+    pub drift: lorica_fleet::runtime::DriftVerdict,
     /// The live session's peer address, when connected.
     pub session_peer: Option<String>,
     /// Unix seconds of the live session's last activity.
@@ -412,6 +768,15 @@ pub struct NodeResponse {
     /// house convention that carries the roster's other columns does
     /// not carry it by default.
     pub resources: Option<NodeResourcesResponse>,
+    /// The node's stream plane as its heartbeat last reported it, or
+    /// `null` from a node that has sent no report on its current
+    /// session (Story 12.2 D-i). Session state, like `resources`; its
+    /// fd figures are withheld from a Viewer for the same reason.
+    pub stream_plane: Option<NodeStreamPlane>,
+    /// Every stream this node binds once active (Story 12.2 D-i, AC #9):
+    /// the ports approving a pending node opens on it, and the streams
+    /// the fleet view reads `stream_plane` against.
+    pub stream_ports: Vec<StreamPortsEntry>,
 }
 
 fn node_responses(
@@ -419,27 +784,26 @@ fn node_responses(
     nodes: Vec<ClusterNode>,
     selected: &HashMap<String, Vec<String>>,
     certificates: &BTreeMap<String, Vec<String>>,
+    streams: &[Stream],
     role: Role,
 ) -> Vec<NodeResponse> {
-    let live: HashMap<String, LiveSessionSnapshot> = control
-        .sessions
-        .snapshot()
-        .into_iter()
-        .map(|s| (s.node_id.clone(), s))
+    let live = live_sessions(control);
+    let names: HashMap<&str, &str> = streams
+        .iter()
+        .map(|s| (s.id.as_str(), s.name.as_str()))
         .collect();
     nodes
         .into_iter()
         .map(|node| {
             let session = live.get(&node.node_id);
-            let expected = control.expected_config_version(&node.node_id);
-            let drift = crate::cluster::runtime::evaluate_drift(
-                &expected,
-                node.applied_config_generation,
-                &node.applied_config_hash,
-                session.map(|s| &s.applied),
-            );
+            let drift = drift_of(control, &node, session);
+            let stream_ports = stream_ports(&node, streams);
             NodeResponse {
                 connected: session.is_some(),
+                stream_plane: session.and_then(|s| s.stream_plane.as_ref()).map(|report| {
+                    stream_plane_view(report, &stream_ports, &names, drift.drifted, role)
+                }),
+                stream_ports,
                 drift,
                 session_peer: session.map(|s| s.peer_addr.to_string()),
                 session_last_seen_unix: session.map(|s| s.last_seen_unix),
@@ -489,7 +853,7 @@ fn selected_hostnames(
 /// `Conflict` off a control plane, or the store's error.
 pub(crate) async fn roster(state: &AppState, role: Role) -> Result<Vec<NodeResponse>, ApiError> {
     let control = control_plane(state)?;
-    let (nodes, selected, certificates) = db_blocking(&state.store, |store| {
+    let (nodes, selected, certificates, streams) = db_blocking(&state.store, |store| {
         let nodes = store
             .list_cluster_nodes()
             .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -501,7 +865,7 @@ pub(crate) async fn roster(state: &AppState, role: Role) -> Result<Vec<NodeRespo
         // whose advisory column is short. The list is advisory; the
         // push path resolves entitlement itself.
         let certificates = store.certificates_by_node().unwrap_or_default();
-        Ok::<_, ApiError>((nodes, selected, certificates))
+        Ok::<_, ApiError>((nodes, selected, certificates, streams_for_review(store)))
     })
     .await?;
     Ok(node_responses(
@@ -509,6 +873,7 @@ pub(crate) async fn roster(state: &AppState, role: Role) -> Result<Vec<NodeRespo
         nodes,
         &selected,
         &certificates,
+        &streams,
         role,
     ))
 }
@@ -526,17 +891,24 @@ pub(crate) async fn one_node(
     id: String,
 ) -> Result<NodeResponse, ApiError> {
     let control = control_plane(state)?;
-    let (node, selected, certificates) = db_blocking(&state.store, move |store| {
+    let (node, selected, certificates, streams) = db_blocking(&state.store, move |store| {
         let node = store
             .get_cluster_node(&id)
             .map_err(|e| ApiError::Internal(e.to_string()))?
             .ok_or_else(|| ApiError::NotFound("node not found".into()))?;
         let selected = selected_hostnames(store, std::slice::from_ref(&node));
         let certificates = store.certificates_by_node().unwrap_or_default();
-        Ok::<_, ApiError>((node, selected, certificates))
+        Ok::<_, ApiError>((node, selected, certificates, streams_for_review(store)))
     })
     .await?;
-    let mut responses = node_responses(&control, vec![node], &selected, &certificates, role);
+    let mut responses = node_responses(
+        &control,
+        vec![node],
+        &selected,
+        &certificates,
+        &streams,
+        role,
+    );
     Ok(responses.remove(0))
 }
 
@@ -575,10 +947,10 @@ pub async fn activate_node(
     // row accounts for.
     const ACTION: &str = "cluster.node.activate";
     let owed = owed_audit(&state, &audit_ctx, ACTION, ("cluster_node", id.clone()));
-    let (node, selected, certificates) =
-        runtime::detached_audited("activation", owed, async move {
+    let (node, selected, certificates, streams) =
+        boundary::detached_audited("activation", owed, async move {
             let node_id = id.clone();
-            let (node, selected, certificates) = db_blocking(&state.store, move |store| {
+            let (node, selected, certificates, streams) = db_blocking(&state.store, move |store| {
                 let before = store
                     .get_cluster_node(&node_id)
                     .map_err(|e| ApiError::Internal(e.to_string()))?
@@ -598,7 +970,7 @@ pub async fn activate_node(
                     .ok_or_else(|| ApiError::NotFound("node not found".into()))?;
                 let selected = selected_hostnames(store, std::slice::from_ref(&node));
                 let certificates = store.certificates_by_node().unwrap_or_default();
-                Ok::<_, ApiError>((node, selected, certificates))
+                Ok::<_, ApiError>((node, selected, certificates, streams_for_review(store)))
             })
             .await?;
             // Awaited: the response says `active`, and a pending session must
@@ -606,22 +978,44 @@ pub async fn activate_node(
             let refreshed = runtime.refresh(&state.store).await;
             // Recorded before a refresh failure is surfaced: the row is
             // active either way, and the next refresh admits the node.
+            //
+            // The streams the node starts binding ride the row (Story
+            // 12.2 AC #9): activation is when a node that matches a
+            // stream's selector at enrollment starts receiving it, so the
+            // control plane's own chain says which ports the operator
+            // approved, before the node's `stream.bind` rows fan in.
             crate::audit::record(
                 &state,
                 &audit_ctx,
                 ACTION,
                 ("cluster_node", &id),
                 None,
-                Some(&serde_json::json!({ "status": "active", "name": node.name })),
+                Some(&activation_payload(&node, &streams)),
             )
             .await;
             refreshed?;
-            Ok::<_, ApiError>((node, selected, certificates))
+            Ok::<_, ApiError>((node, selected, certificates, streams))
         })
         .await??;
-    let mut responses =
-        node_responses(&control, vec![node], &selected, &certificates, session.role);
+    let mut responses = node_responses(
+        &control,
+        vec![node],
+        &selected,
+        &certificates,
+        &streams,
+        session.role,
+    );
     Ok(json_data(responses.remove(0)))
+}
+
+/// The `after` of a `cluster.node.activate` row: the new status, the
+/// node's name, and the streams it binds from now on.
+fn activation_payload(node: &ClusterNode, streams: &[Stream]) -> serde_json::Value {
+    serde_json::json!({
+        "status": "active",
+        "name": node.name,
+        "stream_ports": stream_ports(node, streams),
+    })
 }
 
 /// What `DELETE /api/v1/cluster/nodes/{id}` answers.
@@ -647,6 +1041,27 @@ pub struct RevokeNodeResponse {
     /// keeps its copy. Empty on a retry, because a revoked node is
     /// entitled to nothing; the first call's audit row has the list.
     pub certificates_to_reissue: Vec<String>,
+    /// Whether the revocation list and the acceptor built over it were
+    /// refreshed. `false` when that refresh failed: the row is revoked,
+    /// the session ended and the roster refuses the node, but the
+    /// acceptor may still admit its certificate at the TLS layer until a
+    /// retry succeeds. Answered rather than turned into an error, because
+    /// the list above is only on the first call and an error would lose
+    /// it; the failure's detail is in the journal and the audit row.
+    pub revocation_list_refreshed: bool,
+}
+
+impl RevokeNodeResponse {
+    fn of(node_id: String, outcome: lorica_fleet::runtime::RevokeOutcome) -> Self {
+        RevokeNodeResponse {
+            node_id,
+            name: outcome.node.name,
+            newly_revoked: outcome.newly_revoked,
+            session_ended: outcome.session_ended,
+            certificates_to_reissue: outcome.certificates_to_reissue,
+            revocation_list_refreshed: outcome.refresh_error.is_none(),
+        }
+    }
 }
 
 /// DELETE /api/v1/cluster/nodes/{id} - revoke (SuperAdmin, AC #7):
@@ -655,7 +1070,9 @@ pub struct RevokeNodeResponse {
 /// revoked node re-runs the CRL rebuild and the session kill, so a
 /// half-applied first attempt can be retried; only an absent node is
 /// 404. A refresh failure is audited (the row flip and the session
-/// kill happened) and then answered 500, so the operator retries.
+/// kill happened) and answered with `revocation_list_refreshed: false`
+/// beside the certificates to re-issue, which a retry would no longer
+/// list; the operator retries.
 ///
 /// Answers 200 with [`RevokeNodeResponse`] rather than 204, because
 /// the list of certificates to re-issue is the part of a revocation
@@ -670,16 +1087,16 @@ pub async fn revoke_node(
     let runtime = control_plane_runtime(&state)?;
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     let node_id = id.clone();
-    // `runtime::revoke_node` already finishes the enforcement whatever
+    // `lorica_fleet::runtime::revoke_node` already finishes the enforcement whatever
     // happens to its caller. The journal line and the audit row ride in
     // the same detached unit, or a client that disconnected after the
     // row flipped would leave a revocation that took effect with no
     // trace in the tamper-evident trail.
     const ACTION: &str = "cluster.node.revoke";
     let owed = owed_audit(&state, &audit_ctx, ACTION, ("cluster_node", id.clone()));
-    let outcome = runtime::detached_audited("revocation record", owed, async move {
+    let outcome = boundary::detached_audited("revocation record", owed, async move {
         let Some(outcome) =
-            runtime::revoke_node(&runtime, &state.store, &node_id, Utc::now()).await?
+            lorica_fleet::runtime::revoke_node(&runtime, &state.store, &node_id, Utc::now()).await?
         else {
             return Ok::<_, ApiError>(None);
         };
@@ -714,16 +1131,7 @@ pub async fn revoke_node(
     })
     .await??
     .ok_or_else(|| ApiError::NotFound("node not found".into()))?;
-    if let Some(refresh_error) = outcome.refresh_error {
-        return Err(refresh_error.into());
-    }
-    Ok(json_data(RevokeNodeResponse {
-        node_id: id,
-        name: outcome.node.name,
-        newly_revoked: outcome.newly_revoked,
-        session_ended: outcome.session_ended,
-        certificates_to_reissue: outcome.certificates_to_reissue,
-    }))
+    Ok(json_data(RevokeNodeResponse::of(id, outcome)))
 }
 
 // ---- Status and leave ----
@@ -758,8 +1166,15 @@ pub struct ClusterStatusResponse {
     pub node_id: Option<String>,
     /// This node's name (follower).
     pub node_name: Option<String>,
-    /// The control plane dialed (follower).
+    /// The control plane's operational `host:port`: on a follower the
+    /// one it dials, on a control plane the one it advertises to joining
+    /// nodes (`--cluster-advertise` and the `--cluster-listen` port),
+    /// `None` there when it advertises no dialable host.
     pub control_plane: Option<String>,
+    /// The enrollment listener a joining node dials (control plane),
+    /// only when it is not the operational port + 1 that
+    /// `lorica cluster join` derives.
+    pub enrollment: Option<String>,
     /// `connected` / `disconnected` (follower).
     pub connection_state: Option<&'static str>,
     /// The live session's generation (follower).
@@ -815,6 +1230,7 @@ pub async fn get_status(
             node_id: None,
             node_name: None,
             control_plane: None,
+            enrollment: None,
             connection_state: None,
             session_generation: None,
             applied_config_generation,
@@ -834,12 +1250,14 @@ pub async fn get_status(
             // column, so the status summary skips the store passes the
             // roster does.
             // `FleetEntry` carries no resource column either, so the
-            // role passed here decides nothing.
+            // role passed here decides nothing, and no stream column, so
+            // the streams are not read.
             let fleet = node_responses(
                 control,
                 nodes,
                 &HashMap::new(),
                 &BTreeMap::new(),
+                &[],
                 Role::Viewer,
             )
             .into_iter()
@@ -858,12 +1276,14 @@ pub async fn get_status(
             })
             .collect();
             let version = control.config_version();
+            let join = control.join_endpoints.clone();
             ClusterStatusResponse {
                 role: "control_plane",
                 build_version,
                 node_id: None,
                 node_name: None,
-                control_plane: None,
+                control_plane: join.as_ref().map(|j| j.control_plane.clone()),
+                enrollment: join.and_then(|j| j.enrollment),
                 connection_state: None,
                 session_generation: None,
                 applied_config_generation: i64::try_from(version.generation).unwrap_or(i64::MAX),
@@ -880,6 +1300,7 @@ pub async fn get_status(
                 node_id: Some(follower.node_id.clone()),
                 node_name: Some(follower.node_name.clone()),
                 control_plane: Some(follower.control_plane.clone()),
+                enrollment: None,
                 connection_state: Some(if session.is_some() {
                     "connected"
                 } else {
@@ -909,7 +1330,8 @@ pub struct LeaveResponse {
 
 /// POST /api/v1/cluster/leave - leave the fleet (SuperAdmin, AC #13,
 /// follower only): tell the control plane over the live session, wipe
-/// the local identity, audit.
+/// the local identity, audit. The node is standalone when this returns:
+/// no restart is needed for its writes to be accepted again.
 pub async fn leave(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -928,7 +1350,7 @@ pub async fn leave(
         LEAVE_ACTION,
         ("cluster_node", follower.node_id.clone()),
     );
-    let response = runtime::detached_audited("leave", owed, async move {
+    let response = boundary::detached_audited("leave", owed, async move {
         leave_detached(&state, &follower, &audit_ctx).await
     })
     .await??;
@@ -979,7 +1401,15 @@ async fn leave_detached(
     // `send_replace`, not `send`: a watch send is a no-op once every
     // receiver is gone, and the value here is authoritative state the
     // API reads back, not only a wake-up for a listener.
+    //
+    // From here the node is standalone without a restart: every request
+    // reads the role through `ClusterRuntime::current`, so the status
+    // says `standalone` and the read-only gate admits writes, and the
+    // follower plane's watcher stops the dialer and its tasks.
     follower.left.send_replace(true);
+    // One reload pass, so the stream plane re-binds for its new role
+    // now rather than at the next configuration change.
+    state.notify_config_changed();
     tracing::warn!(
         node_id = %follower.node_id,
         control_plane_notified = notified,
@@ -1121,7 +1551,7 @@ pub async fn get_drift(
     Extension(state): Extension<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
-    let report = runtime::drift_report(&runtime, &state.store).await?;
+    let report = lorica_fleet::runtime::drift_report(&runtime, &state.store).await?;
     Ok(json_data(report))
 }
 
@@ -1324,7 +1754,7 @@ pub async fn fleet_ban(
         ACTION,
         ("cluster_ban", body.client_ip.clone()),
     );
-    let (applied, unreachable) = runtime::detached_audited("fleet ban", owed, async move {
+    let (applied, unreachable) = boundary::detached_audited("fleet ban", owed, async move {
         let (applied, unreachable) = control
             .push_ban(&body.client_ip, body.duration_s, "manual")
             .await;
@@ -1416,10 +1846,10 @@ pub async fn open_break_glass(
     Json(body): Json<BreakGlassRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let follower = follower_runtime(&state)?;
-    if body.duration_s == 0 || body.duration_s > runtime::MAX_BREAK_GLASS_SECS {
+    if body.duration_s == 0 || body.duration_s > lorica_fleet::runtime::MAX_BREAK_GLASS_SECS {
         return Err(ApiError::BadRequest(format!(
             "duration_s must be between 1 and {}",
-            runtime::MAX_BREAK_GLASS_SECS
+            lorica_fleet::runtime::MAX_BREAK_GLASS_SECS
         )));
     }
     let until = Utc::now() + chrono::Duration::seconds(i64::try_from(body.duration_s).unwrap_or(0));
@@ -1456,7 +1886,7 @@ pub async fn open_break_glass(
         BREAK_GLASS_OPEN_ACTION,
         ("cluster_node", follower.node_id.clone()),
     );
-    runtime::detached_audited("break-glass open", owed, async move {
+    boundary::detached_audited("break-glass open", owed, async move {
         let cleared = Arc::clone(&opened);
         db_blocking(&state.store, move |store| {
             store
@@ -1524,7 +1954,7 @@ pub async fn close_break_glass(
         ACTION,
         ("cluster_node", follower.node_id.clone()),
     );
-    runtime::detached_audited("break-glass close", owed, async move {
+    boundary::detached_audited("break-glass close", owed, async move {
         db_blocking(&state.store, |store| {
             store
                 .set_cluster_break_glass_until(None)

@@ -24,10 +24,13 @@
 pub(crate) mod automation;
 pub(crate) mod cluster_follower;
 pub(crate) mod cluster_plane;
+pub(crate) mod drain;
 pub(crate) mod environment_reaper;
+pub(crate) mod fd_transfer;
 pub(crate) mod hot_upgrade;
 pub(crate) mod log_store_health;
 pub(crate) mod single;
+pub(crate) mod stream_plane;
 pub(crate) mod supervisor;
 pub(crate) mod telemetry_drain;
 pub(crate) mod waf_forward;
@@ -65,6 +68,10 @@ pub(crate) struct AlertingStack {
     pub(crate) probe_scheduler: Arc<lorica_bench::ProbeScheduler>,
     /// SLA collector with its flush task already started.
     pub(crate) sla_collector: Arc<lorica_bench::SlaCollector>,
+    /// Stream SLA collector (Story 12.9 D-g), its flush task started
+    /// with the dispatcher, so this process evaluates the stream targets
+    /// and raises their breaches; registered for the reload path.
+    pub(crate) stream_sla_collector: Arc<lorica_bench::StreamSlaCollector>,
 }
 
 /// Start the alerting + probing + SLA cluster shared by supervisor and
@@ -114,20 +121,48 @@ pub(crate) async fn start_alerting_stack(
         Some(Arc::clone(&notify_dispatcher)),
     ));
     probe_scheduler.reload().await;
+    // The probes, the SLA flushes below and the load-test cron end with
+    // the process's shutdown (`lorica_api::shutdown`): during a hot
+    // upgrade's drain the new generation does their work, and the old
+    // one must not do it twice (Story 12.11 D-b).
+    {
+        let probe_scheduler = Arc::clone(&probe_scheduler);
+        tokio::spawn(async move {
+            lorica_api::shutdown::token().cancelled().await;
+            probe_scheduler.stop().await;
+        });
+    }
 
-    // Create SLA collector and start background flush task
+    // Create SLA collector and start background flush task. Stopped, it
+    // flushes the minute it holds, open or not.
     let sla_collector = Arc::new(lorica_bench::SlaCollector::new());
     {
         let s = store.lock().await;
         sla_collector.load_configs(&s);
     }
-    sla_collector.start_flush_task(Arc::clone(store), Some(Arc::clone(&notify_dispatcher)));
+    sla_collector.start_flush_task(
+        Arc::clone(store),
+        Some(Arc::clone(&notify_dispatcher)),
+        lorica_api::shutdown::token().cancelled_owned(),
+    );
+
+    // The stream one beside it: in worker mode the workers record and
+    // flush, and this one, which records nothing, evaluates.
+    let stream_sla_collector = Arc::new(lorica_bench::StreamSlaCollector::new());
+    stream_sla_collector.load_configs(&*store.lock().await);
+    stream_sla_collector.start_flush_task(
+        Arc::clone(store),
+        Some(Arc::clone(&notify_dispatcher)),
+        lorica_api::shutdown::token().cancelled_owned(),
+    );
+    lorica::reload::register_stream_sla_collector(Arc::clone(&stream_sla_collector));
 
     AlertingStack {
         notify_dispatcher,
         notification_history,
         probe_scheduler,
         sla_collector,
+        stream_sla_collector,
     }
 }
 
@@ -143,7 +178,11 @@ pub(crate) fn start_load_test_engine(
     store: &Arc<Mutex<ConfigStore>>,
 ) -> Arc<lorica_bench::LoadTestEngine> {
     let engine = Arc::new(lorica_bench::LoadTestEngine::new());
-    lorica_bench::scheduler::start_scheduler(Arc::clone(store), Arc::clone(&engine));
+    lorica_bench::scheduler::start_scheduler(
+        Arc::clone(store),
+        Arc::clone(&engine),
+        lorica_api::shutdown::token().cancelled_owned(),
+    );
     engine
 }
 
@@ -198,36 +237,36 @@ pub(crate) async fn run_api_server(
     // exposes the families at zero; an absent series reads like a
     // feature that does not exist.
     lorica_api::metrics::install_capture_and_automation_metrics();
-    let is_follower = matches!(
-        state.cluster,
-        lorica_api::cluster::ClusterRuntime::Follower(_)
-    );
-    if is_follower {
+    if let lorica_fleet::ClusterRuntime::Follower(follower) = &state.cluster {
         info!(
             "follower mode: certificate issuance, renewal and expiry alerting are the control plane's job; this node installs what it is sent and keeps stapling its own certs"
         );
+        // A follower that leaves the fleet is standalone without a
+        // restart, and these duties are a standalone node's: they start
+        // the moment the leave completes.
+        let mut left = follower.left.subscribe();
+        let mut standalone = state.clone();
+        let alerts = alert_sender.clone();
+        // Tracked, so it must end with the shutdown rather than wait on
+        // a leave that will never come and hold the drain open.
+        state.task_tracker.spawn(async move {
+            let shutdown = lorica_api::shutdown::token();
+            while !*left.borrow_and_update() {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    changed = left.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            standalone.cluster = standalone.cluster.current();
+            info!("left the fleet: certificate issuance, renewal and expiry alerting start on this node");
+            start_issuance_duties(&standalone, alerts).await;
+        });
     } else {
-        // One-shot startup purge of superseded orphan ACME certs (fix
-        // 1.5.12). Shared by both modes here so single-process and
-        // supervisor cannot drift, exactly like the renewal spawn
-        // below.
-        purge_superseded_acme_orphans(&state.store).await;
-
-        // AD CS operations run here and only here (Epic 13 D13), and
-        // `KRB5_CONFIG` already points at this file (set in `main`).
-        lorica_api::adcs::write_krb5_conf_at_startup(&state).await;
-
-        let _acme_renewal = lorica_api::acme::spawn_renewal_task(
-            state.clone(),
-            std::time::Duration::from_secs(12 * 3600),
-            30,
-            Some(alert_sender.clone()),
-        );
-        let _cert_expiry_check = lorica_api::acme::spawn_cert_expiry_check_task(
-            state.clone(),
-            std::time::Duration::from_secs(12 * 3600),
-            alert_sender,
-        );
+        start_issuance_duties(&state, alert_sender).await;
     }
 
     // `start_server` returns only when the listener could not start:
@@ -257,10 +296,40 @@ pub(crate) async fn run_api_server(
     }
 }
 
+/// The certificate duties a node runs when no control plane issues for
+/// it: the orphan purge, the Kerberos configuration AD CS reads, ACME
+/// renewal and expiry alerting. Started at boot on a node that is not a
+/// follower, and when a follower leaves the fleet.
+async fn start_issuance_duties(state: &AppState, alert_sender: lorica_notify::AlertSender) {
+    // One-shot purge of superseded orphan ACME certs (fix 1.5.12).
+    // Shared by both modes here so single-process and supervisor cannot
+    // drift, exactly like the renewal spawn below.
+    purge_superseded_acme_orphans(&state.store).await;
+
+    // AD CS operations run here and only here (Epic 13 D13), and
+    // `KRB5_CONFIG` already points at this file (set in `main`).
+    lorica_api::adcs::write_krb5_conf_at_startup(state).await;
+
+    let _acme_renewal = lorica_api::acme::spawn_renewal_task(
+        state.clone(),
+        std::time::Duration::from_secs(12 * 3600),
+        30,
+        Some(alert_sender.clone()),
+    );
+    let _cert_expiry_check = lorica_api::acme::spawn_cert_expiry_check_task(
+        state.clone(),
+        std::time::Duration::from_secs(12 * 3600),
+        alert_sender,
+    );
+}
+
 /// Purge superseded orphan ACME certificates left over by the old
 /// insert-then-reassign renewal (fix 1.5.12). An orphan is an ACME
-/// cert that is unreferenced by any route AND has a sibling for the
-/// same identifier set with a later `not_after`. Unique unbound certs
+/// cert that is unreferenced by any route or stream AND has a sibling
+/// for the same identifier set with a later `not_after`. A stream's
+/// references are `Stream::certificate_references`, the list the
+/// certificate delete guard reads, so a certificate the API refuses to
+/// delete is never purged here either. Unique unbound certs
 /// are kept (an operator may bind them); the decision lives in the
 /// pure `superseded_orphans` selector so it is unit-tested in
 /// `lorica-api`.
@@ -277,13 +346,10 @@ async fn purge_superseded_acme_orphans(store: &Arc<Mutex<ConfigStore>>) {
             return;
         }
     };
-    let bound_ids: std::collections::HashSet<String> = match s.list_routes() {
-        Ok(routes) => routes
-            .iter()
-            .filter_map(|r| r.certificate_id.clone())
-            .collect(),
+    let bound_ids = match s.certificate_ids_in_use() {
+        Ok(ids) => ids,
         Err(e) => {
-            warn!(error = %e, "startup orphan purge: failed to list routes");
+            warn!(error = %e, "startup orphan purge: failed to list the certificates in use");
             return;
         }
     };
@@ -306,6 +372,55 @@ async fn purge_superseded_acme_orphans(store: &Arc<Mutex<ConfigStore>>) {
     );
 }
 
+/// How far the fan-in drain has sent each local log, as retention
+/// counts its losses against (backlog #76). `None` means "no drain":
+/// retention then reports deletions only.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FanInDrainCursors {
+    access: Option<u64>,
+    waf: Option<u64>,
+    stream: Option<u64>,
+}
+
+impl FanInDrainCursors {
+    /// The cursors on a follower, and none anywhere else.
+    ///
+    /// A standalone node or a control plane drains to nobody, and its
+    /// cursors read 0 because nothing ever advanced them. Counting
+    /// against 0 took every row retention deleted for a row the fleet
+    /// view would miss, and warned hourly on nodes that have no fleet
+    /// view. Read per tick, from the stored identity, so a node that
+    /// joins or leaves a fleet after boot is counted for what it is now.
+    fn read(store: &ConfigStore) -> Self {
+        if !store.is_follower() {
+            return Self::default();
+        }
+        Self {
+            access: store.telemetry_cursor(TelemetryCursor::Access).ok(),
+            waf: store.telemetry_cursor(TelemetryCursor::Waf).ok(),
+            stream: store.telemetry_cursor(TelemetryCursor::Stream).ok(),
+        }
+    }
+}
+
+/// A follower's fleet identity, for the tests that need a store to read
+/// as one. Only its presence matters to [`ConfigStore::is_follower`].
+#[cfg(test)]
+fn follower_identity() -> lorica_config::models::ClusterIdentity {
+    let now = chrono::Utc::now();
+    lorica_config::models::ClusterIdentity {
+        node_id: "00000000-0000-4000-8000-000000000001".to_string(),
+        node_name: "follower01".to_string(),
+        cert_pem: String::new(),
+        key_pem: String::new(),
+        ca_pem: String::new(),
+        control_plane: "cp.internal:9444".to_string(),
+        server_name: "cp.internal".to_string(),
+        enrolled_at: now,
+        cert_not_after: now + chrono::Duration::days(90),
+    }
+}
+
 /// Spawn the hourly retention loop shared by supervisor and
 /// single-process modes (audit H-9 dedup): access-log retention, probe
 /// result purge (keep 1000), WAF event retention (keep 100 000),
@@ -319,14 +434,20 @@ async fn purge_superseded_acme_orphans(store: &Arc<Mutex<ConfigStore>>) {
 /// on any node whose log store was missing, which is exactly the
 /// degraded node where stale rows accumulate unnoticed.
 ///
-/// The `JoinHandle` was discarded at both original call sites, so it
-/// is not returned. Must be called from within a tokio runtime
+/// Every log-store job runs on the blocking pool and deletes in chunks
+/// that release the store's connection between them: the runtime this
+/// loop shares, on the supervisor, answers the workers' breaker RPCs.
+///
+/// The loop ends with `shutdown`, the process's shutdown signal: a hot
+/// upgrade's outgoing generation leaves retention to the new one
+/// (Story 12.11 D-b). Must be called from within a tokio runtime
 /// context.
 pub(crate) fn spawn_retention_loop(
     log_store: lorica_api::server::LogStoreSlot,
     config_store: Arc<Mutex<ConfigStore>>,
-    telemetry: Option<Arc<lorica_api::cluster_telemetry_store::ClusterTelemetryStore>>,
-) {
+    telemetry: Option<Arc<lorica_fleet::telemetry_store::ClusterTelemetryStore>>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     // The loop runs even with no log store: several of its jobs
     // (expired ACME challenges, probe results, SLA windows) live in
     // the configuration store and must not be hostage to whether this
@@ -335,10 +456,9 @@ pub(crate) fn spawn_retention_loop(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         let mut last_sla_purge_day: u32 = 0;
-        loop {
-            interval.tick().await;
+        while lorica_api::shutdown::tick_on(&mut interval, &shutdown).await {
             let retention_log_store = log_store.store();
-            let (retention, waf_retention, audit_retention_days) = {
+            let (retention, waf_retention, audit_retention_days, stream_retention) = {
                 let s = retention_config_store.lock().await;
                 s.get_global_settings()
                     .map(|gs| {
@@ -346,26 +466,43 @@ pub(crate) fn spawn_retention_loop(
                             gs.access_log_retention,
                             gs.waf_event_retention,
                             gs.audit_log_retention_days,
+                            gs.stream_access_log_retention,
                         )
                     })
-                    .unwrap_or((100_000, 100_000, 90))
+                    .unwrap_or((
+                        100_000,
+                        100_000,
+                        90,
+                        lorica_config::models::GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION,
+                    ))
             };
             // Backlog #76: retention trims the local log whether or not
             // the fan-in drain has sent those rows. On a follower cut off
             // from its control plane for longer than local retention, the
             // difference is rows the fleet view will never hold, and a
             // quiet edge and a truncated one look the same without a count.
-            let (access_cursor, waf_cursor) = {
+            let FanInDrainCursors {
+                access: access_cursor,
+                waf: waf_cursor,
+                stream: stream_cursor,
+            } = {
                 let s = retention_config_store.lock().await;
-                (
-                    s.telemetry_cursor(TelemetryCursor::Access).ok(),
-                    s.telemetry_cursor(TelemetryCursor::Waf).ok(),
-                )
+                FanInDrainCursors::read(&s)
             };
+            // Off the runtime, like every log-store job below: a busy node
+            // owes millions of rows to this pass, and on the supervisor
+            // this runtime also answers the workers' breaker RPCs, which
+            // every HTTP request waits on. Held here, the delete stalled
+            // traffic for seconds once an hour.
             if let Some(logs) = &retention_log_store {
                 if retention > 0 {
-                    match logs.enforce_retention(retention as u64, access_cursor) {
-                        Ok(outcome) => {
+                    let logs = Arc::clone(logs);
+                    let trimmed = tokio::task::spawn_blocking(move || {
+                        logs.enforce_retention(retention as u64, access_cursor)
+                    })
+                    .await;
+                    match trimmed {
+                        Ok(Ok(outcome)) => {
                             if outcome.undrained > 0 {
                                 tracing::warn!(
                                     rows = outcome.undrained,
@@ -380,8 +517,45 @@ pub(crate) fn spawn_retention_loop(
                                 );
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             tracing::warn!(error = %e, "access log retention cleanup failed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "access log retention task failed");
+                        }
+                    }
+                }
+                // Its own row count (Story 12.9 D-b), so a chatty UDP
+                // stream never evicts HTTP rows nor the reverse; `0` is
+                // unlimited. Counted against the fleet drain's stream
+                // cursor as the access rows are against theirs (D-i).
+                if let Ok(max @ 1..) = u64::try_from(stream_retention) {
+                    let logs = Arc::clone(logs);
+                    let trimmed = tokio::task::spawn_blocking(move || {
+                        logs.enforce_stream_retention(max, stream_cursor)
+                    })
+                    .await;
+                    match trimmed {
+                        Ok(Ok(outcome)) => {
+                            if outcome.undrained > 0 {
+                                tracing::warn!(
+                                    rows = outcome.undrained,
+                                    deleted = outcome.deleted,
+                                    "stream log retention removed rows the cluster \
+                                     drain had not sent; the fleet view is short by \
+                                     that many"
+                                );
+                                lorica_api::metrics::inc_cluster_telemetry_lost_to_retention(
+                                    "stream",
+                                    outcome.undrained,
+                                );
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "stream log retention cleanup failed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "stream log retention task failed");
                         }
                     }
                 }
@@ -432,14 +606,11 @@ pub(crate) fn spawn_retention_loop(
                             total += reclaimed;
                             continue;
                         }
-                        for table in [
-                            lorica_api::cluster_telemetry_store::TelemetryTable::Access,
-                            lorica_api::cluster_telemetry_store::TelemetryTable::Waf,
-                        ] {
+                        for table in lorica_fleet::telemetry_store::TelemetryTable::ALL {
                             total += telemetry.enforce_node_quota(
                                 table,
                                 node_id,
-                                lorica_api::cluster_telemetry_store::DEFAULT_ROWS_PER_NODE,
+                                lorica_fleet::telemetry_store::DEFAULT_ROWS_PER_NODE,
                             )?;
                         }
                     }
@@ -567,8 +738,13 @@ pub(crate) fn spawn_retention_loop(
             }
             if let Some(logs) = &retention_log_store {
                 if waf_retention > 0 {
-                    match logs.enforce_waf_retention(waf_retention as u64, waf_cursor) {
-                        Ok(outcome) => {
+                    let logs = Arc::clone(logs);
+                    let trimmed = tokio::task::spawn_blocking(move || {
+                        logs.enforce_waf_retention(waf_retention as u64, waf_cursor)
+                    })
+                    .await;
+                    match trimmed {
+                        Ok(Ok(outcome)) => {
                             if outcome.undrained > 0 {
                                 tracing::warn!(
                                     rows = outcome.undrained,
@@ -583,15 +759,32 @@ pub(crate) fn spawn_retention_loop(
                                 );
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             tracing::warn!(error = %e, "WAF event retention cleanup failed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "WAF event retention task failed");
                         }
                     }
                 }
             }
             last_sla_purge_day = run_sla_purge(&retention_config_store, last_sla_purge_day).await;
         }
-    });
+    })
+}
+
+/// Wait for the next configuration change on `changes`: `true` when
+/// one arrived, `false` once the channel is closed or `shutdown` is
+/// cancelled, which ends the reload bridge that loops on it.
+pub(crate) async fn next_config_change(
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => false,
+        changed = changes.changed() => changed.is_ok(),
+    }
 }
 
 /// Spawn the background OCSP-staple refresh loop (Story 8.5).
@@ -727,9 +920,8 @@ pub(crate) fn spawn_ocsp_refresh_loop(
 
 /// Spawn the backend health-check loop (audit H-9 dedup).
 ///
-/// Reads `default_health_check_interval_s` from `GlobalSettings`
-/// (default 10 s) as the loop's fallback and spawns
-/// `health::health_check_loop`, which re-reads it every cycle.
+/// Spawns `health::health_check_loop`, which probes each backend at its
+/// own `health_check_interval_s`.
 ///
 /// Mode differences are explicit parameters:
 /// - `backend_connections`: `Some` in single-process mode (direct
@@ -738,6 +930,8 @@ pub(crate) fn spawn_ocsp_refresh_loop(
 /// - `config_reload_tx`: `Some` in supervisor mode so a health-status
 ///   flip triggers a worker config reload; `None` in single-process
 ///   mode (no workers to notify).
+/// - `on_change`: the stream plane's `refresh_tables`, in both modes,
+///   so a flip reaches every stream table (Story 12.3 D-i).
 ///
 /// Returns the `JoinHandle` so the caller can abort it at shutdown
 /// (both modes keep it bound as `health_handle`).
@@ -747,23 +941,18 @@ pub(crate) async fn spawn_health_check_loop(
     backend_connections: Option<Arc<BackendConnections>>,
     alert_sender: lorica_notify::AlertSender,
     config_reload_tx: Option<tokio::sync::broadcast::Sender<u64>>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> tokio::task::JoinHandle<()> {
     let health_store = Arc::clone(store);
     let health_config = Arc::clone(proxy_config);
-    let health_interval = {
-        let s = store.lock().await;
-        s.get_global_settings()
-            .map(|gs| gs.default_health_check_interval_s as u64)
-            .unwrap_or(10)
-    };
     tokio::spawn(async move {
         crate::health::health_check_loop(
             health_store,
             health_config,
-            health_interval,
             backend_connections,
             Some(alert_sender),
             config_reload_tx,
+            on_change,
         )
         .await;
     })
@@ -1073,7 +1262,7 @@ pub(crate) struct ClusterStartup {
     /// The follower, when this node holds a fleet identity.
     pub follower: Option<cluster_follower::FollowerPlane>,
     /// The role handed to `AppState`.
-    pub runtime: lorica_api::cluster::ClusterRuntime,
+    pub runtime: lorica_fleet::ClusterRuntime,
 }
 
 /// Start the fleet role shared by both startup modes (Stories
@@ -1084,8 +1273,16 @@ pub(crate) struct ClusterStartup {
 /// for a role, running without it is the wrong failure mode. The only
 /// mode-specific input is the inherited operational socket inside
 /// `opts`.
+///
+/// `listener_ports` are the ports this process's own listeners hold
+/// outside the cluster plane, which a follower reports to its control
+/// plane. A follower runs no cluster plane, so for it they are the whole
+/// process's reserved ports. `stream_plane` is this process's stream
+/// plane, which a follower reports in its heartbeat (Story 12.2 D-i).
 pub(crate) async fn spawn_cluster_runtime(
     opts: cluster_plane::ClusterPlaneOptions,
+    listener_ports: crate::cli::ReservedPorts,
+    stream_plane: lorica_api::stream_budget::StreamPlaneState,
     store: &Arc<Mutex<ConfigStore>>,
     bans: cluster_follower::BanApplier,
 ) -> ClusterStartup {
@@ -1122,6 +1319,8 @@ pub(crate) async fn spawn_cluster_runtime(
             bans,
             data_dir: follower_data_dir,
             log_store: follower_log_store,
+            reserved_ports: listener_ports,
+            stream_plane,
         },
         store,
     )
@@ -1152,12 +1351,12 @@ pub(crate) async fn spawn_cluster_runtime(
             // One runtime handle shared by the API and the binary's
             // replication tasks, so the drift bookkeeping the report
             // reads is the same one the alert loop advances.
-            lorica_api::cluster::ClusterRuntime::ControlPlane(Arc::clone(&plane.runtime))
+            lorica_fleet::ClusterRuntime::ControlPlane(Arc::clone(&plane.runtime))
         }
         (None, Some(follower)) => {
-            lorica_api::cluster::ClusterRuntime::Follower(Arc::clone(&follower.runtime))
+            lorica_fleet::ClusterRuntime::Follower(Arc::clone(&follower.runtime))
         }
-        (None, None) => lorica_api::cluster::ClusterRuntime::Standalone,
+        (None, None) => lorica_fleet::ClusterRuntime::Standalone,
     };
     ClusterStartup {
         plane,
@@ -1254,15 +1453,20 @@ pub(crate) async fn shutdown_signal() {
             warn!("Received SIGINT");
         }
     }
-    // Here rather than at each caller, so no mode can forget it.
-    log_store_health::begin_shutdown();
+    // Here rather than at each caller, so no mode can forget it: the
+    // periodic loops (log-store retry and watch, prunes, certificate
+    // checks) stop as the stop starts.
+    lorica_api::shutdown::begin();
 }
 
-/// How long the exit path waits for the tracked background tasks.
+/// How long the exit path waits at most for the tracked background
+/// tasks. A backstop: the wait ends as soon as the work in flight is
+/// done, since every periodic loop on the tracker ends on the shutdown
+/// signal (`lorica_api::shutdown`).
 pub(crate) const BACKGROUND_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the exit path waits for cluster units in flight
-/// (`lorica_api::cluster::runtime::detached`): a unit between its
+/// (`lorica_fleet::runtime::detached`): a unit between its
 /// commit and its audit row finishes instead of being cut when the
 /// runtime drops.
 pub(crate) const CLUSTER_UNIT_DRAIN_GRACE: Duration = Duration::from_secs(10);
@@ -1280,7 +1484,13 @@ pub(crate) struct ExitDrain {
 /// flight, concurrently and each within its own bound, before the
 /// process exits. Called once the cluster plane is shut down, so no
 /// fleet session can start a new unit while this waits.
+///
+/// It begins the process's shutdown itself, so the periodic loops on
+/// `tracker` end on every exit path, the hot-upgrade drain included,
+/// which has no shutdown signal: while they ran, `tracker.wait()` never
+/// returned and every exit waited out [`BACKGROUND_TASK_DRAIN_TIMEOUT`].
 pub(crate) async fn drain_for_exit(tracker: &tokio_util::task::TaskTracker) -> ExitDrain {
+    lorica_api::shutdown::begin();
     tracker.close();
     let (background_tasks, cluster_units) = tokio::join!(
         async {
@@ -1288,7 +1498,7 @@ pub(crate) async fn drain_for_exit(tracker: &tokio_util::task::TaskTracker) -> E
                 .await
                 .is_ok()
         },
-        lorica_api::cluster::runtime::drain_detached(CLUSTER_UNIT_DRAIN_GRACE),
+        lorica_fleet::runtime::drain_detached(CLUSTER_UNIT_DRAIN_GRACE),
     );
     if !background_tasks {
         warn!("some background tasks did not finish within drain timeout; aborting");
@@ -1307,6 +1517,193 @@ pub(crate) async fn drain_for_exit(tracker: &tokio_util::task::TaskTracker) -> E
 
 #[cfg(test)]
 mod tests {
+    use super::{follower_identity, FanInDrainCursors};
+    use lorica_config::store::TelemetryCursor;
+    use lorica_config::ConfigStore;
+
+    /// Every cursor kind advanced to a distinct value, so a mix-up
+    /// between kinds would show.
+    fn advance_every_cursor(store: &ConfigStore) {
+        for (n, kind) in (1u64..).zip(TelemetryCursor::ALL) {
+            store
+                .advance_telemetry_cursor(kind, 10 * n)
+                .expect("cursor write");
+        }
+    }
+
+    #[test]
+    fn a_standalone_node_counts_no_retention_loss() {
+        // No control plane to drain to: whatever the cursors read,
+        // retention must not count its deletions as rows the fleet view
+        // misses, or a standalone node warns every hour.
+        let store = ConfigStore::open_in_memory().expect("test store opens");
+        assert_eq!(
+            FanInDrainCursors::read(&store),
+            FanInDrainCursors::default()
+        );
+        advance_every_cursor(&store);
+        assert_eq!(
+            FanInDrainCursors::read(&store),
+            FanInDrainCursors::default()
+        );
+    }
+
+    #[test]
+    fn a_follower_counts_retention_loss_against_each_drain_cursor() {
+        let store = ConfigStore::open_in_memory().expect("test store opens");
+        store
+            .set_cluster_identity(&follower_identity())
+            .expect("identity write");
+        // A follower that has never pushed counts from the oldest row.
+        assert_eq!(
+            FanInDrainCursors::read(&store),
+            FanInDrainCursors {
+                access: Some(0),
+                waf: Some(0),
+                stream: Some(0),
+            }
+        );
+        advance_every_cursor(&store);
+        let cursors = FanInDrainCursors::read(&store);
+        for (kind, cursor) in [
+            (TelemetryCursor::Access, cursors.access),
+            (TelemetryCursor::Waf, cursors.waf),
+            (TelemetryCursor::Stream, cursors.stream),
+        ] {
+            let stored = store.telemetry_cursor(kind).expect("cursor read");
+            assert_ne!(stored, 0, "test setup: the cursor moved");
+            assert_eq!(cursor, Some(stored));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_retention_loop_ends_on_the_shutdown() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task = super::spawn_retention_loop(
+            lorica_api::server::LogStoreSlot::failed("no log store in this test".to_string()),
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                lorica_config::ConfigStore::open_in_memory().expect("test setup: store"),
+            )),
+            None,
+            shutdown.clone(),
+        );
+
+        shutdown.cancel();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("the loop ends on the shutdown")
+            .expect("the loop does not panic");
+    }
+
+    #[tokio::test]
+    async fn the_reload_bridge_waits_for_a_change_and_ends_on_the_shutdown() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (changes, mut rx) = tokio::sync::watch::channel(0u64);
+
+        changes.send(1).expect("a receiver");
+        assert!(super::next_config_change(&mut rx, &shutdown).await);
+
+        shutdown.cancel();
+        changes.send(2).expect("a receiver");
+        assert!(
+            !super::next_config_change(&mut rx, &shutdown).await,
+            "a change pending at the shutdown is not applied"
+        );
+    }
+
+    /// An ACME certificate of `domain` expiring in `days`, as the store
+    /// holds one.
+    fn acme_certificate(id: &str, domain: &str, days: i64) -> lorica_config::models::Certificate {
+        let now = chrono::Utc::now();
+        lorica_config::models::Certificate {
+            id: id.to_string(),
+            domain: domain.to_string(),
+            san_domains: vec![domain.to_string()],
+            fingerprint: format!("fp-{id}"),
+            cert_pem: "---CERT---".to_string(),
+            key_pem: "---KEY---".to_string(),
+            issuer: "Test ACME".to_string(),
+            not_before: now - chrono::Duration::days(1),
+            not_after: now + chrono::Duration::days(days),
+            is_acme: true,
+            acme_auto_renew: true,
+            created_at: now - chrono::Duration::days(1),
+            acme_method: Some("http01".to_string()),
+            acme_dns_provider_id: None,
+            adcs_authority_id: None,
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+        }
+    }
+
+    /// The startup purge removes a superseded ACME certificate nothing
+    /// names, and keeps one a stream names, as a terminating
+    /// certificate or as its upstream client certificate, exactly as it
+    /// keeps one a route names.
+    #[tokio::test]
+    async fn the_orphan_purge_keeps_a_certificate_a_stream_names() {
+        use lorica_config::models::{
+            Stream, StreamMatchRule, StreamMatcher, StreamProtocol, StreamTlsMode,
+            StreamTlsTerminate, StreamUpstreamTls,
+        };
+
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: store");
+        // Four certificates of one identity: the newest supersedes the
+        // three others.
+        for (id, days) in [
+            ("terminated", 10),
+            ("presented", 20),
+            ("orphan", 30),
+            ("newest", 80),
+        ] {
+            store
+                .create_certificate(&acme_certificate(id, "mail.example.com", days))
+                .expect("test setup: certificate");
+        }
+        let mut stream = Stream::new(
+            "00000000-0000-4000-8000-000000000001".to_string(),
+            "smtps".to_string(),
+            StreamProtocol::Tcp,
+            "0.0.0.0".parse().expect("an address"),
+            465,
+            465,
+            chrono::Utc::now(),
+        );
+        stream.tls_mode = StreamTlsMode::Terminate;
+        stream.match_rules = vec![StreamMatchRule {
+            name: "mail".to_string(),
+            matcher: StreamMatcher::Tls {
+                server_names: vec!["mail.example.com".to_string()],
+                alpn: Vec::new(),
+            },
+        }];
+        stream.tls_terminate = Some(StreamTlsTerminate {
+            certificate_ids: vec!["terminated".to_string()],
+            client_auth: None,
+        });
+        stream.upstream_tls = Some(StreamUpstreamTls {
+            client_certificate_id: Some("presented".to_string()),
+            ..StreamUpstreamTls::default()
+        });
+        store.create_stream(&stream).expect("test setup: stream");
+
+        let store = std::sync::Arc::new(tokio::sync::Mutex::new(store));
+        super::purge_superseded_acme_orphans(&store).await;
+
+        let mut kept: Vec<String> = store
+            .lock()
+            .await
+            .list_certificates()
+            .expect("certificates")
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        kept.sort();
+        assert_eq!(kept, vec!["newest", "presented", "terminated"]);
+    }
+
     /// Story 9.5 AC #4 / D7 drift gate.
     ///
     /// OCSP stapling is a SERVING concern, not an issuance one: the
@@ -1427,7 +1824,7 @@ mod tests {
         let finished = Arc::new(AtomicBool::new(false));
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let unit_finished = Arc::clone(&finished);
-        let caller = tokio::spawn(lorica_api::cluster::runtime::detached(
+        let caller = tokio::spawn(lorica_fleet::runtime::detached(
             "exit drain test",
             async move {
                 let _ = started_tx.send(());
@@ -1448,6 +1845,77 @@ mod tests {
             finished.load(Ordering::Acquire),
             "shutdown returned only after the unit finished"
         );
+    }
+
+    /// An idle periodic loop on the tracker no longer holds the exit:
+    /// before, `tracker.wait()` never returned while one ran and every
+    /// stop waited out the whole `BACKGROUND_TASK_DRAIN_TIMEOUT`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_exit_drain_does_not_wait_on_idle_periodic_loops() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Mutex;
+
+        const IDLE: Duration = Duration::from_secs(3600);
+        let tracker = tokio_util::task::TaskTracker::new();
+        let store = Arc::new(Mutex::new(
+            lorica_config::ConfigStore::open_in_memory().expect("test setup: store"),
+        ));
+        let blocklist = lorica_api::waf::spawn_blocklist_refresh(
+            Arc::new(lorica_waf::WafEngine::new()),
+            IDLE,
+            &tracker,
+        );
+        let sessions = lorica_api::middleware::auth::SessionStore::new(Arc::clone(&store))
+            .await
+            .with_task_tracker(tracker.clone())
+            .spawn_gc(IDLE);
+        let capture = lorica::capture::spawn_capture_disable_task(
+            Arc::clone(lorica::capture::node_budgets()),
+            Arc::clone(&store),
+            lorica_api::server::LogStoreSlot::default(),
+            &tracker,
+            IDLE,
+        );
+        let (reload, _reload_rx) = tokio::sync::watch::channel(0u64);
+        let reaper = super::environment_reaper::spawn_environment_reaper(
+            Arc::clone(&store),
+            lorica_api::server::LogStoreSlot::default(),
+            reload,
+            &tracker,
+            IDLE,
+        );
+        let proxy = lorica::proxy_wiring::LoricaProxy::new(
+            Arc::new(arc_swap::ArcSwap::from_pointee(
+                lorica::proxy_wiring::ProxyConfig::default(),
+            )),
+            Arc::new(lorica_api::logs::LogBuffer::new(16)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(lorica_bench::SlaCollector::new()),
+        );
+        let prunes = [
+            proxy.spawn_basic_auth_cache_prune(&tracker, IDLE),
+            proxy.spawn_rate_limit_prune(&tracker, IDLE, IDLE),
+            proxy.spawn_bot_stash_prune(&tracker),
+        ];
+        // Every loop is parked on its timer before the stop starts.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let start = std::time::Instant::now();
+        let drained = super::drain_for_exit(&tracker).await;
+
+        assert!(drained.background_tasks);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the exit drain took {:?}",
+            start.elapsed()
+        );
+        for handle in [blocklist, sessions, capture, reaper]
+            .into_iter()
+            .chain(prunes)
+        {
+            assert!(handle.is_finished());
+        }
     }
 
     /// Every exit path goes through the drain: `drain_detached` shipped

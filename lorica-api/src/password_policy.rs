@@ -10,8 +10,9 @@ use lorica_config::models::GlobalSettings;
 use crate::error::ApiError;
 
 /// Hard upper bound on password length, independent of settings.
-/// Guards the Argon2 hasher against DoS-sized inputs.
-const PASSWORD_MAX_LENGTH: usize = 128;
+/// Guards the Argon2 hasher against DoS-sized inputs. The settings
+/// validator caps `password_min_length` at the same constant.
+const PASSWORD_MAX_LENGTH: usize = GlobalSettings::PASSWORD_MAX_LENGTH as usize;
 
 /// Validate a candidate password against the configured policy
 /// (`password_min_length`, `password_require_complexity`). Returns

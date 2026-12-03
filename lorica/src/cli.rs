@@ -215,6 +215,12 @@ pub(crate) enum Commands {
         /// Path to upstream CRL file (passed from supervisor)
         #[arg(long)]
         upstream_crl_file: Option<String>,
+
+        /// The node's reserved listener ports (passed from supervisor),
+        /// as `reserved_ports_arg` writes them: the stream engine never
+        /// connects to them on this node (Story 12.3 D-m)
+        #[arg(long, value_parser = parse_reserved_ports_arg)]
+        reserved_ports: Option<ReservedPorts>,
     },
     /// Rotate the encryption key (re-encrypts all secrets in the database)
     RotateKey {
@@ -246,11 +252,18 @@ pub(crate) enum Commands {
         password: Option<String>,
     },
     /// Upload a new signed `lorica` binary to the running instance and
-    /// trigger a zero-downtime hot upgrade (Story 8.4).
+    /// trigger a zero-downtime hot upgrade (Story 8.4). The node's
+    /// upgrade preview is printed to stderr first (Story 12.11).
     Upgrade {
         /// Path to the new `lorica` executable to install.
+        #[arg(long, required_unless_present = "preview")]
+        binary: Option<String>,
+
+        /// Print what an upgrade would do on this node (drain delay,
+        /// streams and their open connections) and exit without
+        /// uploading.
         #[arg(long)]
-        binary: String,
+        preview: bool,
 
         /// Path to the detached Ed25519 signature (128 hex chars).
         /// Defaults to `<binary>.sig`.
@@ -691,22 +704,59 @@ pub(crate) struct ClusterBinds {
     pub advertise_host: String,
 }
 
-/// Ports a listener must never share: the management API, the two
-/// proxy listeners, and the opt-in control listeners. The last two are
-/// `Option` because either may be off, in which case there is no port
-/// to collide with.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ReservedPorts {
-    /// The loopback management API port.
-    pub management: u16,
-    /// The HTTP proxy listener port.
-    pub http: u16,
-    /// The HTTPS proxy listener port.
-    pub https: u16,
-    /// The cluster plane's operational port, when the plane is on.
-    pub cluster: Option<u16>,
-    /// The automation API's port, when it is on.
-    pub automation: Option<u16>,
+/// Ports a listener must never share. The type and its clash rule live
+/// in `lorica-config` since Story 12.1, so the control plane checks a
+/// stream's ports by the same rule this CLI checks a listener by.
+pub(crate) use lorica_config::listen_ports::ReservedPorts;
+
+/// The text of a port slot `reserved_ports_arg` leaves empty.
+const NO_PORT: &str = "-";
+
+/// `reserved` as the worker's `--reserved-ports` value: the management,
+/// HTTP and HTTPS ports, then the cluster, enrollment and automation
+/// ports or `-` for a listener that is off, comma-separated.
+/// [`parse_reserved_ports_arg`] reads it back.
+pub(crate) fn reserved_ports_arg(reserved: ReservedPorts) -> String {
+    let optional = |port: Option<u16>| port.map_or_else(|| NO_PORT.to_string(), |p| p.to_string());
+    [
+        reserved.management.to_string(),
+        reserved.http.to_string(),
+        reserved.https.to_string(),
+        optional(reserved.cluster),
+        optional(reserved.enrollment),
+        optional(reserved.automation),
+    ]
+    .join(",")
+}
+
+/// Read a `--reserved-ports` value [`reserved_ports_arg`] wrote.
+pub(crate) fn parse_reserved_ports_arg(value: &str) -> Result<ReservedPorts, String> {
+    let fields: Vec<&str> = value.split(',').collect();
+    let [management, http, https, cluster, enrollment, automation] = fields[..] else {
+        return Err(format!(
+            "`{value}`: six comma-separated ports expected (management, http, https, \
+             cluster, enrollment, automation; `{NO_PORT}` for a listener that is off)"
+        ));
+    };
+    let port = |text: &str| {
+        text.parse::<u16>()
+            .map_err(|_| format!("`{value}`: `{text}` is not a port"))
+    };
+    let optional = |text: &str| {
+        if text == NO_PORT {
+            Ok(None)
+        } else {
+            port(text).map(Some)
+        }
+    };
+    Ok(ReservedPorts {
+        management: port(management)?,
+        http: port(http)?,
+        https: port(https)?,
+        cluster: optional(cluster)?,
+        enrollment: optional(enrollment)?,
+        automation: optional(automation)?,
+    })
 }
 
 /// How one listener family names itself in a refusal: the flag
@@ -792,21 +842,11 @@ fn refuse_reserved(
     reserved: ReservedPorts,
 ) -> Result<(), String> {
     let port = addr.port();
-    let clash = if port == reserved.management {
-        Some("the management API port")
-    } else if port == reserved.http || port == reserved.https {
-        Some("a proxy listener port")
-    } else if reserved.cluster == Some(port) {
-        Some("the cluster plane port")
-    } else if reserved.automation == Some(port) {
-        Some("the automation API port")
-    } else {
-        None
-    };
-    match clash {
-        Some(what) => {
+    match reserved.clash(port) {
+        Some(listener) => {
             let flag = listen.flag;
             let subject = listen.subject;
+            let what = listener.phrase();
             Err(format!(
                 "{flag} `{addr}`: port {port} is {what}; {subject} must not share it"
             ))
@@ -835,6 +875,18 @@ pub(crate) fn validate_automation_listen(
     validate_listen_bind(AUTOMATION_LISTEN, value, reserved, allow_any)
 }
 
+/// The port a `host:port` listen value asks for, read before the
+/// listener validates and binds it, so the process can describe the
+/// ports it reserves before every listener is up. `None` when the value
+/// carries no parseable port, which that listener's own validation then
+/// refuses at startup.
+pub(crate) fn requested_port(value: &str) -> Option<u16> {
+    value
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|addr| addr.port())
+}
+
 /// Validate the cluster-plane CLI per Story 9.2 AC #11. Both binds
 /// need an explicit `host:port` (a bare port is refused), a wildcard
 /// host needs the separate `--cluster-listen-any` opt-in, and neither
@@ -850,12 +902,14 @@ pub(crate) fn validate_cluster_listen(
     reserved: ReservedPorts,
     allow_any: bool,
 ) -> Result<ClusterBinds, String> {
-    // `reserved.cluster` is this family's own bind, and a listener does
-    // not collide with itself. Clearing it here lets a caller pass one
-    // `ReservedPorts` describing every listener in the process without
-    // the cluster binds refusing themselves.
+    // `reserved.cluster` and `reserved.enrollment` are this family's own
+    // binds, and a listener does not collide with itself. Clearing them
+    // here lets a caller pass one `ReservedPorts` describing every
+    // listener in the process without the cluster binds refusing
+    // themselves.
     let reserved = ReservedPorts {
         cluster: None,
+        enrollment: None,
         ..reserved
     };
     let operational = validate_listen_bind(CLUSTER_LISTEN, value, reserved, allow_any)?;
@@ -1150,37 +1204,50 @@ pub(crate) fn run_unban(data_dir: &str, port: u16, ip: String, user: String, pas
 /// deps) is pulled in just for one upload. The client and the login
 /// are the shared `cli_client` ones (one loopback trust decision, one
 /// login contract for every CLI command).
+///
+/// The node's upgrade preview (Story 12.11 D-f) goes to stderr first,
+/// without a prompt, so a script's behaviour is unchanged. `binary` is
+/// `None` for `--preview`, which prints the preview and uploads
+/// nothing. A node that cannot answer the preview (one older than the
+/// endpoint, which is the node a new binary's CLI usually meets) still
+/// gets the upload; `--preview` then fails.
 pub(crate) fn run_upgrade(
     data_dir: &str,
     port: u16,
-    binary: String,
+    binary: Option<String>,
     signature: Option<String>,
     user: String,
     password: String,
 ) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     rt.block_on(async {
-        let signature_path: String = signature.unwrap_or_else(|| format!("{binary}.sig"));
+        let upload: Option<(String, Vec<u8>, String)> = binary.map(|binary| {
+            let signature_path: String = signature.unwrap_or_else(|| format!("{binary}.sig"));
+            let binary_bytes: Vec<u8> = std::fs::read(&binary)
+                .unwrap_or_else(|e| crate::cli_client::fail(format!("Cannot read binary {binary}: {e}")));
+            let signature_hex: String = std::fs::read_to_string(&signature_path)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|e| {
+                    crate::cli_client::fail(format!("Cannot read signature {signature_path}: {e}"))
+                });
+            (binary, binary_bytes, signature_hex)
+        });
 
-        let binary_bytes: Vec<u8> = match std::fs::read(&binary) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("Cannot read binary {binary}: {e}");
-                std::process::exit(1);
-            }
-        };
-        let signature_hex: String = match std::fs::read_to_string(&signature_path) {
-            Ok(s) => s.trim().to_string(),
-            Err(e) => {
-                eprintln!("Cannot read signature {signature_path}: {e}");
-                std::process::exit(1);
-            }
-        };
-
-        // Login (the upgrade endpoint is behind require_auth).
+        // Login (the upgrade endpoints are behind require_auth).
         let client =
             crate::cli_client::management_session(Path::new(data_dir), port, &user, &password)
                 .await;
+
+        match fetch_upgrade_preview(&client, port).await {
+            Ok(preview) => eprint!("{}", render_upgrade_preview(&preview)),
+            Err(e) if upload.is_none() => {
+                crate::cli_client::fail(format!("Upgrade preview failed: {e}"))
+            }
+            Err(e) => eprintln!("Upgrade preview unavailable ({e}); uploading anyway."),
+        }
+        let Some((binary, binary_bytes, signature_hex)) = upload else {
+            return;
+        };
 
         // Hand-rolled multipart/form-data body: `binary` (raw bytes) +
         // `signature` (hex text), matching the axum Multipart extractor.
@@ -1264,6 +1331,86 @@ pub(crate) fn run_upgrade(
             }
         }
     });
+}
+
+/// `GET /api/v1/system/upgrade/preview` on the node at `port`, or why it
+/// could not be read.
+async fn fetch_upgrade_preview(
+    client: &reqwest::Client,
+    port: u16,
+) -> Result<lorica_api::upgrade::UpgradePreview, String> {
+    let url = crate::cli_client::management_url(port, "/api/v1/system/upgrade/preview");
+    let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let status = response.status();
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("{status}: {body}"));
+    }
+    serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("data").cloned())
+        .and_then(|data| serde_json::from_value(data).ok())
+        .ok_or_else(|| format!("unexpected answer: {body}"))
+}
+
+/// The upgrade preview as `lorica upgrade` prints it.
+fn render_upgrade_preview(preview: &lorica_api::upgrade::UpgradePreview) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Upgrade preview for this node (as of {}):",
+        preview.as_of.format("%Y-%m-%d %H:%M:%S UTC")
+    );
+    let _ = writeln!(
+        out,
+        "  Drain delay: {} s (worker_drain_timeout_s); the old binary closes what is \
+         still open then.",
+        preview.drain_timeout_s
+    );
+    if let Some(previous) = preview.previous_generation {
+        let _ = writeln!(
+            out,
+            "  WARNING: an earlier generation (pid {}) is still draining; it keeps its \
+             connections until its own deadline.",
+            previous.pid
+        );
+    }
+    if !preview.handoff_available {
+        let _ = writeln!(
+            out,
+            "  NOTE: single-process mode: the binary is staged for the next restart, \
+             no live handoff."
+        );
+    }
+    if preview.streams.is_empty() {
+        let _ = writeln!(out, "  No stream is bound on this node.");
+        return out;
+    }
+    let name_width = preview
+        .streams
+        .iter()
+        .map(|s| s.name.chars().count())
+        .chain(std::iter::once("STREAM".len()))
+        .max()
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "  {:<name_width$}  PROTOCOL  ESTABLISHED  ON UPGRADE",
+        "STREAM"
+    );
+    for stream in &preview.streams {
+        let _ = writeln!(
+            out,
+            "  {:<name_width$}  {:<8}  {:<11}  {}",
+            stream.name,
+            stream.protocol.as_str(),
+            stream.established,
+            stream.on_upgrade.as_str()
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1446,8 +1593,98 @@ mod tests {
         http: 8080,
         https: 8443,
         cluster: None,
+        enrollment: None,
         automation: None,
     };
+
+    #[test]
+    fn the_worker_parses_reserved_ports_back_to_the_supervisors_value() {
+        let every_listener = ReservedPorts {
+            cluster: Some(9444),
+            enrollment: Some(9445),
+            automation: Some(9600),
+            ..RESERVED
+        };
+        for supervisor in [RESERVED, every_listener] {
+            let arg = reserved_ports_arg(supervisor);
+            let parsed = Cli::try_parse_from([
+                "lorica",
+                "worker",
+                "--id",
+                "1",
+                "--cmd-fd",
+                "3",
+                "--data-dir",
+                "/path/to/data",
+                "--reserved-ports",
+                arg.as_str(),
+            ])
+            .expect("the supervisor's value parses");
+            match parsed.command {
+                Some(Commands::Worker { reserved_ports, .. }) => {
+                    assert_eq!(reserved_ports, Some(supervisor), "{arg}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_worker_started_without_reserved_ports_has_none() {
+        let parsed = Cli::try_parse_from([
+            "lorica",
+            "worker",
+            "--id",
+            "1",
+            "--cmd-fd",
+            "3",
+            "--data-dir",
+            "/path/to/data",
+        ])
+        .expect("an older supervisor's argv still parses");
+        match parsed.command {
+            Some(Commands::Worker { reserved_ports, .. }) => assert_eq!(reserved_ports, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_malformed_reserved_ports_value_is_refused() {
+        for bad in [
+            "",
+            "9443,8080,8443",
+            "9443,8080,8443,-,-,-,-",
+            "9443,x,8443,-,-,-",
+        ] {
+            assert!(parse_reserved_ports_arg(bad).is_err(), "{bad:?}");
+        }
+        let arity = parse_reserved_ports_arg("9443,8080,8443").expect_err("three fields");
+        assert!(arity.contains("https, cluster,"), "{arity}");
+    }
+
+    #[test]
+    fn the_automation_bind_is_refused_on_the_cluster_enrollment_port() {
+        // Before ReservedPorts knew the enrollment port, an automation
+        // bind on it passed validation and failed at bind time (or held
+        // the port the enrollment listener rebinds on its next token).
+        let reserved = ReservedPorts {
+            cluster: Some(9444),
+            enrollment: Some(9445),
+            automation: Some(9600),
+            ..RESERVED
+        };
+        let on_enrollment = validate_automation_listen("192.0.2.10:9445", reserved, false)
+            .expect_err("the cluster enrollment listener holds 9445");
+        assert!(
+            on_enrollment.contains("the cluster enrollment port"),
+            "{on_enrollment}"
+        );
+        // The cluster family itself is not refused on its own enrollment
+        // port.
+        let binds = validate_cluster_listen("192.0.2.10:9444", None, None, reserved, false)
+            .expect("a listener does not collide with itself");
+        assert_eq!(binds.enrollment.port(), 9445);
+    }
 
     #[test]
     fn a_non_cluster_listener_is_refused_under_its_own_flag_names() {
@@ -1693,5 +1930,91 @@ mod tests {
         )
         .expect("an IPv6 literal is an address, not a host:port");
         assert_eq!(binds.advertise_host, "2001:db8::10");
+    }
+
+    #[test]
+    fn upgrade_takes_a_binary_or_preview_alone() {
+        let preview = Cli::try_parse_from(["lorica", "upgrade", "--preview"])
+            .expect("--preview needs no binary");
+        assert!(matches!(
+            preview.command,
+            Some(Commands::Upgrade {
+                preview: true,
+                binary: None,
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["lorica", "upgrade"]).is_err(),
+            "an upload needs its binary"
+        );
+        let upload = Cli::try_parse_from(["lorica", "upgrade", "--binary", "/tmp/lorica.new"])
+            .expect("an upload");
+        assert!(matches!(
+            upload.command,
+            Some(Commands::Upgrade {
+                preview: false,
+                binary: Some(_),
+                ..
+            })
+        ));
+    }
+
+    fn preview_from(answer: serde_json::Value) -> lorica_api::upgrade::UpgradePreview {
+        serde_json::from_value(answer).expect("the API's preview")
+    }
+
+    #[test]
+    fn the_upgrade_preview_prints_the_delay_and_every_stream() {
+        let preview = preview_from(serde_json::json!({
+            "drain_timeout_s": 120,
+            "handoff_available": true,
+            "previous_generation": null,
+            "streams": [
+                { "stream_id": "s-1", "name": "postgres-primary", "protocol": "tcp",
+                  "established": 3, "on_upgrade": "drain", "drains_on_upgrade": false },
+                { "stream_id": "s-2", "name": "dns", "protocol": "udp",
+                  "established": 0, "on_upgrade": "relay_in_flight", "drains_on_upgrade": false },
+            ],
+            "as_of": "2026-11-18T10:00:00Z",
+        }));
+        let printed = render_upgrade_preview(&preview);
+        assert!(
+            printed.contains("as of 2026-11-18 10:00:00 UTC"),
+            "{printed}"
+        );
+        assert!(printed.contains("Drain delay: 120 s"), "{printed}");
+        assert!(!printed.contains("WARNING"), "{printed}");
+        assert!(!printed.contains("single-process"), "{printed}");
+        let rows: Vec<Vec<&str>> = printed
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("STREAM"))
+            .skip(1)
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["postgres-primary", "tcp", "3", "drain"],
+                vec!["dns", "udp", "0", "relay_in_flight"],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_upgrade_preview_warns_of_a_draining_generation_and_a_staged_only_upload() {
+        let preview = preview_from(serde_json::json!({
+            "drain_timeout_s": 30,
+            "handoff_available": false,
+            "previous_generation": { "pid": 4242 },
+            "streams": [],
+            "as_of": "2026-11-18T10:00:00Z",
+        }));
+        let printed = render_upgrade_preview(&preview);
+        assert!(printed.contains("WARNING"), "{printed}");
+        assert!(printed.contains("pid 4242"), "{printed}");
+        assert!(printed.contains("single-process"), "{printed}");
+        assert!(printed.contains("No stream is bound"), "{printed}");
+        assert!(!printed.contains("STREAM"), "{printed}");
     }
 }

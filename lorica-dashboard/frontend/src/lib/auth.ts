@@ -6,11 +6,27 @@ import { clusterStatus, isControlPlane, isReadOnlyNode } from './cluster';
 export type Role = 'super_admin' | 'operator' | 'viewer';
 
 export type AuthState =
-  | { status: 'unauthenticated' }
+  /**
+   * `reason: 'expired'` when the server ended the session (a 401 on a
+   * live dashboard), so the sign-in screen can say why it is back.
+   */
+  | { status: 'unauthenticated'; reason?: 'expired' }
+  /** The server admits nothing but the password change until it is made. */
   | { status: 'must_change_password' }
   | { status: 'authenticated'; username: string; role: Role };
 
 export const auth = writable<AuthState>({ status: 'unauthenticated' });
+
+/**
+ * What a refused sign-in says. The server's message is prefixed with
+ * its error class (`unauthorized: invalid credentials`), which is the
+ * API's wording, not a sentence for the sign-in screen.
+ */
+export function loginErrorMessage(code: string, message: string): string {
+  if (code === 'unauthorized') return 'Invalid username or password.';
+  if (code === 'rate_limited') return 'Too many attempts. Wait a minute and try again.';
+  return message;
+}
 
 /**
  * True when the logged-in role may mutate state (Operator or
@@ -57,6 +73,16 @@ export const isSuperAdmin = derived(
 export const isSuperAdminRole = derived(
   auth,
   (a) => a.status === 'authenticated' && a.role === 'super_admin',
+);
+
+/**
+ * Whether the session is a Viewer, the role `GET /settings` withholds
+ * the log sinks' topology from (`withhold_sink_topology`), so a page
+ * can say a blank field there is withheld rather than empty.
+ */
+export const isViewerRole = derived(
+  auth,
+  (a) => a.status === 'authenticated' && a.role === 'viewer',
 );
 
 /**

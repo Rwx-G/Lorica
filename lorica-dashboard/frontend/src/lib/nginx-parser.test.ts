@@ -6,6 +6,8 @@ import {
   type LoricaRouteImport,
   type PathRuleImport,
 } from './nginx-parser';
+import { buildCreateRequest } from '../components/nginx-wizard/import-pipeline';
+import { COMPRESSION_ENCODINGS } from './compression.generated';
 
 /** Helper: create a minimal route for merge testing. */
 function makeRoute(overrides: Partial<LoricaRouteImport> = {}): LoricaRouteImport {
@@ -35,6 +37,10 @@ function makeRoute(overrides: Partial<LoricaRouteImport> = {}): LoricaRouteImpor
     rate_limit_burst: null,
     cache_enabled: false,
     cache_ttl_s: 0,
+    compression_enabled: false,
+    compression_encodings: ['gzip', 'br', 'zstd'],
+    compression_gzip_level: 6,
+    compression_brotli_level: 6,
     path_rules: [],
     return_status: null,
     importedFields: new Set<string>(),
@@ -364,5 +370,405 @@ server {
 
     expect(routes).toHaveLength(1);
     expect(routes[0].return_status).toBe(404);
+  });
+});
+
+const HTTP_SITES = `
+upstream app {
+    server 10.0.0.20:3000;
+    server 10.0.0.21:3000;
+}
+server {
+    listen 80;
+    server_name app.example.com;
+    return 301 https://app.example.com$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name app.example.com;
+    location / {
+        proxy_pass http://app;
+    }
+    location /api {
+        proxy_pass http://127.0.0.1:4000;
+    }
+}
+server {
+    listen 80;
+    server_name static.example.com;
+    proxy_pass http://127.0.0.1:8081;
+}
+`;
+
+const MIXED_HTTP_STREAM = `
+events {
+    worker_connections 1024;
+}
+http {
+${HTTP_SITES}
+}
+stream {
+    upstream tls {
+        server 10.0.0.40:443;
+    }
+    upstream db {
+        server 10.0.0.10:5432;
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_pass tls;
+    }
+    server {
+        listen 5432;
+        proxy_pass db;
+    }
+}
+`;
+
+describe('stream {} blocks', () => {
+  const TLS_PASSTHROUGH = `
+stream {
+    upstream tls {
+        server 10.0.0.40:443;
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_pass tls;
+    }
+}
+`;
+
+  const DATABASE_STREAM = `
+stream {
+    upstream db {
+        server 10.0.0.10:5432;
+    }
+    server {
+        listen 5432;
+        proxy_pass db;
+    }
+}
+`;
+
+  it('convertToLoricaRoutes (conversion layer): an ssl_preread passthrough yields no route', () => {
+    const routes = convertToLoricaRoutes(parseNginxConfig(TLS_PASSTHROUGH));
+    expect(routes).toHaveLength(0);
+  });
+
+  it('parseNginxConfig (parser layer): stream server and upstream stay out of the http results', () => {
+    const parsed = parseNginxConfig(DATABASE_STREAM);
+    expect(parsed.servers).toHaveLength(0);
+    expect(parsed.upstreams).toHaveLength(0);
+  });
+
+  it('parseNginxConfig (parser layer): http {} and stream {} wrappers close without a brace error', () => {
+    const httpWrapped = `
+http {
+    server {
+        listen 80;
+        server_name example.com;
+        location / {
+            proxy_pass http://127.0.0.1:8080;
+        }
+    }
+}
+`;
+    for (const config of [httpWrapped, DATABASE_STREAM]) {
+      const braceErrors = parseNginxConfig(config).diagnostics.filter(
+        d => d.level === 'error' && d.message.includes('closing brace')
+      );
+      expect(braceErrors).toHaveLength(0);
+    }
+  });
+
+  it('parseNginxConfig (parser layer): stream server and upstream land in the stream results', () => {
+    const parsed = parseNginxConfig(DATABASE_STREAM);
+
+    expect(parsed.streamUpstreams).toEqual([
+      { name: 'db', servers: ['10.0.0.10:5432'], line: 3 },
+    ]);
+    expect(parsed.streamServers).toHaveLength(1);
+    expect(parsed.streamServers[0].line).toBe(6);
+    expect(parsed.streamServers[0].listen).toEqual(['5432']);
+    expect(parsed.streamServers[0].proxyPass).toBe('db');
+  });
+
+  it('parseNginxConfig (parser layer): a stream server warns it was not imported, without the port hint', () => {
+    const parsed = parseNginxConfig(DATABASE_STREAM);
+
+    const warnings = parsed.diagnostics.filter(d => d.level === 'warning');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].line).toBe(6);
+    expect(warnings[0].message).toContain('not imported');
+    expect(warnings[0].message).toContain('5432');
+    expect(parsed.diagnostics.some(d => d.message.includes('Non-standard port'))).toBe(false);
+  });
+
+  it('parseNginxConfig (parser layer): an unknown block inside a location does not close the location', () => {
+    const config = `
+server {
+    listen 80;
+    server_name example.com;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+    location /api {
+        limit_except GET {
+            deny all;
+        }
+        proxy_pass http://127.0.0.1:9090;
+    }
+}
+`;
+    const parsed = parseNginxConfig(config);
+    expect(parsed.diagnostics.filter(d => d.level === 'error')).toHaveLength(0);
+    expect(parsed.servers).toHaveLength(1);
+    const api = parsed.servers[0].locations.find(l => l.path === '/api');
+    expect(api?.proxyPass).toBe('http://127.0.0.1:9090');
+
+    const routes = convertToLoricaRoutes(parsed);
+    expect(routes).toHaveLength(1);
+    expect(routes[0].backend_addresses).toEqual(['127.0.0.1:8080']);
+    expect(routes[0].path_rules).toHaveLength(1);
+    expect(routes[0].path_rules[0].path).toBe('/api');
+    expect(routes[0].path_rules[0].backend_addresses).toEqual(['127.0.0.1:9090']);
+  });
+
+  it('IV1: a mixed http {} + stream {} config imports the same HTTP routes and no stream route', () => {
+    const routesBefore = convertToLoricaRoutes(parseNginxConfig(HTTP_SITES));
+    const parsed = parseNginxConfig(MIXED_HTTP_STREAM);
+    const routes = convertToLoricaRoutes(parsed);
+
+    expect(routesBefore.map(r => r.hostname).sort()).toEqual(['app.example.com', 'static.example.com']);
+    expect(routes).toEqual(routesBefore);
+
+    expect(parsed.streamServers).toHaveLength(2);
+    const notImported = parsed.diagnostics.filter(
+      d => d.level === 'warning' && d.message.includes('not imported')
+    );
+    expect(notImported.map(d => d.line)).toEqual(parsed.streamServers.map(s => s.line));
+    expect(parsed.diagnostics.filter(d => d.level === 'error')).toHaveLength(0);
+  });
+});
+
+describe('mail {} blocks', () => {
+  const MAIL = `
+mail {
+    server_name mail.example.com;
+    auth_http 127.0.0.1:9000/auth;
+    server {
+        listen 443 ssl;
+        protocol imap;
+        proxy on;
+    }
+}
+`;
+
+  it('parseNginxConfig (parser layer): a mail server is skipped with one warning and no HTTP server', () => {
+    const parsed = parseNginxConfig(MAIL);
+
+    expect(parsed.servers).toHaveLength(0);
+    expect(parsed.streamServers).toHaveLength(0);
+    expect(parsed.diagnostics).toHaveLength(1);
+    expect(parsed.diagnostics[0].level).toBe('warning');
+    expect(parsed.diagnostics[0].line).toBe(5);
+    expect(parsed.diagnostics[0].message).toContain('not imported');
+    expect(parsed.diagnostics[0].message).toContain('mail');
+  });
+
+  it('convertToLoricaRoutes (conversion layer): a mail server on 443 with ssl yields no route', () => {
+    expect(convertToLoricaRoutes(parseNginxConfig(MAIL))).toHaveLength(0);
+  });
+
+  it('IV1 with mail: a mixed http {} + stream {} + mail {} config imports the same HTTP routes', () => {
+    const routesBefore = convertToLoricaRoutes(parseNginxConfig(HTTP_SITES));
+    const parsed = parseNginxConfig(MIXED_HTTP_STREAM + MAIL);
+
+    expect(convertToLoricaRoutes(parsed)).toEqual(routesBefore);
+    expect(parsed.streamServers).toHaveLength(2);
+    expect(parsed.diagnostics.filter(d => d.level === 'warning' && d.message.includes('not imported'))).toHaveLength(3);
+    expect(parsed.diagnostics.filter(d => d.level === 'error')).toHaveLength(0);
+  });
+});
+
+describe('compression directives', () => {
+  function routeOf(config: string) {
+    const parsed = parseNginxConfig(config);
+    const routes = convertToLoricaRoutes(parsed);
+    expect(routes).toHaveLength(1);
+    return { route: routes[0], diagnostics: parsed.diagnostics };
+  }
+
+  const server = (body: string) => `
+server {
+    listen 443 ssl;
+    server_name app.example.com;
+${body}
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+    }
+}
+`;
+
+  it('leaves compression off and unimported when no switch is set', () => {
+    const { route } = routeOf(server('    gzip_comp_level 9;'));
+    expect(route.compression_enabled).toBe(false);
+    expect(route.importedFields.has('compression_enabled')).toBe(false);
+    expect(route.compression_encodings).toEqual(COMPRESSION_ENCODINGS.map((e) => e.token));
+  });
+
+  it('maps gzip on with its level, and nginx default level 1 without one', () => {
+    let { route } = routeOf(server('    gzip on;\n    gzip_comp_level 5;'));
+    expect(route.compression_enabled).toBe(true);
+    expect(route.compression_encodings).toEqual(['gzip']);
+    expect(route.compression_gzip_level).toBe(5);
+    expect(route.importedFields.has('compression_gzip_level')).toBe(true);
+
+    ({ route } = routeOf(server('    gzip on;')));
+    expect(route.compression_gzip_level).toBe(1);
+  });
+
+  it('reads the level whichever side of the switch it is on', () => {
+    const { route } = routeOf(server('    gzip_comp_level 7;\n    gzip on;'));
+    expect(route.compression_gzip_level).toBe(7);
+  });
+
+  it('prefers Brotli when both modules are on, as nginx does', () => {
+    const { route } = routeOf(
+      server('    gzip on;\n    gzip_comp_level 4;\n    brotli on;\n    brotli_comp_level 11;'),
+    );
+    expect(route.compression_encodings).toEqual(['br', 'gzip']);
+    expect(route.compression_gzip_level).toBe(4);
+    expect(route.compression_brotli_level).toBe(11);
+  });
+
+  it('gives Brotli on without a level the module default 6', () => {
+    const { route } = routeOf(server('    brotli on;'));
+    expect(route.compression_encodings).toEqual(['br']);
+    expect(route.compression_brotli_level).toBe(6);
+  });
+
+  it('moves a level Lorica does not accept to the nearest one, with a warning', () => {
+    const { route, diagnostics } = routeOf(server('    brotli on;\n    brotli_comp_level 0;'));
+    expect(route.compression_brotli_level).toBe(1);
+    expect(
+      diagnostics.some((d) => d.level === 'warning' && d.directive === 'brotli_comp_level'),
+    ).toBe(true);
+  });
+
+  it('keeps nginx default for a level that is not a number, with a warning', () => {
+    const { route, diagnostics } = routeOf(server('    gzip on;\n    gzip_comp_level fast;'));
+    expect(route.compression_gzip_level).toBe(1);
+    expect(diagnostics.some((d) => d.directive === 'gzip_comp_level')).toBe(true);
+  });
+
+  it('inherits gzip from http {} and lets a server switch it off', () => {
+    const http = (inner: string) => `
+http {
+    gzip on;
+    gzip_comp_level 3;
+    ${inner}
+}
+`;
+    let { route } = routeOf(http(server('')));
+    expect(route.compression_enabled).toBe(true);
+    expect(route.compression_gzip_level).toBe(3);
+
+    ({ route } = routeOf(http(server('    gzip off;'))));
+    expect(route.compression_enabled).toBe(false);
+    expect(route.importedFields.has('compression_enabled')).toBe(true);
+  });
+
+  it('reads gzip set in location /, and says a sub-location one is not imported', () => {
+    const config = `
+server {
+    listen 443 ssl;
+    server_name app.example.com;
+    location / {
+        gzip on;
+        proxy_pass http://127.0.0.1:3000;
+    }
+    location /api {
+        brotli on;
+        proxy_pass http://127.0.0.1:4000;
+    }
+}
+`;
+    const { route, diagnostics } = routeOf(config);
+    expect(route.compression_encodings).toEqual(['gzip']);
+    expect(
+      diagnostics.some((d) => d.level === 'info' && d.message.includes('location /api')),
+    ).toBe(true);
+  });
+
+  it('sends the imported settings with the route it creates', () => {
+    const { route } = routeOf(server('    gzip on;\n    gzip_comp_level 8;\n    brotli on;'));
+    const request = buildCreateRequest(route, new Map());
+    expect(request.compression_enabled).toBe(true);
+    expect(request.compression_encodings).toEqual(['br', 'gzip']);
+    expect(request.compression_gzip_level).toBe(8);
+    expect(request.compression_brotli_level).toBe(6);
+  });
+});
+
+describe('proxy_pass targets: scheme and default port', () => {
+  function routesOf(config: string): LoricaRouteImport[] {
+    return convertToLoricaRoutes(parseNginxConfig(config));
+  }
+
+  it('gives a portless http target port 80 and an https one port 443, reached over TLS', () => {
+    const [plain] = routesOf(`server {
+    listen 80;
+    server_name plain.example.com;
+    location / {
+        proxy_pass http://app.internal;
+    }
+}`);
+    expect(plain.backend_addresses).toEqual(['app.internal:80']);
+    expect(plain._tlsBackendAddresses ?? []).toEqual([]);
+
+    const [secure] = routesOf(`server {
+    listen 80;
+    server_name secure.example.com;
+    location / {
+        proxy_pass https://app.internal/;
+    }
+}`);
+    expect(secure.backend_addresses).toEqual(['app.internal:443']);
+    expect(secure._tlsBackendAddresses).toEqual(['app.internal:443']);
+  });
+
+  it('keeps an explicit port and gives upstream servers port 80 whatever the scheme', () => {
+    const [route] = routesOf(`upstream pool {
+    server 10.0.0.1;
+    server 10.0.0.2:8443;
+}
+server {
+    listen 80;
+    server_name pool.example.com;
+    location / {
+        proxy_pass https://pool;
+    }
+}`);
+    expect(route.backend_addresses).toEqual(['10.0.0.1:80', '10.0.0.2:8443']);
+    expect(route._tlsBackendAddresses).toEqual(['10.0.0.1:80', '10.0.0.2:8443']);
+  });
+
+  it('carries a TLS target of a location path rule to the route', () => {
+    const [route] = routesOf(`server {
+    listen 80;
+    server_name mixed.example.com;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+    location /secure {
+        proxy_pass https://vault.internal;
+    }
+}`);
+    expect(route.backend_addresses).toEqual(['127.0.0.1:8080']);
+    expect(route.path_rules[0].backend_addresses).toEqual(['vault.internal:443']);
+    expect(route._tlsBackendAddresses).toEqual(['vault.internal:443']);
   });
 });

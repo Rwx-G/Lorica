@@ -1,18 +1,30 @@
 <script lang="ts">
-  import type { CertificateDetailResponse, RouteResponse } from '../../lib/api';
+  import type { CertificateDetailResponse, RouteResponse, StreamResponse } from '../../lib/api';
   import { CERTIFICATE_SOURCE_LABELS } from '../../lib/adcs.generated';
+  import { acmeAutoRenews, certificateUsers } from '../../lib/cert-usage';
   import CertExpiryBadge from '../CertExpiryBadge.svelte';
 
   interface Props {
     detailCert: CertificateDetailResponse | null;
     detailLoading: boolean;
     routes: RouteResponse[];
+    streams: StreamResponse[];
     warningDays: number;
     criticalDays: number;
     onClose: () => void;
   }
 
-  let { detailCert, detailLoading, routes, warningDays, criticalDays, onClose }: Props = $props();
+  let { detailCert, detailLoading, routes, streams, warningDays, criticalDays, onClose }: Props = $props();
+
+  /** The streams naming this certificate; the API lists only the routes. */
+  const usingStreams = $derived(detailCert ? certificateUsers(detailCert.id, routes, streams).streams : []);
+  const autoRenews = $derived(
+    detailCert === null
+      ? false
+      : detailCert.source === 'acme'
+        ? acmeAutoRenews(detailCert)
+        : detailCert.source === 'adcs' && detailCert.acme_auto_renew,
+  );
 
   function formatDate(iso: string): string {
     return new Date(iso).toLocaleDateString('en-US', {
@@ -82,7 +94,7 @@
         <div class="detail-row">
           <span class="detail-label">Source</span>
           <span class="detail-value" data-testid="cert-detail-source">
-            {CERTIFICATE_SOURCE_LABELS[detailCert.source]}{detailCert.source !== 'manual' && detailCert.acme_auto_renew ? ' (auto-renew)' : ''}
+            {CERTIFICATE_SOURCE_LABELS[detailCert.source]}{autoRenews ? ' (auto-renew)' : ''}
           </span>
         </div>
         {#if detailCert.source === 'adcs'}
@@ -105,7 +117,13 @@
             <span class="detail-value">
               {detailCert.acme_method}
               {#if detailCert.acme_method.startsWith('dns01-') && detailCert.acme_method !== 'dns01-manual'}
-                <span style="display:inline-block;padding:0.0625rem 0.375rem;border-radius:9999px;font-size:0.625rem;font-weight:600;text-transform:uppercase;margin-left:0.375rem;background:rgba(34,197,94,0.15);color:var(--color-green);">credentials stored</span>
+                {#if detailCert.acme_dns_provider_id}
+                  <span class="method-badge ok" data-testid="cert-detail-credentials">DNS provider stored</span>
+                {:else}
+                  <span class="method-badge missing" data-testid="cert-detail-credentials">no DNS provider: cannot renew</span>
+                {/if}
+              {:else if detailCert.acme_method === 'dns01-manual'}
+                <span class="method-hint">Renewed by running the manual DNS-01 flow again.</span>
               {/if}
             </span>
           </div>
@@ -117,13 +135,16 @@
       </div>
 
       <div class="detail-section">
-        <h3>Associated Routes</h3>
-        {#if detailCert.associated_routes.length === 0}
-          <p class="text-muted">No routes are using this certificate.</p>
+        <h3>Used by</h3>
+        {#if detailCert.associated_routes.length === 0 && usingStreams.length === 0}
+          <p class="text-muted">No route or stream uses this certificate.</p>
         {:else}
           <ul class="route-list">
             {#each detailCert.associated_routes as routeId (routeId)}
-              <li>{getRouteHostname(routeId)}</li>
+              <li>Route {getRouteHostname(routeId)}</li>
+            {/each}
+            {#each usingStreams as stream (stream.id)}
+              <li>Stream {stream.name}</li>
             {/each}
           </ul>
         {/if}
@@ -144,6 +165,32 @@
 <style>
   .modal-wide {
     max-width: 680px;
+  }
+
+  .method-badge {
+    display: inline-block;
+    padding: 0.0625rem 0.375rem;
+    border-radius: 9999px;
+    font-size: 0.625rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    margin-left: 0.375rem;
+  }
+
+  .method-badge.ok {
+    background: var(--color-green-subtle);
+    color: var(--color-green);
+  }
+
+  .method-badge.missing {
+    background: var(--color-red-subtle);
+    color: var(--color-red);
+  }
+
+  .method-hint {
+    margin-left: 0.375rem;
+    color: var(--color-text-muted);
+    font-size: 0.75rem;
   }
 
   .text-muted {

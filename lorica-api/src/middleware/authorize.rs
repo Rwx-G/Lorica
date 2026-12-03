@@ -168,8 +168,23 @@ pub fn required_role(method: &http::Method, path: &str) -> Role {
         return Role::Operator;
     }
 
+    // The stream fd budget view (Story 12.2 D-e) is Operator+, the
+    // Story 9.7 reasoning for a node's `resources`: a Viewer does not
+    // get node capacity. Stated because the GET default is Viewer and
+    // the path would otherwise read as a stream id.
+    if path == "/api/v1/streams/budget" {
+        return Role::Operator;
+    }
+
+    // The upgrade preview (Story 12.11 D-f) sits at the upload's floor:
+    // it is the first step of the upgrade, and it names the node's
+    // drain delay and the streams holding connections.
+    if path == "/api/v1/system/upgrade/preview" {
+        return Role::SuperAdmin;
+    }
+
     if method == http::Method::GET || method == http::Method::HEAD {
-        // `format=key` / `format=full` return the private key; the
+        // `part=key` / `part=bundle` return the private key; the
         // whole download endpoint is treated as secret material
         // rather than parsing the query string here.
         if path.starts_with("/api/v1/certificates/") && path.ends_with("/download") {
@@ -214,14 +229,40 @@ pub fn required_role(method: &http::Method, path: &str) -> Role {
     Role::Operator
 }
 
+/// What a session that owes a password change may still reach: the
+/// change itself, and `me`, which tells the dashboard to show the
+/// change screen. Logout is a public route and needs no admission.
+///
+/// Everything else is refused, so a first-run or admin-reset password
+/// cannot be used for anything but its own rotation, whatever client
+/// holds the session (the dashboard's screen used to be the only
+/// thing standing in the way, and a page refresh walked past it).
+pub fn password_change_admits(path: &str) -> bool {
+    path == "/api/v1/auth/password" || path == "/api/v1/auth/me"
+}
+
+/// The `code` of the 403 a session owing a password change receives
+/// anywhere else, so a client can tell it from a role refusal.
+pub const PASSWORD_CHANGE_REQUIRED: &str = "password_change_required";
+
 /// Axum middleware enforcing [`required_role`] against the session
 /// role. 403 on insufficient role; the message names the required
-/// role so the dashboard can render a meaningful toast.
+/// role so the dashboard can render a meaningful toast. Before the
+/// role, a session that owes a password change is held to
+/// [`password_change_admits`].
 pub async fn authorize(req: Request, next: Next) -> Result<Response, ApiError> {
     let session = req
         .extensions()
         .get::<Session>()
         .ok_or_else(|| ApiError::Internal("session missing in authorize middleware".into()))?;
+
+    if session.must_change_password && !password_change_admits(req.uri().path()) {
+        return Err(ApiError::coded(
+            http::StatusCode::FORBIDDEN,
+            PASSWORD_CHANGE_REQUIRED,
+            "this account must change its password first (PUT /api/v1/auth/password)",
+        ));
+    }
 
     let min_role = required_role(req.method(), req.uri().path());
     if session.role < min_role {
@@ -239,7 +280,8 @@ pub async fn authorize(req: Request, next: Next) -> Result<Response, ApiError> {
 /// and account management, the audit log, the cluster commands the
 /// follower itself owns (leave, break-glass, status), validation and
 /// test endpoints that mutate nothing, config export and import
-/// preview, and load-test start / abort (a probe, not configuration).
+/// preview, load-test start / abort (a probe, not configuration) and
+/// lifting one of the node's own bans.
 /// Everything else that is not GET / HEAD is a configuration mutation
 /// owned by the control plane.
 pub fn follower_local_request(method: &http::Method, path: &str) -> bool {
@@ -259,12 +301,18 @@ pub fn follower_local_request(method: &http::Method, path: &str) -> bool {
     // only thing standing between a follower and a 409; the doc
     // comment above described a list of three while the code
     // admitted the prefix (Epic 9 close, security audit).
+    // `/api/v1/bans/` is the unban of one address (`DELETE
+    // /api/v1/bans/{ip}`), the only route under it. A ban is this
+    // node's in-memory state, never replicated configuration: the
+    // follower's own dashboard is the only place one it holds can be
+    // lifted.
     const PREFIXES: &[&str] = &[
         "/api/v1/auth/",
         "/api/v1/users/",
         "/api/v1/audit/",
         "/api/v1/validate/",
         "/api/v1/loadtest/start/",
+        "/api/v1/bans/",
     ];
     const EXACT: &[&str] = &[
         "/api/v1/users",
@@ -341,6 +389,7 @@ mod tests {
             (Method::POST, "/api/v1/loadtest/abort"),
             (Method::POST, "/api/v1/notifications/n1/test"),
             (Method::POST, "/api/v1/dns-providers/d1/test"),
+            (Method::DELETE, "/api/v1/bans/192.0.2.10"),
         ] {
             assert!(follower_local_request(&method, path), "{method} {path}");
         }
@@ -612,6 +661,82 @@ mod tests {
     }
 
     #[test]
+    fn streams_have_the_route_floors() {
+        // Story 12.1 D-10: no rule of its own, so a later rule that
+        // moves a stream path off the defaults fails here. Each row
+        // states the route twin it must agree with.
+        for (method, stream_path, route_path, floor) in [
+            (
+                Method::GET,
+                "/api/v1/streams",
+                "/api/v1/routes",
+                Role::Viewer,
+            ),
+            (
+                Method::GET,
+                "/api/v1/streams/abc",
+                "/api/v1/routes/abc",
+                Role::Viewer,
+            ),
+            (
+                Method::POST,
+                "/api/v1/streams",
+                "/api/v1/routes",
+                Role::Operator,
+            ),
+            (
+                Method::PUT,
+                "/api/v1/streams/abc",
+                "/api/v1/routes/abc",
+                Role::Operator,
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/streams/abc",
+                "/api/v1/routes/abc",
+                Role::Operator,
+            ),
+        ] {
+            assert_eq!(
+                required_role(&method, stream_path),
+                floor,
+                "{method} {stream_path}"
+            );
+            assert_eq!(
+                required_role(&method, route_path),
+                floor,
+                "{method} {route_path}"
+            );
+            // A stream write is configuration: a follower answers 409
+            // outside break-glass, reads stay local.
+            assert_eq!(
+                follower_local_request(&method, stream_path),
+                method == Method::GET,
+                "{method} {stream_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stream_budget_view_is_operator_and_never_viewer() {
+        // Story 12.2 D-e: node capacity is withheld from Viewers, while
+        // a stream read beside it stays Viewer.
+        assert_eq!(
+            required_role(&Method::GET, "/api/v1/streams/budget"),
+            Role::Operator
+        );
+        assert_eq!(
+            required_role(&Method::GET, "/api/v1/streams/abc"),
+            Role::Viewer
+        );
+        // A read: a follower answers it for its own node.
+        assert!(follower_local_request(
+            &Method::GET,
+            "/api/v1/streams/budget"
+        ));
+    }
+
+    #[test]
     fn cert_download_needs_operator() {
         assert_eq!(
             required_role(&Method::GET, "/api/v1/certificates/abc/download"),
@@ -673,12 +798,36 @@ mod tests {
     }
 
     #[test]
+    fn the_upgrade_preview_sits_at_the_uploads_floor() {
+        assert_eq!(
+            required_role(&Method::GET, "/api/v1/system/upgrade/preview"),
+            required_role(&Method::POST, "/api/v1/system/upgrade")
+        );
+    }
+
+    #[test]
     fn audit_endpoints_are_carved_out_of_viewer_reads() {
         assert_eq!(required_role(&Method::GET, "/api/v1/audit"), Role::Operator);
         assert_eq!(
             required_role(&Method::GET, "/api/v1/audit/verify"),
             Role::SuperAdmin
         );
+    }
+
+    #[test]
+    fn a_session_owing_a_password_change_reaches_only_the_change_and_me() {
+        assert!(password_change_admits("/api/v1/auth/password"));
+        assert!(password_change_admits("/api/v1/auth/me"));
+        for path in [
+            "/api/v1/routes",
+            "/api/v1/settings",
+            "/api/v1/users",
+            "/api/v1/auth/password/extra",
+            "/api/v1/auth/me2",
+            "/api/v1/cluster/status",
+        ] {
+            assert!(!password_change_admits(path), "{path}");
+        }
     }
 
     #[test]

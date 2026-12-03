@@ -17,8 +17,12 @@
 //! This crate implements component (B) of the worker shared-state design
 //! (see `docs/architecture/worker-shared-state.md` § 5): an anonymous
 //! memfd region shared between the supervisor and all worker processes,
-//! containing two fixed-layout atomic hashtables used by WPAR-1 for
-//! per-IP WAF flood and auto-ban counters.
+//! containing two fixed-layout atomic hashtables: the per-client WAF
+//! auto-ban counts, and the windowed counts ([`WindowedCount`]) behind
+//! the rate-limit auto-ban and the flood defence's proxy-wide rate. A
+//! third table, [`BreakerStates`], carries the stream circuit states the
+//! supervisor's breaker registry publishes, so a worker's stream
+//! admission asks the supervisor only when a probe is to be arbitrated.
 //!
 //! The entry point is [`SharedRegion`]:
 //!
@@ -42,18 +46,35 @@
 //! existing keys and on a CAS for new-key claims. See design doc § 5.2,
 //! § 5.3, § 8.
 //!
+//! A second region type, [`StreamCapsRegion`], holds the per-node caps
+//! and rates of one TCP or UDP stream (Story 12.5 D-d, Story 12.6 D-e):
+//! one memfd per stream, sized at runtime from the stream's settings,
+//! with its own [`STREAM_CAPS_LAYOUT_VERSION`]. The WAF region above is
+//! not touched by it.
+//!
 //! Linux-only: the crate relies on `memfd_create`, `mmap(MAP_SHARED)`,
 //! and SCM_RIGHTS. This matches the rest of the Lorica codebase.
 
 #![warn(clippy::all)]
 #![cfg(target_os = "linux")]
 
+pub mod breaker;
 pub mod eviction;
 pub mod hash;
 pub mod region;
+pub mod stream_caps;
 pub mod table;
+pub mod window;
 
+pub use breaker::{BreakerKey, BreakerState, BreakerStates, BREAKER_SLOTS};
 pub use eviction::{evict_once, EvictionStats, DEFAULT_SCAN_INTERVAL, DEFAULT_STALE_AFTER};
 pub use hash::{random_key, siphash13_u64};
 pub use region::{SharedRegion, SharedRegionError, LAYOUT_VERSION, MAGIC, REGION_SIZE, WAF_SLOTS};
+pub use stream_caps::{
+    layout_for, layout_with_links, AdmitRefusal, BackendKey, BackendSlot, NewSessionVerdict,
+    OpenLimits, OpenVerdict, RateEvictionStats, RateLimits, RateVerdict, SourceKey,
+    StreamCapsError, StreamCapsLayout, StreamCapsRegion, StreamPermit, WorkerCaps,
+    STREAM_CAPS_LAYOUT_VERSION, STREAM_CAPS_MAGIC,
+};
 pub use table::{now_ns, tagged_hash, AtomicHashTable, Slot, MAX_PROBE, SATURATED};
+pub use window::{CountKind, WindowedCount};

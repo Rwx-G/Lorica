@@ -44,6 +44,16 @@ const HEADER_TIMEOUT_S_MAX: u32 = lorica_config::models::MAX_HEADER_TIMEOUT_S;
 // keepalive saves no handshake anyone notices.
 const DOWNSTREAM_IDLE_TIMEOUT_S_MIN: u32 = 1;
 const DOWNSTREAM_IDLE_TIMEOUT_S_MAX: u32 = 3600;
+// Story 12.2. No 0 for either: a drain of 0 cuts every connection at
+// once, and a cap of 0 refuses every stream on every node, which a node
+// selector says better. The ceilings and their reasons live with the
+// settings in `lorica-config`.
+const WORKER_DRAIN_TIMEOUT_S_MIN: u32 = 1;
+const WORKER_DRAIN_TIMEOUT_S_MAX: u32 =
+    lorica_config::models::GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S;
+const STREAM_LISTEN_SOCKET_CAP_MIN: u32 = 1;
+const STREAM_LISTEN_SOCKET_CAP_MAX: u32 =
+    lorica_config::models::GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX;
 const WAF_BAN_THRESHOLD_MIN: i32 = 0;
 const WAF_BAN_DURATION_S_MIN: i32 = 0;
 // Thirty days. Each ban copies the duration when it is issued, so
@@ -51,6 +61,8 @@ const WAF_BAN_DURATION_S_MIN: i32 = 0;
 // ceiling one WAF false positive banned an address for 68 years.
 const WAF_BAN_DURATION_S_MAX: i32 = 2_592_000;
 const ACCESS_LOG_RETENTION_MIN: i64 = 0;
+// Story 12.9 D-b. `0` keeps every row, as for the HTTP access log.
+const STREAM_ACCESS_LOG_RETENTION_MIN: i64 = 0;
 const WAF_EVENT_RETENTION_MIN: i64 = 0;
 // Story 10.6 AC #7. The budget is a byte ceiling over every in-flight
 // WAF body buffer in one process. The floor is the crate's own
@@ -91,6 +103,11 @@ const BOT_STASH_PER_PREFIX_MAX_MIN: u32 = 1;
 const BOT_STASH_PER_PREFIX_MAX_MAX: u32 = 1_000_000;
 const MIRROR_MAX_CONCURRENT_MIN: u32 = 1;
 const MIRROR_MAX_CONCURRENT_MAX: u32 = 1_000_000;
+// Review B11. The floor and the ceiling and their reasons live with the
+// setting in `lorica-config`, where the import checks the same bounds.
+const PASSWORD_MIN_LENGTH_MIN: u32 =
+    lorica_config::models::GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR;
+const PASSWORD_MIN_LENGTH_MAX: u32 = lorica_config::models::GlobalSettings::PASSWORD_MAX_LENGTH;
 const OTLP_SAMPLING_RATIO_MIN: f64 = 0.0;
 const OTLP_SAMPLING_RATIO_MAX: f64 = 1.0;
 const CERT_EXPORT_MODE_MAX: u32 = 0o777;
@@ -114,6 +131,11 @@ const SYSLOG_SEVERITY_MAX: u32 = 7;
 /// validator only enforces a lower bound omit `max` (the server sets
 /// no ceiling; the dashboard supplies a UI-only cap).
 ///
+/// Two more keys describe the document rather than a field:
+/// [`BUILTIN_SECURITY_PRESETS_KEY`], the built-in presets with their
+/// headers, and [`NODE_LOCAL_FIELDS_KEY`], the settings that never
+/// replicate.
+///
 /// # Examples
 ///
 /// ```
@@ -122,7 +144,7 @@ const SYSLOG_SEVERITY_MAX: u32 = 7;
 /// ```
 pub fn settings_schema() -> serde_json::Value {
     let d: lorica_config::models::GlobalSettings = lorica_config::models::GlobalSettings::default();
-    serde_json::json!({
+    let mut schema: serde_json::Value = serde_json::json!({
         "management_port": {
             "type": "integer",
             "min": 0,
@@ -183,6 +205,18 @@ pub fn settings_schema() -> serde_json::Value {
             "min": DOWNSTREAM_IDLE_TIMEOUT_S_MIN,
             "max": DOWNSTREAM_IDLE_TIMEOUT_S_MAX,
             "default": d.downstream_idle_timeout_s,
+        },
+        "worker_drain_timeout_s": {
+            "type": "integer",
+            "min": WORKER_DRAIN_TIMEOUT_S_MIN,
+            "max": WORKER_DRAIN_TIMEOUT_S_MAX,
+            "default": d.worker_drain_timeout_s,
+        },
+        "stream_listen_socket_cap": {
+            "type": "integer",
+            "min": STREAM_LISTEN_SOCKET_CAP_MIN,
+            "max": STREAM_LISTEN_SOCKET_CAP_MAX,
+            "default": d.stream_listen_socket_cap,
         },
         "max_active_probes": {
             "type": "integer",
@@ -265,6 +299,11 @@ pub fn settings_schema() -> serde_json::Value {
             "min": WAF_EVENT_RETENTION_MIN,
             "default": d.waf_event_retention,
         },
+        "stream_access_log_retention": {
+            "type": "integer",
+            "min": STREAM_ACCESS_LOG_RETENTION_MIN,
+            "default": d.stream_access_log_retention,
+        },
         "waf_body_scan_max_inflight_bytes": {
             "type": "integer",
             "min": WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MIN,
@@ -274,6 +313,16 @@ pub fn settings_schema() -> serde_json::Value {
         "sla_purge_enabled": {
             "type": "boolean",
             "default": d.sla_purge_enabled,
+        },
+        "password_min_length": {
+            "type": "integer",
+            "min": PASSWORD_MIN_LENGTH_MIN,
+            "max": PASSWORD_MIN_LENGTH_MAX,
+            "default": d.password_min_length,
+        },
+        "password_require_complexity": {
+            "type": "boolean",
+            "default": d.password_require_complexity,
         },
         "sla_purge_retention_days": {
             "type": "integer",
@@ -338,8 +387,33 @@ pub fn settings_schema() -> serde_json::Value {
             "max": SYSLOG_SEVERITY_MAX,
             "default": d.syslog_severity_audit,
         },
-    })
+    });
+    // Two keys that describe the document rather than one field of it.
+    // No setting carries either name, which a test holds.
+    if let Some(fields) = schema.as_object_mut() {
+        fields.insert(
+            BUILTIN_SECURITY_PRESETS_KEY.to_string(),
+            serde_json::to_value(lorica_config::models::builtin_security_presets())
+                .unwrap_or_default(),
+        );
+        fields.insert(
+            NODE_LOCAL_FIELDS_KEY.to_string(),
+            serde_json::json!(lorica_config::canonical::node_local_setting_fields()),
+        );
+    }
+    schema
 }
+
+/// The schema key carrying the built-in security header presets, each
+/// as `{ name, headers }` with the headers it emits (review B13): read
+/// from the presets the proxy applies, so a label cannot describe a
+/// header set the proxy does not send.
+pub const BUILTIN_SECURITY_PRESETS_KEY: &str = "builtin_security_presets";
+
+/// The schema key carrying the settings that never replicate, from
+/// [`lorica_config::canonical::node_local_setting_fields`] (review I3).
+/// Every other setting is fleet-wide.
+pub const NODE_LOCAL_FIELDS_KEY: &str = "node_local_fields";
 
 /// GET /api/v1/settings/schema - return the operator-tunable global
 /// settings field bounds (Story 8.10 AC #7).
@@ -451,7 +525,7 @@ pub struct UpdateSettingsRequest {
     pub management_port: Option<u16>,
     /// `tracing` subscriber filter.
     pub log_level: Option<String>,
-    /// Fallback health-check interval (s).
+    /// Default health-check interval (s) for new backends.
     pub default_health_check_interval_s: Option<i32>,
     /// Cap on concurrent backend health-check probes.
     pub health_max_concurrent_probes: Option<i32>,
@@ -471,6 +545,10 @@ pub struct UpdateSettingsRequest {
     /// Downstream idle timeout in seconds, HTTP/1.1 keepalive and
     /// HTTP/2 (backlog #82).
     pub downstream_idle_timeout_s: Option<u32>,
+    /// Deadline (s) of a stream connection drain (Story 12.2).
+    pub worker_drain_timeout_s: Option<u32>,
+    /// Stream listening sockets allowed per node (Story 12.2).
+    pub stream_listen_socket_cap: Option<u32>,
     /// Cap on concurrent synthetic probes (backlog #89).
     pub max_active_probes: Option<i32>,
     /// Load-test concurrency above which a run asks for confirmation
@@ -504,6 +582,10 @@ pub struct UpdateSettingsRequest {
     pub access_log_retention: Option<i64>,
     /// Retention cap on the persistent WAF-event buffer.
     pub waf_event_retention: Option<i64>,
+    /// Retention cap on the stream access log (Story 12.9), `0`
+    /// unlimited. Its own setting so a chatty UDP stream cannot evict
+    /// HTTP rows, nor the reverse.
+    pub stream_access_log_retention: Option<i64>,
     /// Toggle the periodic SLA bucket purge.
     pub sla_purge_enabled: Option<bool>,
     /// SLA bucket retention window (days).
@@ -514,6 +596,15 @@ pub struct UpdateSettingsRequest {
     pub custom_security_presets: Option<Vec<lorica_config::models::SecurityHeaderPreset>>,
     /// CIDRs of trusted reverse proxies (XFF parsing gate).
     pub trusted_proxies: Option<Vec<String>>,
+    /// Story 12.8. PROXY protocol mode of the HTTP listener (`off`,
+    /// `required`, `optional`). Node-local; applies to connections
+    /// accepted after the save.
+    pub proxy_protocol_http: Option<lorica_config::models::ProxyProtocolMode>,
+    /// Story 12.8. PROXY protocol mode of the HTTPS listener.
+    pub proxy_protocol_https: Option<lorica_config::models::ProxyProtocolMode>,
+    /// Story 12.8. Peers allowed to send a PROXY header. Never `/0`, and
+    /// not empty while either mode is on (checked on the merged result).
+    pub proxy_protocol_trusted_cidrs: Option<Vec<String>>,
     /// IPs / CIDRs that bypass WAF + rate-limit + auto-ban.
     pub waf_whitelist_ips: Option<Vec<String>>,
     /// CIDRs denied at TCP accept time.
@@ -551,10 +642,22 @@ pub struct UpdateSettingsRequest {
     pub cert_export_enabled: Option<bool>,
     /// Absolute path of the export directory.
     pub cert_export_dir: Option<String>,
-    /// Owner uid applied to exported files.
-    pub cert_export_owner_uid: Option<u32>,
-    /// Group gid applied to exported files.
-    pub cert_export_group_gid: Option<u32>,
+    /// Owner uid applied to exported files. Absent keeps the stored
+    /// value; `null` clears it, so the export keeps the process uid.
+    #[serde(
+        default,
+        deserialize_with = "absent_or_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cert_export_owner_uid: Option<Option<u32>>,
+    /// Group gid applied to exported files. Absent keeps the stored
+    /// value; `null` clears it, so the export keeps the process gid.
+    #[serde(
+        default,
+        deserialize_with = "absent_or_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cert_export_group_gid: Option<Option<u32>>,
     /// Octal file mode for exported `.pem` files.
     pub cert_export_file_mode: Option<u32>,
     /// Octal directory mode for the export root + per-hostname dirs.
@@ -575,6 +678,14 @@ pub struct UpdateSettingsRequest {
     pub upgrade_signing_pubkey_path: Option<String>,
     /// Story 8.8 AC #4. Require auth on `/metrics`.
     pub metrics_require_auth: Option<bool>,
+    /// Story 8.3 AC #8, review B11. Minimum length of a password set
+    /// from now on; stored hashes are never re-checked. Bounds: the
+    /// schema's `password_min_length`.
+    pub password_min_length: Option<u32>,
+    /// Story 8.3 AC #8, review B11. Require an upper-case letter, a
+    /// lower-case letter, a digit and a symbol in a password set from
+    /// now on.
+    pub password_require_complexity: Option<bool>,
     /// Story 8.8 AC #4. Static bearer token accepted on `/metrics`.
     /// An empty (after trim) value clears the token. The masking
     /// sentinel `**REDACTED**` returned by `GET /settings` is treated
@@ -608,6 +719,8 @@ pub struct UpdateSettingsRequest {
     pub syslog_audit_enabled: Option<bool>,
     /// Backlog #50. Ship traffic capture records to syslog.
     pub syslog_capture_enabled: Option<bool>,
+    /// Story 12.9 D-d. Ship stream access-log rows to syslog.
+    pub syslog_stream_enabled: Option<bool>,
     /// Story 9.8 AC #1. PEM CA bundle trusted for `tcp-tls`. Empty
     /// clears it (platform trust store).
     pub syslog_tls_ca_pem: Option<String>,
@@ -638,6 +751,9 @@ pub struct UpdateSettingsRequest {
     /// Backlog #50. Ship traffic capture records on the OTLP logs
     /// lane.
     pub otlp_logs_capture_enabled: Option<bool>,
+    /// Story 12.9 D-d. Ship stream access-log rows on the OTLP logs
+    /// lane.
+    pub otlp_logs_stream_enabled: Option<bool>,
     /// Story 10.6 AC #7. Process-wide ceiling, in bytes, on every
     /// in-flight WAF body-scan buffer taken together. A request that
     /// would push the total past it is forwarded UNSCANNED rather than
@@ -645,6 +761,21 @@ pub struct UpdateSettingsRequest {
     /// never availability. Per process: under `--workers N` the
     /// effective fleet ceiling is N times this value.
     pub waf_body_scan_max_inflight_bytes: Option<u64>,
+}
+
+/// Read a field that tells an absent key from a JSON `null`: with
+/// `#[serde(default)]` an absent key stays `None`, and this makes a
+/// present key `Some`, `null` included (`Some(None)`).
+///
+/// Plain `Option<T>` cannot do it: serde reads `null` as `None`, the
+/// same as absent, which is why a stored owner uid could never be
+/// cleared.
+fn absent_or_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// PUT /api/v1/settings - patch the global settings document and trigger a proxy reload.
@@ -840,6 +971,18 @@ pub(crate) async fn update_settings_as(
             "downstream_idle_timeout_s",
         )?;
         apply_ranged(
+            body.worker_drain_timeout_s,
+            &mut settings.worker_drain_timeout_s,
+            WORKER_DRAIN_TIMEOUT_S_MIN..=WORKER_DRAIN_TIMEOUT_S_MAX,
+            "worker_drain_timeout_s",
+        )?;
+        apply_ranged(
+            body.stream_listen_socket_cap,
+            &mut settings.stream_listen_socket_cap,
+            STREAM_LISTEN_SOCKET_CAP_MIN..=STREAM_LISTEN_SOCKET_CAP_MAX,
+            "stream_listen_socket_cap",
+        )?;
+        apply_ranged(
             body.max_active_probes,
             &mut settings.max_active_probes,
             MAX_ACTIVE_PROBES_MIN..=MAX_ACTIVE_PROBES_MAX,
@@ -931,6 +1074,12 @@ pub(crate) async fn update_settings_as(
             WAF_EVENT_RETENTION_MIN,
             "waf_event_retention",
         )?;
+        apply_min_i64(
+            body.stream_access_log_retention,
+            &mut settings.stream_access_log_retention,
+            STREAM_ACCESS_LOG_RETENTION_MIN,
+            "stream_access_log_retention",
+        )?;
         // Story 10.6 AC #7. Not a secret and not masked: the budget is
         // a capacity figure an operator has to be able to read back to
         // reason about the `skipped_budget` scan outcome.
@@ -958,6 +1107,16 @@ pub(crate) async fn update_settings_as(
             body.trusted_proxies,
             &mut settings.trusted_proxies,
             "trusted_proxies",
+        )?;
+        // Story 12.8. Serde already refused a mode outside the enum; the
+        // `/0` and "on with nobody trusted" rules are checked on the
+        // merged result below.
+        apply_plain(body.proxy_protocol_http, &mut settings.proxy_protocol_http);
+        apply_plain(body.proxy_protocol_https, &mut settings.proxy_protocol_https);
+        apply_cidr_list(
+            body.proxy_protocol_trusted_cidrs,
+            &mut settings.proxy_protocol_trusted_cidrs,
+            "proxy_protocol_trusted_cidrs",
         )?;
         apply_cidr_list(
             body.waf_whitelist_ips,
@@ -1007,11 +1166,11 @@ pub(crate) async fn update_settings_as(
         // NOTE: bound drift - uid/gid persisted without any range or
         // existence check.
         apply_plain(
-            body.cert_export_owner_uid.map(Some),
+            body.cert_export_owner_uid,
             &mut settings.cert_export_owner_uid,
         );
         apply_plain(
-            body.cert_export_group_gid.map(Some),
+            body.cert_export_group_gid,
             &mut settings.cert_export_group_gid,
         );
         apply_mode_u32(
@@ -1041,6 +1200,18 @@ pub(crate) async fn update_settings_as(
         )?;
         // Story 8.8 AC #4 + AC #2.
         apply_plain(body.metrics_require_auth, &mut settings.metrics_require_auth);
+        // Review B11. The audit row's changed keys name either field,
+        // like every other security setting this write reaches.
+        apply_ranged(
+            body.password_min_length,
+            &mut settings.password_min_length,
+            PASSWORD_MIN_LENGTH_MIN..=PASSWORD_MIN_LENGTH_MAX,
+            "password_min_length",
+        )?;
+        apply_plain(
+            body.password_require_complexity,
+            &mut settings.password_require_complexity,
+        );
         apply_secret_token(
             body.prometheus_scrape_token,
             &mut settings.prometheus_scrape_token,
@@ -1094,6 +1265,10 @@ pub(crate) async fn update_settings_as(
             body.syslog_capture_enabled,
             &mut settings.syslog_capture_enabled,
         );
+        apply_plain(
+            body.syslog_stream_enabled,
+            &mut settings.syslog_stream_enabled,
+        );
         apply_optional_pem(
             body.syslog_tls_ca_pem,
             &mut settings.syslog_tls_ca_pem,
@@ -1132,6 +1307,10 @@ pub(crate) async fn update_settings_as(
             body.otlp_logs_capture_enabled,
             &mut settings.otlp_logs_capture_enabled,
         );
+        apply_plain(
+            body.otlp_logs_stream_enabled,
+            &mut settings.otlp_logs_stream_enabled,
+        );
 
         caller_bounds(&before, &settings)?;
         // Cross-field invariants (backlog #48). Per-field bounds are applied
@@ -1139,6 +1318,10 @@ pub(crate) async fn update_settings_as(
         // (e.g. cert warning <= critical) on the merged result.
         settings
             .validate_cross_fields()
+            .map_err(ApiError::BadRequest)?;
+        // Story 12.8, the shared validator import runs too.
+        settings
+            .validate_proxy_protocol()
             .map_err(ApiError::BadRequest)?;
         // Story 9.8 QA: validate syslog TLS material by building the
         // exact connector the sink will use, so a bad pasted PEM is a
@@ -2318,7 +2501,16 @@ pub struct UpdatePreferenceRequest {
     pub value: String,
 }
 
-/// PUT /api/v1/preferences/:id - update one user preference value.
+/// PUT /api/v1/preferences/:id - set one user preference value,
+/// creating the row when it does not exist yet.
+///
+/// `id` names the row by its id or by its `preference_key`, the id
+/// first. With neither stored, a key in
+/// [`lorica_config::models::CREATABLE_PREFERENCE_KEYS`] creates the row
+/// (a fresh id, both timestamps now, the import's row shape) and
+/// answers `201`; anything else is a `404`. An update answers `200`.
+/// The audit row says which happened (`preference.create` or
+/// `preference.update`) and names the row's id either way.
 pub async fn update_preference(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -2326,44 +2518,63 @@ pub async fn update_preference(
     Extension(session): Extension<Session>,
     Path(id): Path<String>,
     Json(body): Json<UpdatePreferenceRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let value: lorica_config::models::PreferenceValue = body
         .value
         .parse()
         .map_err(|e: strum::ParseError| ApiError::BadRequest(e.to_string()))?;
 
-    let preference_id = id.clone();
-    let (before_pref, updated) = db_blocking(&state.store, move |store| {
-        let existing = store
-            .get_user_preference(&id)?
-            .ok_or_else(|| ApiError::NotFound(format!("preference {id}")))?;
-        let before_pref = existing.clone();
-
+    let (before_pref, written) = db_blocking(&state.store, move |store| {
+        let existing = match store.get_user_preference(&id)? {
+            found @ Some(_) => found,
+            None => store.get_user_preference_by_key(&id)?,
+        };
+        let now = chrono::Utc::now();
+        let Some(existing) = existing else {
+            if !lorica_config::models::CREATABLE_PREFERENCE_KEYS.contains(&id.as_str()) {
+                return Err(ApiError::NotFound(format!("preference {id}")));
+            }
+            let created = lorica_config::models::UserPreference {
+                id: lorica_config::store::new_id(),
+                preference_key: id,
+                value,
+                created_at: now,
+                updated_at: now,
+            };
+            store.create_user_preference(&created)?;
+            return Ok::<_, ApiError>((None, created));
+        };
         let updated = lorica_config::models::UserPreference {
             value,
-            updated_at: chrono::Utc::now(),
-            ..existing
+            updated_at: now,
+            ..existing.clone()
         };
-
         store.update_user_preference(&updated)?;
-        Ok::<_, ApiError>((before_pref, updated))
+        Ok((Some(existing), updated))
     })
     .await?;
 
+    let (action, status) = if before_pref.is_some() {
+        ("preference.update", StatusCode::OK)
+    } else {
+        ("preference.create", StatusCode::CREATED)
+    };
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
-    let before = serde_json::to_value(&before_pref).ok();
-    let after = serde_json::to_value(&updated).ok();
+    let before = before_pref
+        .as_ref()
+        .and_then(|pref| serde_json::to_value(pref).ok());
+    let after = serde_json::to_value(&written).ok();
     crate::audit::record(
         &state,
         &audit_ctx,
-        "preference.update",
-        ("preference", &preference_id),
+        action,
+        ("preference", &written.id),
         before.as_ref(),
         after.as_ref(),
     )
     .await;
 
-    Ok(json_data(updated))
+    Ok(json_data_with_status(status, written))
 }
 
 /// DELETE /api/v1/preferences/:id - remove a user preference.
@@ -2416,11 +2627,22 @@ mod tests {
         "downstream_idle_timeout_s",
     ];
 
+    /// The Story 12.2 stream settings, new in 1.11.0.
+    const STREAM_SETTINGS_SINCE_1_11: [&str; 2] =
+        ["worker_drain_timeout_s", "stream_listen_socket_cap"];
+
+    /// Every setting the bound and write-back tests below sweep.
+    fn ranged_settings() -> impl Iterator<Item = &'static str> {
+        FORM_WRITTEN_SINCE_1_9
+            .into_iter()
+            .chain(STREAM_SETTINGS_SINCE_1_11)
+    }
+
     #[tokio::test]
     async fn each_setting_is_written_inside_the_bounds_the_schema_publishes_and_refused_past_them()
     {
         let schema = super::settings_schema();
-        for field in FORM_WRITTEN_SINCE_1_9 {
+        for field in ranged_settings() {
             // A node per field: the settings writes of one session share
             // a rate budget the whole sweep would exhaust.
             let (state, sessions, limiter) = test_state().await;
@@ -2511,6 +2733,251 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_cert_export_owner_and_group_are_cleared_by_null_and_kept_when_absent() {
+        // Review B10: `null` used to read as absent, so a stored uid or
+        // gid could be changed and never removed.
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |body: serde_json::Value| {
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(body),
+            )
+        };
+        let set = parse_data(
+            put(serde_json::json!({
+                "cert_export_owner_uid": 1001,
+                "cert_export_group_gid": 2001,
+            }))
+            .await,
+        )
+        .await;
+        assert_eq!(set["cert_export_owner_uid"], 1001);
+        assert_eq!(set["cert_export_group_gid"], 2001);
+
+        let other = parse_data(put(serde_json::json!({ "max_active_probes": 7 })).await).await;
+        assert_eq!(other["cert_export_owner_uid"], 1001, "absent keeps");
+        assert_eq!(other["cert_export_group_gid"], 2001, "absent keeps");
+
+        let uid_cleared =
+            parse_data(put(serde_json::json!({ "cert_export_owner_uid": null })).await).await;
+        assert!(
+            uid_cleared["cert_export_owner_uid"].is_null(),
+            "{uid_cleared}"
+        );
+        assert_eq!(
+            uid_cleared["cert_export_group_gid"], 2001,
+            "only the named one"
+        );
+
+        let gid_cleared =
+            parse_data(put(serde_json::json!({ "cert_export_group_gid": null })).await).await;
+        assert!(
+            gid_cleared["cert_export_group_gid"].is_null(),
+            "{gid_cleared}"
+        );
+        let stored = {
+            let store = state.store.lock().await;
+            store.get_global_settings().expect("settings read")
+        };
+        assert_eq!(stored.cert_export_owner_uid, None);
+        assert_eq!(stored.cert_export_group_gid, None);
+    }
+
+    #[tokio::test]
+    async fn the_password_policy_is_written_inside_its_published_bounds_and_audited() {
+        // Review B11: the policy had no write path at all.
+        let (state, sessions, limiter, _dir) = audited_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |body: serde_json::Value| {
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(body),
+            )
+        };
+        let schema = super::settings_schema();
+        let min = schema["password_min_length"]["min"]
+            .as_i64()
+            .expect("a published min");
+        let max = schema["password_min_length"]["max"]
+            .as_i64()
+            .expect("a published max");
+        assert_eq!(schema["password_require_complexity"]["type"], "boolean");
+        for value in [min, max] {
+            let answer = put(serde_json::json!({ "password_min_length": value })).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{value}");
+            assert_eq!(parse_data(answer).await["password_min_length"], value);
+        }
+        for value in [min - 1, max + 1] {
+            let answer = put(serde_json::json!({ "password_min_length": value })).await;
+            assert_eq!(answer.status(), StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        }
+        let defaults = lorica_config::models::GlobalSettings::default();
+        let flipped = !defaults.password_require_complexity;
+        let answer = put(serde_json::json!({ "password_require_complexity": flipped })).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(
+            parse_data(answer).await["password_require_complexity"],
+            flipped
+        );
+
+        let rows =
+            crate::automation::test_support::audit_rows_under(&state, "settings.update").await;
+        let named: Vec<&str> = rows.iter().map(|row| row.target_id.as_str()).collect();
+        assert!(named.contains(&"password_min_length"), "{named:?}");
+        assert!(named.contains(&"password_require_complexity"), "{named:?}");
+
+        // The read the dashboard renders the policy from answers both.
+        let read = parse_data(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/settings",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(read["password_min_length"], max);
+        assert_eq!(read["password_require_complexity"], flipped);
+    }
+
+    #[tokio::test]
+    async fn a_password_set_after_a_policy_write_is_held_to_the_new_policy() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let create_user = |username: &'static str, password: String| {
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/users",
+                &admin,
+                Some(serde_json::json!({
+                    "username": username,
+                    "password": password,
+                    "role": "viewer",
+                })),
+            )
+        };
+        let stricter = 20_usize;
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            "/api/v1/settings",
+            &admin,
+            Some(serde_json::json!({
+                "password_min_length": stricter,
+                "password_require_complexity": true,
+            })),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+
+        let complex = |len: usize| format!("Aa1!{}", "x".repeat(len - 4));
+        let short = create_user("short01", complex(stricter - 1)).await;
+        assert_eq!(short.status(), StatusCode::BAD_REQUEST);
+        let long_enough = create_user("long01", complex(stricter)).await;
+        assert_eq!(long_enough.status(), StatusCode::CREATED);
+
+        let floor = lorica_config::models::GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR as usize;
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            "/api/v1/settings",
+            &admin,
+            Some(serde_json::json!({
+                "password_min_length": floor,
+                "password_require_complexity": false,
+            })),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let plain = create_user("plain01", "a".repeat(floor)).await;
+        assert_eq!(plain.status(), StatusCode::CREATED);
+        let too_short = create_user("plain02", "a".repeat(floor - 1)).await;
+        assert_eq!(too_short.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn the_settings_audit_payload_tells_a_cleared_uid_from_an_absent_one() {
+        // The request is hashed into the audit row; a clear and a write
+        // that never named the field must not hash alike.
+        let absent: super::UpdateSettingsRequest =
+            serde_json::from_value(serde_json::json!({})).expect("parses");
+        let cleared: super::UpdateSettingsRequest =
+            serde_json::from_value(serde_json::json!({ "cert_export_owner_uid": null }))
+                .expect("parses");
+        let absent = serde_json::to_value(&absent).expect("serialises");
+        let cleared = serde_json::to_value(&cleared).expect("serialises");
+        assert!(absent.get("cert_export_owner_uid").is_none(), "{absent}");
+        assert_eq!(cleared["cert_export_owner_uid"], serde_json::Value::Null);
+        assert!(cleared.get("cert_export_owner_uid").is_some(), "{cleared}");
+    }
+
+    #[tokio::test]
+    async fn the_stream_log_settings_are_written_and_a_negative_retention_is_refused() {
+        // Story 12.9 Lot C1: the retention and the two sink toggles.
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |body: serde_json::Value| {
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(body),
+            )
+        };
+        let defaults = lorica_config::models::GlobalSettings::default();
+        let flipped = serde_json::json!({
+            "stream_access_log_retention": 0,
+            "syslog_stream_enabled": !defaults.syslog_stream_enabled,
+            "otlp_logs_stream_enabled": !defaults.otlp_logs_stream_enabled,
+        });
+        let answer = put(flipped.clone()).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let stored = parse_data(answer).await;
+        for (field, value) in flipped.as_object().expect("an object") {
+            assert_eq!(&stored[field], value, "{field}");
+        }
+        let schema = super::settings_schema();
+        let min = schema["stream_access_log_retention"]["min"]
+            .as_i64()
+            .expect("a published min");
+        let refused = put(serde_json::json!({ "stream_access_log_retention": min - 1 })).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let message = String::from_utf8(
+            axum::body::to_bytes(refused.into_body(), usize::MAX)
+                .await
+                .expect("body")
+                .to_vec(),
+        )
+        .expect("utf-8");
+        assert!(message.contains("stream_access_log_retention"), "{message}");
+    }
+
+    #[tokio::test]
     async fn the_document_the_dashboard_reads_is_written_back_with_its_changes() {
         // The dashboard sends back the whole document it read, edited.
         // Every one of these settings must take the edit rather than be
@@ -2530,7 +2997,7 @@ mod tests {
         .await;
         let mut document = parse_data(read).await;
         let schema = super::settings_schema();
-        for field in FORM_WRITTEN_SINCE_1_9 {
+        for field in ranged_settings() {
             document[field] = schema[field]["max"].clone();
         }
         let written = send(
@@ -2545,8 +3012,176 @@ mod tests {
         .await;
         assert_eq!(written.status(), StatusCode::OK);
         let stored = parse_data(written).await;
-        for field in FORM_WRITTEN_SINCE_1_9 {
+        for field in ranged_settings() {
             assert_eq!(stored[field], schema[field]["max"], "{field}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_schema_publishes_the_builtin_presets_and_the_node_local_fields_as_the_code_holds_them(
+    ) {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let schema = parse_data(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/settings/schema",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+
+        let published: Vec<lorica_config::models::SecurityHeaderPreset> =
+            serde_json::from_value(schema[super::BUILTIN_SECURITY_PRESETS_KEY].clone())
+                .expect("the presets read back as the model");
+        assert_eq!(published, lorica_config::models::builtin_security_presets());
+
+        let node_local: Vec<String> =
+            serde_json::from_value(schema[super::NODE_LOCAL_FIELDS_KEY].clone())
+                .expect("a list of names");
+        assert_eq!(
+            node_local,
+            lorica_config::canonical::node_local_setting_fields()
+        );
+        let document = serde_json::to_value(lorica_config::models::GlobalSettings::default())
+            .expect("settings serialise");
+        for field in &node_local {
+            assert!(document.get(field).is_some(), "`{field}` is not a setting");
+        }
+
+        // Neither key can be mistaken for a setting's bounds.
+        for key in [
+            super::BUILTIN_SECURITY_PRESETS_KEY,
+            super::NODE_LOCAL_FIELDS_KEY,
+        ] {
+            assert!(document.get(key).is_none(), "`{key}` names a setting");
+        }
+    }
+
+    /// A node whose audit rows can be read back, and the directory
+    /// holding its log store, which must outlive the test.
+    async fn audited_state() -> (
+        crate::server::AppState,
+        crate::middleware::auth::SessionStore,
+        crate::middleware::rate_limit::RateLimiter,
+        tempfile::TempDir,
+    ) {
+        let (mut state, sessions, limiter) = test_state().await;
+        let dir: tempfile::TempDir = tempfile::tempdir().expect("test setup: tempdir");
+        state.log_store = Some(std::sync::Arc::new(
+            crate::log_store::LogStore::open(dir.path()).expect("test setup: log store"),
+        ));
+        (state, sessions, limiter, dir)
+    }
+
+    /// `PUT /api/v1/preferences/{target}` with `value`, as `cookie`.
+    async fn put_preference(
+        state: &crate::server::AppState,
+        sessions: &crate::middleware::auth::SessionStore,
+        limiter: &crate::middleware::rate_limit::RateLimiter,
+        cookie: &str,
+        target: &str,
+        value: &str,
+    ) -> axum::response::Response {
+        send(
+            state,
+            sessions,
+            limiter,
+            "PUT",
+            &format!("/api/v1/preferences/{target}"),
+            cookie,
+            Some(serde_json::json!({ "value": value })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_theme_preference_is_created_by_its_first_write_and_updated_by_the_next() {
+        // The dashboard's theme toggle writes `theme` by key, and no
+        // backend path creates the row (review B8): the first write has
+        // to.
+        assert!(lorica_config::models::CREATABLE_PREFERENCE_KEYS.contains(&"theme"));
+        let (state, sessions, limiter, _dir) = audited_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |target: String, value: &'static str| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move { put_preference(state, sessions, limiter, admin, &target, value).await }
+        };
+
+        let created = put("theme".into(), "always").await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = parse_data(created).await;
+        assert_eq!(created["preference_key"], "theme");
+        assert_eq!(created["value"], "always");
+        let id = created["id"].as_str().expect("an id").to_string();
+        assert_ne!(id, "theme", "the row gets an id of its own");
+        assert_eq!(created["created_at"], created["updated_at"]);
+
+        let listed = parse_data(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/preferences",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+        let rows = listed["preferences"].as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["id"], id.as_str());
+        assert_eq!(rows[0]["value"], "always");
+
+        // Once it exists, the key and the id both reach the same row.
+        let by_key = put("theme".into(), "never").await;
+        assert_eq!(by_key.status(), StatusCode::OK);
+        let by_key = parse_data(by_key).await;
+        assert_eq!(by_key["id"], id.as_str());
+        assert_eq!(by_key["value"], "never");
+        let by_id = put(id.clone(), "always").await;
+        assert_eq!(by_id.status(), StatusCode::OK);
+        assert_eq!(parse_data(by_id).await["value"], "always");
+
+        let created_rows =
+            crate::automation::test_support::audit_rows_under(&state, "preference.create").await;
+        assert_eq!(created_rows.len(), 1);
+        assert_eq!(created_rows[0].target_id, id);
+        assert!(created_rows[0].before_payload_hash.is_empty());
+        let updated_rows =
+            crate::automation::test_support::audit_rows_under(&state, "preference.update").await;
+        assert_eq!(updated_rows.len(), 2);
+        assert!(updated_rows.iter().all(|row| row.target_id == id));
+    }
+
+    #[tokio::test]
+    async fn a_preference_write_naming_no_row_and_no_creatable_key_is_a_404() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let target = "dashboard_never_wrote_this";
+        assert!(!lorica_config::models::CREATABLE_PREFERENCE_KEYS.contains(&target));
+        let answer = put_preference(&state, &sessions, &limiter, &admin, target, "always").await;
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        let listed = parse_data(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/preferences",
+                &admin,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(listed["preferences"], serde_json::json!([]));
     }
 }

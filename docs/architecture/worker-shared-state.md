@@ -20,8 +20,14 @@ and should be reviewed before code lands.
 1. **Functional parity**: a configuration that behaves a certain way
    in single-process mode (`--workers 0`) must behave the same way in
    worker mode (`--workers N >= 1`). No silent `× N` amplification.
-2. **High-perf hot path**: simple per-IP counters (WAF flood, auto-ban)
-   must not pay an IPC round trip per request. Token bucket state
+   Until 1.11.0 two features broke this goal: the rate-limit auto-ban
+   counted each client's violations per worker and banned on that
+   worker only, and the flood defence compared each worker's own
+   request rate to a proxy-wide threshold (§ 6 (c) and (d) describe
+   what replaced them).
+2. **High-perf hot path**: simple counters (the WAF and rate-limit
+   auto-bans per client, the flood defence's request rate) must not
+   pay an IPC round trip per request. Token bucket state
    (per-route) accepts a bounded ~100 ms imprecision in exchange for
    IPC-free hot path.
 3. **Reusable infrastructure**: the new RPC layer and shared-memory
@@ -248,8 +254,9 @@ pub struct SharedRegion {
     /// after fork. See § 5.3.
     pub hash_key: [u64; 2],
 
-    pub waf_flood:    AtomicHashTable<128 * 1024>,  // 8 MiB
-    pub waf_auto_ban: AtomicHashTable<128 * 1024>,  // 8 MiB
+    pub rate_counters: AtomicHashTable<128 * 1024>,  // 8 MiB, § 6 (c)
+    pub waf_auto_ban:  AtomicHashTable<128 * 1024>,  // 8 MiB, § 6 (a)
+    pub stream_breakers: BreakerStates,              // BREAKER_SLOTS x 32 B, § 7 WPAR-3
 }
 
 #[repr(C, align(64))]
@@ -274,7 +281,8 @@ pub struct Slot {
 
 Three atomics = 24 B of data, padded to a 64 B cache line per slot
 (`align(64)` on `Slot`). Total: 64 B * 128K slots * 2 tables =
-16 MiB. Still trivial.
+16 MiB, plus the stream breaker table's `BREAKER_SLOTS` cells of 32 B
+(added in v1.11.0, § 7 WPAR-3). Still trivial.
 
 Note: earlier drafts carried a `version` seqlock field so readers
 could observe (`value`, `last_update_ns`) atomically. The seqlock
@@ -349,8 +357,12 @@ pub fn read(&self, key: u64) -> Option<u64> {
 }
 ```
 
-`MAX_PROBE = 16`. With load factor 50% (64K live entries on 128K
-slots) and a good hash, P(probe > 16) is well under 1e-9.
+The code above is the original design. `lorica-shmem/src/table.rs`
+is the reference: since 1.11.0 a claim stamps the slot before its
+CAS, lookups scan the whole probe window and sum every slot holding
+the key, and `MAX_PROBE` is 32. A refused key (`SATURATED`) fails
+open: nothing is counted, and the table's own documentation states
+the refusal rate at its sized load and the metrics that count them.
 
 ### 5.4 Eviction
 
@@ -359,8 +371,8 @@ A slot is evicted when `last_update_ns` is older than 5 minutes:
 the supervisor CAS's `key` from `h` to 0 to release the slot. No
 separate "active threshold" - staleness by age is the only
 criterion, and it works uniformly for monotonically-growing
-counters (WAF flood, WAF auto-ban) and hypothetical decaying
-counters alike.
+counters (WAF auto-ban) and per-window counts (§ 6 (c)), whose
+key goes idle when its window ends.
 
 `value` and `last_update_ns` are **not** reset at eviction time.
 They are reset by the next `increment` that claims the slot (see
@@ -399,20 +411,20 @@ re-forked with a fresh memfd; the old region is reclaimed.
 
 ## 6. WPAR-1 implementation
 
-Two halves:
+Four parts:
 
-**(a) WAF flood + auto-ban** -> shmem (component B). Per-IP:
+**(a) WAF auto-ban** -> shmem `waf_auto_ban` (component B). On every
+WAF block a worker adds 1 to the client's count in the shared table
+(`proxy_wiring/filters.rs`). No IPC, no lock, ~ns per call. The
+worker forwards the event over `waf.sock`, and the supervisor, on
+each forwarded event, reads the client's count against
+`waf_ban_threshold`; on the crossing it resets the count, broadcasts
+`BanIp` to every worker's command channel and raises one `ip_banned`
+alert (`startup/waf_forward.rs`). The supervisor is the sole issuer
+of WAF bans, so every worker holds the same ones.
 
-```rust
-// On every WAF block from the request hot path:
-let key = siphash13(client_ip);
-let count = state.shmem.waf_auto_ban.increment(key, 1);
-if count >= settings.waf_ban_threshold {
-    state.ban_list.insert(client_ip, ban_until);
-}
-```
-
-No IPC, no lock. ~ns per call.
+A per-client "WAF flood" count was planned beside it and never
+built; its table is the one (c) uses.
 
 **(b) Per-route token buckets** -> worker-cached + supervisor sync
 (component C). Worker hot path:
@@ -466,6 +478,60 @@ Imprecision is bounded at `100 ms × N_workers` worth of in-flight
 consumption, in the direction "could let a few extra requests
 through". Acceptable.
 
+**(c) Rate-limit auto-ban** -> shmem `rate_counters` (component B),
+since 1.11.0. A route's `auto_ban_threshold` is compared to the
+client's refused requests per second over the latest completed
+minute, the semantics `lorica_limits::rate::Rate` gives single-process
+mode, which keeps using it. Before 1.11.0 worker mode used the same
+per-process `Rate`: each worker weighed only the requests it served
+itself, so a client whose connections spread over N workers needed
+up to N times the threshold to be banned, and the ban held on the
+worker that issued it alone, the client's connections to the other
+workers carrying on.
+
+- **Count.** A refused request adds 1 to the client's count for the
+  current minute in `rate_counters`, through
+  `lorica_shmem::WindowedCount`: one key per client and minute,
+  windows numbered on `CLOCK_MONOTONIC`, which every process shares.
+  The rate read is the previous minute's count over 60 s, summed over
+  every worker.
+- **Decide once.** Every worker can see the crossing; the one whose
+  `take_completed` clears the previous minute's count decides the
+  ban, and the others then read 0. The decider bans the client in its
+  own ban list at once.
+- **Apply everywhere.** The decider queues the ban
+  (`RateLimitBanQueue`); its WAF forwarder writes it to `waf.sock` on
+  the next tick (every 100 ms), ahead of its WAF events. The
+  supervisor broadcasts `BanIp` with reason `rate_limit` to every
+  worker and raises the one `ip_banned` alert, the path (a) uses.
+  Workers decide because they hold the route's threshold and
+  duration; the supervisor relays without counting.
+- **Bounds.** Each worker refuses the client from the moment its
+  `BanIp` lands, so a few more refused requests can be counted in the
+  meantime; they fall in the current minute, whose count a new ban
+  needs to cross on its own. A refused count (`SATURATED`) fails open
+  and is counted on `lorica_rate_limit_auto_ban_uncounted_total`.
+
+**(d) Flood defence** -> shmem `rate_counters` (component B), since
+1.11.0. While the proxy takes more than `flood_threshold_rps` requests
+per second (over the latest completed second), a per-IP rate-limited
+request costs `flood_threshold_rps / flood_strict_rps` tokens instead
+of 1. Single-process mode counts in its `Rate`. Before 1.11.0 worker
+mode did too, per worker, so the defence engaged only once a single
+worker's share passed the threshold: with N workers sharing the load,
+at about N times the configured value.
+
+Worker mode now adds every request to one key per second in
+`rate_counters` (`WindowedCount` of kind `Requests`), and reads the
+previous second's count, every worker's together. The request path
+pays one atomic add on a cache line all workers share, the same
+order of cost as the per-process `Rate` it replaces, which all of a
+worker's threads already contended for. The supervisor's aggregate
+was the alternative and was rejected: it only reaches the workers on
+the metrics-report tick, seconds late, and would need a new push to
+every worker, while a flood is decided second by second. Nothing is
+counted while the defence is off (`flood_threshold_rps = 0`).
+
 ## 7. WPAR-2/3/7/8 implementation
 
 All four use Component (A) only. No shmem.
@@ -511,6 +577,102 @@ state machine; on success after `ALLOW_PROBE`, the breaker closes.
 
 Supervisor reuses the existing scoped breaker logic, just relocated
 behind the RPC boundary.
+
+**Outcome reports are not awaited by the request (v1.11.0).** A
+report's answer changes nothing for the attempt that made it, so
+neither plane makes its connection wait for it: the stream engines
+since Phase 1 audit C9, HTTP since backlog #99, where `logging()`
+used to await each report, up to the 500 ms RPC timeout, before
+Pingora handed the keep-alive connection back. Both report through
+one per-worker reporter, `HeldSuccesses`
+(`lorica/src/proxy_wiring/breaker_reports.rs`), by the same rules:
+
+- a probe's success (an `ALLOW_PROBE` admission) is sent at once;
+- a non-probe success is coalesced per circuit: the first at once,
+  then at most one per `SUCCESS_REPORT_WINDOW` (100 ms), the last of a
+  window when it ends. The registry reads a run of successes as one,
+  so a worker's own sequence of outcomes means what it meant; what can
+  move, by at most the window, is where a held success lands among
+  other workers' reports;
+- every failure is sent, and after the success of the same circuit
+  held back before it; a success recorded after a failure is sent
+  after it. The order is fixed when the outcome is recorded, so it
+  holds whether the caller awaits the send or spawns it. Failures
+  between two success sends go out side by side;
+- a held success is dropped once its circuit has left Closed: it
+  belongs to an attempt admitted before the circuit opened, and sent
+  late it would close a circuit other workers' failures had just
+  opened. A stream reads that from the published state below. HTTP
+  circuits are not published, so an HTTP worker reads it from the
+  answers to its own admissions of the circuit while the success is
+  held: an open or half-open answer drops it, a closed one keeps it.
+
+The planes differ in one place. A stream failure is still awaited by
+its connection, so that the failure that opens a circuit lands before
+the worker's next admission; an HTTP failure leaves from a task of its
+own, so the next request of the same worker can be admitted an instant
+before the registry counts it, the same race a request of another
+worker always had. What the supervisor sees from HTTP: about ten
+success reports a second per busy circuit and worker instead of one
+per request, and every failure as before, sent from a task rather
+than from the request. The local breaker of single-process mode
+records inline on both planes.
+
+**Stream admissions read published states (v1.11.0, Story 12.3 D-g,
+amended 2026-11-24).** HTTP still asks on every request. For the stream
+plane, one query per connection put a supervisor round trip in front of
+every connect, which Story 12.12's connect p99 against nginx could not
+absorb. The supervisor therefore publishes the state of every stream
+circuit (`stream:<id>` keys only) in `SharedRegion::stream_breakers`
+(`lorica-shmem/src/breaker.rs`), and a worker's stream admission reads
+it before asking:
+
+| Published state | Worker's answer | Round trip |
+|---|---|---|
+| `Closed`, or the key never published | admit | none |
+| `Open`, now before its cooldown end | refuse (the same `Deny`, so the same refusal and counters) | none |
+| `Open` past its cooldown end, or `HalfOpen` | ask, as before: the supervisor grants the one probe | one |
+| not in the table (its probe window full of other keys) | ask, as before | one |
+
+*Writer and cells.* The registry is the only writer. It publishes under
+the lock of the entry it changed, after every change of state (a closed
+circuit that stays closed publishes nothing), and before it answers the
+query or report that caused the change. A cell holds the key's tagged
+hash, a second independent hash a lookup also compares (so a circuit of
+one stream never answers for another's), and one state word packing the
+state with the end of an open circuit's cooldown, so a reader cannot see
+the one without the other and no seqlock is needed. A key gets a cell
+the first time its circuit leaves `Closed` and keeps it for the
+supervisor's life; nothing frees a cell, which is what lets a lookup
+stop at the first free cell of its window and read the key as never
+opened. The table's `BREAKER_SLOTS` cells hold every (stream, backend)
+circuit that opened at least once since the supervisor started; past
+half load a new key's
+window may be full, which costs that circuit its round trip, never a
+wrong answer, and logs a warning.
+
+*Staleness bound.* A worker reads the supervisor's state as of the
+moment it loads the cell. The only window in which a worker can still
+admit a circuit the supervisor has opened is between the registry's
+state change and its publish store: both happen under the entry's lock
+with no await between them, so it lasts the duration of a hash and a
+few stores, sub-microsecond, and it is the same race a query reaching
+the registry an instant before the failing report had before. There is
+no cache TTL and no poll. The worker that reported the failure awaits
+its report (C9), so its own next admission always sees the open
+circuit. In the other direction a closed circuit is seen once the
+probe's success report lands, which C9 leaves unawaited; until then the
+circuit reads half-open and admissions ask, as they did. The cooldown
+end is computed from the registry's own instant, read before the shared
+clock, so a local refusal never outlasts the registry's cooldown by more
+than the gap between two clock reads.
+
+*Before the region, and without a supervisor.* A worker with no region
+(none received) or no RPC engine (it fell back to its local breaker)
+asks its engine as before. If the supervisor dies, a worker keeps
+reading the last published states: closed circuits admit, open ones
+refuse until their cooldown ends and then ask, which fails open as any
+breaker RPC does.
 
 ### WPAR-7 (metrics pull)
 
@@ -562,6 +724,180 @@ slow path involves a SQLite read and TLS material parsing. A worker
 that exceeds the budget is treated as failed; the reload is
 aborted rather than left in a half-committed state.
 
+After the commit, the worker runs the per-process reload bundle
+(`reload::apply_per_process_reload_state`), the same one the legacy
+`ConfigReload` fallback and the supervisor's own reload run. It
+includes the WAF engine's state: the disabled built-in rules, the
+custom rules and the IP blocklist's enable flag, re-read from the
+store, with a fetch of the list itself when the flag has just turned
+on. Before v1.11.0 only the legacy fallback re-read the WAF state, so a
+reload the workers committed left their engines as they were at start.
+
+Since v1.11.0 that bundle also includes the route SLA configs a worker judges requests
+against, beside the stream SLA targets: a target, latency bound or
+success range edited on the dashboard reaches every worker on the
+reload the edit signals.
+
+### Operator directives
+
+Two operator actions act on state each worker holds, not on the
+configuration: lifting a ban (`DELETE /api/v1/bans/{ip}`) and fetching
+the IP blocklist again (`POST /api/v1/waf/blocklist/reload`). The API
+hands them to the supervisor as `lorica_api::workers::WorkerDirective`s
+on a broadcast every per-worker command task subscribes to, which sends
+`UnbanIp` or `BlocklistRefresh` on the worker's legacy command channel,
+beside `BanIp`. The worker answers at once; the blocklist fetch runs in
+the background and swaps the list in when it lands. The unban also
+drops the address from the aggregated ban listing, so the dashboard
+does not show it until the workers' next metrics report.
+
+### Telemetry clear (v1.11.0)
+
+A worker holds telemetry the supervisor's store does not have yet: its
+access-log writer batches inserts, and its SLA collectors keep the
+open minute (and any finished one the 60 s flush tick has not taken)
+in memory. A Logs or SLA clear made on the supervisor alone was undone
+when those landed. The clear handlers now send `TelemetryClear` to
+every worker first, concurrently, with a 5-second budget per worker:
+`access_logs` drains the writer, `sla_route_id` / `sla_stream_id` drop
+that route's or stream's unflushed minutes. The supervisor deletes
+from the store once every worker replied or timed out. A worker that
+does not reply is logged and the clear goes on: a stuck worker must
+not leave the operator unable to clear, and the worst it does is bring
+back its own last rows.
+
+## 7a. The stream plane (v1.11.0)
+
+Epic 12 added two cross-process mechanisms beside the three above, for
+the stream listeners (`lorica-stream`). Neither reuses (A) or (B)
+as they stood, for the reasons given in each part.
+
+### 7a.1 The stream control channel
+
+**Why a third channel.** The command and RPC channels are framed
+`SOCK_STREAM` byte streams read by codecs that ignore ancillary data.
+On a stream socket, `SCM_RIGHTS` attaches to a byte position, and a
+reader that does not expect it drops or misattributes the descriptors.
+Stream sockets are bound at runtime and must reach live workers, so
+each worker gets a third socketpair, `AF_UNIX` / `SOCK_SEQPACKET` /
+`SOCK_CLOEXEC`, created in `spawn_worker` beside `cmd` and `rpc`. Its
+worker end travels in the fork bundle under its own typed tag; the
+supervisor keeps the other end on the worker handle. A seqpacket
+message keeps one payload, its tokens and its descriptors atomic, so the
+typed-tag discipline of the fork bundle carries over unchanged.
+
+**Messages.** A message is a text payload of space-separated tokens
+plus, for the two messages that carry descriptors, one `SCM_RIGHTS`
+descriptor per socket token. The supervisor attaches a binding's
+sockets to a worker, detaches a binding, asks the worker to reload its
+stream table (`refresh`), hands it a stream's caps region (`caps`, one
+memfd, 7a.2), and quiesces it for a stop or an upgrade. The worker
+answers each with an ack and a count, or a nack whose reason is a fixed
+token, never free text; after an upgrade quiesce it also sends its
+drain report. The message type, the tokens and their size bounds are
+`lorica-worker/src/stream_ctl.rs`, shared by worker mode and
+single-process mode, where the same type crosses an in-process channel
+with owned descriptors instead of `SCM_RIGHTS`.
+
+**Flow control.** Stop-and-wait per worker: the supervisor sends the
+next message only after the previous one's answer or its 2 s timeout.
+An attach carries at most 32 descriptors, so a 1,024-port range is
+chunked, and stop-and-wait bounds the descriptors in flight to 32 per
+worker. That matters because descriptors in flight are charged to the
+sending user and refused (`ETOOMANYREFS`) past its `RLIMIT_NOFILE`.
+Messages queue in the socketpair until the worker's stream thread reads
+them, so the supervisor never waits for a worker to be ready before it
+sends; a binding is `bound` once the supervisor holds its sockets, with
+the count of workers serving it from the acks.
+
+**Crash behaviour.**
+
+- **A worker dies.** A respawned worker gets a fresh stream control
+  pair like the other two. Before it counts as serving, the supervisor
+  releases the dead worker's share of every caps region, sends the
+  regions, replays one attach per live binding (a TCP stream's shared
+  listener, a UDP stream's socket for that worker slot) and a refresh.
+  The connections the dead worker held are gone with its process and
+  end without an access-log row: that is a crash, not a drain.
+- **A stream loop or the stream thread dies** while the process lives
+  (a panic, or a loop that ends without being told to). Nothing
+  restarts it in place: the worker exits with status 70 and takes the
+  path above, so a UDP slot is never left in its group with nobody
+  reading it (Story 12.2 D-b, `docs/streams.md`, "A crash of the stream
+  runtime").
+- **UDP slots across a worker death.** The supervisor keeps every UDP
+  slot socket for the binding's whole life. The kernel picks a socket
+  of a `SO_REUSEPORT` group by a hash of the 4-tuple scaled to the
+  group size, and closing one would move the others: keeping the group
+  size constant is what keeps every other client on its worker. The
+  cost: while a slot's worker is down (its respawn backoff), the clients
+  hashed to it wait in that socket's receive buffer.
+- **A worker `SIGTERM`ed without a quiesce** (the message did not reach
+  it) still stops its accept loops and drains, on the stored drain
+  setting, ending what remains with `node_shutdown`, and the worker
+  logs it.
+- **A hot upgrade** hands the stream listeners and the UDP slot
+  sockets to the new generation in the upgrade transfer table, slot
+  `k` to worker `k` ([hot-upgrade.md](../hot-upgrade.md#what-the-drain-does)).
+
+### 7a.2 The stream-caps region
+
+**Why not the WAF region.** `SharedRegion` (§ 5) is a compile-time
+struct: it cannot be sized per stream at runtime, and per-stream tables
+inside it would let one stream's flood fill another's slots. So a
+second region type, `StreamCapsRegion` (`lorica-shmem/src/stream_caps.rs`),
+holds the per-node caps and rates of one stream, TCP or UDP: one
+anonymous memfd per stream on the node, created by the supervisor (or
+the single-process driver), sized from the stream's cap, its backend
+link count and the worker count, mapped `MAP_SHARED` by every worker.
+Its layout and what each part counts are in the module's doc; it
+carries its own magic and `STREAM_CAPS_LAYOUT_VERSION`, checked by
+every worker when it maps a region, and the WAF region's
+`LAYOUT_VERSION` is untouched by it.
+
+**What is exact and what is not.**
+
+- The stream total (connections or sessions) and the pending total are
+  exact: an admission adds 1 by compare-and-swap only while the total
+  is below the cap, attributed per worker so a dead worker's share can
+  be subtracted.
+- Per-source and per-backend counts live in per-worker shards: a
+  worker writes only its own shard and a check sums the key over every
+  shard. Two workers admitting the same key at the same instant can
+  both pass, so a key holds at most `cap + (W - 1)` on the node, and
+  exactly `cap` with one process.
+- Rates are GCRA arrival times advanced by compare-and-swap against
+  `CLOCK_MONOTONIC`, which is comparable across processes, so a rate is
+  exact across the node's workers with no message.
+
+**Never evicted while held.** A shard cell is freed only by the release
+that brings its count to 0, or by the supervisor releasing a dead
+worker's shards; the eviction pass, run every second, frees only rate
+cells whose buckets are full again and whose source no shard holds. A
+full probe window refuses the new source on that stream only.
+
+**Lifetime.** One region per stream, not per binding, so caps stay
+exact across a rebind's drain. A cap edit that changes the table sizes
+creates a new region generation; live connections keep the region they
+were counted in, the cap check sums the totals of the stream's live
+regions, and a retired region is dropped once its total is 0. Regions
+are never shared across process generations (the upgrade transfer table
+carries no memfd), so a layout version change has no consequence across
+a hot upgrade, and during an upgrade's drain each generation counts in
+its own regions.
+
+### 7a.3 What stays per process
+
+The stream engines' counters (connections, bytes, refusals and the
+rest) are per process, as HTTP's are, and reach the supervisor's
+`/metrics` through the metrics report of § 7 (WPAR-7), aggregated there.
+The one exception is the live session count of a UDP stream, which the
+supervisor reads exactly from each region's total. The refusal-log
+limiter is per process too: each worker writes at most one refusal row
+per stream and reason per 10 s window, so a node writes at most `W`,
+bounded and independent of the attacker's rate; a shared limiter would
+buy a factor of `W` for a cross-process lock.
+
 ## 8. Concurrency invariants
 
 Stated explicitly so reviewers can sanity-check.
@@ -592,15 +928,20 @@ Stated explicitly so reviewers can sanity-check.
 
 | Failure | Behaviour |
 |---|---|
-| Supervisor crashes, worker keeps running | Worker RPCs time out (500 ms). Worker falls back to local-only cached state for verdict/breaker/rate-limit. Shmem reads still succeed (region persists). Supervisor restart re-forks workers. |
+| Supervisor crashes, worker keeps running | Worker RPCs time out (500 ms). Worker falls back to local-only cached state for verdict/breaker/rate-limit. Shmem reads still succeed (region persists), stream breaker states included: the last published state answers, and an open circuit past its cooldown asks and fails open (§ 7 WPAR-3). Supervisor restart re-forks workers. |
 | Worker crashes, supervisor keeps running | Supervisor restarts the worker (existing crash backoff). Worker restarts with empty local caches. Shmem state survives. Authoritative state on supervisor unaffected. |
 | Channel goes silent (UDS broken) but processes alive | RPC requests time out. Worker logs warn + falls back. Supervisor's worker monitor will eventually kill + respawn the worker. |
 | Shmem layout mismatch (binary upgrade with new layout) | Supervisor refuses to mmap a region with a different `magic` / `layout_version`, logs error, exits. systemd restarts; new layout fresh. |
+| Stream-caps region version mismatch (a worker respawned from a newer binary on disk) | The worker answers the `caps` message with a nack; the binding reports fewer workers serving than it has, and the other workers serve on. |
+| Worker dies while holding stream connections | Its connections end with the process, without an access-log row. The supervisor subtracts its share of every caps region before the respawned worker is attached again (§ 7a.1). |
 
 ## 10. Migration story
 
 - Layout changes -> bump `layout_version` in the shmem header,
-  document in `docs/BUMP-CHECKLIST.md`. No online migration.
+  document in `docs/BUMP-CHECKLIST.md`. No online migration. The
+  stream-caps region (§ 7a.2) has its own version,
+  `STREAM_CAPS_LAYOUT_VERSION`, bumped on a change of its own layout
+  and never because the WAF region's moved.
 - Wire format changes -> additive only (new oneof variants on the
   prost schema). Workers built against the old schema gracefully
   ignore unknown variants (prost default behaviour).
