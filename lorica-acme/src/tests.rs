@@ -339,68 +339,77 @@ async fn cloudflare_create_txt_surfaces_4xx_with_body() {
     );
 }
 
+/// Cleanup deletes the records it created, both for a name and its
+/// wildcard, by id: a lookup by name could return another ACME client's
+/// record (the mock answers one, and expects no request for it).
 #[tokio::test]
-async fn cloudflare_delete_txt_happy_path() {
+async fn cloudflare_delete_txt_removes_only_the_records_it_created() {
     let server = MockServer::start().await;
-
-    // 1. GET to look up the existing record
+    for (id, value) in [("rec-1", "value-apex"), ("rec-2", "value-wildcard")] {
+        Mock::given(method("POST"))
+            .and(path("/zones/zone123/dns_records"))
+            .and(body_json(serde_json::json!({
+                "type": "TXT",
+                "name": "_acme-challenge.example.com",
+                "content": value,
+                "ttl": 120,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "result": {"id": id},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/zones/zone123/dns_records/{id}")))
+            .and(header("Authorization", "Bearer token456"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
     Mock::given(method("GET"))
         .and(path("/zones/zone123/dns_records"))
-        .and(query_param("type", "TXT"))
-        .and(query_param("name", "_acme-challenge.example.com"))
-        .and(header("Authorization", "Bearer token456"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true,
-            "result": [{"id": "rec-xyz", "name": "_acme-challenge.example.com"}],
+            "result": [{"id": "someone-else"}],
         })))
-        .expect(1)
         .mount(&server)
         .await;
-
-    // 2. DELETE against the resolved record id
     Mock::given(method("DELETE"))
-        .and(path("/zones/zone123/dns_records/rec-xyz"))
-        .and(header("Authorization", "Bearer token456"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true,
-            "result": {"id": "rec-xyz"},
-        })))
-        .expect(1)
+        .and(path("/zones/zone123/dns_records/someone-else"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
         .mount(&server)
         .await;
 
     let cf =
         CloudflareDnsChallenger::with_base_url("zone123".into(), "token456".into(), server.uri())
             .expect("test setup: challenger");
+    for value in ["value-apex", "value-wildcard"] {
+        cf.create_txt_record("example.com", value)
+            .await
+            .expect("test setup: create");
+    }
     cf.delete_txt_record("example.com")
         .await
-        .expect("delete should succeed when record exists");
+        .expect("both records are deleted");
 }
 
 #[tokio::test]
-async fn cloudflare_delete_txt_missing_record_is_err() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/zones/zone123/dns_records"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true,
-            "result": [],
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let cf =
-        CloudflareDnsChallenger::with_base_url("zone123".into(), "token456".into(), server.uri())
-            .expect("test setup: challenger");
+async fn cloudflare_delete_without_tracked_record_is_err() {
+    let cf = CloudflareDnsChallenger::with_base_url(
+        "zone123".into(),
+        "token456".into(),
+        "http://127.0.0.1:1".into(),
+    )
+    .expect("test setup: challenger");
     let err = cf
         .delete_txt_record("example.com")
         .await
-        .expect_err("empty GET result should surface as Err, not silent success");
-    assert!(
-        err.contains("not found"),
-        "error should mention the missing record: {err}"
-    );
+        .expect_err("delete without a prior create must return Err");
+    assert!(err.contains("no tracked"), "{err}");
 }
 
 #[tokio::test]

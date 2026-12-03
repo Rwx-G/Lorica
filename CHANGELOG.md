@@ -112,6 +112,7 @@ Schema migrations 71 to 81: upgrade followers first and the control plane immedi
 - **A DNS-01 issuance that fails part-way deletes the TXT records it created.** An error between two records, or while telling the CA to validate, left them in the zone.
 - **OVH DNS-01 deletes every TXT record it creates.** A certificate for a name and its wildcard publishes two under one name, and only the last was deleted, so one more stayed in the zone at each renewal. A record whose zone refresh fails is deleted too.
 - **Route53 DNS-01 issues a certificate for a name and its wildcard.** The second TXT value replaced the first, so the CA could not validate both.
+- **Cloudflare DNS-01 deletes only the TXT records it created.** Cleanup took the first `_acme-challenge` record of the name, which could be another ACME client's.
 
 ### Security
 
