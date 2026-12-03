@@ -111,6 +111,7 @@ Schema migrations 71 to 81: upgrade followers first and the control plane immedi
 - **The OpenAPI document matches the API** for settings, routes, backends, probes, load tests, logs, SLA, system, workers, certificates and the cluster.
 - **A DNS-01 issuance that fails part-way deletes the TXT records it created.** An error between two records, or while telling the CA to validate, left them in the zone.
 - **OVH DNS-01 deletes every TXT record it creates.** A certificate for a name and its wildcard publishes two under one name, and only the last was deleted, so one more stayed in the zone at each renewal. A record whose zone refresh fails is deleted too.
+- **Route53 DNS-01 issues a certificate for a name and its wildcard.** The second TXT value replaced the first, so the CA could not validate both.
 
 ### Security
 

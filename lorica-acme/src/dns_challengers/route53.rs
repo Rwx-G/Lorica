@@ -14,7 +14,7 @@
 
 //! AWS Route53 DNS-01 challenger using the official AWS SDK.
 
-use tracing::{info, warn};
+use tracing::{debug, info};
 
 use super::DnsChallenger;
 
@@ -22,13 +22,26 @@ use super::DnsChallenger;
 pub struct Route53DnsChallenger {
     hosted_zone_id: String,
     client: aws_sdk_route53::Client,
-    /// Track created TXT values so DELETE can provide the exact value.
-    created_values: parking_lot::Mutex<std::collections::HashMap<String, String>>,
+    /// Published TXT values, keyed by domain. Route53 holds one record set
+    /// per name: a name and its wildcard share it, so each change carries
+    /// every value, and DELETE has to match the set exactly.
+    created_values: parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
 impl Route53DnsChallenger {
     /// Construct a new challenger using AWS credentials and a Route53 hosted zone id.
     pub async fn new(hosted_zone_id: String, access_key: String, secret_key: String) -> Self {
+        Self::with_endpoint(hosted_zone_id, access_key, secret_key, None).await
+    }
+
+    /// [`Self::new`] against another API endpoint. `pub(crate)` so unit
+    /// tests can point the challenger at a `wiremock::MockServer`.
+    pub(crate) async fn with_endpoint(
+        hosted_zone_id: String,
+        access_key: String,
+        secret_key: String,
+        endpoint: Option<String>,
+    ) -> Self {
         let creds = aws_sdk_route53::config::Credentials::new(
             access_key,
             secret_key,
@@ -36,11 +49,13 @@ impl Route53DnsChallenger {
             None,
             "lorica-acme",
         );
-        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(aws_sdk_route53::config::Region::new("us-east-1"))
-            .credentials_provider(creds)
-            .load()
-            .await;
+            .credentials_provider(creds);
+        if let Some(endpoint) = endpoint {
+            loader = loader.endpoint_url(endpoint);
+        }
+        let config = loader.load().await;
         let client = aws_sdk_route53::Client::new(&config);
         Self {
             hosted_zone_id,
@@ -53,25 +68,28 @@ impl Route53DnsChallenger {
         &self,
         action: aws_sdk_route53::types::ChangeAction,
         domain: &str,
-        value: &str,
+        values: &[String],
     ) -> Result<(), String> {
         use aws_sdk_route53::types::{
             Change, ChangeBatch, ResourceRecord, ResourceRecordSet, RrType,
         };
 
         let record_name = format!("_acme-challenge.{domain}.");
-        let txt_value = format!("\"{value}\"");
+        let records = values
+            .iter()
+            .map(|value| {
+                ResourceRecord::builder()
+                    .value(format!("\"{value}\""))
+                    .build()
+                    .map_err(|e| format!("Route53 record build error: {e}"))
+            })
+            .collect::<Result<Vec<ResourceRecord>, String>>()?;
 
         let record_set = ResourceRecordSet::builder()
             .name(&record_name)
             .r#type(RrType::Txt)
             .ttl(120)
-            .resource_records(
-                ResourceRecord::builder()
-                    .value(&txt_value)
-                    .build()
-                    .map_err(|e| format!("Route53 record build error: {e}"))?,
-            )
+            .set_resource_records(Some(records))
             .build()
             .map_err(|e| format!("Route53 record set build error: {e}"))?;
 
@@ -101,25 +119,39 @@ impl Route53DnsChallenger {
 #[async_trait::async_trait]
 impl DnsChallenger for Route53DnsChallenger {
     async fn create_txt_record(&self, domain: &str, value: &str) -> Result<(), String> {
-        self.change_record(aws_sdk_route53::types::ChangeAction::Upsert, domain, value)
-            .await?;
+        let mut values = self
+            .created_values
+            .lock()
+            .get(domain)
+            .cloned()
+            .unwrap_or_default();
+        values.push(value.to_string());
+        self.change_record(
+            aws_sdk_route53::types::ChangeAction::Upsert,
+            domain,
+            &values,
+        )
+        .await?;
         self.created_values
             .lock()
-            .insert(domain.to_string(), value.to_string());
+            .insert(domain.to_string(), values);
         info!(domain = %domain, "Route53 DNS TXT record created");
         Ok(())
     }
 
     async fn delete_txt_record(&self, domain: &str) -> Result<(), String> {
-        let value = match self.created_values.lock().remove(domain) {
-            Some(v) => v,
-            None => {
-                warn!(domain = %domain, "Route53 delete: no tracked value, skipping");
-                return Ok(());
-            }
+        let Some(values) = self.created_values.lock().remove(domain) else {
+            // Expected on the second call for a name and its wildcard: the
+            // first one deleted the record set they share.
+            debug!(domain = %domain, "Route53 delete: no tracked value, skipping");
+            return Ok(());
         };
-        self.change_record(aws_sdk_route53::types::ChangeAction::Delete, domain, &value)
-            .await?;
+        self.change_record(
+            aws_sdk_route53::types::ChangeAction::Delete,
+            domain,
+            &values,
+        )
+        .await?;
         info!(domain = %domain, "Route53 DNS TXT record deleted");
         Ok(())
     }

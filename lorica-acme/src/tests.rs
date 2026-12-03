@@ -1164,3 +1164,63 @@ async fn aliyun_api_error_body_is_scrubbed() {
         "scrubbed values are marked: {err}"
     );
 }
+
+// --- Route53 challenger ---
+
+/// A name and its wildcard share one record set: the second change must
+/// carry the first value too, or the CA no longer finds it, and the
+/// delete must name both.
+#[cfg(feature = "route53")]
+#[tokio::test]
+async fn route53_keeps_every_value_of_the_name() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0"?><ChangeResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ChangeInfo><Id>/change/C1</Id><Status>PENDING</Status><SubmittedAt>2026-12-03T00:00:00Z</SubmittedAt></ChangeInfo></ChangeResourceRecordSetsResponse>"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let route53 = crate::dns_challengers::Route53DnsChallenger::with_endpoint(
+        "Z1".into(),
+        "key-id".into(),
+        "key-secret".into(),
+        Some(server.uri()),
+    )
+    .await;
+    for value in ["value-apex", "value-wildcard"] {
+        route53
+            .create_txt_record("example.com", value)
+            .await
+            .expect("create");
+    }
+    for _ in 0..2 {
+        route53
+            .delete_txt_record("example.com")
+            .await
+            .expect("delete");
+    }
+
+    let changes: Vec<(bool, bool, bool)> = server
+        .received_requests()
+        .await
+        .expect("test setup: recorded requests")
+        .iter()
+        .map(|r| {
+            let body = String::from_utf8_lossy(&r.body);
+            (
+                body.contains("<Action>DELETE</Action>"),
+                body.contains("value-apex"),
+                body.contains("value-wildcard"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (false, true, false),
+            (false, true, true),
+            (true, true, true)
+        ]
+    );
+}
