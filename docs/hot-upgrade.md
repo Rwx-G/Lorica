@@ -100,12 +100,13 @@ but no live swap happens: the API response's `handoff` field reports
 `D` is `worker_drain_timeout_s` (global setting, default 30 s, 1 to
 3,600 s; replicated fleet policy), read by the old supervisor at the
 handoff. The drain an operator previewed is the one applied, unless the
-setting changed in between. Each worker ends as soon as it has no HTTP
-request and no stream connection in flight, or at `D`; `D` is a
-deadline, not a length.
+setting changed in between. Each worker ends once it has had no HTTP
+request and no stream connection in flight for one second, or at `D`;
+`D` is a deadline, not a length.
 
 - **HTTP.** Each old worker stops accepting; requests in flight
-  complete. A request still open at `D` is cut when the worker exits.
+  complete, and a connection accepted just before may still send its
+  first request. A request still open at `D` is cut when the worker exits.
   HTTP has no end-reason field: the cut requests are counted in the
   drain report (`http_cut`) and in the new supervisor's summary line.
 - **TCP streams.** The listening socket is one kernel object both

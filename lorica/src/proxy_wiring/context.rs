@@ -11,7 +11,7 @@
 //! `RequestCtx` is created once per request in `new_ctx` and is
 //! threaded through every `ProxyHttp` hook of the pipeline.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -260,4 +260,24 @@ pub struct RequestCtx {
     /// Released in `logging`, which moves it out of the context; see the
     /// comment there.
     pub capture: Option<Box<crate::capture::CaptureState>>,
+    /// Counts the request in `LoricaProxy::requests_in_flight` for as
+    /// long as this context lives.
+    pub in_flight: InFlightRequest,
+}
+
+/// One request counted in a gauge, until dropped.
+pub struct InFlightRequest(Arc<AtomicU64>);
+
+impl InFlightRequest {
+    /// Count one more request in `gauge`.
+    pub fn new(gauge: &Arc<AtomicU64>) -> Self {
+        gauge.fetch_add(1, Ordering::AcqRel);
+        InFlightRequest(Arc::clone(gauge))
+    }
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }

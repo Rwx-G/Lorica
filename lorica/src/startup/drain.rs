@@ -17,8 +17,9 @@
 //! - [`pingora_server_conf`]: Pingora's own shutdown waits, from the
 //!   drain setting's hard maximum instead of its 300 s `EXIT_TIMEOUT`.
 //! - The drain watcher ([`wait_for_drain`], [`arm_worker_drain`]): once
-//!   a stop or an upgrade starts, it ends the process as soon as no HTTP
-//!   request and no stream connection is in flight, or at the drain
+//!   a stop or an upgrade starts, it ends the process once no HTTP
+//!   request and no stream connection has been in flight for
+//!   [`IDLE_SETTLE`], or at the drain
 //!   deadline, having first let the stream tracker close what is left
 //!   with the quiesce's end reason: `node_shutdown` for a stop,
 //!   `drained_by_upgrade` for an upgrade. This is what makes a drain take
@@ -52,6 +53,16 @@ pub(crate) const PINGORA_RUNTIME_SHUTDOWN_TIMEOUT_S: u64 = 5;
 
 /// How often the drain watcher checks for traffic.
 pub(crate) const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How long nothing must be in flight before a drain ends: a connection
+/// accepted just before the listeners closed has no request to count yet.
+/// Longer than the wait `lorica-proxy` gives such a connection.
+pub(crate) const IDLE_SETTLE: Duration = Duration::from_secs(1);
+
+const _: () = assert!(
+    IDLE_SETTLE.as_millis() > lorica_proxy::SHUTDOWN_FIRST_REQUEST_WAIT.as_millis(),
+    "a drain must outlast the wait for a new connection's first request"
+);
 
 /// How long the watcher lets the stream engines end what the tracker
 /// closed at the deadline, so each writes its own end reason.
@@ -118,8 +129,8 @@ pub(crate) fn stored_drain_timeout(store: &ConfigStore) -> Duration {
 /// it closes the leftovers with.
 #[derive(Debug, Clone)]
 pub(crate) struct DrainProbe {
-    /// `LoricaProxy::active_connections`, which counts in-flight
-    /// requests, not idle keepalive connections.
+    /// `LoricaProxy::requests_in_flight`, which leaves idle keepalive
+    /// connections out.
     http_in_flight: Arc<AtomicU64>,
     /// The stream runtime's tracker.
     streams: ConnectionTracker,
@@ -164,19 +175,25 @@ pub(crate) struct DrainOutcome {
     pub(crate) http_cut: u64,
 }
 
-/// Wait, blocking, until `probe` is idle or `drain` has elapsed,
-/// checking every `poll`. At the deadline the stream connections left
+/// Wait, blocking, until `probe` has been idle for [`IDLE_SETTLE`] or
+/// `drain` has elapsed, checking every `poll`. At the deadline the stream connections left
 /// are closed with the probe's end reason and given
 /// [`DEADLINE_CLOSE_GRACE`] to end, so their end reason is written here
 /// and never left to the exit.
 pub(crate) fn wait_for_drain(probe: &DrainProbe, drain: Duration, poll: Duration) -> DrainOutcome {
     let deadline = Instant::now() + drain;
+    let mut idle_since: Option<Instant> = None;
     loop {
         if probe.idle() {
-            return DrainOutcome {
-                end: DrainEnd::Idle,
-                http_cut: 0,
-            };
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= IDLE_SETTLE || Instant::now() >= deadline {
+                return DrainOutcome {
+                    end: DrainEnd::Idle,
+                    http_cut: 0,
+                };
+            }
+        } else {
+            idle_since = None;
         }
         if Instant::now() >= deadline {
             break;
@@ -434,7 +451,24 @@ mod tests {
     }
 
     #[test]
-    fn the_watcher_ends_at_once_when_nothing_is_in_flight() {
+    fn the_watcher_waits_for_a_request_that_starts_just_after_the_drain() {
+        let probe = probe();
+        let counter = Arc::clone(&probe.http_in_flight);
+        let client = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            counter.store(1, Ordering::Release);
+            thread::sleep(Duration::from_millis(1500));
+            counter.store(0, Ordering::Release);
+        });
+        let start = Instant::now();
+        let outcome = wait_for_drain(&probe, Duration::from_secs(30), Duration::from_millis(20));
+        client.join().unwrap();
+        assert_eq!(outcome.end, DrainEnd::Idle);
+        assert!(start.elapsed() >= Duration::from_millis(1800));
+    }
+
+    #[test]
+    fn the_watcher_ends_after_the_settle_time_when_nothing_is_in_flight() {
         let start = Instant::now();
         let outcome = wait_for_drain(&probe(), Duration::from_secs(30), DRAIN_POLL_INTERVAL);
         assert_eq!(
@@ -444,7 +478,8 @@ mod tests {
                 http_cut: 0
             }
         );
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() >= IDLE_SETTLE);
+        assert!(start.elapsed() < IDLE_SETTLE * 3);
     }
 
     #[test]

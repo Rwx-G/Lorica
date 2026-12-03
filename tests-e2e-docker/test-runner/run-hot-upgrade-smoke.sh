@@ -285,12 +285,17 @@ sleep 1
 # appended to a file; a refused/timed-out connection records 000.
 TRAFFIC_LOG=/tmp/hu_traffic.log
 : > "$TRAFFIC_LOG"
+# curl exit codes of the requests that failed (7 refused, 28 timeout,
+# 52 empty reply, 56 reset).
+TRAFFIC_ERRORS=/tmp/hu_traffic_errors.log
+: > "$TRAFFIC_ERRORS"
 RUN_FLAG=/tmp/hu_run_traffic
 : > "$RUN_FLAG"
 (
     while [ -f "$RUN_FLAG" ]; do
         c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-            -H "Host: $PROXY_HOST" "${PROXY}/" 2>/dev/null || echo 000)
+            -H "Host: $PROXY_HOST" "${PROXY}/" 2>/dev/null) \
+            || { echo "$?" >> "$TRAFFIC_ERRORS"; c=000; }
         echo "$c" >> "$TRAFFIC_LOG"
     done
 ) &
@@ -379,7 +384,7 @@ log "traffic during swap: total=$TOTAL_REQ failed=$FAILED_REQ refused=$REFUSED_R
 
 [ "$REFUSED_REQ" = "0" ] \
     && ok "IV1: zero refused/timed-out connections during the swap" \
-    || fail "IV1: $REFUSED_REQ refused/timed-out connections during the swap"
+    || fail "IV1: $REFUSED_REQ unanswered requests during the swap (curl exit: $(sort -u "$TRAFFIC_ERRORS" | tr '\n' ' '))"
 
 [ "$SVR_ERR" = "0" ] \
     && ok "IV1: zero 5xx responses during the swap" \

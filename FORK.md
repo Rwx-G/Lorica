@@ -209,6 +209,16 @@ lives in.
   behaves as upstream does. The `408` also covers upstream's own read
   timeout on a header (`KeepaliveStatus::Off`), which RFC 9110 15.5.9
   describes as well as the new bound.
+- **`lorica-core` and `lorica-proxy`, the first request of a new
+  connection at shutdown (v1.11.0).** Sites: `lorica-proxy/src/lib.rs`
+  (`handle_new_request`, `SHUTDOWN_FIRST_REQUEST_WAIT`),
+  `lorica-core/src/protocols/http/v1/server.rs` and
+  `lorica-core/src/protocols/http/server.rs` (whether an HTTP/1.x
+  connection already served a request), `lorica-core/src/apps/mod.rs`
+  (marks a reused one). Upstream drops every connection waiting for a
+  request once the service shuts down, the one accepted a moment earlier
+  included. Such a connection now has 500 ms to send its first request;
+  idle keepalive connections are dropped as upstream.
 - **`lorica-core`, two HTTP/2 server tests rewritten for h2 0.4.20
   (v1.10.0, tests only).** Sites:
   `lorica-core/src/protocols/http/v2/server.rs`,
