@@ -64,9 +64,9 @@ and OTLP log export: see [observability.md](observability.md).
 - **REST API** - full CRUD for all entities, session-based auth, rate-limited login, a single fail-closed authorization middleware, OpenAPI description in `lorica-api/openapi.yaml`; the automation plane has its own, `lorica-api/openapi-automation.yaml`, because it is a different socket with a different credential
 - **TOML config export/import** - with diff preview before applying changes
 - **Nginx config import** - paste an `nginx.conf` to auto-create routes, backends, certificates, and path rules with cert import support
-- **ACME / Let's Encrypt** - automatic TLS provisioning via HTTP-01 and DNS-01 challenges (Cloudflare, Route53, OVH providers), multi-domain SAN and wildcard support, smart auto-renewal, OCSP stapling
+- **ACME / Let's Encrypt** - automatic TLS provisioning via HTTP-01 and DNS-01 challenges (Cloudflare, Route53, OVH, Alibaba Cloud DNS providers), multi-domain SAN and wildcard support, smart auto-renewal, OCSP stapling
 - **AD CS enrollment** (v1.10.0) - issue, renew and adopt internal certificates from an Active Directory Certificate Services authority through its enrollment web service, with Kerberos bound to the TLS channel and no Kerberos setup on the host; one confirmed click from the route form or the certificate page, names bounded by a SuperAdmin-owned DNS suffix allowlist, renewal in place with a new key, control plane only. See [docs/adcs.md](adcs.md)
-- **DNS providers** - global DNS credentials configured once in Settings and referenced by ID for certificate provisioning (Cloudflare, Route53, OVH)
+- **DNS providers** - global DNS credentials configured once in Settings and referenced by ID for certificate provisioning (Cloudflare, Route53, OVH, Alibaba Cloud DNS)
 - **Notification channels** - stdout, SMTP email, HTTP webhook, Slack with per-channel rate limiting; since v1.10.10 emails and Slack messages name the alert type in words and the route, backend or host by name, with Slack text escaped so client-chosen hosts cannot mention a channel; since v1.11.0 streams raise their own alerts (`stream_bind_failed`, `stream_backend_down`, `stream_udp_ceiling_reached`)
 - **Ban list management** - view and unban auto-banned IPs from the dashboard
 

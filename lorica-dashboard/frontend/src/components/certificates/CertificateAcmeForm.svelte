@@ -144,6 +144,12 @@
             acmeSubmitting = false;
             return;
           }
+        } else if (acmeDnsProvider === 'aliyun') {
+          if (!acmeDnsApiToken.trim() || !acmeDnsApiSecret.trim()) {
+            acmeError = 'AccessKey ID and AccessKey Secret are required for Alibaba Cloud DNS';
+            acmeSubmitting = false;
+            return;
+          }
         } else if (acmeDnsProvider === 'route53') {
           if (!acmeDnsZoneId.trim() || !acmeDnsApiToken.trim() || !acmeDnsApiSecret.trim()) {
             acmeError = 'Hosted zone ID, access key ID and secret access key are required for Route53';
@@ -351,7 +357,7 @@
           </label>
           <label class="radio-item">
             <input type="radio" bind:group={acmeMode} value="dns01" />
-            DNS-01 Automatic (Cloudflare, Route53, OVH)
+            DNS-01 Automatic (Cloudflare, Route53, OVH, Alibaba Cloud DNS)
           </label>
           <label class="radio-item">
             <input type="radio" bind:group={acmeMode} value="dns01-manual" />
@@ -383,6 +389,7 @@
               <option value="cloudflare">Cloudflare</option>
               <option value="route53">AWS Route53</option>
               <option value="ovh">OVH</option>
+              <option value="aliyun">Alibaba Cloud DNS</option>
             </select>
           </div>
           {#if acmeDnsProvider === 'ovh'}
@@ -406,6 +413,15 @@
                 <option value="api.us.ovhcloud.com">US (api.us.ovhcloud.com)</option>
               </select>
             </div>
+          {:else if acmeDnsProvider === 'aliyun'}
+            <div class="form-group">
+              <label for="acme-aliyun-key-id">AccessKey ID <span class="required">*</span></label>
+              <input id="acme-aliyun-key-id" type="text" bind:value={acmeDnsApiToken} placeholder="Alibaba Cloud DNS AccessKey ID" />
+            </div>
+            <div class="form-group">
+              <label for="acme-aliyun-key-secret">AccessKey Secret <span class="required">*</span></label>
+              <input id="acme-aliyun-key-secret" type="password" bind:value={acmeDnsApiSecret} placeholder="Alibaba Cloud DNS AccessKey secret" />
+            </div>
           {:else}
             <!-- Route53 carries the access key id in `api_token` and the secret in `api_secret` (`DnsChallengeConfig`). -->
             <div class="form-group">
@@ -425,7 +441,7 @@
           {/if}
           <span class="hint" data-testid="inline-credentials-hint">These credentials are saved as a DNS provider, named after the domain, so the certificate can renew. Manage it in Settings.</span>
         {/if}
-        <span class="hint">Automated DNS-01 via Cloudflare, AWS Route53 or OVH API.</span>
+        <span class="hint">Automated DNS-01 via Cloudflare, AWS Route53, OVH or Alibaba Cloud DNS API.</span>
       {/if}
 
       {#if acmeMode === 'dns01-manual'}

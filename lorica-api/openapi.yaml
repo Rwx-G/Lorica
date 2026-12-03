@@ -5461,8 +5461,8 @@ paths:
       tags: [DnsProviders]
       summary: Create a DNS provider credential entry
       description: |
-        Adds a Cloudflare / OVH / Route53 credential set used by
-        the ACME DNS-01 flow. Credentials are encrypted at rest
+        Adds a Cloudflare / OVH / Route53 / Alibaba Cloud DNS credential set used
+        by the ACME DNS-01 flow. Credentials are encrypted at rest
         with the global encryption key.
       security:
         - sessionCookie: []
