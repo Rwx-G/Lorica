@@ -16,15 +16,15 @@
 # about a known defect. The advisory names `jiff` and `time` as
 # alternatives.
 #
-# Dependency path: chrono 0.4.45 is a direct dependency of twelve
+# Dependency path: chrono 0.4.45 is a direct dependency of thirteen
 # workspace crates and of nothing else. `cargo tree -i chrono
 # --workspace --all-features -e normal,build` lists only lorica,
-# lorica-api, lorica-bench, lorica-challenge, lorica-cluster,
-# lorica-config, lorica-core, lorica-fleet, lorica-geoip,
-# lorica-notify, lorica-stream and lorica-waf; no third-party crate
-# pulls it, `route53` and `otel` included. `lorica` also takes it as a
-# dev-dependency. `lorica-core` is the forked Pingora crate, which uses
-# it only to format the HTTP `Date` response header.
+# lorica-acme, lorica-api, lorica-bench, lorica-challenge,
+# lorica-cluster, lorica-config, lorica-core, lorica-fleet,
+# lorica-geoip, lorica-notify, lorica-stream and lorica-waf; no
+# third-party crate pulls it, `route53` and `otel` included. `lorica`
+# also takes it as a dev-dependency. `lorica-core` is the forked Pingora
+# crate, which uses it only to format the HTTP `Date` response header.
 #
 # Runtime exposure:
 # - Proxy data plane: no chrono parse. Traffic from unauthenticated
