@@ -95,3 +95,20 @@ describe('CertificateAcmeForm inline Route53 credentials', () => {
     expect(provision).not.toHaveBeenCalled();
   });
 });
+
+describe('CertificateAcmeForm inline Alibaba Cloud DNS credentials', () => {
+  it('asks for the AccessKey pair alone and requires the secret', async () => {
+    const provision = vi.spyOn(api, 'provisionAcmeDns');
+    renderForm();
+    await fireEvent.input(screen.getByLabelText(/Domain\(s\)/), { target: { value: 'shop.example.com' } });
+    await fireEvent.click(screen.getByLabelText('DNS-01 Automatic (Cloudflare, Route53, OVH, Alibaba Cloud DNS)'));
+    await fireEvent.change(screen.getByLabelText('DNS Provider Type'), { target: { value: 'aliyun' } });
+
+    expect(screen.queryByLabelText(/Zone ID/)).not.toBeInTheDocument();
+
+    await fireEvent.input(screen.getByLabelText(/AccessKey ID/), { target: { value: 'key-id' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Provision Certificate' }));
+    expect(screen.getByText(/AccessKey Secret are required/)).toBeInTheDocument();
+    expect(provision).not.toHaveBeenCalled();
+  });
+});
