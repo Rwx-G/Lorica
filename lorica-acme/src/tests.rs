@@ -495,6 +495,77 @@ async fn ovh_create_txt_surfaces_4xx_with_body() {
     );
 }
 
+/// An OVH API that creates the record `id` for `value` and accepts every
+/// timestamp request; the refresh answers `refresh_status`.
+async fn mock_ovh(records: &[(u64, &str)], refresh_status: u16) -> (MockServer, OvhDnsChallenger) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1.0/auth/time"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1700000000"))
+        .mount(&server)
+        .await;
+    for (id, value) in records {
+        Mock::given(method("POST"))
+            .and(path("/1.0/domain/zone/example.com/record"))
+            .and(body_json(serde_json::json!({
+                "fieldType": "TXT",
+                "subDomain": "_acme-challenge",
+                "target": value,
+                "ttl": 60,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": id})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/1.0/domain/zone/example.com/record/{id}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/1.0/domain/zone/example.com/refresh"))
+        .respond_with(ResponseTemplate::new(refresh_status))
+        .mount(&server)
+        .await;
+    let ovh = OvhDnsChallenger::with_base_url(
+        format!("{}/1.0", server.uri()),
+        "app-key".into(),
+        "app-secret".into(),
+        "consumer-key".into(),
+    )
+    .expect("test setup: challenger");
+    (server, ovh)
+}
+
+/// A name and its wildcard publish two records under one name, and
+/// cleanup deletes both (the mock expects one DELETE per id).
+#[tokio::test]
+async fn ovh_delete_txt_removes_every_record_of_the_name() {
+    let (_server, ovh) = mock_ovh(&[(1, "value-apex"), (2, "value-wildcard")], 200).await;
+    for value in ["value-apex", "value-wildcard"] {
+        ovh.create_txt_record("example.com", value)
+            .await
+            .expect("test setup: create");
+    }
+    ovh.delete_txt_record("example.com")
+        .await
+        .expect("both records are deleted");
+}
+
+/// A record whose zone refresh fails is reported as not created, so it
+/// must not stay behind (the mock expects its DELETE).
+#[tokio::test]
+async fn ovh_create_txt_removes_the_record_when_the_refresh_fails() {
+    let (_server, ovh) = mock_ovh(&[(1, "value")], 500).await;
+    let err = ovh
+        .create_txt_record("example.com", "value")
+        .await
+        .expect_err("a failed refresh fails the create");
+    assert!(err.contains("refresh"), "{err}");
+}
+
 #[tokio::test]
 async fn ovh_delete_without_tracked_record_is_err() {
     // No mock server needed: the challenger rejects the delete

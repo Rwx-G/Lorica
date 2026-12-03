@@ -110,6 +110,7 @@ Schema migrations 71 to 81: upgrade followers first and the control plane immedi
 - **An HTTP/2 backend that answers early ends the upload cleanly.** A client uploading to a backend that answers first (a `413`, for instance) and stops reading now gets that answer in full, the rest of an HTTP/1 body drained and an HTTP/2 upload stopped with `RST_STREAM(NO_ERROR)`, instead of a reset; a WAF-held body the backend already answered gets the backend's answer. Ported from upstream Pingora `394ae317`.
 - **The OpenAPI document matches the API** for settings, routes, backends, probes, load tests, logs, SLA, system, workers, certificates and the cluster.
 - **A DNS-01 issuance that fails part-way deletes the TXT records it created.** An error between two records, or while telling the CA to validate, left them in the zone.
+- **OVH DNS-01 deletes every TXT record it creates.** A certificate for a name and its wildcard publishes two under one name, and only the last was deleted, so one more stayed in the zone at each renewal. A record whose zone refresh fails is deleted too.
 
 ### Security
 

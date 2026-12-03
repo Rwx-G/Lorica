@@ -44,8 +44,9 @@ pub struct OvhDnsChallenger {
     application_secret: String,
     consumer_key: String,
     client: reqwest::Client,
-    /// Track created record IDs for cleanup (domain -> record_id).
-    created_records: parking_lot::Mutex<std::collections::HashMap<String, u64>>,
+    /// Created record ids for cleanup, keyed by domain. A name and its
+    /// wildcard share one `_acme-challenge` name, hence several ids.
+    created_records: parking_lot::Mutex<std::collections::HashMap<String, Vec<u64>>>,
 }
 
 impl OvhDnsChallenger {
@@ -177,6 +178,23 @@ impl OvhDnsChallenger {
             .map_err(|e| format!("OVH API request failed: {e}"))
     }
 
+    /// Delete one record. The zone still has to be refreshed.
+    async fn delete_record(&self, zone: &str, record_id: u64) -> Result<(), String> {
+        let path = format!("/domain/zone/{zone}/record/{record_id}");
+        let resp = self
+            .ovh_request(reqwest::Method::DELETE, &path, None)
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
+            return Err(format!("OVH delete TXT returned {status}: {body}"));
+        }
+        Ok(())
+    }
+
     /// Refresh the DNS zone to apply changes.
     async fn refresh_zone(&self, zone: &str) -> Result<(), String> {
         let path = format!("/domain/zone/{zone}/refresh");
@@ -222,11 +240,20 @@ impl DnsChallenger for OvhDnsChallenger {
 
         // Store record ID for later deletion
         if let Some(id) = body.get("id").and_then(|v| v.as_u64()) {
-            self.created_records.lock().insert(domain.to_string(), id);
+            self.created_records
+                .lock()
+                .entry(domain.to_string())
+                .or_default()
+                .push(id);
         }
 
         // Refresh zone to apply changes
-        self.refresh_zone(&zone).await?;
+        if let Err(e) = self.refresh_zone(&zone).await {
+            // The record exists but this call fails, and the driver only
+            // deletes the records a create reported as done.
+            let _ = self.delete_txt_record(domain).await;
+            return Err(e);
+        }
 
         info!(domain = %domain, zone = %zone, subdomain = %subdomain, "OVH DNS TXT record created");
         Ok(())
@@ -235,28 +262,32 @@ impl DnsChallenger for OvhDnsChallenger {
     async fn delete_txt_record(&self, domain: &str) -> Result<(), String> {
         let (zone, _subdomain) = Self::extract_zone_and_subdomain(domain);
 
-        let record_id = self
+        let record_ids = self
             .created_records
             .lock()
             .remove(domain)
             .ok_or_else(|| format!("no tracked OVH record ID for domain '{domain}'"))?;
 
-        let path = format!("/domain/zone/{zone}/record/{record_id}");
-        let resp = self
-            .ovh_request(reqwest::Method::DELETE, &path, None)
-            .await?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
-            return Err(format!("OVH delete TXT returned {status}: {body}"));
+        // Attempt every id, and keep the ones that failed for a later call.
+        let mut failed: Vec<u64> = Vec::new();
+        let mut first_error: Option<String> = None;
+        for record_id in record_ids {
+            if let Err(e) = self.delete_record(&zone, record_id).await {
+                failed.push(record_id);
+                first_error.get_or_insert(e);
+            }
+        }
+        if !failed.is_empty() {
+            self.created_records
+                .lock()
+                .insert(domain.to_string(), failed);
         }
 
         // Refresh zone to apply changes
         self.refresh_zone(&zone).await?;
+        if let Some(e) = first_error {
+            return Err(e);
+        }
 
         info!(domain = %domain, "OVH DNS TXT record deleted");
         Ok(())
