@@ -19,7 +19,7 @@ Author: Rwx-G
 
 ### Security
 
-## [1.11.0] - 2026-12-03
+## [1.11.0] - 2026-12-04
 
 Schema migrations 71 to 81: upgrade followers first and the control plane immediately after; configuration changes do not replicate in between (`docs/cluster.md`, "Running a Mixed-Version Fleet").
 
