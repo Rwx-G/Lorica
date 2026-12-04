@@ -1535,6 +1535,21 @@ fn flood_config(threshold_rps: u32) -> ProxyConfig {
     )
 }
 
+/// The gauge a drain waits on covers the request before a backend is
+/// chosen: the WAF, forward auth and every refusal happen there.
+#[tokio::test]
+async fn a_request_is_in_flight_from_its_header_to_its_end() {
+    let proxy = flood_proxy(None);
+    let in_flight = || proxy.requests_in_flight.load(Ordering::Acquire);
+    let first = proxy.new_ctx();
+    let second = proxy.new_ctx();
+    assert_eq!(in_flight(), 2);
+    drop(first);
+    assert_eq!(in_flight(), 1);
+    drop(second);
+    assert_eq!(in_flight(), 0);
+}
+
 /// A proxy as `run_worker` builds one (`shmem` set), or as single-process
 /// mode does (`None`).
 fn flood_proxy(shmem: Option<&'static lorica_shmem::SharedRegion>) -> LoricaProxy {

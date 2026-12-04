@@ -39,6 +39,10 @@ pub struct CloudflareDnsChallenger {
     api_token: String,
     base_url: String,
     client: reqwest::Client,
+    /// Created record ids for cleanup, keyed by domain. A name and its
+    /// wildcard share one `_acme-challenge` name, hence several ids, and
+    /// another ACME client may hold a record of that name too.
+    created_records: parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
 impl CloudflareDnsChallenger {
@@ -72,37 +76,33 @@ impl CloudflareDnsChallenger {
             api_token,
             base_url,
             client,
+            created_records: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
-    /// Find the record ID for a given TXT record name.
-    async fn find_record_id(&self, name: &str) -> Result<Option<String>, String> {
+    /// Delete one record by id.
+    async fn delete_record(&self, record_id: &str) -> Result<(), String> {
         let url = format!(
-            "{}/zones/{}/dns_records?type=TXT&name={}",
-            self.base_url, self.zone_id, name
+            "{}/zones/{}/dns_records/{record_id}",
+            self.base_url, self.zone_id
         );
         let resp = self
             .client
-            .get(&url)
+            .delete(&url)
             .header("Authorization", format!("Bearer {}", self.api_token))
-            .header("Content-Type", "application/json")
             .send()
             .await
-            .map_err(|e| format!("Cloudflare API request failed: {e}"))?;
+            .map_err(|e| format!("Cloudflare delete TXT record failed: {e}"))?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Cloudflare API response parse error: {e}"))?;
-
-        if let Some(results) = body.get("result").and_then(|r| r.as_array()) {
-            if let Some(record) = results.first() {
-                if let Some(id) = record.get("id").and_then(|v| v.as_str()) {
-                    return Ok(Some(id.to_string()));
-                }
-            }
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
+            return Err(format!("Cloudflare API delete returned {status}: {body}"));
         }
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -138,37 +138,48 @@ impl DnsChallenger for CloudflareDnsChallenger {
             return Err(format!("Cloudflare API returned {status}: {body}"));
         }
 
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Cloudflare API response parse error: {e}"))?;
+        let record_id = body
+            .pointer("/result/id")
+            .and_then(|v| v.as_str())
+            .ok_or("Cloudflare create TXT response carries no record id")?;
+        self.created_records
+            .lock()
+            .entry(domain.to_string())
+            .or_default()
+            .push(record_id.to_string());
+
         info!(domain = %domain, record = %record_name, "Cloudflare DNS TXT record created");
         Ok(())
     }
 
     async fn delete_txt_record(&self, domain: &str) -> Result<(), String> {
         let record_name = format!("_acme-challenge.{domain}");
-        let record_id = self
-            .find_record_id(&record_name)
-            .await?
-            .ok_or_else(|| format!("TXT record '{record_name}' not found for deletion"))?;
+        let record_ids = self
+            .created_records
+            .lock()
+            .remove(domain)
+            .ok_or_else(|| format!("no tracked Cloudflare record ID for '{record_name}'"))?;
 
-        let url = format!(
-            "{}/zones/{}/dns_records/{record_id}",
-            self.base_url, self.zone_id
-        );
-
-        let resp = self
-            .client
-            .delete(&url)
-            .header("Authorization", format!("Bearer {}", self.api_token))
-            .send()
-            .await
-            .map_err(|e| format!("Cloudflare delete TXT record failed: {e}"))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
-            return Err(format!("Cloudflare API delete returned {status}: {body}"));
+        // Attempt every id, and keep the ones that failed for a later call.
+        let mut failed: Vec<String> = Vec::new();
+        let mut first_error: Option<String> = None;
+        for record_id in record_ids {
+            if let Err(e) = self.delete_record(&record_id).await {
+                failed.push(record_id);
+                first_error.get_or_insert(e);
+            }
+        }
+        if !failed.is_empty() {
+            self.created_records
+                .lock()
+                .insert(domain.to_string(), failed);
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
 
         info!(domain = %domain, record = %record_name, "Cloudflare DNS TXT record deleted");

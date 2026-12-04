@@ -327,6 +327,20 @@ impl Session {
         }
     }
 
+    /// Lorica: mark the connection as having served a request. Noop but
+    /// for HTTP/1.x.
+    pub fn set_connection_reused(&mut self) {
+        if let Self::H1(s) = self {
+            s.set_connection_reused();
+        }
+    }
+
+    /// Lorica: whether this is an HTTP/1.x connection that has not served
+    /// a request yet.
+    pub fn is_fresh_http1(&self) -> bool {
+        matches!(self, Self::H1(s) if !s.connection_reused())
+    }
+
     /// Set user-defined context to carry across requests on the same keepalive connection.
     ///
     /// Only applicable for HTTP/1.x connections; noop for h2, subrequest, and custom sessions.

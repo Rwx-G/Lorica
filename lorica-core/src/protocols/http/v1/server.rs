@@ -93,6 +93,8 @@ pub struct HttpSession {
     /// Number of times the upstream connection associated with this session can be reused
     /// after this session ends
     keepalive_reuses_remaining: Option<u32>,
+    /// Lorica: whether this connection already served a request.
+    connection_reused: bool,
     /// User-defined context carried across requests on the same keepalive connection.
     /// Set by [`HttpPersistentSettings::apply_to_session`](crate::apps::HttpPersistentSettings::apply_to_session),
     /// consumed by the proxy layer via [`take_connection_user_context`](Self::take_connection_user_context).
@@ -139,6 +141,7 @@ impl HttpSession {
             // default on to avoid rejecting requests after body as pipelined
             close_on_response_before_downstream_finish: true,
             keepalive_reuses_remaining: None,
+            connection_reused: false,
             connection_user_context: None,
         }
     }
@@ -705,6 +708,16 @@ impl HttpSession {
 
     pub fn get_keepalive_reuses_remaining(&self) -> Option<u32> {
         self.keepalive_reuses_remaining
+    }
+
+    /// Lorica: mark this session's connection as having served a request.
+    pub fn set_connection_reused(&mut self) {
+        self.connection_reused = true;
+    }
+
+    /// Lorica: whether this session's connection already served a request.
+    pub fn connection_reused(&self) -> bool {
+        self.connection_reused
     }
 
     /// Set user-defined context to carry across requests on the same keepalive connection.

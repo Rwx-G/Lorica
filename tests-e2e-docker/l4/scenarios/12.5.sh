@@ -182,7 +182,8 @@ scenario_12_5_iv1_reflection_bounded() {
 # The allowance is per session (Story 12.5 D-b, `ratio x qb`), and at the
 # default of 64 requests per session the spoofer's random ports can land
 # three accepted requests on one session before its answer is back, which
-# earns 5,760 bytes and lets one through, as a loaded CI runner showed.
+# earns 5,760 bytes and lets one through: the likely cause of a CI run
+# whose victim received three.
 # One request per session makes "a 60-byte request earns 1,920 bytes"
 # exact; IV1 keeps the defaults.
 scenario_12_5_ac2_byte_bound() {

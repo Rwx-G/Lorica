@@ -110,6 +110,12 @@ pub type ProcessCustomSession<SV, C> = Arc<
         + 'static,
 >;
 
+/// Lorica: how long a connection that never sent a request may still send
+/// its first one once the service shuts down. Dropping it at once, as an
+/// idle keepalive connection is, would fail a request whose client did
+/// nothing wrong.
+pub const SHUTDOWN_FIRST_REQUEST_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Shutdown [`Notify`] sharded by worker thread.
 ///
 /// Every request that parks in `read_request()` registers a shutdown waiter and
@@ -305,12 +311,25 @@ where
     {
         // phase 1 read request header
 
-        let res = tokio::select! {
-            biased; // biased select is cheaper, and we don't want to drop already buffered requests
-            res = downstream_session.read_request() => { res }
-            _ = self.await_shutdown() => {
-                // service shutting down, dropping the connection to stop more req from coming in
-                return None;
+        let fresh = downstream_session.is_fresh_http1();
+        let res = {
+            let read = downstream_session.read_request();
+            tokio::pin!(read);
+            tokio::select! {
+                biased; // biased select is cheaper, and we don't want to drop already buffered requests
+                res = &mut read => { res }
+                _ = self.await_shutdown() => {
+                    // Lorica: a connection accepted just before the shutdown
+                    // has its first request on the way.
+                    if !fresh {
+                        // service shutting down, dropping the connection to stop more req from coming in
+                        return None;
+                    }
+                    match tokio::time::timeout(SHUTDOWN_FIRST_REQUEST_WAIT, read).await {
+                        Ok(res) => res,
+                        Err(_) => return None,
+                    }
+                }
             }
         };
         match res {
@@ -1614,9 +1633,39 @@ mod tests {
         }
     }
 
+    /// An idle keepalive connection.
     fn pending_session() -> Box<HttpSession> {
         let stream = L4Stream::from(VirtualSocketStream::new(Box::new(PendingVirtualSocket)));
-        Box::new(HttpSession::new_http1(Box::new(stream)))
+        let mut session = HttpSession::new_http1(Box::new(stream));
+        session.set_connection_reused();
+        Box::new(session)
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_may_send_its_first_request_after_shutdown() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for (reused, served) in [(false, true), (true, false)] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let mut session = HttpSession::new_http1(Box::new(L4Stream::from(server)));
+            if reused {
+                session.set_connection_reused();
+            }
+            let proxy = Arc::new(HttpProxy::new(NoopProxy, Arc::new(ServerConf::default())));
+            proxy.http_cleanup().await;
+            let send = async {
+                time::sleep(Duration::from_millis(100)).await;
+                // The peer may have closed already: that is the reused case.
+                let _ = client
+                    .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                    .await;
+            };
+            let (session, ()) = tokio::join!(proxy.handle_new_request(Box::new(session)), send);
+            assert_eq!(session.is_some(), served, "reused: {reused}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

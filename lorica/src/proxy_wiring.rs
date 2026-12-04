@@ -148,6 +148,10 @@ pub struct LoricaProxy {
     pub log_buffer: Arc<LogBuffer>,
     /// Live counter of active proxy connections (global).
     pub active_connections: Arc<AtomicU64>,
+    /// Requests from their header to the end of their response, which a
+    /// drain waits for. `active_connections` starts later, once a backend
+    /// is chosen.
+    pub requests_in_flight: Arc<AtomicU64>,
     /// Per-backend connection counters for graceful drain.
     pub backend_connections: Arc<BackendConnections>,
     /// Peak EWMA latency tracker for load balancing.
@@ -363,6 +367,7 @@ impl LoricaProxy {
             config,
             log_buffer,
             active_connections,
+            requests_in_flight: Arc::new(AtomicU64::new(0)),
             backend_connections: Arc::new(BackendConnections::new()),
             ewma_tracker: Arc::new(EwmaTracker::new()),
             waf_engine: Arc::new(WafEngine::new()),
@@ -921,6 +926,7 @@ impl ProxyHttp for LoricaProxy {
             traceparent_from_client: false,
             root_tracing_span: tracing::Span::none(),
             capture: None,
+            in_flight: context::InFlightRequest::new(&self.requests_in_flight),
         }
     }
 

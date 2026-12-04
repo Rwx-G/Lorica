@@ -339,68 +339,77 @@ async fn cloudflare_create_txt_surfaces_4xx_with_body() {
     );
 }
 
+/// Cleanup deletes the records it created, both for a name and its
+/// wildcard, by id: a lookup by name could return another ACME client's
+/// record (the mock answers one, and expects no request for it).
 #[tokio::test]
-async fn cloudflare_delete_txt_happy_path() {
+async fn cloudflare_delete_txt_removes_only_the_records_it_created() {
     let server = MockServer::start().await;
-
-    // 1. GET to look up the existing record
+    for (id, value) in [("rec-1", "value-apex"), ("rec-2", "value-wildcard")] {
+        Mock::given(method("POST"))
+            .and(path("/zones/zone123/dns_records"))
+            .and(body_json(serde_json::json!({
+                "type": "TXT",
+                "name": "_acme-challenge.example.com",
+                "content": value,
+                "ttl": 120,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "result": {"id": id},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/zones/zone123/dns_records/{id}")))
+            .and(header("Authorization", "Bearer token456"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
     Mock::given(method("GET"))
         .and(path("/zones/zone123/dns_records"))
-        .and(query_param("type", "TXT"))
-        .and(query_param("name", "_acme-challenge.example.com"))
-        .and(header("Authorization", "Bearer token456"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true,
-            "result": [{"id": "rec-xyz", "name": "_acme-challenge.example.com"}],
+            "result": [{"id": "someone-else"}],
         })))
-        .expect(1)
         .mount(&server)
         .await;
-
-    // 2. DELETE against the resolved record id
     Mock::given(method("DELETE"))
-        .and(path("/zones/zone123/dns_records/rec-xyz"))
-        .and(header("Authorization", "Bearer token456"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true,
-            "result": {"id": "rec-xyz"},
-        })))
-        .expect(1)
+        .and(path("/zones/zone123/dns_records/someone-else"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
         .mount(&server)
         .await;
 
     let cf =
         CloudflareDnsChallenger::with_base_url("zone123".into(), "token456".into(), server.uri())
             .expect("test setup: challenger");
+    for value in ["value-apex", "value-wildcard"] {
+        cf.create_txt_record("example.com", value)
+            .await
+            .expect("test setup: create");
+    }
     cf.delete_txt_record("example.com")
         .await
-        .expect("delete should succeed when record exists");
+        .expect("both records are deleted");
 }
 
 #[tokio::test]
-async fn cloudflare_delete_txt_missing_record_is_err() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/zones/zone123/dns_records"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true,
-            "result": [],
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let cf =
-        CloudflareDnsChallenger::with_base_url("zone123".into(), "token456".into(), server.uri())
-            .expect("test setup: challenger");
+async fn cloudflare_delete_without_tracked_record_is_err() {
+    let cf = CloudflareDnsChallenger::with_base_url(
+        "zone123".into(),
+        "token456".into(),
+        "http://127.0.0.1:1".into(),
+    )
+    .expect("test setup: challenger");
     let err = cf
         .delete_txt_record("example.com")
         .await
-        .expect_err("empty GET result should surface as Err, not silent success");
-    assert!(
-        err.contains("not found"),
-        "error should mention the missing record: {err}"
-    );
+        .expect_err("delete without a prior create must return Err");
+    assert!(err.contains("no tracked"), "{err}");
 }
 
 #[tokio::test]
@@ -493,6 +502,77 @@ async fn ovh_create_txt_surfaces_4xx_with_body() {
         err.contains("credential"),
         "error must carry the response body: {err}"
     );
+}
+
+/// An OVH API that creates the record `id` for `value` and accepts every
+/// timestamp request; the refresh answers `refresh_status`.
+async fn mock_ovh(records: &[(u64, &str)], refresh_status: u16) -> (MockServer, OvhDnsChallenger) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1.0/auth/time"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1700000000"))
+        .mount(&server)
+        .await;
+    for (id, value) in records {
+        Mock::given(method("POST"))
+            .and(path("/1.0/domain/zone/example.com/record"))
+            .and(body_json(serde_json::json!({
+                "fieldType": "TXT",
+                "subDomain": "_acme-challenge",
+                "target": value,
+                "ttl": 60,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": id})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/1.0/domain/zone/example.com/record/{id}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/1.0/domain/zone/example.com/refresh"))
+        .respond_with(ResponseTemplate::new(refresh_status))
+        .mount(&server)
+        .await;
+    let ovh = OvhDnsChallenger::with_base_url(
+        format!("{}/1.0", server.uri()),
+        "app-key".into(),
+        "app-secret".into(),
+        "consumer-key".into(),
+    )
+    .expect("test setup: challenger");
+    (server, ovh)
+}
+
+/// A name and its wildcard publish two records under one name, and
+/// cleanup deletes both (the mock expects one DELETE per id).
+#[tokio::test]
+async fn ovh_delete_txt_removes_every_record_of_the_name() {
+    let (_server, ovh) = mock_ovh(&[(1, "value-apex"), (2, "value-wildcard")], 200).await;
+    for value in ["value-apex", "value-wildcard"] {
+        ovh.create_txt_record("example.com", value)
+            .await
+            .expect("test setup: create");
+    }
+    ovh.delete_txt_record("example.com")
+        .await
+        .expect("both records are deleted");
+}
+
+/// A record whose zone refresh fails is reported as not created, so it
+/// must not stay behind (the mock expects its DELETE).
+#[tokio::test]
+async fn ovh_create_txt_removes_the_record_when_the_refresh_fails() {
+    let (_server, ovh) = mock_ovh(&[(1, "value")], 500).await;
+    let err = ovh
+        .create_txt_record("example.com", "value")
+        .await
+        .expect_err("a failed refresh fails the create");
+    assert!(err.contains("refresh"), "{err}");
 }
 
 #[tokio::test]
@@ -1091,5 +1171,65 @@ async fn aliyun_api_error_body_is_scrubbed() {
     assert!(
         err.contains("[REDACTED]"),
         "scrubbed values are marked: {err}"
+    );
+}
+
+// --- Route53 challenger ---
+
+/// A name and its wildcard share one record set: the second change must
+/// carry the first value too, or the CA no longer finds it, and the
+/// delete must name both.
+#[cfg(feature = "route53")]
+#[tokio::test]
+async fn route53_keeps_every_value_of_the_name() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0"?><ChangeResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ChangeInfo><Id>/change/C1</Id><Status>PENDING</Status><SubmittedAt>2026-12-03T00:00:00Z</SubmittedAt></ChangeInfo></ChangeResourceRecordSetsResponse>"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let route53 = crate::dns_challengers::Route53DnsChallenger::with_endpoint(
+        "Z1".into(),
+        "key-id".into(),
+        "key-secret".into(),
+        Some(server.uri()),
+    )
+    .await;
+    for value in ["value-apex", "value-wildcard"] {
+        route53
+            .create_txt_record("example.com", value)
+            .await
+            .expect("create");
+    }
+    for _ in 0..2 {
+        route53
+            .delete_txt_record("example.com")
+            .await
+            .expect("delete");
+    }
+
+    let changes: Vec<(bool, bool, bool)> = server
+        .received_requests()
+        .await
+        .expect("test setup: recorded requests")
+        .iter()
+        .map(|r| {
+            let body = String::from_utf8_lossy(&r.body);
+            (
+                body.contains("<Action>DELETE</Action>"),
+                body.contains("value-apex"),
+                body.contains("value-wildcard"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (false, true, false),
+            (false, true, true),
+            (true, true, true)
+        ]
     );
 }

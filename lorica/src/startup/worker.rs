@@ -935,6 +935,7 @@ pub(crate) fn run_worker(
         })
     };
     let server_conf = Arc::new(lorica_server_conf());
+    let requests_in_flight = Arc::clone(&lorica_proxy.requests_in_flight);
     let mut proxy_service = lorica_proxy::http_proxy_service(&server_conf, lorica_proxy);
     // Install the TCP-level pre-filter. Held by Arc inside the listener, so
     // subsequent reloads take effect without rebuilding endpoints.
@@ -1019,7 +1020,7 @@ pub(crate) fn run_worker(
     if let Err(e) = startup::drain::arm_worker_drain(
         Arc::clone(&stream_runtime),
         server.watch_execution_phase(),
-        Arc::clone(&active_connections),
+        requests_in_flight,
         move || drain_source.drain_timeout(),
         move |end| {
             info!(

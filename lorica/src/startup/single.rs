@@ -322,6 +322,7 @@ pub(crate) fn run_single_process(cli: Cli) {
         };
         let server_conf = Arc::new(lorica_server_conf());
         let pingora_conf = lorica_server_conf();
+        let requests_in_flight = Arc::clone(&lorica_proxy.requests_in_flight);
         let mut proxy_service = lorica_proxy::http_proxy_service(&server_conf, lorica_proxy);
         proxy_service.set_connection_filter(
             connection_filter.clone() as Arc<dyn lorica_core::listeners::ConnectionFilter>
@@ -861,7 +862,7 @@ pub(crate) fn run_single_process(cli: Cli) {
         let drain = startup::drain::stored_drain_timeout(&*store.lock().await);
         stream_plane.quiesce(drain).await;
         let probe = startup::drain::DrainProbe::new(
-            Arc::clone(&active_connections),
+            requests_in_flight,
             stream_runtime.tracker().clone(),
             lorica_worker::stream_ctl::QuiesceReason::Shutdown,
         );

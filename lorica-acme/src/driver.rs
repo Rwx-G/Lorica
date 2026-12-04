@@ -276,7 +276,15 @@ pub async fn issue_dns01(
     challenger: &dyn DnsChallenger,
 ) -> Result<IssuedCertificate, AcmeError> {
     let account = build_account(config).await?;
+    issue_dns01_with_account(&account, domains, challenger).await
+}
 
+/// [`issue_dns01`] on an account that is already open.
+async fn issue_dns01_with_account(
+    account: &Account,
+    domains: &[String],
+    challenger: &dyn DnsChallenger,
+) -> Result<IssuedCertificate, AcmeError> {
     // Create order with all domains as identifiers.
     let identifiers: Vec<Identifier> = domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
     let mut order = account
@@ -284,16 +292,40 @@ pub async fn issue_dns01(
         .await
         .map_err(|e| AcmeError::Order(e.to_string()))?;
 
+    // The records are deleted whatever the outcome, an error between two
+    // creations included, so the zone does not accumulate stale
+    // `_acme-challenge.<host>` rows.
+    let mut created_records: Vec<String> = Vec::new();
+    let ready_status = satisfy_dns01(&mut order, domains, challenger, &mut created_records).await;
+    for base_domain in &created_records {
+        let _ = challenger.delete_txt_record(base_domain).await;
+    }
+
+    let ready_status = ready_status?;
+    if ready_status != OrderStatus::Ready {
+        return Err(AcmeError::NotReady(format!("{ready_status:?}")));
+    }
+
+    finalize_and_poll(&mut order, domains).await
+}
+
+/// Publish the TXT record of every pending authorization of `order` and
+/// wait for the CA's verdict. `created_records` receives the base domain
+/// of each record as it is created, for the caller to delete on every
+/// outcome.
+async fn satisfy_dns01(
+    order: &mut instant_acme::Order,
+    domains: &[String],
+    challenger: &dyn DnsChallenger,
+    created_records: &mut Vec<String>,
+) -> Result<OrderStatus, AcmeError> {
     // instant-acme 0.8 (audit L-15) : authorizations is a stream-style
     // iterator and ChallengeHandle borrows the order, so we cannot keep all
     // challenge handles alive across two phases. Strategy : (1) walk the
     // iterator once to collect challenge metadata AND create the TXT records
     // ; (2) sleep for DNS propagation ; (3) walk the iterator a SECOND time
     // to call set_ready on each challenge ; (4) poll_ready for global
-    // readiness. Cleanup of TXT records always runs in both happy and error
-    // paths so the DNS provider does not accumulate stale
-    // `_acme-challenge.<host>` rows.
-    let mut created_records: Vec<String> = Vec::new(); // base_domains we created TXT for
+    // readiness.
 
     // Phase 1 : create TXT records.
     {
@@ -358,22 +390,10 @@ pub async fn issue_dns01(
     // Phase 3 : wait for all authorizations to become valid (or hit a
     // terminal failure). `poll_ready` exponentially backs off and returns
     // the final OrderStatus.
-    let ready_status = order
+    order
         .poll_ready(&RetryPolicy::default())
         .await
-        .map_err(|e| AcmeError::Order(e.to_string()));
-
-    // Cleanup TXT records regardless of poll outcome.
-    for base_domain in &created_records {
-        let _ = challenger.delete_txt_record(base_domain).await;
-    }
-
-    let ready_status = ready_status?;
-    if ready_status != OrderStatus::Ready {
-        return Err(AcmeError::NotReady(format!("{ready_status:?}")));
-    }
-
-    finalize_and_poll(&mut order, domains).await
+        .map_err(|e| AcmeError::Order(e.to_string()))
 }
 
 /// A single DNS-01 challenge the operator must satisfy in the manual flow.
@@ -573,7 +593,128 @@ async fn finalize_and_poll(
 
 #[cfg(test)]
 mod tests {
-    use super::acme_dns_base_domain;
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Creates the first record, refuses every later one, and remembers
+    /// what it was asked to delete.
+    #[derive(Default)]
+    struct SecondCreateFails {
+        created: parking_lot::Mutex<Vec<String>>,
+        deleted: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DnsChallenger for SecondCreateFails {
+        async fn create_txt_record(&self, domain: &str, _value: &str) -> Result<(), String> {
+            let mut created = self.created.lock();
+            if !created.is_empty() {
+                return Err("zone is read-only".into());
+            }
+            created.push(domain.to_string());
+            Ok(())
+        }
+
+        async fn delete_txt_record(&self, domain: &str) -> Result<(), String> {
+            self.deleted.lock().push(domain.to_string());
+            Ok(())
+        }
+    }
+
+    /// A CA that opens one order with a pending DNS-01 authorization per
+    /// host, over plain HTTP.
+    async fn mock_ca(hosts: &[&str]) -> MockServer {
+        let ca = MockServer::start().await;
+        let url = |p: &str| format!("{}{p}", ca.uri());
+        let reply = |status: u16| ResponseTemplate::new(status).insert_header("Replay-Nonce", "n");
+
+        Mock::given(method("GET"))
+            .and(path("/directory"))
+            .respond_with(reply(200).set_body_json(serde_json::json!({
+                "newNonce": url("/nonce"),
+                "newAccount": url("/account"),
+                "newOrder": url("/order"),
+            })))
+            .mount(&ca)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/nonce"))
+            .respond_with(reply(200))
+            .mount(&ca)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/account"))
+            .respond_with(
+                reply(201)
+                    .insert_header("Location", url("/account/1"))
+                    .set_body_json(serde_json::json!({"status": "valid"})),
+            )
+            .mount(&ca)
+            .await;
+        let authorizations: Vec<String> = (0..hosts.len())
+            .map(|i| url(&format!("/authz/{i}")))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(
+                reply(201)
+                    .insert_header("Location", url("/order/1"))
+                    .set_body_json(serde_json::json!({
+                        "status": "pending",
+                        "authorizations": authorizations,
+                        "finalize": url("/order/1/finalize"),
+                    })),
+            )
+            .mount(&ca)
+            .await;
+        for (i, host) in hosts.iter().enumerate() {
+            Mock::given(method("POST"))
+                .and(path(format!("/authz/{i}")))
+                .respond_with(reply(200).set_body_json(serde_json::json!({
+                    "identifier": {"type": "dns", "value": host},
+                    "status": "pending",
+                    "challenges": [{
+                        "type": "dns-01",
+                        "url": url(&format!("/challenge/{i}")),
+                        "token": format!("token-{i}"),
+                        "status": "pending",
+                    }],
+                })))
+                .mount(&ca)
+                .await;
+        }
+        ca
+    }
+
+    #[tokio::test]
+    async fn dns01_deletes_the_records_created_before_a_failure() {
+        let hosts = ["example.com", "www.example.com"];
+        let ca = mock_ca(&hosts).await;
+        let http: HyperClient<HttpConnector, BodyWrapper<Bytes>> =
+            HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let (account, _) = Account::builder_with_http(Box::new(http))
+            .create(
+                &NewAccount {
+                    contact: &[],
+                    terms_of_service_agreed: true,
+                    only_return_existing: false,
+                },
+                format!("{}/directory", ca.uri()),
+                None,
+            )
+            .await
+            .expect("test setup: account");
+
+        let challenger = SecondCreateFails::default();
+        let err = issue_dns01_with_account(&account, &hosts.map(String::from), &challenger)
+            .await
+            .expect_err("the second record cannot be created");
+
+        assert!(matches!(err, AcmeError::DnsChallenge(_)), "{err}");
+        assert_eq!(*challenger.created.lock(), ["example.com"]);
+        assert_eq!(*challenger.deleted.lock(), ["example.com"]);
+    }
 
     #[test]
     fn test_acme_dns_base_domain() {
