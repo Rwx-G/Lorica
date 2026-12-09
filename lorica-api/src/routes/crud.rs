@@ -686,32 +686,37 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
     Ok(())
 }
 
-/// Validate an HTTP field-value. The proxy forwards the bytes mostly
-/// verbatim so a rogue CR / LF in a header value would enable
-/// response-splitting attacks. NUL is rejected alongside for the same
-/// reason. Printable ASCII, horizontal tab, and any byte >= 0x80 (for
-/// UTF-8 header values like Content-Disposition filenames) are
-/// accepted. Length capped at 4096.
+/// Validate an HTTP field-value: refused exactly when
+/// [`http::HeaderValue::from_bytes`] refuses its bytes, which is what
+/// the proxy inserts them through. A value saved past a looser check
+/// was skipped by the proxy without a word; asking the same function
+/// keeps the two from drifting. CR and LF are among what it refuses,
+/// which keeps response splitting out; UTF-8 is accepted and sent as
+/// its bytes. Length capped at 4096.
 fn validate_http_header_value(value: &str, field_label: &str) -> Result<(), ApiError> {
     if value.len() > 4096 {
         return Err(ApiError::BadRequest(format!(
             "{field_label}: header value must be <= 4096 characters"
         )));
     }
-    for b in value.bytes() {
-        if b == b'\r' || b == b'\n' || b == 0 {
-            return Err(ApiError::BadRequest(format!(
-                "{field_label}: header value contains CR, LF, or NUL (response splitting)"
-            )));
-        }
+    if http::HeaderValue::from_bytes(value.as_bytes()).is_ok() {
+        return Ok(());
     }
-    Ok(())
+    let refused = value
+        .chars()
+        .find(|c| http::HeaderValue::from_bytes(c.encode_utf8(&mut [0; 4]).as_bytes()).is_err());
+    let shown = refused.map_or_else(String::new, |c| format!(" {c:?}"));
+    Err(ApiError::BadRequest(format!(
+        "{field_label}: header value contains the control character{shown}, \
+         which an HTTP header cannot carry"
+    )))
 }
 
 /// Validate a `HashMap<String, String>` of HTTP headers - names and
 /// values both. Used for route-level `proxy_headers` and
-/// `response_headers` as well as per-path-rule overrides.
-pub(super) fn validate_http_headers_map(
+/// `response_headers` as well as per-path-rule overrides and custom
+/// security header presets.
+pub(crate) fn validate_http_headers_map(
     map: &std::collections::HashMap<String, String>,
     field_label: &str,
 ) -> Result<(), ApiError> {
@@ -2277,6 +2282,42 @@ mod http_header_validation_tests {
         assert!(validate_http_header_value("foo\n", "h").is_err());
         assert!(validate_http_header_value("foo\0", "h").is_err());
         assert!(validate_http_header_value("foo\r\nX-Admin: yes", "h").is_err());
+    }
+
+    /// The validator refuses a value exactly when the proxy could not
+    /// insert it, every ASCII character tried in the middle of a value.
+    /// Bytes from 0x80 up only reach a value inside UTF-8, which the
+    /// accepting test above covers.
+    #[test]
+    fn header_value_refuses_exactly_what_the_proxy_cannot_send() {
+        for byte in 0u8..=0x7F {
+            let value = format!("a{}b", char::from(byte));
+            let sendable = http::HeaderValue::from_bytes(value.as_bytes()).is_ok();
+            assert_eq!(
+                validate_http_header_value(&value, "h").is_ok(),
+                sendable,
+                "byte {byte:#04x}"
+            );
+            if !sendable {
+                assert!(
+                    byte.is_ascii_control(),
+                    "the refusal calls {byte:#04x} a control character"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_character_other_than_cr_lf_nul_is_refused_naming_the_header() {
+        for value in ["a\u{1}b", "\u{1b}[31mred", "tab\tthen\u{7f}"] {
+            let mut map = HashMap::new();
+            map.insert("X-Note".to_string(), value.to_string());
+            let err = validate_http_headers_map(&map, "response_headers").expect_err(value);
+            assert!(
+                matches!(err, ApiError::BadRequest(ref m) if m.contains("response_headers[X-Note]")),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

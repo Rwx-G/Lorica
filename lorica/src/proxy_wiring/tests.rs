@@ -1930,6 +1930,23 @@ fn the_upstream_forwarded_for_keeps_every_line_then_the_peer() {
     );
 }
 
+#[test]
+fn a_stored_header_value_the_proxy_cannot_send_is_skipped_not_panicked_on() {
+    // A route or preset saved before the API refused every control
+    // character may still hold one. The proxy inserts configured values
+    // as bytes and ignores the refusal, so the header is left out.
+    let mut response = lorica_http::ResponseHeader::build(200, None).unwrap();
+    assert!(response
+        .insert_header("X-Note", "a\u{1}b".as_bytes())
+        .is_err());
+    assert!(response.headers.get("x-note").is_none());
+    let mut request = lorica_http::RequestHeader::build("GET", b"/", None).unwrap();
+    assert!(request
+        .insert_header("X-Note", "a\u{7f}".as_bytes())
+        .is_err());
+    assert!(request.headers.get("x-note").is_none());
+}
+
 /// The scheme a direct connection from `peer` reports, read under the
 /// rule `resolve_client_ip` applies (`forwarded_for_trusted_from`).
 fn forwarded_proto_from(peer: &str, lines: &[&[u8]]) -> Option<&'static str> {

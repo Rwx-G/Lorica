@@ -310,7 +310,7 @@ describe('headers + CORS list validators', () => {
     // An embedded CR inside one value byte-sequence on a single line.
     // The outer newlines are the textarea record separator, but a lone
     // CR inside the value would still enable response-splitting.
-    expect(validateHeadersMapText('X-Admin=foo\rbar')).toMatch(/CR|LF|NUL/);
+    expect(validateHeadersMapText('X-Admin=foo\rbar')).toMatch(/control character 0x0D/);
     expect(validateHeadersMapText('X-No-Equals')).toMatch(/key=value/);
   });
 

@@ -6,10 +6,37 @@ import {
   validateAbsolutePath,
   validateCertExportPattern,
   validateExtraSd,
+  validateHeadersMapText,
   validateHostPort,
+  validateHttpHeaderValue,
   validateOctalMode,
   validatePosixId,
 } from './validators';
+import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+
+describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
+  it('holds a vector set to replay', () => {
+    expect(HEADER_VALUE_REFUSED_BYTES.length).toBeGreaterThan(0);
+  });
+
+  it('refuses a value exactly when one of its ASCII characters is in the set', () => {
+    for (let byte = 0; byte <= 0x7f; byte++) {
+      const value = `a${String.fromCharCode(byte)}b`;
+      const refused = HEADER_VALUE_REFUSED_BYTES.includes(byte);
+      expect(validateHttpHeaderValue(value) !== null, `byte ${byte}`).toBe(refused);
+    }
+  });
+
+  it('accepts UTF-8, whose bytes are all from 0x80 up', () => {
+    expect(validateHttpHeaderValue('Zoé, Ünïcode, 💯')).toBeNull();
+  });
+
+  it('names the character a header map line holds', () => {
+    expect(validateHeadersMapText('X-Good=ok\nX-Note=a\u0001b')).toBe(
+      'line 2: header value contains the control character 0x01, which an HTTP header cannot carry',
+    );
+  });
+});
 
 describe('validateAbsolutePath', () => {
   it('accepts empty string (feature off)', () => {

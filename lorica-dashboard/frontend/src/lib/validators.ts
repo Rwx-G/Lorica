@@ -10,6 +10,11 @@
  * per-chip validation inside `ChipListInput` (#8).
  */
 
+import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+
+const HEADER_VALUE_REFUSED = new Set(HEADER_VALUE_REFUSED_BYTES);
+const UTF8 = new TextEncoder();
+
 /**
  * Validate a CIDR block or bare IPv4/IPv6 address. Accepts:
  *   192.168.1.0/24, 10.0.0.1, 2001:db8::/32, ::1
@@ -136,13 +141,18 @@ export function validateHttpHeaderName(input: string): string | null {
 }
 
 /**
- * Validate an HTTP field-value. Rejects CR, LF, and NUL (response
- * splitting) plus any value longer than 4096 chars. Mirrors
- * `validate_http_header_value` in lorica-api.
+ * Validate an HTTP field-value: refused when one of its UTF-8 bytes is
+ * one `http::HeaderValue::from_bytes` refuses, read from the vector set
+ * the API's own check is pinned to, plus any value longer than 4096
+ * chars. Mirrors `validate_http_header_value` in lorica-api.
  */
 export function validateHttpHeaderValue(input: string): string | null {
   if (input.length > 4096) return 'header value must be <= 4096 characters';
-  if (/[\r\n\0]/.test(input)) return 'header value contains CR, LF, or NUL (response splitting)';
+  const refused = UTF8.encode(input).find((byte) => HEADER_VALUE_REFUSED.has(byte));
+  if (refused !== undefined) {
+    const code = refused.toString(16).toUpperCase().padStart(2, '0');
+    return `header value contains the control character 0x${code}, which an HTTP header cannot carry`;
+  }
   return null;
 }
 
