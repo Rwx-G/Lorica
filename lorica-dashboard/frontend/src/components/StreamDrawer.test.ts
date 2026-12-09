@@ -61,6 +61,16 @@ afterEach(() => {
   auth.set({ status: 'unauthenticated' });
 });
 
+// StreamDrawer is a listed exception in dialog-shell.test.ts, so it owes
+// the naming Modal would have given it.
+describe('StreamDrawer dialog', () => {
+  it('is a modal dialog named after its heading', () => {
+    render(StreamDrawer, { props: props() });
+    const dialog = screen.getByRole('dialog', { name: 'New Stream' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+  });
+});
+
 describe('StreamDrawer (Story 12.10 Lot D2)', () => {
   it('creates a stream from a name, a port and one backend with exactly the IV1 request', async () => {
     const create = vi.spyOn(api, 'createStream').mockResolvedValue({ data: { ...stream(), name: 'iv1-tcp' } });

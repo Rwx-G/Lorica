@@ -116,6 +116,16 @@ afterEach(() => {
   auth.set({ status: 'unauthenticated' });
 });
 
+// RouteDrawer is a listed exception in dialog-shell.test.ts, so it owes
+// the naming Modal would have given it.
+describe('RouteDrawer dialog', () => {
+  it('is a modal dialog named after its heading', () => {
+    drawer({ editing: null });
+    const dialog = screen.getByRole('dialog', { name: 'New Route' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+  });
+});
+
 describe('RouteDrawer read-only view', () => {
   it('opens a route to read it with every control disabled and no Save', () => {
     drawer({ readOnly: true });
