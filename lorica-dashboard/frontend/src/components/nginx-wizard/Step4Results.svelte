@@ -22,7 +22,7 @@
   }: Props = $props();
 </script>
 
-<div class="step-content">
+<div class="wizard-step">
   <h3>Import results</h3>
   <div class="results-list">
     {#each applyResults as result, i (i)}

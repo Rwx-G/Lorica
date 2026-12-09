@@ -4,7 +4,9 @@
  * These selectors target markup rendered by NginxImportWizard and by
  * Step1Paste / Step2Analysis / Step3Preview / Step4Results. Keeping them
  * in a plain CSS file avoids duplicating `:global(...)` wrappers per rule
- * and keeps the parent component compact.
+ * and keeps the parent component compact. The file is global, so it holds
+ * wizard-specific class names only: the shared buttons and badges come
+ * from app.css, and a generic name here would restyle every page.
  */
 
 /* Wizard chrome (overlay, container, header, stepper, body) */
@@ -144,13 +146,13 @@
   padding: var(--space-6);
 }
 
-.step-content {
+.wizard-step {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
 }
 
-.step-content h3 {
+.wizard-step h3 {
   margin: 0;
   font-size: var(--text-md);
   color: var(--color-text-heading);
@@ -198,52 +200,6 @@
   outline: none;
   border-color: var(--color-primary);
   box-shadow: 0 0 0 3px var(--color-primary-subtle);
-}
-
-/* Buttons */
-.btn {
-  padding: 0.5rem 1rem;
-  border-radius: var(--radius-md);
-  font-weight: 500;
-  border: none;
-  font-size: var(--text-md);
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.btn-primary {
-  background: var(--color-primary);
-  color: white;
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: var(--color-primary-hover);
-}
-
-.btn-ghost {
-  background: none;
-  color: var(--color-text-muted);
-  border: 1px solid var(--color-border);
-}
-
-.btn-ghost:hover {
-  background: var(--color-bg-hover);
-  color: var(--color-text);
-}
-
-.btn-secondary {
-  background: var(--color-bg-hover);
-  color: var(--color-text);
-  border: 1px solid var(--color-border);
-}
-
-.btn-secondary:hover {
-  background: var(--color-border);
 }
 
 /* Sections */
@@ -317,14 +273,6 @@
 }
 
 /* Badges */
-.badge {
-  display: inline-block;
-  padding: 0.125rem 0.5rem;
-  border-radius: var(--radius-full);
-  font-size: var(--text-xs);
-  font-weight: 600;
-}
-
 .badge-success {
   background: var(--color-green-subtle);
   color: var(--color-green-text);

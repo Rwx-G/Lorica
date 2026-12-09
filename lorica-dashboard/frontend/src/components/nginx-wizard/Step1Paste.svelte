@@ -8,7 +8,7 @@
   let { configText = $bindable(), onCancel, onParse }: Props = $props();
 </script>
 
-<div class="step-content">
+<div class="wizard-step">
   <p class="step-hint">Paste your Nginx <code>server {'{}'}</code> and <code>upstream {'{}'}</code> blocks below.</p>
   <textarea
     class="config-textarea"
@@ -18,7 +18,7 @@
     spellcheck="false"
   ></textarea>
   <div class="step-actions">
-    <button class="btn btn-ghost" onclick={onCancel}>Cancel</button>
+    <button class="btn btn-cancel" onclick={onCancel}>Cancel</button>
     <button
       class="btn btn-primary"
       disabled={!configText.trim()}

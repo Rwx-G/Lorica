@@ -45,7 +45,7 @@
   }
 </script>
 
-<div class="step-content">
+<div class="wizard-step">
   <h3>Route preview</h3>
 
   {#if importRoutes.length > 1}
@@ -103,7 +103,7 @@
   {/if}
 
   <div class="step-actions">
-    <button class="btn btn-ghost" onclick={onBack}>Back</button>
+    <button class="btn btn-cancel" onclick={onBack}>Back</button>
     <button class="btn btn-primary" onclick={onApply} disabled={applying}>
       {applying ? 'Applying...' : 'Apply import'}
     </button>
