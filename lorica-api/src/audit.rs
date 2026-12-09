@@ -240,7 +240,7 @@ pub fn hash_payload(payload: Option<&serde_json::Value>) -> String {
         None => String::new(),
         Some(value) => {
             let compact = value.to_string();
-            let digest = ring::digest::digest(&ring::digest::SHA256, compact.as_bytes());
+            let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, compact.as_bytes());
             encode_hex(digest.as_ref())
         }
     }
@@ -314,7 +314,7 @@ impl<'a> From<&'a AuditRecord> for ChainInput<'a> {
 /// UTF-8 bytes). Internal consistency is what matters: `insert_audit`
 /// and `verify_audit_chain` both call this function.
 pub fn compute_chain_hash(prev_chain_hash: &str, input: &ChainInput<'_>) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for field in [
         prev_chain_hash,
         input.timestamp,

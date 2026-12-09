@@ -26,14 +26,17 @@ instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 hyper-rustls = { version = "0.27", default-features = false }
 bytes = "1"
-rcgen = "0.14"
+rcgen = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 # The TLS policy of the ACME client and of the DNS provider clients
 # (`lorica_tls::http_client`).
 lorica-tls = { version = "0.1.0", path = "../lorica-tls" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-ring = "0.17"
+# The DNS providers' request signatures (HMAC-SHA1, SHA-1), the key
+# authorization digest and the random nonces: the workspace's crypto
+# stack.
+aws-lc-rs = { workspace = true }
 base64 = "0.23"
 # UTC `Timestamp` parameter of the Alidns RPC signature. Only
 # formatting is used, hence no `serde` feature.

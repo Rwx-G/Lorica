@@ -257,7 +257,7 @@ fn names_must_be_requestable(
 /// The SHA-256 of `bytes`.
 fn digest(bytes: &[u8]) -> [u8; 32] {
     let mut out: [u8; 32] = [0; 32];
-    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref());
     out
 }
 

@@ -239,7 +239,7 @@ can produce the token again, the listing carries neither the secret nor
 its HMAC, and an operator who loses the string mints a new one. A
 memory-hard KDF would buy nothing against 256 bits of entropy and would
 turn an unauthenticated endpoint into a memory-exhaustion primitive.
-Verification is constant-time (`ring::hmac::verify`), and when the
+Verification is constant-time (`aws_lc_rs::hmac::verify`), and when the
 `public_id` names no row the verification still runs, against a dummy
 digest, so an unknown id and a known id with a wrong secret cost the
 same work and answer in the same time; the shape of the string is

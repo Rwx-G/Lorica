@@ -226,8 +226,8 @@ fn signed_by(cert: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> bool {
         cert.signature_algorithm.algorithm.to_id_string(),
         SHA256_WITH_RSA
     );
-    ring::signature::UnparsedPublicKey::new(
-        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+    aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
         issuer.public_key().subject_public_key.data.as_ref(),
     )
     .verify(

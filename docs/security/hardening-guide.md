@@ -332,7 +332,9 @@ nft add rule inet filter input tcp dport 9446 drop
 
 Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 - TLS 1.2 and 1.3 only (no SSLv3, TLS 1.0, 1.1)
-- Strong cipher suites only (ring crypto provider)
+- Strong cipher suites only (aws-lc-rs crypto provider)
+- The post-quantum hybrid key exchange X25519MLKEM768 with any client
+  that prefers it, a classical group with one that does not
 - Certificate verification for upstream TLS backends
 
 ## 3. Authentication

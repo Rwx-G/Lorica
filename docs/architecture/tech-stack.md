@@ -15,9 +15,10 @@
 > `~0.29` until then). reqwest 0.13 in
 > every crate, forks included, since v1.10.2, on its
 > `rustls-no-provider` feature: each client is handed a rustls
-> configuration from `lorica_tls::http_client` (ring, the webpki bundle
-> plus the platform store), so neither `aws-lc-rs` nor the platform
-> verifier reqwest 0.13 defaults to is what a client runs on. The
+> configuration from `lorica_tls::http_client` (the workspace's
+> `aws-lc-rs` provider, the webpki bundle plus the platform store), so
+> neither reqwest's own provider choice nor the platform verifier
+> reqwest 0.13 defaults to is what a client runs on. The
 > workspace `clippy.toml` refuses reqwest's own constructors and
 > `rustls::ClientConfig::builder` outside `http_client`.
 >
@@ -37,7 +38,7 @@
 > - **The OTLP/gRPC exporters** (`otel` feature, tonic). tonic takes
 >   trust anchors, not a rustls configuration, so Lorica hands them the
 >   policy's roots (`http_client::public_roots`); the provider is
->   tonic's choice, the process default (ring, which `main` installs),
+>   tonic's choice, the process default (aws-lc-rs, which `main` installs),
 >   and the ALPN is tonic's `h2`. Before v1.10.2 an `https` collector
 >   was verified against no root at all and always refused.
 > - **The Route53 DNS-01 client** (`route53` feature, AWS SDK default
@@ -54,6 +55,16 @@
 >
 > Additions after v1.0 that this document never listed:
 >
+> - **One crypto library, `aws-lc-rs`, since v1.11.1**, in place of
+>   `ring`: the rustls provider of every TLS endpoint, and the digests,
+>   HMACs, AEAD and random source of every product crate (the workspace
+>   `aws-lc-rs` entry). It was already linked through `jsonwebtoken` and
+>   rcgen's RSA key generation, so the binary carried two stacks until
+>   then (audit M-6), and rustls 0.23.48 deprecates its `ring` provider
+>   for lacking post-quantum key exchange. rustls' `prefer-post-quantum`
+>   stays on, so the default key exchange groups lead with the hybrid
+>   X25519MLKEM768 (`lorica/tests/tls_key_exchange_test.rs`). `aws-lc-sys`
+>   builds vendored C, so a build needs a C compiler and `cmake`.
 > - `jsonwebtoken` in `lorica-api` (12 since v1.11.0), new in v1.8.0, on its
 >   `aws_lc_rs` backend (the alternative pulls `rsa` and its open
 >   Marvin advisory). It verifies the GitLab ID tokens the automation
@@ -86,7 +97,7 @@
 | HTTP Types | http | 1.x | Type definitions | Keep |
 | TLS | rustls | 0.23.12 | TLS termination | Keep - promote to sole backend |
 | TLS Async | tokio-rustls | 0.26.0 | Async TLS | Keep |
-| Crypto | ring | 0.17.12 | Cryptographic operations | Keep |
+| Crypto | ring | 0.17.12 | Cryptographic operations | **Replaced in v1.11.1** by `aws-lc-rs` (see above) |
 | Serialization | serde | 1.0 | Config, API payloads | Keep |
 | CLI | clap | 4.5 | Binary CLI arguments | Keep |
 | Concurrency | parking_lot | 0.12 | Fast mutexes/rwlocks | Keep |

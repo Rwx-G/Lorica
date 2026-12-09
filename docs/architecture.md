@@ -100,7 +100,7 @@ This document supplements the Pingora framework architecture by defining how new
 | HTTP Types | http | 1.x | Type definitions | Keep |
 | TLS | rustls | 0.23.12 | TLS termination | Keep - promote to sole backend |
 | TLS Async | tokio-rustls | 0.26.0 | Async TLS | Keep |
-| Crypto | ring | 0.17.12 | Cryptographic operations | Keep |
+| Crypto | ring | 0.17.12 | Cryptographic operations | **Replaced in v1.11.1** by `aws-lc-rs` (see `architecture/tech-stack.md`) |
 | Serialization | serde | 1.0 | Config, API payloads | Keep |
 | CLI | clap | 4.5 | Binary CLI arguments | Keep |
 | Concurrency | parking_lot | 0.12 | Fast mutexes/rwlocks | Keep |

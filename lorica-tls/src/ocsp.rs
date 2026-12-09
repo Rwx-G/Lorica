@@ -108,7 +108,7 @@ pub async fn fetch_ocsp_response(cert_pem: &str, responder_url: &str) -> Result<
         .map_err(|e| format!("parse issuer cert: {e}"))?;
 
     // Build OCSP request (minimal: SHA-1 hash of issuer name + key + serial)
-    use ring::digest;
+    use aws_lc_rs::digest;
 
     let issuer_name_hash =
         digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, ee_cert.issuer().as_raw());

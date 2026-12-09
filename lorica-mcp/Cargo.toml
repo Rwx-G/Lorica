@@ -71,7 +71,7 @@ thiserror = "2"
 # The CA-bundle tests trust a real certificate rather than a committed
 # fixture, which would expire and fail the suite on a date nobody
 # chose.
-rcgen = "0.14"
+rcgen = { workspace = true }
 tempfile = "3"
 # The loopback TLS listener the CA-bundle handshake test serves from.
 tokio = { version = "1", features = ["net"] }

@@ -28,13 +28,13 @@
 //! control-plane certificate is `serverAuth`-ONLY, so a stolen node
 //! certificate cannot impersonate the control plane and vice versa.
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use chrono::{DateTime, Datelike, Utc};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason,
     RevokedCertParams, SanType, SerialNumber, SubjectPublicKeyInfo,
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use rustls_pki_types::CertificateRevocationListDer;
 use x509_parser::prelude::FromDer;
 use x509_parser::public_key::PublicKey;
@@ -329,7 +329,7 @@ impl ClusterCa {
         let cert = params
             .signed_by(&public_key, &issuer)
             .map_err(|e| CaError::Generate(e.to_string()))?;
-        let digest = ring::digest::digest(&ring::digest::SHA256, cert.der().as_ref());
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.der().as_ref());
         Ok(IssuedLeaf {
             cert_pem: cert.pem(),
             serial_hex: hex_upper(&serial),
@@ -531,8 +531,9 @@ mod tests {
             Err(CaError::PublicKey(_))
         ));
         // 2048 significant bits with e = 65537 pass the allowlist
-        // (ring cannot generate RSA keys, so the SPKI is hand-built;
-        // whether the key is usable is rcgen's concern at issuance).
+        // (the SPKI is hand-built so each case gets an exact modulus
+        // length; whether the key is usable is rcgen's concern at
+        // issuance).
         check_public_key_allowlist(&rsa_spki(&modulus, &[0x01, 0x00, 0x01]))
             .expect("RSA-2048 accepted");
         assert!(matches!(

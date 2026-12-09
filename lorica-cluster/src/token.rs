@@ -33,13 +33,13 @@
 //! secret is 256 bits of machine entropy, not a human password, so a
 //! memory-hard KDF buys nothing and would turn the enrollment path
 //! into a memory-exhaustion primitive (19 MiB per argon2id verify).
-//! [`verify_secret`] is constant-time (`ring::hmac::verify`) and the
+//! [`verify_secret`] is constant-time (`aws_lc_rs::hmac::verify`) and the
 //! redemption handler runs it against a fixed dummy digest when the
 //! `public_id` is unknown, so timing and error are identical either
 //! way.
 
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 /// Bytes in the public (lookup) half.
 pub const PUBLIC_ID_LEN: usize = 12;

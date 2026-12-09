@@ -342,8 +342,8 @@ async fn satisfy_dns01(
 
             // For DNS-01, the TXT record value is the base64url-encoded
             // SHA-256 digest of the key authorization.
+            use aws_lc_rs::digest;
             use base64::Engine;
-            use ring::digest;
             let digest_val = digest::digest(&digest::SHA256, key_authorization.as_str().as_bytes());
             let txt_value =
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest_val.as_ref());

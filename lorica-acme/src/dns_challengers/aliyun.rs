@@ -24,8 +24,8 @@
 
 use std::time::Duration;
 
+use aws_lc_rs::rand::SecureRandom as _;
 use base64::Engine as _;
-use ring::rand::SecureRandom as _;
 use serde_json::Value;
 use tracing::info;
 
@@ -349,12 +349,12 @@ pub(crate) fn canonical_query(params: &mut [(String, String)]) -> String {
 /// `pub(crate)` for the unit tests.
 pub(crate) fn sign(access_key_secret: &str, canonicalized: &str) -> String {
     let string_to_sign = format!("GET&%2F&{}", percent_encode(canonicalized));
-    let key = ring::hmac::Key::new(
-        ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+    let key = aws_lc_rs::hmac::Key::new(
+        aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
         format!("{access_key_secret}&").as_bytes(),
     );
     base64::engine::general_purpose::STANDARD
-        .encode(ring::hmac::sign(&key, string_to_sign.as_bytes()).as_ref())
+        .encode(aws_lc_rs::hmac::sign(&key, string_to_sign.as_bytes()).as_ref())
 }
 
 /// Extract the API `Code` from the error form produced by `rpc()`.
@@ -413,7 +413,7 @@ pub(crate) fn sanitize_error_message(message: &str) -> String {
 /// per request keeps a replayed query from ever validating again.
 fn signature_nonce() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| "Alidns: failed to draw a signature nonce".to_string())?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())

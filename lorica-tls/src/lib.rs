@@ -275,7 +275,7 @@ pub fn load_crls_from_file<P: AsRef<Path>>(
 }
 
 pub fn hash_certificate(cert: &CertificateDer) -> Vec<u8> {
-    let hash = ring::digest::digest(&ring::digest::SHA256, cert.as_ref());
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.as_ref());
     hash.as_ref().to_vec()
 }
 

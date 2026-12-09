@@ -665,8 +665,11 @@ lives in.
   provider where upstream pins `ring` (v1.11.1).** Sites: the `rustls`
   and `tokio-rustls` entries of `lorica-tls/Cargo.toml`, which name
   `aws_lc_rs` and rustls' `prefer-post-quantum`, and the `rustls`
-  dev-dependency of `lorica-lb/Cargo.toml`; and every test that
-  installs or names a provider, in `lorica-tls/src/lib.rs`,
+  dev-dependency of `lorica-lb/Cargo.toml`; `lorica-tls`'s `aws-lc-rs`
+  dependency in place of `ring`, for `hash_certificate` in
+  `lorica-tls/src/lib.rs` and the OCSP request's digests in
+  `lorica-tls/src/ocsp.rs`; and every test that installs or names a
+  provider, in `lorica-tls/src/lib.rs`,
   `lorica-core/src/connectors/`,
   `lorica-core/src/listeners/mod.rs`, `lorica-core/tests/` and
   `lorica-lb/src/`. The provider path is the marker:

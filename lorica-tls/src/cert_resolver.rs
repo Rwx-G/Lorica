@@ -64,7 +64,7 @@ impl LeafFingerprint {
     /// The fingerprint of the leaf whose DER encoding is `der`.
     pub fn of_der(der: &[u8]) -> LeafFingerprint {
         let mut out: [u8; 32] = [0; 32];
-        out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, der).as_ref());
+        out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der).as_ref());
         LeafFingerprint(out)
     }
 

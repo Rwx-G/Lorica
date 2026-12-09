@@ -13,7 +13,9 @@ description = "Configuration state and persistence for Lorica reverse proxy"
 lorica-automation-policy = { version = "1.11.0", path = "../lorica-automation-policy" }
 base64 = "0.23"
 ipnet = "2"
-ring = "0.17"
+# AES-256-GCM of the keys at rest, token HMACs, digests and the random
+# source: the workspace's crypto stack.
+aws-lc-rs = { workspace = true }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

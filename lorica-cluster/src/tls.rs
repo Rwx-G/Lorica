@@ -80,7 +80,7 @@ pub fn negotiated_cluster_alpn(conn: &CommonState) -> bool {
 /// operational listener before the stream is split into an endpoint.
 pub fn peer_fingerprint(conn: &CommonState) -> Option<String> {
     let leaf = conn.peer_certificates()?.first()?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, leaf.as_ref());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, leaf.as_ref());
     Some(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -220,7 +220,7 @@ pub fn leaf_spki_sha256(cert_pem: &str) -> Result<[u8; 32], ClusterTlsError> {
 fn spki_sha256_of_der(der: &[u8]) -> Result<[u8; 32], ClusterTlsError> {
     let (_, cert) = X509Certificate::from_der(der)
         .map_err(|e| ClusterTlsError::Parse(format!("leaf DER: {e}")))?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, cert.public_key().raw);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.public_key().raw);
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
     Ok(out)
@@ -277,7 +277,7 @@ impl SpkiPinVerifier {
         if !host_matches {
             return Err("control-plane certificate SAN does not match the --control-plane host");
         }
-        let digest = ring::digest::digest(&ring::digest::SHA256, cert.public_key().raw);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.public_key().raw);
         // Constant-time is irrelevant here (public values), plain
         // comparison is fine.
         if digest.as_ref() != self.pin {

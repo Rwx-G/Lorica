@@ -49,6 +49,6 @@ tracing = "0.1"
 rustls = { version = "0.23.12", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # Certificates and CAs for the TLS engine's tests, at the version the
 # rest of the workspace uses.
-rcgen = "0.14"
+rcgen = { workspace = true }
 serde_json = "1.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "test-util"] }

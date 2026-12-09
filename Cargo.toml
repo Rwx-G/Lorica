@@ -60,9 +60,20 @@ ahash = ">=0.8.9"
 # is the one rustls feature of 0.13 that names no provider and installs
 # no process-wide one, so the provider stays the one `lorica-tls` picks
 # (`aws-lc-rs`); it still compiles `rustls-platform-verifier`, which a
-# preconfigured client never calls. No `http2`: the clients offer `http/1.1` alone. A crate adds the
-# features it uses (`json`, `cookies`, ...) on top of this entry.
+# preconfigured client never calls. No `http2`: the clients offer
+# `http/1.1` alone. A crate adds the features it uses (`json`,
+# `cookies`, ...) on top of this entry.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# The workspace's one crypto stack (audit M-6): digests, HMAC, AEAD, the
+# random source, and the rustls provider (`lorica-tls/Cargo.toml` says
+# why this one and not `ring`). A crate that hashes or signs takes this
+# entry; none depends on `ring`.
+aws-lc-rs = "1"
+# CSR, key and test certificate generation, on the same stack. rcgen's
+# default features add its `ring` backend, which is why they are off; RSA
+# key generation (the AD CS default key type) exists only on `aws_lc_rs`.
+# `lorica-cluster` adds `x509-parser` on top of this entry.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 
 [profile.bench]
 debug = true

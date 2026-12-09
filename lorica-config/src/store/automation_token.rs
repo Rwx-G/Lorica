@@ -26,8 +26,8 @@
 //!
 //! [`CanonicalConfig`]: crate::canonical::CanonicalConfig
 
+use aws_lc_rs::rand::SecureRandom;
 use chrono::{DateTime, Utc};
-use ring::rand::SecureRandom;
 use rusqlite::{params, OptionalExtension};
 
 use super::row_helpers::{json_column, parse_datetime, parse_optional_datetime};
@@ -85,7 +85,7 @@ impl ConfigStore {
             Some(ciphertext) => self.decrypt_bytes(&ciphertext)?,
             None => {
                 let mut fresh = [0u8; AUTOMATION_TOKEN_HMAC_KEY_LEN];
-                ring::rand::SystemRandom::new()
+                aws_lc_rs::rand::SystemRandom::new()
                     .fill(&mut fresh)
                     .map_err(|_| {
                         ConfigError::Validation("automation token key generation failed".into())

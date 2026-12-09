@@ -91,7 +91,7 @@ impl Session {
 /// any cookie, since choosing a hash's bytes means inverting SHA-256.
 fn storage_key(session_id: &str) -> String {
     use std::fmt::Write;
-    let digest = ring::digest::digest(&ring::digest::SHA256, session_id.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, session_id.as_bytes());
     digest
         .as_ref()
         .iter()

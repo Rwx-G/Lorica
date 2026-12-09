@@ -138,8 +138,10 @@ impl OvhDnsChallenger {
             "{}+{}+{}+{}+{}+{}",
             self.application_secret, self.consumer_key, method, url, body, timestamp
         );
-        let digest =
-            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, to_sign.as_bytes());
+        let digest = aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            to_sign.as_bytes(),
+        );
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         format!("$1${hex}")
     }

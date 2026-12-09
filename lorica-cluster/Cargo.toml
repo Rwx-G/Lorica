@@ -15,10 +15,10 @@ prost = "0.14"
 # `x509-parser` feature: `Issuer::from_ca_cert_pem`, so a persisted CA
 # reloads with its real subject DN (issued leaves must chain to it).
 # The x509-parser crate is already in the workspace tree via lorica-api.
-rcgen = { version = "0.14", features = ["x509-parser"] }
-# Peer-certificate fingerprints (SHA-256 of the leaf DER); same crate
-# and version lorica-config already uses for its AES-GCM helpers.
-ring = "0.17"
+rcgen = { workspace = true, features = ["x509-parser"] }
+# Peer-certificate fingerprints (SHA-256 of the leaf DER), the join
+# token's HMAC and the random serials: the workspace's crypto stack.
+aws-lc-rs = { workspace = true }
 rustls-pki-types = { version = "1", features = ["alloc"] }
 thiserror = "2"
 # The `aws-lc-rs` provider, matching lorica-api's management listener so

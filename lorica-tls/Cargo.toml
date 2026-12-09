@@ -18,11 +18,14 @@ path = "src/lib.rs"
 log = "0.4.21"
 lorica-error = { version = "0.1.0", path = "../lorica-error"}
 arc-swap = "1"
-ring = "0.17.12"
+# Lorica: `aws-lc-rs` for the certificate hash, where upstream uses `ring`
+# (FORK.md); the workspace entry says why.
+aws-lc-rs = { workspace = true }
 # Lorica: the `aws-lc-rs` provider, where upstream pins `ring` (FORK.md).
-# One crypto stack in the binary (audit M-6): `aws-lc-rs` is there
-# anyway through `jsonwebtoken` and `rcgen`, which have no `ring`
-# backend worth taking, and rustls deprecated its `ring` provider in
+# One crypto stack in the binary (audit M-6): `aws-lc-rs` is needed
+# anyway, by `jsonwebtoken` (whose only other backend pulls `rsa` and its
+# open Marvin advisory, RUSTSEC-2023-0071) and by rcgen's RSA key
+# generation for AD CS, and rustls deprecated its `ring` provider in
 # 0.23.48 for lacking post-quantum key exchange. `prefer-post-quantum`
 # is one of rustls' default features, kept here: it puts the hybrid
 # X25519MLKEM768 first in the provider's default groups, so an outbound
@@ -69,4 +72,4 @@ blocking = ["reqwest/blocking"]
 [dev-dependencies]
 # Certificates for the in-memory handshakes of the `http_client` tests,
 # at the version `lorica-api` uses.
-rcgen = "0.14"
+rcgen = { workspace = true }

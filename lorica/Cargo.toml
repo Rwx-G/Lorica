@@ -141,7 +141,7 @@ log = { workspace = true }
 once_cell = { workspace = true }
 bytes = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
-rcgen = "0.14"
+rcgen = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 rustls-pki-types = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
