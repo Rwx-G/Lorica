@@ -2,6 +2,7 @@
 //! `require_auth` axum guard.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::extract::Request;
@@ -119,9 +120,13 @@ fn storage_key(session_id: &str) -> String {
 /// next request will be unauthenticated and the user re-logs in. An
 /// accepted trade-off for login latency vs durability on a crash.
 ///
-/// **Deletes:** `remove()` is async; the cache and SQLite are updated
-/// in the same task. A failed SQLite delete leaves the row dangling
-/// until the next startup rebuild filters it out by `expires_at`.
+/// **Deletes:** `remove()` and `remove_all_for_user()` delete from
+/// SQLite first, await it, then drop the cache entries and count a
+/// revocation. A lookup that missed the cache and read a row before the
+/// delete sees the count move and looks again, so a revoked session
+/// cannot be put back into the cache by a read that raced its
+/// revocation. A failed SQLite delete leaves the row until its expiry,
+/// after which the GC ([`SessionStore::spawn_gc`]) removes it.
 ///
 /// **Worker mode:** The supervisor owns the only `SessionStore`. Workers
 /// never read/write sessions; authentication happens in the supervisor
@@ -129,6 +134,10 @@ fn storage_key(session_id: &str) -> String {
 #[derive(Clone)]
 pub struct SessionStore {
     pub(crate) sessions: Arc<Mutex<HashMap<String, Session>>>,
+    /// How many revocations have run, read and moved only under the
+    /// `sessions` lock. A database fallback admits what it read only if
+    /// the count has not moved since its cache miss.
+    revocations: Arc<AtomicU64>,
     db: Arc<Mutex<ConfigStore>>,
     /// Tracker for the fire-and-forget SQLite writes (`delete_session`,
     /// `update_session_expiry`, `cleanup_expired_sessions`). Defaults
@@ -189,6 +198,7 @@ impl SessionStore {
 
         Self {
             sessions: Arc::new(Mutex::new(cache)),
+            revocations: Arc::new(AtomicU64::new(0)),
             db,
             task_tracker: tokio_util::task::TaskTracker::new(),
         }
@@ -262,30 +272,55 @@ impl SessionStore {
     /// The session behind the cookie value `session_id`, or `None` if
     /// it expired or does not exist.
     pub async fn get(&self, session_id: &str) -> Option<Session> {
-        let key = storage_key(session_id);
-        // Check memory cache first
-        {
-            let mut sessions = self.sessions.lock().await;
-            if let Some(session) = sessions.get(&key) {
-                if session.is_live(Utc::now()) {
-                    return Some(session.clone());
-                }
-                // Expired - remove from cache and DB
-                sessions.remove(&key);
-                let db = self.db.clone();
-                let key = key.clone();
-                self.task_tracker.spawn(async move {
-                    let _ =
-                        crate::db::db_blocking(&db, move |store| store.delete_session(&key)).await;
-                });
-                return None;
-            }
-        }
+        self.get_by_key(&storage_key(session_id)).await
+    }
 
-        // Fallback: check database (blocking pool; a DB error or join
-        // failure reads as "no session", same as before)
-        let stored_key = key.clone();
-        let session = crate::db::db_blocking(&self.db, move |store| {
+    /// The session stored under `key`, from the cache or else from the
+    /// database, which then fills the cache.
+    async fn get_by_key(&self, key: &str) -> Option<Session> {
+        loop {
+            let revocations_at_miss = {
+                let mut sessions = self.sessions.lock().await;
+                if let Some(session) = sessions.get(key) {
+                    if session.is_live(Utc::now()) {
+                        return Some(session.clone());
+                    }
+                    // Expired - remove from cache and DB
+                    sessions.remove(key);
+                    let db = self.db.clone();
+                    let key = key.to_string();
+                    self.task_tracker.spawn(async move {
+                        let _ =
+                            crate::db::db_blocking(&db, move |store| store.delete_session(&key))
+                                .await;
+                    });
+                    return None;
+                }
+                self.revocations.load(Ordering::Relaxed)
+            };
+
+            let session = self.load_from_database(key).await;
+
+            let mut sessions = self.sessions.lock().await;
+            if session.is_some() && self.revocations.load(Ordering::Relaxed) != revocations_at_miss
+            {
+                // A revocation ran while the row was read, so the row
+                // may be one it has since deleted. Look again: the
+                // database now answers after that delete.
+                continue;
+            }
+            if let Some(ref s) = session {
+                sessions.insert(key.to_string(), s.clone());
+            }
+            return session;
+        }
+    }
+
+    /// The live session stored under `key` in the database (blocking
+    /// pool; a DB error or join failure reads as "no session").
+    async fn load_from_database(&self, key: &str) -> Option<Session> {
+        let stored_key = key.to_string();
+        crate::db::db_blocking(&self.db, move |store| {
             Ok::<_, ApiError>(match store.get_session(&stored_key) {
                 Ok(Some((user_id, username, role, created_at, expires_at))) => {
                     // Fails closed like the startup load.
@@ -314,21 +349,18 @@ impl SessionStore {
         })
         .await
         .ok()
-        .flatten();
-
-        // Populate cache if found in DB
-        if let Some(ref s) = session {
-            self.sessions.lock().await.insert(key, s.clone());
-        }
-
-        session
+        .flatten()
     }
 
     /// Remove the session behind the cookie value `session_id`.
     pub async fn remove(&self, session_id: &str) {
         let key = storage_key(session_id);
-        self.sessions.lock().await.remove(&key);
-        let _ = crate::db::db_blocking(&self.db, move |store| store.delete_session(&key)).await;
+        let stored_key = key.clone();
+        let _ =
+            crate::db::db_blocking(&self.db, move |store| store.delete_session(&stored_key)).await;
+        let mut sessions = self.sessions.lock().await;
+        self.revocations.fetch_add(1, Ordering::Relaxed);
+        sessions.remove(&key);
     }
 
     /// Renew the expiry of the session behind the cookie value
@@ -360,45 +392,26 @@ impl SessionStore {
             .map(|s| s.expires_at)
     }
 
-    /// Remove all sessions for a user except the one behind the cookie
-    /// value `keep_session_id`.
-    pub async fn remove_all_for_user_except(&self, user_id: &str, keep_session_id: &str) {
-        let keep = storage_key(keep_session_id);
-        let mut sessions = self.sessions.lock().await;
-        sessions.retain(|key, session| session.user_id != user_id || *key == keep);
-
-        let db = self.db.clone();
-        let uid = user_id.to_string();
-        self.task_tracker.spawn(async move {
-            let _ = crate::db::db_blocking(&db, move |store| {
-                store.delete_sessions_for_user_except(&uid, &keep)
-            })
-            .await;
-        });
-    }
-
     /// Remove every session belonging to a user, including the
-    /// currently-active one. Used by the password-change flow so
-    /// a stolen cookie cannot survive a rotation (v1.5.0 audit
-    /// finding LOW-13). Caller is expected to follow up with
-    /// `create(...)` to mint a fresh session + `Set-Cookie` on
-    /// the response so the legitimate user stays logged in.
+    /// currently-active one: a password change (so a stolen cookie
+    /// cannot survive a rotation, v1.5.0 audit finding LOW-13), a role
+    /// change, a disable, a delete. The password change follows up
+    /// with `create(...)` and a `Set-Cookie` so the legitimate user
+    /// stays logged in.
     ///
-    /// The DB purge is **awaited** here, not fire-and-forget, so
-    /// an immediate follow-up `get(old_session_id)` call cannot
-    /// re-hydrate the deleted row from the DB fallback path.
-    /// Latency impact: one SQLite DELETE (~1 ms on a warm page
-    /// cache), negligible in the password-change flow.
+    /// The database delete is awaited before the cache is touched (see
+    /// the consistency model above), so once this returns no lookup,
+    /// one already in flight included, can bring a removed session back
+    /// with the role it had.
     pub async fn remove_all_for_user(&self, user_id: &str) {
-        {
-            let mut sessions = self.sessions.lock().await;
-            sessions.retain(|_sid, session| session.user_id != user_id);
-        }
         let uid = user_id.to_string();
         let _ = crate::db::db_blocking(&self.db, move |store| {
             store.delete_all_sessions_for_user(&uid)
         })
         .await;
+        let mut sessions = self.sessions.lock().await;
+        self.revocations.fetch_add(1, Ordering::Relaxed);
+        sessions.retain(|_key, session| session.user_id != user_id);
     }
 
     /// Remove all expired sessions from memory and database, and return
@@ -537,6 +550,50 @@ mod tests {
         store.remove(&sid).await;
         // Allow spawned DB task to complete
         tokio::task::yield_now().await;
+        assert!(store.get(&sid).await.is_none());
+    }
+
+    /// A lookup that read a session from the database just before its
+    /// account's sessions were revoked must not put it back into the
+    /// cache afterwards, with the role it had. Driven step by step on
+    /// the single-threaded test runtime: the test holds the database
+    /// lock so the lookup queues on it first and the revocation second.
+    #[tokio::test]
+    async fn a_session_read_while_it_is_revoked_does_not_come_back() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let store = SessionStore::new(db.clone()).await;
+        let sid = store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+        // Out of the cache, so the lookup goes to the database.
+        store.sessions.lock().await.remove(&storage_key(&sid));
+
+        let held = db.lock().await;
+        let lookup = tokio::spawn({
+            let store = store.clone();
+            let sid = sid.clone();
+            async move { store.get(&sid).await }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let revocation = tokio::spawn({
+            let store = store.clone();
+            async move { store.remove_all_for_user("user-1").await }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        lookup.await.expect("lookup");
+        revocation.await.expect("revocation");
+
+        assert!(
+            store.sessions.lock().await.is_empty(),
+            "the revoked session is back in the cache"
+        );
         assert!(store.get(&sid).await.is_none());
     }
 

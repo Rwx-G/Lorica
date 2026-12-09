@@ -101,21 +101,10 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Delete all sessions for a user except the one under `except_key`.
-    pub fn delete_sessions_for_user_except(&self, user_id: &str, except_key: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM sessions WHERE user_id = ?1 AND id != ?2",
-            params![user_id, except_key],
-        )?;
-        Ok(())
-    }
-
-    /// Delete every session belonging to a user. Used by the
-    /// password-change flow to invalidate all currently-active
-    /// cookies (including the one that triggered the change) so a
-    /// stolen cookie cannot survive the rotation. Caller is
-    /// expected to mint a fresh session + `Set-Cookie` immediately
-    /// after so the legitimate user stays logged in.
+    /// Delete every session belonging to a user. Used whenever an
+    /// account's sessions are revoked: a password change (including
+    /// the session that made it, so a stolen cookie cannot survive the
+    /// rotation), a role change, a disable, a delete.
     pub fn delete_all_sessions_for_user(&self, user_id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
