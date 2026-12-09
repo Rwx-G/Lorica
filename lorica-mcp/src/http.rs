@@ -351,10 +351,18 @@ mod tests {
     /// One self-signed certificate in PEM, as an operator's bundle
     /// would carry it.
     fn a_certificate_pem() -> String {
-        rcgen::generate_simple_self_signed(vec!["lorica.internal.example.org".to_string()])
-            .expect("test setup: a certificate")
-            .cert
-            .pem()
+        self_signed("lorica.internal.example.org").cert.pem()
+    }
+
+    /// A self-signed certificate for `name` on a P-256 key.
+    fn self_signed(name: &str) -> rcgen::CertifiedKey<rcgen::KeyPair> {
+        let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test setup: a key");
+        let cert = rcgen::CertificateParams::new(vec![name.to_string()])
+            .expect("test setup: certificate parameters")
+            .self_signed(&signing_key)
+            .expect("test setup: a certificate");
+        rcgen::CertifiedKey { cert, signing_key }
     }
 
     #[test]
@@ -435,8 +443,7 @@ mod tests {
         // answer here is the CA bundle; the bundle vouches for the
         // certificates it holds, for the names they carry, and for
         // nothing else.
-        let served = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
-            .expect("test setup: a certificate");
+        let served = self_signed("127.0.0.1");
         let port = spawn_listener(&served).await;
         let dir = tempfile::tempdir().expect("test setup: temp dir");
 
@@ -452,9 +459,7 @@ mod tests {
             .expect_err("a bundle naming another certificate does not vouch for this one");
         assert!(matches!(refused, PlaneError::Transport(_)), "{refused:?}");
 
-        let misnamed =
-            rcgen::generate_simple_self_signed(vec!["elsewhere.example.net".to_string()])
-                .expect("test setup: a certificate");
+        let misnamed = self_signed("elsewhere.example.net");
         let misnamed_port = spawn_listener(&misnamed).await;
         let names_it = dir.path().join("misnamed.pem");
         std::fs::write(&names_it, misnamed.cert.pem()).expect("test setup: written");

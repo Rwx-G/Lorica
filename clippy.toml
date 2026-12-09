@@ -12,6 +12,12 @@
 # a `builder_with_provider` twin; every rustls configuration and verifier
 # in the workspace names its provider through it, so none follows
 # whatever a third-party crate installed first.
+#
+# rcgen 0.14.12 moved the default key of `KeyPair::generate` (and of
+# `generate_simple_self_signed`, which calls it) from P-256 to P-384, in
+# a patch release; the cluster CA's public key allowlist refuses P-384,
+# so a node key taken from the default could not enroll. Every key
+# Lorica generates names its algorithm with `KeyPair::generate_for`.
 disallowed-methods = [
     { path = "reqwest::Client::builder", reason = "start from lorica_tls::http_client::client_builder, which carries the TLS policy" },
     { path = "reqwest::Client::new", reason = "start from lorica_tls::http_client::client_builder, which carries the TLS policy" },
@@ -27,4 +33,6 @@ disallowed-methods = [
     { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "takes the process-wide crypto provider; use builder_with_provider(lorica_tls::http_client::crypto_provider()) and with_protocol_versions" },
     { path = "rustls::server::WebPkiClientVerifier::builder", reason = "takes the process-wide crypto provider; use builder_with_provider(roots, lorica_tls::http_client::crypto_provider())" },
     { path = "rustls::client::WebPkiServerVerifier::builder", reason = "takes the process-wide crypto provider; use builder_with_provider(roots, lorica_tls::http_client::crypto_provider())" },
+    { path = "rcgen::KeyPair::generate", reason = "rcgen's default key is P-384 since 0.14.12; name the algorithm with KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)" },
+    { path = "rcgen::generate_simple_self_signed", reason = "generates rcgen's default key, P-384 since 0.14.12; build the certificate from KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)" },
 ]
