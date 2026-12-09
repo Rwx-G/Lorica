@@ -602,7 +602,7 @@
             <th bind:this={usedByHeader}>Used by</th>
             <th>Connections</th>
             <th>EWMA</th>
-            <th></th>
+            <th>Actions</th>
           </tr>
         </thead>
         {#each filteredBackends as b (b.id)}

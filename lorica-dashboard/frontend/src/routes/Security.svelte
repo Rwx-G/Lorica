@@ -787,7 +787,7 @@
               <th>Severity</th>
               <th>Description</th>
               <th>Pattern</th>
-              <th></th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -994,7 +994,7 @@
                 <th>Reason</th>
                 <th>Banned</th>
                 <th>Expires In</th>
-                <th></th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>

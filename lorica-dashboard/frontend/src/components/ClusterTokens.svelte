@@ -92,7 +92,7 @@
           <th>Minted by</th>
           <th>Expires</th>
           <th>State</th>
-          <th></th>
+          <th>Actions</th>
         </tr>
       </thead>
       <tbody>

@@ -488,7 +488,7 @@
             <th>RPS</th>
             <th>Duration</th>
             <th>Schedule</th>
-            <th></th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>

@@ -458,7 +458,7 @@
               <th>UID</th>
               <th>GID</th>
               <th>Created</th>
-              <th></th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -541,7 +541,7 @@
               <th>Hostname</th>
               <th>Size</th>
               <th>Last modified</th>
-              <th aria-label="Actions"></th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>

@@ -131,7 +131,7 @@
             <th>Client</th>
             <th>Latency</th>
             <th>Bodies</th>
-            <th></th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>

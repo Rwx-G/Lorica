@@ -215,7 +215,7 @@
             <th>Interval</th>
             <th>Timeout</th>
             <th>Status</th>
-            <th></th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>

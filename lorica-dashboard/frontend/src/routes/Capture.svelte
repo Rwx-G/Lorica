@@ -149,7 +149,7 @@
             <th>Remaining</th>
             <th>Expires</th>
             <th>Status</th>
-            <th></th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
