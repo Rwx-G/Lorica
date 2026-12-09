@@ -373,7 +373,8 @@ lives in.
   `Client::build` when none is installed, and its default provider is
   `aws-lc-rs`. Lorica builds every client, the forks' test clients
   included, on a `ClientConfig` from `lorica_tls::http_client`, handed
-  over by `http_client::client_builder`: `ring`, rustls' default protocol
+  over by `http_client::client_builder`: the workspace's provider
+  (`aws-lc-rs` since v1.11.1, the crypto provider entry below), rustls' default protocol
   versions, ALPN `http/1.1`, and the webpki bundle plus the platform store
   (`public()`), or no verification at all where upstream called
   `danger_accept_invalid_certs(true)` (`unverified()`). reqwest leaves the
@@ -660,6 +661,25 @@ lives in.
   in `mod.rs`. On an upstream sync, keep the flag and the flush in each
   `encode`, and keep `response_header_filter` choosing the compressor by
   it.
+- **`lorica-tls`, `lorica-core` and `lorica-lb`, the `aws-lc-rs` crypto
+  provider where upstream pins `ring` (v1.11.1).** Sites: the `rustls`
+  and `tokio-rustls` entries of `lorica-tls/Cargo.toml`, which name
+  `aws_lc_rs` and rustls' `prefer-post-quantum`, and the `rustls`
+  dev-dependency of `lorica-lb/Cargo.toml`; and every test that
+  installs or names a provider, in `lorica-tls/src/lib.rs`,
+  `lorica-core/src/connectors/`,
+  `lorica-core/src/listeners/mod.rs`, `lorica-core/tests/` and
+  `lorica-lb/src/`. The provider path is the marker:
+  `grep -rn aws_lc_rs lorica-core lorica-lb lorica-tls` lists them, and
+  none carries a `Lorica:` comment. Upstream's `ring` provider is
+  deprecated from rustls 0.23.48 for lacking post-quantum key exchange,
+  and `aws-lc-rs` was already in the binary through `jsonwebtoken` and
+  `rcgen`, so the fork runs on the one stack the rest of the workspace
+  uses (audit M-6) and its listeners negotiate the hybrid X25519MLKEM768
+  with a client that offers it (`lorica/tests/tls_key_exchange_test.rs`).
+  On an upstream sync, a `ring` provider or a `ring` digest in an
+  incoming hunk becomes its `aws_lc_rs` counterpart, and a new `ring`
+  dependency is not taken.
 
 ## Upstream sync record
 

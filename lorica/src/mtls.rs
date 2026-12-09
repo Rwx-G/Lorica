@@ -153,7 +153,7 @@ impl RouteClientVerifier {
         // An explicit provider, unlike the listener's `builder`: this runs
         // on every snapshot build, tests and reloads included, and must
         // not depend on a process-wide default having been installed.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         match WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build() {
             Ok(verifier) => Some(RouteClientVerifier {
                 verifier,
@@ -275,7 +275,7 @@ mod tests {
         use std::sync::Once;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         });
     }
 

@@ -486,7 +486,7 @@ mod tests {
     // When multiple workspace crates enable both `ring` and `aws-lc-rs`,
     // rustls cannot auto-detect the provider. This explicit call avoids that.
     fn init_crypto() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     // 192.0.2.1 is effectively a black hole

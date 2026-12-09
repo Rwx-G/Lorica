@@ -553,7 +553,7 @@ mod tests {
         // the private key handed alongside it, so a successful config
         // build proves the reissued leaf carries the persisted key's
         // SPKI.
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         crate::tls::operational_server_config(ca.cert_pem(), &reissued, &key_pem)
             .expect("reissued leaf must pair with the persisted key");
         assert!(matches!(

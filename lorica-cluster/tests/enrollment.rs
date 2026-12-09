@@ -52,8 +52,8 @@ use lorica_command::RpcEndpoint;
 const CP_HOST: &str = "cp.cluster.internal";
 const WAIT: Duration = Duration::from_secs(10);
 
-fn install_ring() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+fn install_crypto_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 struct ControlPlanePki {
@@ -162,7 +162,7 @@ impl EnrollmentHandler for OneTokenHandler {
 
 #[tokio::test]
 async fn one_token_three_simultaneous_joiners_exactly_one_enrolls() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-1");
     let pin = leaf_spki_sha256(&pki.server_cert).expect("pin");
@@ -463,7 +463,7 @@ async fn open_session(
 
 #[tokio::test]
 async fn identity_comes_from_the_certificate_and_unknown_ones_are_dropped() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let known = issue_node(&pki, "node-a");
     let stranger = issue_node(&pki, "node-stranger");
@@ -582,7 +582,7 @@ async fn identity_comes_from_the_certificate_and_unknown_ones_are_dropped() {
 
 #[tokio::test]
 async fn revoked_node_is_refused_at_tls_and_its_session_ends_synchronously() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let a = issue_node(&pki, "node-a");
     let b = issue_node(&pki, "node-b");
@@ -671,7 +671,7 @@ async fn revoked_node_is_refused_at_tls_and_its_session_ends_synchronously() {
 
 #[tokio::test]
 async fn a_superseded_certificate_is_accepted_until_the_new_one_connects() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let old = issue_node(&pki, "node-a");
     let new = issue_node(&pki, "node-a");
@@ -721,7 +721,7 @@ async fn a_superseded_certificate_is_accepted_until_the_new_one_connects() {
 /// last reading in place rather than blanking the drawer.
 #[tokio::test]
 async fn a_heartbeat_carries_the_node_s_resource_reading_onto_its_session() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     let fleet = spawn_fleet(&pki, HashMap::from([identity(&node, NodeState::Active)])).await;
@@ -795,7 +795,7 @@ async fn a_heartbeat_carries_the_node_s_resource_reading_onto_its_session() {
 /// reported, without ending the session.
 #[tokio::test]
 async fn a_heartbeat_carries_the_node_s_reserved_ports_onto_its_session() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     let other = issue_node(&pki, "node-b");
@@ -896,7 +896,7 @@ async fn a_heartbeat_carries_the_node_s_reserved_ports_onto_its_session() {
 /// the session.
 #[tokio::test]
 async fn a_heartbeat_carries_the_node_s_stream_plane_onto_its_session() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     let other = issue_node(&pki, "node-b");

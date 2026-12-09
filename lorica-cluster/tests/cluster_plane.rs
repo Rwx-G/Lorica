@@ -48,8 +48,8 @@ use lorica_command::RpcEndpoint;
 const CP_HOST: &str = "cp.cluster.internal";
 const WAIT: Duration = Duration::from_secs(10);
 
-fn install_ring() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+fn install_crypto_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 struct Pki {
@@ -102,15 +102,15 @@ fn roots(p: &Pki) -> RootCertStore {
     roots
 }
 
-/// A client configuration builder on the ring provider, named rather
+/// A client configuration builder on the aws-lc-rs provider, named rather
 /// than read from the process (the workspace `clippy.toml` refuses
 /// `ClientConfig::builder`).
-fn ring_client_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+fn named_provider_client_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
     ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("ring supports the default protocol versions")
+    .expect("aws-lc-rs supports the default protocol versions")
 }
 
 /// An operational listener on a fresh 127.0.0.1 port with test-sized
@@ -156,7 +156,7 @@ fn node_client_without_alpn(p: &Pki) -> TlsConnector {
             .map(|c| c.into_owned())
             .collect();
     let key = PrivateKeyDer::from_pem_slice(p.client_key.as_bytes()).expect("client key");
-    let config = ring_client_builder()
+    let config = named_provider_client_builder()
         .with_root_certificates(roots(p))
         .with_client_auth_cert(certs, key)
         .expect("client config");
@@ -204,7 +204,7 @@ fn enrollment_acceptor(p: &Pki) -> Arc<SwappableAcceptor> {
 /// TLS client with NO client certificate (an enrolling node) that
 /// still verifies the control plane against the cluster CA.
 fn anonymous_client(p: &Pki) -> TlsConnector {
-    let mut config = ring_client_builder()
+    let mut config = named_provider_client_builder()
         .with_root_certificates(roots(p))
         .with_no_client_auth();
     // The enrollment listener drops peers that do not negotiate the
@@ -215,7 +215,7 @@ fn anonymous_client(p: &Pki) -> TlsConnector {
 
 #[tokio::test]
 async fn enrollment_listener_follows_token_liveness() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let addr = free_addr().await;
     let (tokens_tx, tokens_rx) = watch::channel(0u32);
@@ -268,7 +268,7 @@ fn futures_connect_refused(addr: SocketAddr) -> bool {
 
 #[tokio::test]
 async fn enrollment_budgets_drop_and_count() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let addr = free_addr().await;
     let (tokens_tx, tokens_rx) = watch::channel(1u32);
@@ -321,7 +321,7 @@ async fn enrollment_budgets_drop_and_count() {
 
 #[tokio::test]
 async fn enrollment_per_source_cap_drops_the_excess_before_tls() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let addr = free_addr().await;
     let (tokens_tx, tokens_rx) = watch::channel(1u32);
@@ -366,7 +366,7 @@ async fn enrollment_per_source_cap_drops_the_excess_before_tls() {
 
 #[tokio::test]
 async fn session_cap_answers_retry_later_end_to_end() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     // One established session allowed; the gate's retry hint is what
     // the cap advertises.
@@ -425,7 +425,7 @@ async fn session_cap_answers_retry_later_end_to_end() {
 
 #[tokio::test]
 async fn authenticated_peer_without_the_cluster_alpn_is_dropped_and_counted() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let (addr, stats, _acceptor, handle) = spawn_operational(&p, |_| {}).await;
 
@@ -445,7 +445,7 @@ async fn authenticated_peer_without_the_cluster_alpn_is_dropped_and_counted() {
 
 #[tokio::test]
 async fn silent_authenticated_peer_is_counted_and_holds_no_session_slot() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let (addr, stats, _acceptor, handle) = spawn_operational(&p, |c| {
         c.opener_timeout = Duration::from_millis(300);
@@ -485,7 +485,7 @@ async fn silent_authenticated_peer_is_counted_and_holds_no_session_slot() {
 
 #[tokio::test]
 async fn per_source_cap_bounds_pre_session_connections_on_the_operational_listener() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let (addr, stats, _acceptor, handle) = spawn_operational(&p, |c| {
         c.budgets.max_per_source = 1;
@@ -512,7 +512,7 @@ async fn per_source_cap_bounds_pre_session_connections_on_the_operational_listen
 
 #[tokio::test]
 async fn unsupported_method_is_refused_and_the_session_kept() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let (addr, stats, _acceptor, handle) = spawn_operational(&p, |_| {}).await;
 
@@ -586,7 +586,7 @@ async fn unsupported_method_is_refused_and_the_session_kept() {
 
 #[tokio::test]
 async fn dialer_reconnects_after_control_plane_restart() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let (addr, _stats, acceptor, handle) = spawn_operational(&p, |_| {}).await;
 

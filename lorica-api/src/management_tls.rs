@@ -395,7 +395,7 @@ fn persist_self_signed(
 /// Assemble a single-cert rustls [`ServerConfig`] (no client auth) from
 /// PEM strings, advertising `h2` and `http/1.1` via ALPN so the
 /// `hyper-util` auto server can serve both. Relies on the process-wide
-/// ring crypto provider installed at startup.
+/// aws-lc-rs crypto provider installed at startup.
 fn server_config_from_pem(
     cert_pem: &str,
     key_pem: &str,
@@ -425,10 +425,11 @@ fn server_config_from_pem(
 mod tests {
     use super::*;
 
-    fn install_ring() {
+    fn install_crypto_provider() {
         // The management ServerConfig builder needs a default crypto
-        // provider; the binary installs ring at startup, tests do it here.
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        // provider; the binary installs aws-lc-rs at startup, tests do it
+        // here.
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     #[test]
@@ -500,7 +501,7 @@ mod tests {
 
     #[test]
     fn self_signed_is_generated_persisted_and_reused() {
-        install_ring();
+        install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
 
         // First call generates and persists.
@@ -539,7 +540,7 @@ mod tests {
 
     #[test]
     fn the_listener_records_the_certificate_it_serves() {
-        install_ring();
+        install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
         build_and_record_management_server_config(dir.path(), None, None).expect("self-signed");
         let served = std::fs::read_to_string(served_certificate_path(dir.path())).expect("pin");
@@ -568,7 +569,7 @@ mod tests {
     #[test]
     fn the_record_lives_in_a_directory_only_the_node_can_enter() {
         use std::os::unix::fs::PermissionsExt;
-        install_ring();
+        install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
         let (cert_pem, key_pem) = generate_self_signed(SELF_SIGNED_VALIDITY_DAYS).expect("gen");
         let cert_path = dir.path().join("operator-cert.pem");
@@ -595,7 +596,7 @@ mod tests {
 
     #[test]
     fn operator_override_is_loaded_and_skips_generation() {
-        install_ring();
+        install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
 
         // Produce a valid cert/key pair to act as the operator override.

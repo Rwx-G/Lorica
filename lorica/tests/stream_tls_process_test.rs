@@ -66,7 +66,7 @@ const NAME_UNROUTED: &str = "c.stream-tls.test";
 const NAME_TERMINATED: &str = "t.stream-tls.test";
 
 fn crypto() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A CA the clients trust, and the leaves it issues.

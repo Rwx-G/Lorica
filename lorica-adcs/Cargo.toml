@@ -58,7 +58,7 @@ lorica-tls = { version = "0.1.0", path = "../lorica-tls" }
 # channel binding was computed from (Epic 13 D2). reqwest downcasts the
 # configuration to its own rustls type, so this must be the rustls
 # reqwest links.
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "logging"] }
 # GSS-API calls go to `spawn_blocking` and the whole operation sits
 # under an outer `tokio::time::timeout` (Epic 13 D8).
 tokio = { workspace = true, features = ["rt", "time"] }
@@ -74,7 +74,7 @@ libc = "0.2"
 # A local HTTPS server standing in for CES in the exchange tests. Every
 # crate below is already in the workspace lockfile through `lorica-api`.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "aws_lc_rs"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

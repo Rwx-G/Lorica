@@ -57,10 +57,10 @@ ahash = ">=0.8.9"
 # Every reqwest client is handed its TLS configuration by
 # `lorica_tls::http_client` (`tls_backend_preconfigured`), so reqwest
 # never chooses a provider or a verifier of its own. `rustls-no-provider`
-# is the one rustls feature of 0.13 that brings neither `aws-lc-rs` (the
-# ring-only rule, audit M-6) nor a process-wide provider; it still
-# compiles `rustls-platform-verifier`, which a preconfigured client never
-# calls. No `http2`: the clients offer `http/1.1` alone. A crate adds the
+# is the one rustls feature of 0.13 that names no provider and installs
+# no process-wide one, so the provider stays the one `lorica-tls` picks
+# (`aws-lc-rs`); it still compiles `rustls-platform-verifier`, which a
+# preconfigured client never calls. No `http2`: the clients offer `http/1.1` alone. A crate adds the
 # features it uses (`json`, `cookies`, ...) on top of this entry.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 

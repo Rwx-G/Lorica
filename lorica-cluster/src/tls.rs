@@ -30,7 +30,7 @@
 //!   cluster CA ONLY (no system roots) and presents the node's
 //!   `clientAuth` leaf.
 //!
-//! Everything runs on the ring provider, matching the management
+//! Everything runs on the aws-lc-rs provider, matching the management
 //! listener so exactly one rustls crypto provider exists per process.
 //!
 //! # TLS 1.3 only, ALPN `lorica-cluster/1`
@@ -350,7 +350,7 @@ pub fn join_client_config(
             "the control-plane host must not be empty".into(),
         ));
     }
-    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
     let verifier = SpkiPinVerifier {
         pin: *pin,
         expected_host: expected_host.to_string(),
@@ -405,13 +405,13 @@ mod tests {
     use super::*;
     use crate::ca::ClusterCa;
 
-    fn install_ring() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    fn install_crypto_provider() {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     #[test]
     fn all_three_configs_build_from_ca_material() {
-        install_ring();
+        install_crypto_provider();
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("ca");
         let (server_pem, server_key) = ca.issue_server_leaf("cp.internal").expect("server leaf");
         let (spki, client_key) = crate::ca::generate_node_keypair().expect("keypair");
@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn garbage_pem_is_rejected() {
-        install_ring();
+        install_crypto_provider();
         assert!(matches!(
             enrollment_server_config("not a cert", "not a key"),
             Err(ClusterTlsError::Parse(_))
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn pin_verifier_accepts_the_pinned_leaf_and_refuses_everything_else() {
-        install_ring();
+        install_crypto_provider();
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("ca");
         let (server_pem, _key) = ca.issue_server_leaf("cp.internal").expect("server leaf");
         let (other_pem, _key) = ca.issue_server_leaf("cp.internal").expect("other leaf");
@@ -447,7 +447,7 @@ mod tests {
             .cert_pem;
         let (ip_pem, _key) = ca.issue_server_leaf("192.0.2.10").expect("ip leaf");
         let pin = leaf_spki_sha256(&server_pem).expect("pin");
-        let algorithms = tokio_rustls::rustls::crypto::ring::default_provider()
+        let algorithms = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms;
         let der = |pem: &str| {
             CertificateDer::from_pem_slice(pem.as_bytes())
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn crl_backed_operational_config_builds() {
-        install_ring();
+        install_crypto_provider();
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("ca");
         let (server_pem, server_key) = ca.issue_server_leaf("cp.internal").expect("leaf");
         let crl = ca
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn swappable_acceptor_serves_the_latest_config() {
-        install_ring();
+        install_crypto_provider();
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("ca");
         let (server_pem, server_key) = ca.issue_server_leaf("cp.internal").expect("leaf");
         let first =

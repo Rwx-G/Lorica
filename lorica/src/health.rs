@@ -58,7 +58,7 @@ static HEALTH_HTTP_CONNECTOR: Lazy<HttpConnector> = Lazy::new(|| {
     // The binary installs the provider before anything else runs
     // (`main`); a unit test has nobody to do it, and the connector's TLS
     // context needs one.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     HttpConnector::new(None)
 });
 

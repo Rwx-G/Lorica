@@ -185,9 +185,9 @@ impl PayloadSource for PerRecipient {
     }
 }
 
-fn install_ring() {
-    let _ =
-        lorica_cluster::tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+fn install_crypto_provider() {
+    let _ = lorica_cluster::tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+        .install_default();
 }
 
 struct ControlPlanePki {
@@ -781,7 +781,7 @@ const QUIET: Duration = Duration::from_secs(30);
 
 #[tokio::test]
 async fn a_prepare_commit_round_lands_the_generation_on_the_follower_and_in_the_registry() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     let fleet = spawn_control_plane(&pki, &[&node]).await;
@@ -818,7 +818,7 @@ async fn a_prepare_commit_round_lands_the_generation_on_the_follower_and_in_the_
 
 #[tokio::test]
 async fn a_rejecting_follower_aborts_the_round_for_the_node_that_had_staged_it() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let good_node = issue_node(&pki, "node-a");
     let bad_node = issue_node(&pki, "node-b");
@@ -879,7 +879,7 @@ async fn a_rejecting_follower_aborts_the_round_for_the_node_that_had_staged_it()
 
 #[tokio::test]
 async fn a_follower_behind_the_control_plane_pulls_and_the_pull_is_served() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     let fleet = spawn_control_plane(&pki, &[&node]).await;
@@ -936,7 +936,7 @@ async fn a_follower_behind_the_control_plane_pulls_and_the_pull_is_served() {
 
 #[tokio::test]
 async fn a_break_glass_follower_is_skipped_by_the_round() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let normal_node = issue_node(&pki, "node-a");
     let broken_glass_node = issue_node(&pki, "node-b");
@@ -975,7 +975,7 @@ async fn a_break_glass_follower_is_skipped_by_the_round() {
 
 #[tokio::test]
 async fn a_certificate_push_reaches_the_resolved_recipient_and_nobody_else() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let recipient = issue_node(&pki, "node-a");
     let bystander = issue_node(&pki, "node-b");
@@ -1029,7 +1029,7 @@ async fn a_certificate_push_reaches_the_resolved_recipient_and_nobody_else() {
 
 #[tokio::test]
 async fn a_follower_pull_is_answered_with_what_the_control_plane_resolves() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     let fleet = spawn_control_plane(&pki, &[&node]).await;
@@ -1085,7 +1085,7 @@ async fn a_follower_pull_is_answered_with_what_the_control_plane_resolves() {
 
 #[tokio::test]
 async fn a_pending_node_is_refused_a_certificate_pull() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     // Enrolled, session admitted, but no operator has activated it.
@@ -1136,7 +1136,7 @@ async fn a_pending_node_is_refused_a_certificate_pull() {
 
 #[tokio::test]
 async fn a_follower_pushing_certificates_upwards_loses_its_session() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     let fleet = spawn_control_plane(&pki, &[&node]).await;
@@ -1178,7 +1178,7 @@ async fn a_follower_pushing_certificates_upwards_loses_its_session() {
 
 #[tokio::test]
 async fn a_node_that_will_not_take_the_token_is_reported_while_the_others_are_delivered() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let good_node = issue_node(&pki, "node-a");
     let bad_node = issue_node(&pki, "node-b");
@@ -1266,7 +1266,7 @@ async fn a_node_that_will_not_take_the_token_is_reported_while_the_others_are_de
 
 #[tokio::test]
 async fn a_pending_node_is_refused_the_configuration_it_asks_for() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let node = issue_node(&pki, "node-a");
     // Enrolled, session admitted, but no operator has activated it.
@@ -1363,7 +1363,7 @@ fn offered_by_node(report: &ReplicationReport) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn each_follower_receives_only_the_blob_the_control_plane_cut_for_it() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let fleet = TwoNodeFleet::spawn(&pki, QUIET).await;
 
@@ -1408,7 +1408,7 @@ async fn each_follower_receives_only_the_blob_the_control_plane_cut_for_it() {
 
 #[tokio::test]
 async fn two_followers_at_one_generation_with_different_hashes_are_both_in_sync() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let fleet = TwoNodeFleet::spawn(&pki, QUIET).await;
 
@@ -1448,7 +1448,7 @@ async fn two_followers_at_one_generation_with_different_hashes_are_both_in_sync(
 
 #[tokio::test]
 async fn a_pull_is_answered_with_the_caller_s_own_cut_not_the_fleet_s() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let a_node = issue_node(&pki, "node-a");
     let b_node = issue_node(&pki, "node-b");
@@ -1518,7 +1518,7 @@ async fn a_pull_is_answered_with_the_caller_s_own_cut_not_the_fleet_s() {
 
 #[tokio::test]
 async fn one_blob_for_everyone_still_works_for_a_control_plane_with_nothing_to_filter() {
-    install_ring();
+    install_crypto_provider();
     let pki = control_plane_pki();
     let fleet = TwoNodeFleet::spawn(&pki, QUIET).await;
 

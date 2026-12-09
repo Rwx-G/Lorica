@@ -84,10 +84,9 @@ lorica-tls = { version = "0.1.0", path = "../lorica-tls" }
 rstest = "0.29"
 # Types only (ServerCertVerifier, CertificateDer, DigitallySignedStruct in
 # the connector tests). No provider feature: the runtime provider arrives
-# through lorica-tls, which pins ring. Left on default features this entry
-# unifies `aws_lc_rs` onto the shared rustls node and drags aws-lc-sys
-# (~69 MB of vendored C, built through cmake) into every test build, even
-# though the production binary never compiles it (upstream 5396a1fa).
+# through lorica-tls, which pins it (`aws-lc-rs` in Lorica, `ring`
+# upstream; FORK.md). Default features stay off so this entry decides
+# nothing about the shared rustls node (upstream 5396a1fa).
 rustls = { version = "0.23", default-features = false, features = [
     "logging",
     "std",

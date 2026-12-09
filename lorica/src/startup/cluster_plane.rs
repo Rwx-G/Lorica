@@ -2154,7 +2154,7 @@ mod tests {
     use lorica_config::models::{JoinToken, TokenState};
 
     fn test_control(auto_activate: bool) -> Arc<ControlPlane> {
-        let _ = lorica_cluster::tokio_rustls::rustls::crypto::ring::default_provider()
+        let _ = lorica_cluster::tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
             .install_default();
         let ca = ClusterCa::generate("Test CA").expect("ca");
         let (leaf, key) = ca.issue_server_leaf("cp.internal").expect("leaf");

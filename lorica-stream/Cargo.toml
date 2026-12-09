@@ -43,9 +43,10 @@ tracing = "0.1"
 
 [dev-dependencies]
 # The ClientHellos of rustls' own client, which `tls::client_hello`'s
-# tests parse (Story 12.4 Lot B). The `ring` provider the workspace pins
-# (audit M-6); already in the lockfile through `lorica-tls`.
-rustls = { version = "0.23.12", default-features = false, features = ["ring", "std", "tls12"] }
+# tests parse (Story 12.4 Lot B). The `aws-lc-rs` provider the workspace
+# pins (`lorica-tls/Cargo.toml`); already in the lockfile through
+# `lorica-tls`.
+rustls = { version = "0.23.12", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # Certificates and CAs for the TLS engine's tests, at the version the
 # rest of the workspace uses.
 rcgen = "0.14"
