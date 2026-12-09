@@ -69,7 +69,7 @@ describe('SettingsNotifications AD CS alert types', () => {
       .mockResolvedValue({ data: channel([]) });
     render(SettingsNotifications, { props: props([]) });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Channel' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 

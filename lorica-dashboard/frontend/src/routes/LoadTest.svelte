@@ -412,7 +412,7 @@
   <div class="page-header">
     <h1>Load Testing</h1>
     {#if $canWrite}
-      <button class="btn btn-primary" onclick={openCreateForm}>New Test Config</button>
+      <button class="btn btn-primary" onclick={openCreateForm}>+ New Test Config</button>
     {/if}
   </div>
 

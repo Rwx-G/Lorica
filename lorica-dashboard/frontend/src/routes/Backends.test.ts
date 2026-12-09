@@ -107,7 +107,7 @@ describe('Backends page: the typed health check (Story 12.1 AC #3)', () => {
   async function openCreateForm(): Promise<void> {
     render(Backends);
     await screen.findByText('web-01');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:8080' } });
   }
 
@@ -133,7 +133,7 @@ describe('Backends page: the typed health check (Story 12.1 AC #3)', () => {
     // What reaches the server is the JSON body, where an undefined field is absent.
     expect(JSON.parse(JSON.stringify(create.mock.calls[0][0]))).not.toHaveProperty('health_check_interval_s');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.21:8080' } });
     await fireEvent.input(screen.getByLabelText('Health Check Interval (s)'), { target: { value: '15' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
@@ -220,7 +220,7 @@ describe('Backends page: templates and send/expect checks (Story 12.7)', () => {
   async function openCreateFormOfKind(kind: string): Promise<void> {
     render(Backends);
     await screen.findByText('web-01');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:6379' } });
     await fireEvent.change(screen.getByLabelText('Health Check Type'), { target: { value: kind } });
   }
@@ -465,7 +465,7 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
     render(Backends);
     await screen.findByText('web-01');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '192.0.2.10' } });
     const toggle = screen.getByLabelText('Health check enabled') as HTMLInputElement;
     expect(toggle).toBeDisabled();
@@ -474,7 +474,7 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     expect(create).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[0][0]).toMatchObject({ address: '192.0.2.10', health_check_enabled: false });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '192.0.2.10:8080' } });
     expect(screen.getByLabelText('Health check enabled')).toBeEnabled();
   });
@@ -483,7 +483,7 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
     render(Backends);
     await screen.findByText('web-01');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '[192.0.2.10]' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).not.toHaveBeenCalled();

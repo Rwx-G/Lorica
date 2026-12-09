@@ -354,7 +354,7 @@
           {builtInCount > 0 ? ` (+${builtInCount} built-in)` : ''}
         </span>
         {#if $canWrite}
-          <button class="btn btn-primary" onclick={openCreate} disabled={capReached}>Add Crawler</button>
+          <button class="btn btn-primary" onclick={openCreate} disabled={capReached}>+ New Crawler</button>
         {/if}
       </div>
       {#if capReached}

@@ -110,7 +110,7 @@
   <div class="page-header">
     <h1>Capture</h1>
     {#if $isSuperAdmin}
-      <button class="btn btn-primary" onclick={openCreate} disabled={routes.length === 0}>New rule</button>
+      <button class="btn btn-primary" onclick={openCreate} disabled={routes.length === 0}>+ New Rule</button>
     {/if}
   </div>
   <p class="hint">

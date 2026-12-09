@@ -363,7 +363,7 @@
             </div>
           </form>
         {:else}
-          <button class="btn btn-primary" onclick={() => (creating = true)}>Add user</button>
+          <button class="btn btn-primary" onclick={() => (creating = true)}>+ New User</button>
         {/if}
       {/if}
 

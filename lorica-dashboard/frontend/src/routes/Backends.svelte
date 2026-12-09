@@ -559,7 +559,7 @@
   <div class="page-header">
     <h1>Backends</h1>
     {#if $canWrite}
-      <button class="btn btn-primary" onclick={openCreateForm}>Add Backend</button>
+      <button class="btn btn-primary" onclick={openCreateForm}>+ New Backend</button>
     {/if}
   </div>
 
@@ -573,7 +573,7 @@
     <div class="empty-state">
       <p>No backends configured yet.</p>
       {#if $canWrite}
-        <button class="btn btn-primary" onclick={openCreateForm}>Add your first backend</button>
+        <button class="btn btn-primary" onclick={openCreateForm}>Create your first backend</button>
       {/if}
     </div>
   {:else}

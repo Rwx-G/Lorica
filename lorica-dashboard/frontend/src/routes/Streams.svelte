@@ -281,6 +281,9 @@
   {:else if streams.length === 0}
     <div class="empty-state">
       <p>No streams configured yet. A stream forwards TCP connections or UDP datagrams from a listening port to its backends.</p>
+      {#if $canWrite}
+        <button class="btn btn-primary" onclick={() => void openDrawer(null)}>Create your first stream</button>
+      {/if}
     </div>
   {:else}
     <div class="filter-bar">

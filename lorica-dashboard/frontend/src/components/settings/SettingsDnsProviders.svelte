@@ -221,7 +221,7 @@
       {/if}
       {#if $isSuperAdmin}
         <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={openDnsProviderCreate}>Add Provider</button>
+          <button class="btn btn-primary" onclick={openDnsProviderCreate}>+ New Provider</button>
         </div>
       {/if}
     </div>

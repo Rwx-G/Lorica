@@ -278,7 +278,7 @@
       {/if}
       {#if $isSuperAdmin}
         <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={openNotifCreate}>Add Channel</button>
+          <button class="btn btn-primary" onclick={openNotifCreate}>+ New Channel</button>
         </div>
       {/if}
     </div>

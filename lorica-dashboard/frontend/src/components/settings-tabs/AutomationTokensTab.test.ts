@@ -62,9 +62,9 @@ describe('AutomationTokensTab scope spelling', () => {
     render(AutomationTokensTab, { props: props() });
 
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Create Token' })).toBeInTheDocument(),
+      expect(screen.getByRole('button', { name: '+ New Token' })).toBeInTheDocument(),
     );
-    await fireEvent.click(screen.getByRole('button', { name: 'Create Token' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Token' }));
 
     for (const wire of AUTOMATION_SCOPE_WIRE_STRINGS) {
       expect(screen.getByRole('checkbox', { name: wire })).toBeInTheDocument();
@@ -140,9 +140,9 @@ describe('AutomationTokensTab create-once display', () => {
     render(AutomationTokensTab, { props: props() });
 
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Create Token' })).toBeInTheDocument(),
+      expect(screen.getByRole('button', { name: '+ New Token' })).toBeInTheDocument(),
     );
-    await fireEvent.click(screen.getByRole('button', { name: 'Create Token' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Token' }));
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'ci pipeline' } });
     await fireEvent.click(screen.getByRole('checkbox', { name: 'environments:write' }));
     await fireEvent.input(screen.getByLabelText(/^Allowed hostnames/), {
@@ -195,9 +195,9 @@ describe('AutomationTokensTab grants', () => {
     });
     render(AutomationTokensTab, { props: props() });
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Create Token' })).toBeInTheDocument(),
+      expect(screen.getByRole('button', { name: '+ New Token' })).toBeInTheDocument(),
     );
-    await fireEvent.click(screen.getByRole('button', { name: 'Create Token' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Token' }));
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'mcp' } });
     return create;
   }
@@ -271,9 +271,9 @@ describe('AutomationTokensTab MCP tier', () => {
     });
     render(AutomationTokensTab, { props: props() });
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Create Token' })).toBeInTheDocument(),
+      expect(screen.getByRole('button', { name: '+ New Token' })).toBeInTheDocument(),
     );
-    await fireEvent.click(screen.getByRole('button', { name: 'Create Token' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Token' }));
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'mcp' } });
     for (const box of screen.getAllByRole('checkbox')) {
       if ((box as HTMLInputElement).checked) await fireEvent.click(box);
@@ -382,7 +382,7 @@ describe('AutomationTokensTab role gating', () => {
     render(AutomationTokensTab, { props: props() });
 
     await waitFor(() => expect(screen.getByText('ci pipeline')).toBeInTheDocument());
-    expect(screen.queryByRole('button', { name: 'Create Token' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '+ New Token' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument();
   });
 });
@@ -395,9 +395,9 @@ describe('AutomationTokensTab lifetime and TTL ceiling', () => {
     });
     render(AutomationTokensTab, { props: props() });
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Create Token' })).toBeInTheDocument(),
+      expect(screen.getByRole('button', { name: '+ New Token' })).toBeInTheDocument(),
     );
-    await fireEvent.click(screen.getByRole('button', { name: 'Create Token' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Token' }));
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'nightly' } });
     return create;
   }

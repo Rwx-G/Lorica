@@ -36,7 +36,7 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
 }
 
 async function openCreate(name: string, headers: string): Promise<HTMLElement> {
-  await fireEvent.click(screen.getByRole('button', { name: 'Add Preset' }));
+  await fireEvent.click(screen.getByRole('button', { name: '+ New Preset' }));
   const dialog = screen.getByRole('dialog');
   await fireEvent.input(within(dialog).getByLabelText(/^Preset name/), { target: { value: name } });
   await fireEvent.input(within(dialog).getByLabelText(/^Headers/), { target: { value: headers } });
@@ -123,7 +123,7 @@ describe('SecurityPresetsTab delete', () => {
 describe('SecurityPresetsTab dialog semantics', () => {
   it('names the dialog after its title and moves focus into it', async () => {
     render(SecurityPresetsTab, { props: props() });
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Preset' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Preset' }));
     const dialog = screen.getByRole('dialog', { name: 'Add Security Header Preset' });
     expect(within(dialog).getByLabelText(/^Preset name/)).toHaveFocus();
   });

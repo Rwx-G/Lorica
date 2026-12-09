@@ -183,7 +183,7 @@
   <div class="page-header">
     <h1>Active Probes</h1>
     {#if $canWrite}
-      <button class="btn btn-primary" onclick={openCreateForm} disabled={routes.length === 0}>Add Probe</button>
+      <button class="btn btn-primary" onclick={openCreateForm} disabled={routes.length === 0}>+ New Probe</button>
     {/if}
   </div>
 
@@ -198,7 +198,7 @@
       <p>No active probes configured.</p>
       <p class="text-muted small">Probes send synthetic health checks to backends at regular intervals.</p>
       {#if routes.length > 0 && $canWrite}
-        <button class="btn btn-primary" onclick={openCreateForm}>Add your first probe</button>
+        <button class="btn btn-primary" onclick={openCreateForm}>Create your first probe</button>
       {:else if routes.length === 0}
         <p class="text-muted small">Create a route first to add probes.</p>
       {/if}

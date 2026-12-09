@@ -449,7 +449,7 @@ describe('Security page, categories come from the server (G6)', () => {
     );
 
     (screen.getByText('Custom Rules') as HTMLElement).click();
-    await fireEvent.click(await screen.findByRole('button', { name: '+ Add Rule' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Rule' }));
     const category = screen.getByLabelText('Category') as HTMLSelectElement;
     expect(Array.from(category.options).map((o) => o.value)).toEqual(['sql_injection', 'SSRF', 'XXE']);
     expect(Array.from(category.options).map((o) => o.textContent)).toContain('XXE');

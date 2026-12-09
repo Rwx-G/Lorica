@@ -131,7 +131,7 @@ describe('Load Testing page: the form', () => {
     const create = vi.spyOn(api, 'createLoadTestConfig').mockResolvedValue({ data: config() });
     vi.spyOn(api, 'listLoadTestConfigs').mockResolvedValue({ data: [] });
     render(LoadTest);
-    await fireEvent.click(await screen.findByRole('button', { name: 'New Test Config' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Test Config' }));
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'Shop' } });
     await fireEvent.change(screen.getByLabelText(/^Route/), { target: { value: 'route-2' } });
     await fireEvent.input(screen.getByLabelText('Path'), { target: { value: '/health' } });
@@ -150,7 +150,7 @@ describe('Load Testing page: the form', () => {
     vi.spyOn(api, 'listLoadTestConfigs').mockResolvedValue({ data: [config({ schedule_cron: '*/15 * * * *' })] });
     render(LoadTest);
     expect(await screen.findByText('*/15 * * * * (UTC)')).toBeInTheDocument();
-    await fireEvent.click(screen.getByRole('button', { name: 'New Test Config' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Test Config' }));
     const options = Array.from((screen.getByLabelText('Method') as HTMLSelectElement).options).map((o) => o.value);
     expect(options).toEqual([...LOAD_TEST_METHODS]);
     expect(screen.getByLabelText(/^Schedule/).closest('.form-group')).toHaveTextContent('UTC');

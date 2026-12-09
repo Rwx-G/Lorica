@@ -206,7 +206,7 @@
       </div>
       {#if $isSuperAdmin}
         <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={openPresetCreate}>Add Preset</button>
+          <button class="btn btn-primary" onclick={openPresetCreate}>+ New Preset</button>
         </div>
       {/if}
     </div>

@@ -766,7 +766,7 @@
     <div class="custom-header">
       <p class="text-muted">User-defined WAF rules with custom regex patterns.</p>
       {#if $canWrite}
-        <button class="btn btn-primary" onclick={openCustomForm}>+ Add Rule</button>
+        <button class="btn btn-primary" onclick={openCustomForm}>+ New Rule</button>
       {/if}
     </div>
 

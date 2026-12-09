@@ -335,7 +335,7 @@
 
       {#if $isSuperAdmin}
         <div class="settings-dialog-actions">
-          <button class="btn btn-primary" onclick={openCreate}>Create Token</button>
+          <button class="btn btn-primary" onclick={openCreate}>+ New Token</button>
         </div>
       {/if}
     </div>

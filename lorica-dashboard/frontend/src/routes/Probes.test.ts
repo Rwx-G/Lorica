@@ -63,7 +63,7 @@ describe('Probes page', () => {
   it('offers exactly the methods the server accepts', async () => {
     vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
     render(Probes);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Add Probe' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Probe' }));
     const options = Array.from((screen.getByLabelText('Method') as HTMLSelectElement).options).map((o) => o.value);
     expect(options).toEqual([...PROBE_METHODS]);
   });
@@ -72,7 +72,7 @@ describe('Probes page', () => {
     vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
     const create = vi.spyOn(api, 'createProbe');
     render(Probes);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Add Probe' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Probe' }));
     await fireEvent.input(screen.getByLabelText('Interval (s)'), { target: { value: String(PROBE_INTERVAL_S_MIN - 1) } });
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).not.toHaveBeenCalled();

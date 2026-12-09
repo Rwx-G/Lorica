@@ -161,6 +161,21 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     expect(api.listBackends).toHaveBeenCalled();
   });
 
+  it('offers an Operator the first stream from the empty page, and a Viewer nothing', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [] } });
+    vi.spyOn(api, 'listBackends').mockResolvedValue({ data: { backends: [] } });
+    vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
+    const { unmount } = render(Streams);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Create your first stream' }));
+    expect(await screen.findByRole('heading', { name: 'New Stream' })).toBeInTheDocument();
+    unmount();
+
+    signIn('viewer');
+    render(Streams);
+    await screen.findByText(/No streams configured yet/);
+    expect(screen.queryByRole('button', { name: 'Create your first stream' })).toBeNull();
+  });
+
   it('does not open the drawer on lists it could not read', async () => {
     vi.spyOn(api, 'listBackends').mockResolvedValue({ data: { backends: [] } });
     vi.spyOn(api, 'listCertificates').mockResolvedValue({

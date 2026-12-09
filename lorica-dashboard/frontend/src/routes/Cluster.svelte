@@ -423,7 +423,7 @@
       </p>
     </div>
     {#if status?.role === 'control_plane' && superAdmin}
-      <button class="btn btn-primary" onclick={openMint}>Add node</button>
+      <button class="btn btn-primary" onclick={openMint}>+ Add Node</button>
     {/if}
   </header>
 
