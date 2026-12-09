@@ -366,7 +366,11 @@ impl SessionStore {
     /// Renew the expiry of the session behind the cookie value
     /// `session_id` (sliding window), never past its absolute expiry.
     pub async fn renew(&self, session_id: &str) {
-        let key = storage_key(session_id);
+        self.renew_by_key(storage_key(session_id)).await;
+    }
+
+    /// [`SessionStore::renew`] for the session stored under `key`.
+    async fn renew_by_key(&self, key: String) {
         let idle_expiry = Utc::now() + Duration::minutes(SESSION_TIMEOUT_MINUTES);
         let mut sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get_mut(&key) {
@@ -498,8 +502,10 @@ pub async fn require_auth(req: Request, next: Next) -> Result<Response, ApiError
     let session_id = session_cookie_value(req.headers())
         .ok_or_else(|| ApiError::Unauthorized("missing session cookie".into()))?;
 
+    // Hashed once for the lookup and the renewal both.
+    let key = storage_key(&session_id);
     let session = session_store
-        .get(&session_id)
+        .get_by_key(&key)
         .await
         .ok_or_else(|| ApiError::Unauthorized("invalid or expired session".into()))?;
 
@@ -507,7 +513,7 @@ pub async fn require_auth(req: Request, next: Next) -> Result<Response, ApiError
     // the dashboard made on its own (a poll) does not, or a tab left
     // open would keep its session alive forever (backlog #96).
     if !is_background_request(&req) {
-        session_store.renew(&session_id).await;
+        session_store.renew_by_key(key).await;
     }
 
     let mut req = req;
