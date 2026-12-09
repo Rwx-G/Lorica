@@ -7,8 +7,9 @@
 //! The `id` column holds the key the session store derives from the
 //! cookie value (a SHA-256, `lorica_api::middleware::auth`), never the
 //! cookie value itself, so a read of this table opens no session. Every
-//! `key` parameter below is that derived key. Rows written before the
-//! hashing were deleted by migration 82.
+//! `key` parameter below is that derived key. A row written before the
+//! hashing (1.11.0 and earlier) holds a raw id, which no presented
+//! cookie hashes to, so it opens nothing and goes with its expiry.
 
 use std::str::FromStr;
 

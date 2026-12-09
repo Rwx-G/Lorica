@@ -77,9 +77,10 @@ dashboard (Story 8.3):
 - **The database holds no usable session (since 1.11.1).** The
   `sessions` table stores the SHA-256 of each session id, never the id
   the cookie carries, and every lookup hashes the cookie it is given,
-  so a backup or a copy of `lorica.db` opens no session. The upgrade
-  to 1.11.1 deletes the sessions stored before it, so every user signs
-  in once more.
+  so a backup or a copy of `lorica.db` opens no session. A session
+  stored before 1.11.1 is keyed by its raw id, which no cookie hashes
+  to, so the upgrade signs every user out once; those rows are purged
+  as they expire.
 - Login rejects disabled accounts with the same generic message and
   post-verification timing as a wrong password (no account
   enumeration oracle).

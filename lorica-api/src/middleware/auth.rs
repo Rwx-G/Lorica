@@ -29,6 +29,10 @@ const SESSION_TIMEOUT_MINUTES: i64 = 30;
 /// A constant like the idle timeout beside it, sized so a working day
 /// fits in one session and the next day starts with a fresh login.
 pub const SESSION_ABSOLUTE_LIFETIME_HOURS: i64 = 12;
+/// How often the process removes expired sessions ([`SessionStore::spawn_gc`]).
+/// A row no lookup reaches again, an abandoned session or one stored
+/// under its raw id by 1.11.0 or earlier, leaves the table only this way.
+pub const SESSION_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Authenticated session injected into request extensions by [`require_auth`].
 #[derive(Debug, Clone)]
@@ -397,7 +401,13 @@ impl SessionStore {
         .await;
     }
 
-    /// Remove all expired sessions from memory and database.
+    /// Remove all expired sessions from memory and database, and return
+    /// how many the cache held.
+    ///
+    /// The table is swept on every call, not only when the cache dropped
+    /// something: a row the cache never held (expired before the
+    /// restart that would have restored it, or stored under its raw id
+    /// before the ids were hashed) is otherwise never removed.
     pub async fn purge_expired(&self) -> usize {
         let now = Utc::now();
         let mut sessions = self.sessions.lock().await;
@@ -405,12 +415,10 @@ impl SessionStore {
         sessions.retain(|_, s| s.is_live(now));
         let purged = before - sessions.len();
 
-        if purged > 0 {
-            let db = self.db.clone();
-            self.task_tracker.spawn(async move {
-                let _ = crate::db::db_blocking(&db, |store| store.cleanup_expired_sessions()).await;
-            });
-        }
+        let db = self.db.clone();
+        self.task_tracker.spawn(async move {
+            let _ = crate::db::db_blocking(&db, |store| store.cleanup_expired_sessions()).await;
+        });
 
         purged
     }
@@ -810,6 +818,86 @@ mod tests {
         store.renew(&fresh).await;
         let session = store.get(&fresh).await.expect("live");
         assert!(session.expires_at < session.absolute_expires_at());
+    }
+
+    #[tokio::test]
+    async fn a_session_stored_before_the_hashing_opens_nothing_and_goes_with_its_expiry() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let now = Utc::now();
+        // Rows a 1.11.0 node left behind: keyed by the raw id its cookie
+        // carried, one still inside its idle window, one already past it.
+        let live_raw = Uuid::new_v4().to_string();
+        let expired_raw = Uuid::new_v4().to_string();
+        {
+            let store = db.lock().await;
+            store
+                .save_session(
+                    &live_raw,
+                    "user-1",
+                    "admin",
+                    Role::SuperAdmin,
+                    &now,
+                    &(now + Duration::minutes(30)),
+                )
+                .expect("test setup");
+            store
+                .save_session(
+                    &expired_raw,
+                    "user-1",
+                    "admin",
+                    Role::SuperAdmin,
+                    &(now - Duration::hours(1)),
+                    &(now - Duration::minutes(1)),
+                )
+                .expect("test setup");
+        }
+
+        // The upgraded node restores them without complaint...
+        let tracker = tokio_util::task::TaskTracker::new();
+        let store = SessionStore::new(db.clone())
+            .await
+            .with_task_tracker(tracker.clone());
+
+        // ...and the cookie that used to open the live one opens nothing.
+        let router = axum::Router::new()
+            .route("/api/v1/routes", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(require_auth));
+        let mut req = Request::builder()
+            .uri("/api/v1/routes")
+            .header(
+                http::header::COOKIE,
+                format!("{SESSION_COOKIE_NAME}={live_raw}"),
+            )
+            .body(axum::body::Body::empty())
+            .expect("request");
+        req.extensions_mut().insert(store.clone());
+        use tower::ServiceExt;
+        let resp = router.oneshot(req).await.expect("answer");
+        assert_eq!(resp.status(), http::StatusCode::UNAUTHORIZED);
+
+        // Once its idle expiry is behind it, the GC removes it, and the
+        // one that had already expired, from the table.
+        let past = now - Duration::seconds(1);
+        db.lock()
+            .await
+            .update_session_expiry(&live_raw, &past)
+            .expect("test setup");
+        store
+            .sessions
+            .lock()
+            .await
+            .get_mut(&live_raw)
+            .expect("restored under its raw id")
+            .expires_at = past;
+        store.purge_expired().await;
+        tracker.close();
+        tracker.wait().await;
+        let db = db.lock().await;
+        assert!(db.get_session(&live_raw).expect("lookup").is_none());
+        assert!(db.get_session(&expired_raw).expect("lookup").is_none());
+        assert!(db.load_all_sessions().expect("rows").is_empty());
     }
 
     #[tokio::test]

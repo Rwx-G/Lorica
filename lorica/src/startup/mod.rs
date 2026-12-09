@@ -215,6 +215,9 @@ pub(crate) async fn run_api_server(
     let session_store = SessionStore::new(Arc::clone(&state.store))
         .await
         .with_task_tracker(state.task_tracker.clone());
+    session_store
+        .clone()
+        .spawn_gc(lorica_api::middleware::auth::SESSION_GC_INTERVAL);
     let rate_limiter = RateLimiter::new();
 
     // Issuance belongs to the control plane (Story 9.5 AC #3). A
