@@ -56,6 +56,18 @@ describe('the session ending', () => {
     expect(get(auth)).toEqual({ status: 'unauthenticated', reason: 'expired' });
   });
 
+  it('a 401 on the binary upload ends the session the same way', async () => {
+    answer(401, { error: { code: 'unauthorized', message: 'unauthorized: invalid or expired session' } });
+    const binary = new File([new Uint8Array([0x7f, 0x45])], 'lorica');
+    const res = await api.uploadUpgradeBinary(binary, 'ab'.repeat(64));
+    expect(res.error).toEqual({
+      code: 'unauthorized',
+      message: 'Session expired. Please sign in again.',
+      status: 401,
+    });
+    expect(get(auth)).toEqual({ status: 'unauthenticated', reason: 'expired' });
+  });
+
   it('a wrong current password (400) keeps the session and shows the refusal', async () => {
     answer(400, { error: { code: 'bad_request', message: 'bad request: current password is incorrect' } });
     const res = await api.changePassword('wrong', 'Another-password-42!');

@@ -217,6 +217,22 @@ export function trackUserActivity(target: EventTarget = window): () => void {
 /** The `code` of the 403 a session owing a password change gets anywhere else. */
 export const PASSWORD_CHANGE_REQUIRED = 'password_change_required';
 
+/**
+ * A 401 on a call the dashboard made with its session: back to the
+ * sign-in screen, which says why, and the error the page that asked
+ * shows. Shared by `request` and the binary upload, which sends its own
+ * multipart body, so the two cannot drift apart again. Only a session the dashboard held can expire: the `/auth/me` probe of
+ * a first visit answers 401 too, and must leave the sign-in screen as
+ * it is.
+ */
+async function sessionEnded(): Promise<ApiError> {
+  const { auth } = await import('./auth');
+  if (get(auth).status !== 'unauthenticated') {
+    auth.set({ status: 'unauthenticated', reason: 'expired' });
+  }
+  return { code: 'unauthorized', message: 'Session expired. Please sign in again.', status: 401 };
+}
+
 async function request<T>(
   method: string,
   path: string,
@@ -245,20 +261,9 @@ async function request<T>(
     return { error: { code: 'network_error', message: 'Unable to reach the server. Is Lorica running?' } };
   }
 
-  // Session expired or invalid - back to the sign-in screen, which
-  // says why. A wrong current password on a password change is a 400,
-  // so a typo there does not land here. Only a session the dashboard
-  // held can expire: the `/auth/me` probe of a first visit answers 401
-  // too, and must leave the sign-in screen as it is.
-  if (res.status === 401 && path !== '/auth/login') {
-    const { auth } = await import('./auth');
-    if (get(auth).status !== 'unauthenticated') {
-      auth.set({ status: 'unauthenticated', reason: 'expired' });
-    }
-    return {
-      error: { code: 'unauthorized', message: 'Session expired. Please sign in again.', status: 401 },
-    };
-  }
+  // A wrong current password on a password change is a 400, so a typo
+  // there does not land here.
+  if (res.status === 401 && path !== '/auth/login') return { error: await sessionEnded() };
 
   let json: Record<string, unknown>;
   try {
@@ -2283,11 +2288,7 @@ export const api = {
       return { error: { code: 'network_error', message: 'Unable to reach the server. Is Lorica running?' } };
     }
 
-    if (res.status === 401) {
-      const { auth } = await import('./auth');
-      auth.set({ status: 'unauthenticated' });
-      return { error: { code: 'unauthorized', message: 'Session expired. Please log in again.' } };
-    }
+    if (res.status === 401) return { error: await sessionEnded() };
 
     let json: Record<string, unknown>;
     try {
