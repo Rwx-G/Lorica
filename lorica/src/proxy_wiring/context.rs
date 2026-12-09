@@ -155,7 +155,7 @@ pub struct RequestCtx {
     /// injected into the upstream request (e.g. Remote-User).
     /// Values are bytes: an auth service may send obs-text, such as a
     /// UTF-8 display name.
-    pub forward_auth_inject: Vec<(String, Vec<u8>)>,
+    pub forward_auth_inject: super::forward_auth::InjectedHeaders,
     /// Headers to inject upstream when an AI-bot crawler's
     /// verification confirms (Story 8.2 AC #11). Drained by the
     /// upstream-injection loop alongside `forward_auth_inject`,

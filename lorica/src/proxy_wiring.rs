@@ -913,7 +913,7 @@ impl ProxyHttp for LoricaProxy {
             waf_body_truncated: false,
             waf_body_hold: WafBodyHold::Streaming,
             sticky_backend_id: None,
-            forward_auth_inject: Vec::new(),
+            forward_auth_inject: Arc::default(),
             ai_bot_inject: Vec::new(),
             mirror_pending: None,
             mirror_body_state: None,
@@ -2428,7 +2428,7 @@ impl ProxyHttp for LoricaProxy {
         // authenticated user's identity).
         // As bytes, which `from_bytes` checks again on the way in: a
         // value it refuses is skipped rather than failing the request.
-        for (name, value) in &ctx.forward_auth_inject {
+        for (name, value) in ctx.forward_auth_inject.iter() {
             let _ = upstream_request.insert_header(name.clone(), value.as_slice());
         }
 

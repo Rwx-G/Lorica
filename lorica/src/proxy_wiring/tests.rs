@@ -3675,8 +3675,8 @@ async fn an_auth_reply_header_outside_ascii_is_kept_as_its_bytes() {
 
     match outcome {
         ForwardAuthOutcome::Allow { response_headers } => assert_eq!(
-            response_headers,
-            vec![
+            *response_headers,
+            [
                 (
                     "Remote-Name".to_string(),
                     "Ünïcode User".as_bytes().to_vec()

@@ -337,13 +337,16 @@ pub(crate) fn upstream_forwarded_for(req: &lorica_http::RequestHeader, peer: &st
 /// Joined as bytes: a cookie value may hold obs-text, and reading each
 /// line through `to_str` dropped such a line from the merge.
 pub(crate) fn merged_cookie_field(req: &lorica_http::RequestHeader) -> Option<Vec<u8>> {
-    let lines: Vec<&[u8]> = req
-        .headers
-        .get_all("cookie")
-        .iter()
-        .map(|line| line.as_bytes())
-        .collect();
-    (lines.len() > 1).then(|| lines.join(&b"; "[..]))
+    let mut lines = req.headers.get_all("cookie").iter();
+    let first = lines.next()?;
+    let second = lines.next()?;
+    let mut merged = Vec::with_capacity(first.len() + 2 + second.len());
+    merged.extend_from_slice(first.as_bytes());
+    for line in std::iter::once(second).chain(lines) {
+        merged.extend_from_slice(b"; ");
+        merged.extend_from_slice(line.as_bytes());
+    }
+    Some(merged)
 }
 
 /// The scheme `X-Forwarded-Proto` names in `req`. The caller reads it

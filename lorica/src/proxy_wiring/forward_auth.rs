@@ -20,11 +20,18 @@
 //!   - `build_forward_auth_headers`
 //!   - `ForwardAuthOutcome` (pub(crate) outcome enum)
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
 
 use super::VerdictCacheEngine;
+
+/// The headers an allow copies from the auth service's answer onto the
+/// upstream request, as names and the bytes the service sent. Shared,
+/// not copied: a cached verdict hands the same list to every request it
+/// answers.
+pub(crate) type InjectedHeaders = Arc<[(String, Vec<u8>)]>;
 
 /// Built once per process, at startup ([`prepare_client`]) rather than
 /// on the first protected request. A platform trust store that does not
@@ -90,7 +97,7 @@ static FORWARD_AUTH_VERDICT_ORDER: Lazy<parking_lot::Mutex<std::collections::Vec
 struct CachedVerdict {
     /// The injected headers that should be added to the upstream
     /// request. Matches `ForwardAuthOutcome::Allow.response_headers`.
-    response_headers: Vec<(String, Vec<u8>)>,
+    response_headers: InjectedHeaders,
     /// Monotonic-time expiry; entry is treated as miss when
     /// `Instant::now() >= expires_at`.
     expires_at: std::time::Instant,
@@ -202,9 +209,7 @@ pub(crate) enum ForwardAuthOutcome {
     /// upstream request (owner-configured whitelist). Values are the
     /// bytes the auth service sent: one may hold obs-text, such as a
     /// UTF-8 display name in `Remote-Name`, which a `to_str` read drops.
-    Allow {
-        response_headers: Vec<(String, Vec<u8>)>,
-    },
+    Allow { response_headers: InjectedHeaders },
     /// The auth service rejected the request. Status + headers + body
     /// are forwarded verbatim to the downstream client, values as bytes
     /// for the same reason.
@@ -468,17 +473,18 @@ pub(crate) async fn run_forward_auth_keyed(
                 !lower.contains("no-store") && !lower.contains("no-cache")
             })
             .unwrap_or(true);
-        let mut inject = Vec::new();
-        let resp_headers = resp.headers().clone();
-        for name in &cfg.response_headers {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(v) = resp_headers.get(trimmed) {
-                inject.push((trimmed.to_string(), v.as_bytes().to_vec()));
-            }
-        }
+        let resp_headers = resp.headers();
+        let inject: InjectedHeaders = cfg
+            .response_headers
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| {
+                resp_headers
+                    .get(name)
+                    .map(|v| (name.to_string(), v.as_bytes().to_vec()))
+            })
+            .collect();
         if cache_enabled && cacheable {
             match cache_engine {
                 VerdictCacheEngine::Local => {
@@ -488,7 +494,7 @@ pub(crate) async fn run_forward_auth_keyed(
                         verdict_cache_insert(
                             key,
                             CachedVerdict {
-                                response_headers: inject.clone(),
+                                response_headers: Arc::clone(&inject),
                                 expires_at,
                             },
                         );
