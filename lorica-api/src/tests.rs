@@ -9026,6 +9026,66 @@ async fn test_api_v1_metrics_is_the_metrics_document_behind_the_session() {
     );
 }
 
+/// A browser sends the session cookie to `/metrics` on its own since
+/// it moved to `Path=/`; the gate there admits it only as the rest of
+/// the API does, so a session that still owes its password change
+/// reads no metrics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_metrics_refuses_a_session_that_owes_its_password_change() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let password = {
+        let store = state.store.lock().await;
+        ensure_admin_user(&store)
+            .expect("test setup")
+            .expect("test setup")
+    };
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"username": "admin", "password": password}).to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let owing = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        extract_session_cookie(&response).expect("test setup")
+    );
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/metrics",
+        &owing,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let usable = session_store
+        .create(
+            "user-2".into(),
+            "viewer".into(),
+            lorica_config::models::Role::Viewer,
+        )
+        .await;
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/metrics",
+        &format!("{SESSION_COOKIE_NAME}={usable}"),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
 // ---------------------------------------------------------------------------
 // SLA and active-probe handlers (`sla.rs`, `probes.rs`). Until the 1.7.0
 // coverage pass these two files were exercised by the Docker e2e suite only.

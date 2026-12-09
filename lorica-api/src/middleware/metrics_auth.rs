@@ -9,7 +9,8 @@
 //! - a valid dashboard session cookie, which a signed-in browser sends
 //!   on its own and an API client sends as a `Cookie` header (the
 //!   dashboard reads the same document at `/api/v1/metrics`, behind
-//!   the ordinary session gate), or
+//!   the ordinary session gate); a session that still owes its
+//!   password change is refused, as it is everywhere but that change, or
 //! - the static bearer token in `prometheus_scrape_token` (or its
 //!   environment override `LORICA_PROMETHEUS_SCRAPE_TOKEN`), supplied
 //!   as `Authorization: Bearer <token>`.
@@ -113,7 +114,13 @@ pub async fn metrics_auth(req: Request, next: Next) -> Result<Response, ApiError
     let session_id = crate::middleware::auth::session_cookie_value(req.headers());
 
     if let (Some(store), Some(sid)) = (session_store, session_id) {
-        if store.get(&sid).await.is_some() {
+        // A session that owes its password change may do nothing else,
+        // here as behind the authorize layer.
+        let usable = store
+            .get(&sid)
+            .await
+            .is_some_and(|session| !session.must_change_password);
+        if usable {
             return Ok(next.run(req).await);
         }
     }
