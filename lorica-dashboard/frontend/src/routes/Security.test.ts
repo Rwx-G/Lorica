@@ -504,7 +504,7 @@ describe('Security page, bans (L3, G5 and the fleet view)', () => {
     vi.mocked(api.listBans).mockResolvedValue({ data: { bans: [localBan], total: 1 } } as never);
     render(Security);
     (screen.getByText('Bans') as HTMLElement).click();
-    expect(await screen.findByRole('button', { name: 'Unban' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /^Unban / })).toBeInTheDocument();
   });
 
   it('unbans after a confirmation and reads the bans again', async () => {
@@ -512,7 +512,7 @@ describe('Security page, bans (L3, G5 and the fleet view)', () => {
     const unban = vi.spyOn(api, 'deleteBan').mockResolvedValue({ data: { unbanned: true, ip: localBan.ip } });
     render(Security);
     (screen.getByText('Bans') as HTMLElement).click();
-    await fireEvent.click(await screen.findByRole('button', { name: 'Unban' }));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Unban / }));
     const reads = vi.mocked(api.listBans).mock.calls.length;
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Unban' }));
 

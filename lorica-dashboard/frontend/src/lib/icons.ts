@@ -90,6 +90,9 @@ const GLYPHS = {
     { tag: 'rect', x: '3', y: '14', width: '7', height: '7' },
     { tag: 'rect', x: '14', y: '14', width: '7', height: '7' },
   ],
+  'key': [
+    { tag: 'path', d: 'M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4' },
+  ],
   'list': [
     { tag: 'line', x1: '8', y1: '6', x2: '21', y2: '6' },
     { tag: 'line', x1: '8', y1: '12', x2: '21', y2: '12' },
@@ -109,6 +112,9 @@ const GLYPHS = {
   ],
   'minus': [
     { tag: 'line', x1: '5', y1: '12', x2: '19', y2: '12' },
+  ],
+  'play': [
+    { tag: 'polygon', points: '5 3 19 12 5 21 5 3' },
   ],
   'plus': [
     { tag: 'line', x1: '12', y1: '5', x2: '12', y2: '19' },
@@ -132,6 +138,10 @@ const GLYPHS = {
     { tag: 'path', d: 'M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15' },
     { tag: 'circle', cx: '18', cy: '5', r: '3' },
   ],
+  'send': [
+    { tag: 'line', x1: '22', y1: '2', x2: '11', y2: '13' },
+    { tag: 'polygon', points: '22 2 15 22 11 13 2 9 22 2' },
+  ],
   'server': [
     { tag: 'rect', x: '2', y: '2', width: '20', height: '8', rx: '2' },
     { tag: 'rect', x: '2', y: '14', width: '20', height: '8', rx: '2' },
@@ -144,6 +154,10 @@ const GLYPHS = {
   ],
   'shield': [
     { tag: 'path', d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' },
+  ],
+  'slash': [
+    { tag: 'circle', cx: '12', cy: '12', r: '10' },
+    { tag: 'line', x1: '4.93', y1: '4.93', x2: '19.07', y2: '19.07' },
   ],
   'stream': [
     { tag: 'path', d: 'M3 8h14' },
@@ -159,6 +173,10 @@ const GLYPHS = {
     { tag: 'path', d: 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2' },
     { tag: 'line', x1: '10', y1: '11', x2: '10', y2: '17' },
     { tag: 'line', x1: '14', y1: '11', x2: '14', y2: '17' },
+  ],
+  'unlock': [
+    { tag: 'rect', x: '3', y: '11', width: '18', height: '11', rx: '2', ry: '2' },
+    { tag: 'path', d: 'M7 11V7a5 5 0 0 1 9.9-1' },
   ],
   'x': [
     { tag: 'line', x1: '18', y1: '6', x2: '6', y2: '18' },

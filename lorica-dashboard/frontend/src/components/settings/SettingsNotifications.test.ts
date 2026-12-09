@@ -47,7 +47,7 @@ describe('SettingsNotifications AD CS alert types', () => {
       .mockResolvedValue({ data: channel([]) });
     render(SettingsNotifications, { props: props([channel(['cert_issuance_failed'])]) });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     const authority = screen.getByRole('checkbox', { name: 'AD CS authority failed' });
     const issuance = screen.getByRole('checkbox', { name: 'Certificate issuance failed' });
     expect(authority).not.toBeChecked();
@@ -85,7 +85,7 @@ describe('SettingsNotifications AD CS alert types', () => {
       .mockResolvedValue({ data: channel([]) });
     render(SettingsNotifications, { props: props([channel(['backend_down'])]) });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     expect(screen.getByRole('checkbox', { name: 'AD CS authority failed' })).not.toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Certificate issuance failed' })).not.toBeChecked();
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -104,7 +104,7 @@ describe('SettingsNotifications keeps every subscription on edit', () => {
       props: props([channel(['backend_down', 'cluster_drift', 'cluster_node_left', 'future_alert'])]),
     });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     expect(screen.getByRole('checkbox', { name: 'Cluster drift' })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Cluster node left' })).toBeChecked();
     await fireEvent.click(screen.getByRole('checkbox', { name: 'WAF alert' }));
@@ -122,7 +122,7 @@ describe('SettingsNotifications keeps every subscription on edit', () => {
       .mockResolvedValue({ data: channel([]) });
     render(SettingsNotifications, { props: props([channel(['cluster_config_refused'])]) });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     await fireEvent.click(screen.getByRole('checkbox', { name: 'Cluster configuration refused' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
@@ -138,7 +138,7 @@ describe('SettingsNotifications outcomes', () => {
     });
     const p = props([channel([])]);
     render(SettingsNotifications, { props: p });
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() =>
@@ -151,7 +151,7 @@ describe('SettingsNotifications outcomes', () => {
     vi.spyOn(api, 'deleteNotification').mockResolvedValue({ data: { message: 'deleted' } });
     const p = props([channel([])]);
     render(SettingsNotifications, { props: p });
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(p.onReload).toHaveBeenCalledOnce());
@@ -163,7 +163,7 @@ describe('SettingsNotifications outcomes', () => {
       error: { code: 'bad_request', message: 'url must be https' },
     });
     render(SettingsNotifications, { props: props([channel([])]) });
-    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     expect(await screen.findByText('url must be https')).toBeInTheDocument();

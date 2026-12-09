@@ -43,7 +43,7 @@ describe('SettingsDnsProviders OVH endpoint on edit', () => {
     // there, whatever it used before.
     const update = vi.spyOn(api, 'updateDnsProvider');
     render(SettingsDnsProviders, { props: props() });
-    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     const dialog = screen.getByRole('dialog');
     expect((within(dialog).getByLabelText(/^API endpoint/) as HTMLSelectElement).value).toBe('');
 
@@ -55,7 +55,7 @@ describe('SettingsDnsProviders OVH endpoint on edit', () => {
   it('sends the endpoint the operator picked', async () => {
     const update = vi.spyOn(api, 'updateDnsProvider').mockResolvedValue({ data: provider() });
     render(SettingsDnsProviders, { props: props() });
-    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     const dialog = screen.getByRole('dialog');
     await fireEvent.change(within(dialog).getByLabelText(/^API endpoint/), { target: { value: 'ca.api.ovh.com' } });
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Update' }));
@@ -69,8 +69,8 @@ describe('SettingsDnsProviders on a follower', () => {
   it('keeps the probe the follower serves, and hides the writes it refuses', () => {
     clusterStatus.set({ role: 'follower', break_glass_until: null } as ClusterStatus);
     render(SettingsDnsProviders, { props: props() });
-    expect(screen.getByRole('button', { name: 'Test' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Test / })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Edit / })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Delete / })).not.toBeInTheDocument();
   });
 });

@@ -138,7 +138,7 @@ describe('UsersAccessTab role changes', () => {
 describe('UsersAccessTab reset password dialog', () => {
   it('is a dialog named after its title, focused, and closed by Escape', async () => {
     render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: false } }) });
-    const resets = await screen.findAllByRole('button', { name: 'Reset password' });
+    const resets = await screen.findAllByRole('button', { name: /^Reset the password of / });
     await fireEvent.click(resets[1]);
 
     const dialog = screen.getByRole('dialog', { name: 'Reset password for jdoe' });

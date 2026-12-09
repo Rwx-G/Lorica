@@ -6,6 +6,7 @@
     MCP_TIERS,
     type McpTier,
   } from './automation-scopes.generated';
+  import Icon from '../Icon.svelte';
 
   /**
    * What the create form offers, derived from the wire vocabulary
@@ -318,10 +319,12 @@
                   <div class="row-actions">
                     {#if $isSuperAdmin && token.revoked_at === null}
                       <button
-                        class="settings-btn-action settings-btn-delete"
+                        class="btn-icon btn-icon-danger"
+                        title="Revoke"
+                        aria-label="Revoke {token.name}"
                         onclick={() => (revokingId = token.public_id)}
                       >
-                        Revoke
+                        <Icon name="slash" />
                       </button>
                     {/if}
                   </div>

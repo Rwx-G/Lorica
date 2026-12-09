@@ -110,7 +110,7 @@ describe('SecurityPresetsTab delete', () => {
   it('reports a refused delete instead of dropping it', async () => {
     vi.spyOn(api, 'updateSettings').mockResolvedValue({ error: { code: 'forbidden', message: 'not allowed here' } });
     render(SecurityPresetsTab, { props: props() });
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() =>

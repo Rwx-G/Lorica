@@ -9,6 +9,7 @@
   import { validateUrl } from '../../lib/validators';
   import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
   import { ALERT_TYPE_CHOICES, choiceSelected, mergeAlertTypes } from '../../lib/alert-types';
+  import Icon from '../Icon.svelte';
 
   let {
     notifications = $bindable([]),
@@ -264,11 +265,11 @@
                     <div class="row-actions">
                       <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
                       {#if $isSuperAdminRole}
-                        <button class="settings-btn-action settings-btn-test" onclick={() => handleTestNotif(nc.id)} disabled={testingNotif === nc.id}>Test</button>
+                        <button class="btn-icon" title={testingNotif === nc.id ? 'Testing...' : 'Send a test'} aria-label="Test the {nc.channel} channel" onclick={() => handleTestNotif(nc.id)} disabled={testingNotif === nc.id}><Icon name="send" /></button>
                       {/if}
                       {#if $isSuperAdmin}
-                        <button class="settings-btn-action settings-btn-edit" onclick={() => openNotifEdit(nc)}>Edit</button>
-                        <button class="settings-btn-action settings-btn-delete" onclick={() => deletingNotif = nc}>Delete</button>
+                        <button class="btn-icon" title="Edit" aria-label="Edit the {nc.channel} channel" onclick={() => openNotifEdit(nc)}><Icon name="edit" /></button>
+                        <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete the {nc.channel} channel" onclick={() => deletingNotif = nc}><Icon name="trash" /></button>
                       {/if}
                     </div>
                   </td>

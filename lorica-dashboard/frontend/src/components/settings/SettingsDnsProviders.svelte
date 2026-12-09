@@ -9,6 +9,7 @@
   import { showToast } from '../../lib/toast';
   import { formatDate } from '../../lib/format';
   import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
+  import Icon from '../Icon.svelte';
 
   let {
     dnsProviders = $bindable([]),
@@ -205,13 +206,13 @@
                     <div class="row-actions">
                       <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
                       {#if $isSuperAdminRole}
-                        <button class="settings-btn-action settings-btn-test" onclick={() => handleTestDnsProvider(dp.id)} disabled={testingDnsProvider === dp.id}>
-                          {testingDnsProvider === dp.id ? 'Testing...' : 'Test'}
+                        <button class="btn-icon" title={testingDnsProvider === dp.id ? 'Testing...' : 'Test'} aria-label="Test {dp.name}" onclick={() => handleTestDnsProvider(dp.id)} disabled={testingDnsProvider === dp.id}>
+                          <Icon name="send" />
                         </button>
                       {/if}
                       {#if $isSuperAdmin}
-                        <button class="settings-btn-action settings-btn-edit" onclick={() => openDnsProviderEdit(dp)}>Edit</button>
-                        <button class="settings-btn-action settings-btn-delete" onclick={() => deletingDnsProvider = dp}>Delete</button>
+                        <button class="btn-icon" title="Edit" aria-label="Edit {dp.name}" onclick={() => openDnsProviderEdit(dp)}><Icon name="edit" /></button>
+                        <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {dp.name}" onclick={() => deletingDnsProvider = dp}><Icon name="trash" /></button>
                       {/if}
                     </div>
                   </td>

@@ -450,9 +450,6 @@
 <style>
   .streams-page { max-width: none; }
   .fleet-note { margin: 0 0 var(--space-4); font-size: var(--text-sm); }
-  /* A disabled stream's power button reads off at a glance, as a route
-     in maintenance shows its wrench. */
-  .btn-icon-power.off { color: var(--color-orange); }
   .sortable { cursor: pointer; user-select: none; white-space: nowrap; }
   .sortable:hover { color: var(--color-text-heading); }
   .name { font-weight: 600; color: var(--color-text-heading); }

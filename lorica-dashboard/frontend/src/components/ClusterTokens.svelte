@@ -3,6 +3,7 @@
   import { api } from '../lib/api';
   import { tokenIsLive, type JoinTokenResponse } from '../lib/cluster';
   import { showToast } from '../lib/toast';
+  import Icon from './Icon.svelte';
 
   interface Props {
     /** Bumped by the page after it mints a token, so the list re-reads. */
@@ -108,7 +109,7 @@
             <td class="col-actions">
               <div class="row-actions">
                 {#if tokenState === 'live'}
-                  <button class="btn btn-danger" onclick={() => (withdrawing = token)}>Withdraw</button>
+                  <button class="btn-icon btn-icon-danger" title="Withdraw" aria-label="Withdraw {token.public_id}" onclick={() => (withdrawing = token)}><Icon name="slash" /></button>
                 {/if}
               </div>
             </td>

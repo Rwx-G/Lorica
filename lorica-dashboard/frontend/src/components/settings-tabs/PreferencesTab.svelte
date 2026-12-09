@@ -5,6 +5,7 @@
   import { operatorReadOnlyReason } from '../../lib/settings-access';
   import { showToast } from '../../lib/toast';
   import { THEME_PREFERENCE_KEY } from '../../lib/theme';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     preferences: UserPreferenceResponse[];
@@ -161,7 +162,7 @@
                   <td class="col-actions">
                     <div class="row-actions">
                       {#if $canWrite}
-                        <button class="settings-btn-action settings-btn-delete" onclick={() => deletingPref = pref}>Delete</button>
+                        <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {pref.preference_key}" onclick={() => deletingPref = pref}><Icon name="trash" /></button>
                       {/if}
                     </div>
                   </td>

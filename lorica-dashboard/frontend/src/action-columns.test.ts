@@ -50,4 +50,19 @@ describe('table action columns', () => {
     );
     expect(unnamed).toEqual([]);
   });
+
+  // A row action is an icon with a tooltip on every list, Settings
+  // included: a cell of text buttons is wider than its column on one
+  // page and reads differently from the next. A menu the action opens
+  // (the certificate download choices) is not itself a row action.
+  it('draw every row action as an icon', () => {
+    const textual = Object.entries(sources).flatMap(([file, source]) =>
+      [...source.matchAll(/<td class="col-actions">([\s\S]*?)<\/td>/g)].flatMap((cell) =>
+        [...cell[1].matchAll(/<(button|a)\b((?:[^>"]|"[^"]*")*)>([\s\S]*?)<\/\1>/g)]
+          .filter((control) => !control[2].includes('role="menuitem"') && !control[3].includes('<Icon'))
+          .map((control) => `${file}: ${control[3].trim()}`),
+      ),
+    );
+    expect(textual).toEqual([]);
+  });
 });

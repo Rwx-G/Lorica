@@ -14,6 +14,7 @@
   import { formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { modalFocus } from '../../lib/modal-focus';
+  import Icon from '../Icon.svelte';
 
   /** The policy the server applies where a password is set. */
   interface PasswordPolicy {
@@ -295,15 +296,21 @@
                   </td>
                   <td class="col-actions">
                     <div class="row-actions">
-                      <button class="settings-btn-action settings-btn-edit" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
-                        Reset password
+                      <button class="btn-icon" title="Reset password" aria-label="Reset the password of {user.username}" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
+                        <Icon name="key" />
                       </button>
-                      <button class="settings-btn-action settings-btn-edit" onclick={() => toggleDisabled(user)}>
-                        {user.disabled ? 'Enable' : 'Disable'}
+                      <button
+                        class="btn-icon btn-icon-power"
+                        class:off={user.disabled}
+                        title={user.disabled ? 'Enable' : 'Disable'}
+                        aria-label="{user.disabled ? 'Enable' : 'Disable'} {user.username}"
+                        onclick={() => toggleDisabled(user)}
+                      >
+                        <Icon name="power" />
                       </button>
                       {#if user.username !== ownUsername}
-                        <button class="settings-btn-action settings-btn-delete" onclick={() => (deleteTarget = user)}>
-                          Delete
+                        <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {user.username}" onclick={() => (deleteTarget = user)}>
+                          <Icon name="trash" />
                         </button>
                       {/if}
                     </div>

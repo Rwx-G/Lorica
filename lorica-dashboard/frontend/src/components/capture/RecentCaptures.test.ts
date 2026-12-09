@@ -106,7 +106,7 @@ describe('RecentCaptures', () => {
       data: { captures: [elided], capacity: 50 },
     });
     const { unmount } = render(RecentCaptures, { props: props() });
-    await fireEvent.click(await screen.findByRole('button', { name: 'Show' }));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Show capture / }));
     expect(await screen.findByText(/Elided in the list of 1\.0 MiB stored/)).toBeInTheDocument();
     unmount();
   });

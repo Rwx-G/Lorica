@@ -3,6 +3,7 @@
   import { api, type RecentCapture } from '../../lib/api';
   import { formatBytes } from '../../lib/format';
   import { showToast } from '../../lib/toast';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     /**
@@ -151,16 +152,23 @@
               <td class="small">req {bodySummary(c.request)}; resp {bodySummary(c.response)}</td>
               <td class="col-actions">
                 <div class="row-actions">
-                  <button class="btn btn-secondary btn-sm" onclick={() => (expanded = expanded === rowKey(c) ? null : rowKey(c))}>
-                    {expanded === rowKey(c) ? 'Hide' : 'Show'}
+                  <button
+                    class="btn-icon"
+                    title={expanded === rowKey(c) ? 'Hide details' : 'Show details'}
+                    aria-label="{expanded === rowKey(c) ? 'Hide' : 'Show'} capture {c.request_id}"
+                    aria-expanded={expanded === rowKey(c)}
+                    onclick={() => (expanded = expanded === rowKey(c) ? null : rowKey(c))}
+                  >
+                    <Icon name={expanded === rowKey(c) ? 'chevron-up' : 'chevron-down'} />
                   </button>
                   <button
-                    class="btn btn-secondary btn-sm"
+                    class="btn-icon"
+                    title="Download"
                     onclick={() => download(c)}
                     aria-label="Download capture {c.request_id}"
                     data-request-id={c.request_id}
                   >
-                    Download
+                    <Icon name="download" />
                   </button>
                 </div>
               </td>

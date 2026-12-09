@@ -1022,9 +1022,11 @@
                       <!-- Follower-local on the server (`follower_local_request`): a ban is this node's in-memory state. -->
                       {#if $canWriteRole}
                         <button
-                          class="btn btn-danger btn-sm"
+                          class="btn-icon btn-icon-danger"
+                          title="Unban"
+                          aria-label="Unban {ban.ip}"
                           onclick={() => (unbanningIp = ban.ip)}
-                        >Unban</button>
+                        ><Icon name="unlock" /></button>
                       {/if}
                     </div>
                   </td>

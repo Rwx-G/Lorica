@@ -703,9 +703,9 @@ describe('Cluster page, join tokens', () => {
     await waitFor(() => expect(within(section).getByText('pub-live')).toBeInTheDocument());
     expect(within(section).getByText(/1 live token/)).toBeInTheDocument();
     // Only the live token can be withdrawn.
-    expect(within(section).getAllByRole('button', { name: 'Withdraw' })).toHaveLength(1);
+    expect(within(section).getAllByRole('button', { name: /^Withdraw / })).toHaveLength(1);
 
-    await fireEvent.click(within(section).getByRole('button', { name: 'Withdraw' }));
+    await fireEvent.click(within(section).getByRole('button', { name: /^Withdraw / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Withdraw' }));
     await waitFor(() => expect(withdraw).toHaveBeenCalledWith('pub-live'));
     await waitFor(() => expect(within(section).getByText('withdrawn')).toBeInTheDocument());

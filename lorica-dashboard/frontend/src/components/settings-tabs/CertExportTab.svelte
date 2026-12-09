@@ -14,6 +14,7 @@
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
   import ScopeBadge from '../settings/ScopeBadge.svelte';
+  import Icon from '../Icon.svelte';
 
   /**
    * Form shape for the cert-export section. The fields on the
@@ -473,10 +474,12 @@
                     {#if $isSuperAdmin}
                       <button
                         type="button"
-                        class="settings-btn-action settings-btn-delete"
+                        class="btn-icon btn-icon-danger"
+                        title="Delete"
+                        aria-label="Delete the ACL of {acl.hostname_pattern}"
                         onclick={() => (deletingAcl = acl)}
                       >
-                        Delete
+                        <Icon name="trash" />
                       </button>
                     {/if}
                   </div>
@@ -557,10 +560,12 @@
                     {#if $isSuperAdmin}
                       <button
                         type="button"
-                        class="settings-btn-action settings-btn-delete"
+                        class="btn-icon btn-icon-danger"
+                        title="Delete"
+                        aria-label="Delete {o.name}"
                         onclick={() => (deletingOrphan = o)}
                       >
-                        Delete
+                        <Icon name="trash" />
                       </button>
                     {/if}
                   </div>

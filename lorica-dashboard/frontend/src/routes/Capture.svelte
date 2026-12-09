@@ -9,6 +9,7 @@
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import CaptureRuleForm from '../components/capture/CaptureRuleForm.svelte';
   import RecentCaptures from '../components/capture/RecentCaptures.svelte';
+  import Icon from '../components/Icon.svelte';
 
   /**
    * The counters are flushed to the store every five seconds; poll at
@@ -167,16 +168,16 @@
               <td class="col-actions">
                 <div class="row-actions">
                   {#if $canWrite && rule.enabled}
-                    <button class="btn btn-secondary btn-sm" onclick={() => disable(rule)} aria-label="Disable {rule.name}">
-                      Disable
+                    <button class="btn-icon btn-icon-power" title="Disable" onclick={() => disable(rule)} aria-label="Disable {rule.name}">
+                      <Icon name="power" />
                     </button>
                   {/if}
                   {#if $isSuperAdmin}
-                    <button class="btn btn-secondary btn-sm" onclick={() => openEdit(rule)} aria-label="Edit {rule.name}">
-                      Edit
+                    <button class="btn-icon" title="Edit" onclick={() => openEdit(rule)} aria-label="Edit {rule.name}">
+                      <Icon name="edit" />
                     </button>
-                    <button class="btn btn-danger btn-sm" onclick={() => (deleting = rule)} aria-label="Delete {rule.name}">
-                      Delete
+                    <button class="btn-icon btn-icon-danger" title="Delete" onclick={() => (deleting = rule)} aria-label="Delete {rule.name}">
+                      <Icon name="trash" />
                     </button>
                   {/if}
                 </div>

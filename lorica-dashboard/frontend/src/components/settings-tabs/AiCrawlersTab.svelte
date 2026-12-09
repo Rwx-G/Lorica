@@ -24,6 +24,7 @@
   import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { canWrite } from '../../lib/auth';
+  import Icon from '../Icon.svelte';
 
   /** The two global settings this section edits beside the registry. */
   interface AiCrawlerPolicyForm {
@@ -336,8 +337,8 @@
                 <td class="col-actions">
                   <div class="row-actions">
                     {#if $canWrite}
-                      <button class="settings-btn-action settings-btn-edit" onclick={() => openEdit(c)}>Edit</button>
-                      <button class="settings-btn-action settings-btn-delete" onclick={() => (deletingId = c.id)}>Delete</button>
+                      <button class="btn-icon" title="Edit" aria-label="Edit {c.name}" onclick={() => openEdit(c)}><Icon name="edit" /></button>
+                      <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {c.name}" onclick={() => (deletingId = c.id)}><Icon name="trash" /></button>
                     {/if}
                   </div>
                 </td>

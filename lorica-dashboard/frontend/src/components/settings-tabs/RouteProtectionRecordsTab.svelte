@@ -5,6 +5,7 @@
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
   import { canWrite } from '../../lib/auth';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     expanded: boolean;
@@ -123,10 +124,12 @@
                   <div class="row-actions">
                     {#if $canWrite}
                       <button
-                        class="settings-btn-action settings-btn-delete"
+                        class="btn-icon btn-icon-danger"
+                        title="Clear"
+                        aria-label="Clear the record of {record.hostname}"
                         onclick={() => (clearing = record)}
                       >
-                        Clear
+                        <Icon name="trash" />
                       </button>
                     {/if}
                   </div>

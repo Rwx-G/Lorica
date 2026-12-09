@@ -1,4 +1,4 @@
-import { render, screen, waitFor, fireEvent } from '@testing-library/svelte';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../../lib/auth';
@@ -127,7 +127,7 @@ describe('AutomationTokensTab listing', () => {
     render(AutomationTokensTab, { props: props() });
 
     await waitFor(() => expect(screen.getByText('Revoked')).toBeInTheDocument());
-    expect(screen.queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Revoke / })).not.toBeInTheDocument();
   });
 });
 
@@ -329,8 +329,8 @@ describe('AutomationTokensTab revoke', () => {
     const revoke = vi.spyOn(api, 'revokeAutomationToken');
     render(AutomationTokensTab, { props: props() });
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Revoke' })).toBeInTheDocument());
-    await fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Revoke / })).toBeInTheDocument());
+    await fireEvent.click(screen.getByRole('button', { name: /^Revoke / }));
 
     expect(screen.getByText('Revoke Automation Token')).toBeInTheDocument();
     expect(revoke).not.toHaveBeenCalled();
@@ -343,11 +343,9 @@ describe('AutomationTokensTab revoke', () => {
     });
     render(AutomationTokensTab, { props: props() });
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Revoke' })).toBeInTheDocument());
-    await fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
-    // The dialog's own confirm button, which carries the same label.
-    const buttons = screen.getAllByRole('button', { name: 'Revoke' });
-    await fireEvent.click(buttons[buttons.length - 1]);
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Revoke / })).toBeInTheDocument());
+    await fireEvent.click(screen.getByRole('button', { name: /^Revoke / }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revoke' }));
 
     await waitFor(() =>
       expect(revoke).toHaveBeenCalledWith('0123456789abcdef01234567'),
@@ -360,8 +358,8 @@ describe('AutomationTokensTab revoke', () => {
     const revoke = vi.spyOn(api, 'revokeAutomationToken');
     render(AutomationTokensTab, { props: props() });
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Revoke' })).toBeInTheDocument());
-    await fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Revoke / })).toBeInTheDocument());
+    await fireEvent.click(screen.getByRole('button', { name: /^Revoke / }));
     await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
     await waitFor(() =>
@@ -383,7 +381,7 @@ describe('AutomationTokensTab role gating', () => {
 
     await waitFor(() => expect(screen.getByText('ci pipeline')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: '+ New Token' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Revoke / })).not.toBeInTheDocument();
   });
 });
 

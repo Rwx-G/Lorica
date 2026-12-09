@@ -10,6 +10,7 @@
   import { showToast } from '../../lib/toast';
   import { validateHeadersMapText } from '../../lib/validators';
   import { isSuperAdmin } from '../../lib/auth';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     customPresets: SecurityHeaderPreset[];
@@ -196,8 +197,8 @@
                 <td class="col-actions">
                   <div class="row-actions">
                     {#if $isSuperAdmin}
-                      <button class="settings-btn-action settings-btn-edit" onclick={() => openPresetEdit(idx)}>Edit</button>
-                      <button class="settings-btn-action settings-btn-delete" onclick={() => deletingPresetIdx = idx}>Delete</button>
+                      <button class="btn-icon" title="Edit" aria-label="Edit {cp.name}" onclick={() => openPresetEdit(idx)}><Icon name="edit" /></button>
+                      <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {cp.name}" onclick={() => deletingPresetIdx = idx}><Icon name="trash" /></button>
                     {/if}
                   </div>
                 </td>

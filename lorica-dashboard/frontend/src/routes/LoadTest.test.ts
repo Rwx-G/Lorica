@@ -168,14 +168,14 @@ describe('Load Testing page: a run', () => {
     socket().send(progress({ aborted: true, abort_reason: 'user requested abort' }));
     expect(await screen.findByText(/Aborting: Nightly/)).toBeInTheDocument();
     expect(screen.getByText(/Aborted: user requested abort/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Run / })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Abort' })).toBeNull();
 
     socket().send({ active: false });
     await waitFor(() => expect(toastMessages()).toContain('Load test Nightly aborted: user requested abort'));
     expect(api.getLoadTestResults).toHaveBeenCalledWith('lt-1');
     expect(screen.queryByText(/Aborting/)).toBeNull();
-    expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /^Run / })).toBeEnabled();
   });
 
   it('says an abort, a clone or a delete failed instead of toasting success', async () => {

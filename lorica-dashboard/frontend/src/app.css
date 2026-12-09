@@ -493,6 +493,12 @@ td.col-actions {
   height: 1.75rem;
 }
 
+/* An enable/disable toggle; orange while the item is off, so a disabled
+   row reads at a glance, as a route in maintenance shows its wrench. */
+.btn-icon-power.off {
+  color: var(--color-orange);
+}
+
 .btn-icon-danger:hover {
   background: var(--color-red-subtle);
   color: var(--color-red);
@@ -875,24 +881,6 @@ td.col-actions {
   border-radius: var(--radius-sm);
 }
 
-.settings-btn-action {
-  padding: 0.25rem 0.5rem;
-  border-radius: var(--radius-sm);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  border: 1px solid;
-  background: transparent;
-  cursor: pointer;
-  transition: all 0.15s;
-  white-space: nowrap;
-}
-.settings-btn-action:disabled { opacity: 0.5; cursor: not-allowed; }
-.settings-btn-edit { color: var(--color-primary); border-color: var(--color-primary); }
-.settings-btn-edit:hover:not(:disabled) { background: var(--color-primary-subtle); }
-.settings-btn-delete { color: var(--color-red); border-color: var(--color-red); }
-.settings-btn-delete:hover:not(:disabled) { background: var(--color-red-subtle); }
-.settings-btn-test { color: var(--color-green); border-color: var(--color-green); }
-.settings-btn-test:hover:not(:disabled) { background: var(--color-green-subtle); }
 
 .settings-actions-left {
   display: flex;
