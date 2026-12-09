@@ -260,7 +260,7 @@
                 <th>Role</th>
                 <th>Last login</th>
                 <th>Status</th>
-                <th>Actions</th>
+                <th class="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -293,18 +293,20 @@
                       {user.disabled ? 'Disabled' : 'Active'}
                     </span>
                   </td>
-                  <td class="actions-cell">
-                    <button class="settings-btn-action settings-btn-edit" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
-                      Reset password
-                    </button>
-                    <button class="settings-btn-action settings-btn-edit" onclick={() => toggleDisabled(user)}>
-                      {user.disabled ? 'Enable' : 'Disable'}
-                    </button>
-                    {#if user.username !== ownUsername}
-                      <button class="settings-btn-action settings-btn-delete" onclick={() => (deleteTarget = user)}>
-                        Delete
+                  <td class="col-actions">
+                    <div class="row-actions">
+                      <button class="settings-btn-action settings-btn-edit" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
+                        Reset password
                       </button>
-                    {/if}
+                      <button class="settings-btn-action settings-btn-edit" onclick={() => toggleDisabled(user)}>
+                        {user.disabled ? 'Enable' : 'Disable'}
+                      </button>
+                      {#if user.username !== ownUsername}
+                        <button class="settings-btn-action settings-btn-delete" onclick={() => (deleteTarget = user)}>
+                          Delete
+                        </button>
+                      {/if}
+                    </div>
                   </td>
                 </tr>
               {/each}
@@ -482,14 +484,6 @@
   .you-badge {
     margin-left: 0.375rem;
     font-size: var(--text-xs);
-  }
-
-  .actions-cell {
-    white-space: nowrap;
-  }
-
-  .actions-cell .settings-btn-action {
-    margin-right: 0.375rem;
   }
 
   .create-form {

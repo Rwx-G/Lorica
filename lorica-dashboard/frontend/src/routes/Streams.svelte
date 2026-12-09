@@ -317,7 +317,7 @@
                 onkeydown={(e) => { if (e.key === 'Enter') toggleSort(col.key); }}
               >{col.label} {sortMark(col.key)}</th>
             {/each}
-            <th>Actions</th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -381,41 +381,43 @@
               <td>
                 <span class="enabled-indicator" class:on={stream.enabled}>{stream.enabled ? 'Yes' : 'No'}</span>
               </td>
-              <td class="actions">
-                <button
-                  class="btn-icon"
-                  title={$canWrite ? 'Edit' : 'View'}
-                  aria-label="{$canWrite ? 'Edit' : 'View'} {stream.name}"
-                  onclick={() => void openDrawer(stream)}
-                >
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html $canWrite ? editIcon : viewIcon}
-                </button>
-                <a class="btn-icon" href={streamLogsHref(stream.id)} title="Access log" aria-label="Access log of {stream.name}">
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html logsIcon}
-                </a>
-                <a class="btn-icon" href={streamSlaHref(stream.id)} title="SLA" aria-label="SLA of {stream.name}">
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html slaIcon}
-                </a>
-                {#if $canWrite}
+              <td class="col-actions">
+                <div class="row-actions">
                   <button
-                    class="btn-icon btn-icon-power"
-                    class:off={!stream.enabled}
-                    title={disableHint(stream)}
-                    aria-label="{stream.enabled ? 'Disable' : 'Enable'} {stream.name}"
-                    disabled={togglingId === stream.id}
-                    onclick={() => void toggleEnabled(stream)}
+                    class="btn-icon"
+                    title={$canWrite ? 'Edit' : 'View'}
+                    aria-label="{$canWrite ? 'Edit' : 'View'} {stream.name}"
+                    onclick={() => void openDrawer(stream)}
                   >
                     <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html powerIcon}
+                    {@html $canWrite ? editIcon : viewIcon}
                   </button>
-                  <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {stream.name}" onclick={() => (deleting = stream)}>
+                  <a class="btn-icon" href={streamLogsHref(stream.id)} title="Access log" aria-label="Access log of {stream.name}">
                     <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html trashIcon}
-                  </button>
-                {/if}
+                    {@html logsIcon}
+                  </a>
+                  <a class="btn-icon" href={streamSlaHref(stream.id)} title="SLA" aria-label="SLA of {stream.name}">
+                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                    {@html slaIcon}
+                  </a>
+                  {#if $canWrite}
+                    <button
+                      class="btn-icon btn-icon-power"
+                      class:off={!stream.enabled}
+                      title={disableHint(stream)}
+                      aria-label="{stream.enabled ? 'Disable' : 'Enable'} {stream.name}"
+                      disabled={togglingId === stream.id}
+                      onclick={() => void toggleEnabled(stream)}
+                    >
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html powerIcon}
+                    </button>
+                    <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {stream.name}" onclick={() => (deleting = stream)}>
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html trashIcon}
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
           {/each}
@@ -484,6 +486,5 @@
   .enabled-indicator { color: var(--color-text-muted); }
   .enabled-indicator.on { color: var(--color-green); }
   tr.row-disabled td { opacity: 0.7; }
-  .actions { display: flex; gap: var(--space-1); flex-wrap: wrap; }
   .btn-sm { padding: var(--space-1) var(--space-2); font-size: var(--text-sm); text-decoration: none; }
 </style>

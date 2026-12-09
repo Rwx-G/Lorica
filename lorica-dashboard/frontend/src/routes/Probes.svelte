@@ -215,7 +215,7 @@
             <th>Interval</th>
             <th>Timeout</th>
             <th>Status</th>
-            <th>Actions</th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -236,21 +236,23 @@
                   <span class="status-over-cap" title="Enabled, but beyond the maximum number of active probes (Settings): this node does not run it">Not running</span>
                 {/if}
               </td>
-              <td class="actions">
-                <button class="btn-icon" onclick={() => showHistory(p)} title="History" aria-label="History">
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html historyIcon}
-                </button>
-                {#if $canWrite}
-                  <button class="btn-icon" onclick={() => openEditForm(p)} title="Edit" aria-label="Edit">
+              <td class="col-actions">
+                <div class="row-actions">
+                  <button class="btn-icon" onclick={() => showHistory(p)} title="History" aria-label="History">
                     <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html editIcon}
+                    {@html historyIcon}
                   </button>
-                  <button class="btn-icon btn-icon-danger" onclick={() => (deletingProbe = p)} title="Delete" aria-label="Delete">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html trashIcon}
-                  </button>
-                {/if}
+                  {#if $canWrite}
+                    <button class="btn-icon" onclick={() => openEditForm(p)} title="Edit" aria-label="Edit">
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html editIcon}
+                    </button>
+                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingProbe = p)} title="Delete" aria-label="Delete">
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html trashIcon}
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
           {/each}

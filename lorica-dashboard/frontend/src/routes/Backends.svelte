@@ -602,7 +602,7 @@
             <th bind:this={usedByHeader}>Used by</th>
             <th>Connections</th>
             <th>EWMA</th>
-            <th>Actions</th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         {#each filteredBackends as b (b.id)}
@@ -664,29 +664,31 @@
               </td>
               <td class="mono">{b.active_connections}</td>
               <td class="mono">{b.ewma_score_us > 0 ? `${(b.ewma_score_us / 1000).toFixed(1)}ms` : '-'}</td>
-              <td class="actions">
-                {#if $canWrite}
-                  <button
-                    class="btn-icon"
-                    onclick={() => openEditForm(b)}
-                    title={b.managed_by ? managedEditHint(b.managed_by) : 'Edit'}
-                    aria-label="Edit {b.name || b.address}"
-                    disabled={!!b.managed_by}
-                  >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html editIcon}
-                  </button>
-                  <button
-                    class="btn-icon btn-icon-danger"
-                    onclick={() => openDeleteDialog(b)}
-                    title={b.managed_by ? managedDeleteHint(b.managed_by) : 'Delete'}
-                    aria-label="Delete {b.name || b.address}"
-                    disabled={!!b.managed_by}
-                  >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html trashIcon}
-                  </button>
-                {/if}
+              <td class="col-actions">
+                <div class="row-actions">
+                  {#if $canWrite}
+                    <button
+                      class="btn-icon"
+                      onclick={() => openEditForm(b)}
+                      title={b.managed_by ? managedEditHint(b.managed_by) : 'Edit'}
+                      aria-label="Edit {b.name || b.address}"
+                      disabled={!!b.managed_by}
+                    >
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html editIcon}
+                    </button>
+                    <button
+                      class="btn-icon btn-icon-danger"
+                      onclick={() => openDeleteDialog(b)}
+                      title={b.managed_by ? managedDeleteHint(b.managed_by) : 'Delete'}
+                      aria-label="Delete {b.name || b.address}"
+                      disabled={!!b.managed_by}
+                    >
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html trashIcon}
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
             {#if u}

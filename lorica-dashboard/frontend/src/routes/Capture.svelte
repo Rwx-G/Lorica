@@ -149,7 +149,7 @@
             <th>Remaining</th>
             <th>Expires</th>
             <th>Status</th>
-            <th>Actions</th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -164,20 +164,22 @@
               <td>{remainingBudget(rule)} / {rule.limits.max_captures}</td>
               <td title={new Date(rule.expires_at).toLocaleString()}>{formatTimeUntil(new Date(rule.expires_at), now)}</td>
               <td><span class="badge {status.cls}">{status.label}</span></td>
-              <td class="actions">
-                {#if $canWrite && rule.enabled}
-                  <button class="btn btn-secondary btn-sm" onclick={() => disable(rule)} aria-label="Disable {rule.name}">
-                    Disable
-                  </button>
-                {/if}
-                {#if $isSuperAdmin}
-                  <button class="btn btn-secondary btn-sm" onclick={() => openEdit(rule)} aria-label="Edit {rule.name}">
-                    Edit
-                  </button>
-                  <button class="btn btn-danger btn-sm" onclick={() => (deleting = rule)} aria-label="Delete {rule.name}">
-                    Delete
-                  </button>
-                {/if}
+              <td class="col-actions">
+                <div class="row-actions">
+                  {#if $canWrite && rule.enabled}
+                    <button class="btn btn-secondary btn-sm" onclick={() => disable(rule)} aria-label="Disable {rule.name}">
+                      Disable
+                    </button>
+                  {/if}
+                  {#if $isSuperAdmin}
+                    <button class="btn btn-secondary btn-sm" onclick={() => openEdit(rule)} aria-label="Edit {rule.name}">
+                      Edit
+                    </button>
+                    <button class="btn btn-danger btn-sm" onclick={() => (deleting = rule)} aria-label="Delete {rule.name}">
+                      Delete
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
           {/each}

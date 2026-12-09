@@ -112,7 +112,7 @@
         <th>Days Left</th>
         <th>Status</th>
         <th>Routes</th>
-        <th>Actions</th>
+        <th class="col-actions">Actions</th>
       </tr>
     </thead>
     <tbody>
@@ -152,85 +152,87 @@
               {/if}
             {/if}
           </td>
-          <td class="actions">
-            <button class="btn-icon" title="View details" aria-label="View details" onclick={() => onView(cert)}>
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html eyeIcon}
-            </button>
-            {#if $canWrite}
-              <button class="btn-icon" title="Edit" aria-label="Edit" onclick={() => onEdit(cert)}>
+          <td class="col-actions">
+            <div class="row-actions">
+              <button class="btn-icon" title="View details" aria-label="View details" onclick={() => onView(cert)}>
                 <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html editIcon}
+                {@html eyeIcon}
               </button>
-              {#if cert.is_acme}
-                <!-- A manual DNS-01 certificate renews by running the manual flow again, in place. -->
-                <button
-                  class="btn-icon"
-                  title={acmeRenewable(cert) ? 'Renew' : 'Renew via manual DNS-01'}
-                  aria-label={acmeRenewable(cert) ? 'Renew certificate' : 'Renew certificate via manual DNS-01'}
-                  onclick={() => onRenew(cert)}
-                  disabled={renewingId === cert.id}
-                >
+              {#if $canWrite}
+                <button class="btn-icon" title="Edit" aria-label="Edit" onclick={() => onEdit(cert)}>
                   <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html renewIcon}
+                  {@html editIcon}
                 </button>
-              {:else if cert.source === 'adcs' && adcsRenewable}
-                <button class="btn-icon" title="Renew now from AD CS" aria-label="Renew certificate from AD CS" onclick={() => onRenew(cert)} disabled={renewingId === cert.id}>
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html renewIcon}
-                </button>
-              {/if}
-              {#if cert.source === 'adcs' && adcsRevertable}
-                <button class="btn-icon" title="Revert to manual" aria-label="Revert to manual" onclick={() => onRevert(cert)}>
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html revertIcon}
-                </button>
-              {/if}
-            {/if}
-            <!--
-              Downloading is a read the server serves to an Operator on a
-              follower too (`follower_local_request` admits every GET), so
-              it follows the role rather than the node's read-only mode.
-            -->
-            {#if $canWriteRole}
-              <div class="download-menu-wrap">
-                <button
-                  class="btn-icon"
-                  title="Download PEM"
-                  aria-label="Download certificate"
-                  aria-haspopup="menu"
-                  aria-expanded={openMenuId === cert.id}
-                  onclick={() => toggleMenu(cert.id)}
-                >
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html downloadIcon}
-                </button>
-                {#if openMenuId === cert.id}
-                  {@const refusal = downloadRefusal(cert)}
-                  <div class="download-menu" role="menu">
-                    {#each DOWNLOAD_CHOICES as choice (choice.part)}
-                      {@const refused = downloadPartRefusal(cert, choice.part) !== null}
-                      <button
-                        role="menuitem"
-                        class:danger={choice.sensitive}
-                        disabled={refused}
-                        aria-describedby={refused ? `download-refusal-${cert.id}` : undefined}
-                        onclick={() => { onDownload(cert, choice.part); openMenuId = null; }}
-                      >{choice.label}</button>
-                    {/each}
-                    {#if refusal}
-                      <p class="download-refusal" id="download-refusal-{cert.id}" role="none" data-testid="download-refusal">{refusal}</p>
-                    {/if}
-                  </div>
+                {#if cert.is_acme}
+                  <!-- A manual DNS-01 certificate renews by running the manual flow again, in place. -->
+                  <button
+                    class="btn-icon"
+                    title={acmeRenewable(cert) ? 'Renew' : 'Renew via manual DNS-01'}
+                    aria-label={acmeRenewable(cert) ? 'Renew certificate' : 'Renew certificate via manual DNS-01'}
+                    onclick={() => onRenew(cert)}
+                    disabled={renewingId === cert.id}
+                  >
+                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                    {@html renewIcon}
+                  </button>
+                {:else if cert.source === 'adcs' && adcsRenewable}
+                  <button class="btn-icon" title="Renew now from AD CS" aria-label="Renew certificate from AD CS" onclick={() => onRenew(cert)} disabled={renewingId === cert.id}>
+                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                    {@html renewIcon}
+                  </button>
                 {/if}
-              </div>
-            {/if}
-            {#if $canWrite}
-              <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete" onclick={() => onDelete(cert)}>
-                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html trashIcon}
-              </button>
-            {/if}
+                {#if cert.source === 'adcs' && adcsRevertable}
+                  <button class="btn-icon" title="Revert to manual" aria-label="Revert to manual" onclick={() => onRevert(cert)}>
+                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                    {@html revertIcon}
+                  </button>
+                {/if}
+              {/if}
+              <!--
+                Downloading is a read the server serves to an Operator on a
+                follower too (`follower_local_request` admits every GET), so
+                it follows the role rather than the node's read-only mode.
+              -->
+              {#if $canWriteRole}
+                <div class="download-menu-wrap">
+                  <button
+                    class="btn-icon"
+                    title="Download PEM"
+                    aria-label="Download certificate"
+                    aria-haspopup="menu"
+                    aria-expanded={openMenuId === cert.id}
+                    onclick={() => toggleMenu(cert.id)}
+                  >
+                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                    {@html downloadIcon}
+                  </button>
+                  {#if openMenuId === cert.id}
+                    {@const refusal = downloadRefusal(cert)}
+                    <div class="download-menu" role="menu">
+                      {#each DOWNLOAD_CHOICES as choice (choice.part)}
+                        {@const refused = downloadPartRefusal(cert, choice.part) !== null}
+                        <button
+                          role="menuitem"
+                          class:danger={choice.sensitive}
+                          disabled={refused}
+                          aria-describedby={refused ? `download-refusal-${cert.id}` : undefined}
+                          onclick={() => { onDownload(cert, choice.part); openMenuId = null; }}
+                        >{choice.label}</button>
+                      {/each}
+                      {#if refusal}
+                        <p class="download-refusal" id="download-refusal-{cert.id}" role="none" data-testid="download-refusal">{refusal}</p>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+              {#if $canWrite}
+                <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete" onclick={() => onDelete(cert)}>
+                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                  {@html trashIcon}
+                </button>
+              {/if}
+            </div>
           </td>
         </tr>
       {/each}

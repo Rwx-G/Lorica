@@ -248,7 +248,7 @@
                 <th>Channel</th>
                 <th>Alert Types</th>
                 <th>Enabled</th>
-                <th>Actions</th>
+                <th class="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -260,15 +260,17 @@
                     <span class="settings-status-dot" class:enabled={nc.enabled} class:disabled={!nc.enabled}></span>
                     {nc.enabled ? 'Yes' : 'No'}
                   </td>
-                  <td class="settings-actions-cell">
-                    <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
-                    {#if $isSuperAdminRole}
-                      <button class="settings-btn-action settings-btn-test" onclick={() => handleTestNotif(nc.id)} disabled={testingNotif === nc.id}>Test</button>
-                    {/if}
-                    {#if $isSuperAdmin}
-                      <button class="settings-btn-action settings-btn-edit" onclick={() => openNotifEdit(nc)}>Edit</button>
-                      <button class="settings-btn-action settings-btn-delete" onclick={() => deletingNotif = nc}>Delete</button>
-                    {/if}
+                  <td class="col-actions">
+                    <div class="row-actions">
+                      <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
+                      {#if $isSuperAdminRole}
+                        <button class="settings-btn-action settings-btn-test" onclick={() => handleTestNotif(nc.id)} disabled={testingNotif === nc.id}>Test</button>
+                      {/if}
+                      {#if $isSuperAdmin}
+                        <button class="settings-btn-action settings-btn-edit" onclick={() => openNotifEdit(nc)}>Edit</button>
+                        <button class="settings-btn-action settings-btn-delete" onclick={() => deletingNotif = nc}>Delete</button>
+                      {/if}
+                    </div>
                   </td>
                 </tr>
               {/each}

@@ -787,7 +787,7 @@
               <th>Severity</th>
               <th>Description</th>
               <th>Pattern</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -798,13 +798,15 @@
                 <td><span class={severityClass(rule.severity)}>{rule.severity}/5</span></td>
                 <td>{rule.description}</td>
                 <td class="mono matched-value" title={rule.pattern}>{rule.pattern}</td>
-                <td>
-                  {#if $canWrite}
-                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingCustomRule = rule)} title="Delete" aria-label="Delete">
-                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html trashIcon}
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $canWrite}
+                      <button class="btn-icon btn-icon-danger" onclick={() => (deletingCustomRule = rule)} title="Delete" aria-label="Delete">
+                        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                        {@html trashIcon}
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}
@@ -994,7 +996,7 @@
                 <th>Reason</th>
                 <th>Banned</th>
                 <th>Expires In</th>
-                <th>Actions</th>
+                <th class="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -1012,14 +1014,16 @@
                   </td>
                   <td>{formatDuration(ban.banned_seconds_ago)} ago</td>
                   <td>{formatDuration(ban.remaining_seconds)}</td>
-                  <td>
-                    <!-- Follower-local on the server (`follower_local_request`): a ban is this node's in-memory state. -->
-                    {#if $canWriteRole}
-                      <button
-                        class="btn btn-danger btn-sm"
-                        onclick={() => (unbanningIp = ban.ip)}
-                      >Unban</button>
-                    {/if}
+                  <td class="col-actions">
+                    <div class="row-actions">
+                      <!-- Follower-local on the server (`follower_local_request`): a ban is this node's in-memory state. -->
+                      {#if $canWriteRole}
+                        <button
+                          class="btn btn-danger btn-sm"
+                          onclick={() => (unbanningIp = ban.ip)}
+                        >Unban</button>
+                      {/if}
+                    </div>
                   </td>
                 </tr>
               {/each}

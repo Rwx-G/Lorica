@@ -430,9 +430,28 @@ tbody tr:hover td {
   font-size: var(--text-sm);
 }
 
-/* Action buttons in tables */
+/* A row of buttons outside a table (a dialog's or a panel's). */
 .actions {
   display: flex;
+  gap: var(--space-1);
+}
+
+/* A table's action column, the last of every list: as narrow as its
+   buttons and flush right, so the actions sit at the table's right edge
+   on every page whatever the other columns hold. The cell stays a table
+   cell (a flex <td> is not one, and lost its row's alignment); the
+   buttons line up in the .row-actions inside it. */
+th.col-actions,
+td.col-actions {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
   gap: var(--space-1);
 }
 
@@ -814,6 +833,10 @@ tbody tr:hover td {
    from its content and scrolls inside .settings-table-wrap. */
 .settings-table-wide { table-layout: auto; }
 .settings-table-wide th:nth-child(n) { width: auto; }
+/* The action column keeps its shape (th.col-actions) in a settings
+   table: these selectors outweigh the generic ones above. */
+.settings-table th.col-actions { text-align: right; }
+.settings-table-wide th.col-actions { width: 1%; }
 .settings-table td {
   padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--color-border);
@@ -1099,11 +1122,6 @@ tbody tr:hover td {
 
 .settings-status-dot.disabled {
   background: var(--color-text-muted);
-}
-
-.settings-actions-cell {
-  display: flex;
-  gap: 0.5rem;
 }
 
 /* A field's own check, under it. */

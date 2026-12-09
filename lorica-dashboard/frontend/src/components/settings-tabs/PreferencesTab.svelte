@@ -133,7 +133,7 @@
               <tr>
                 <th>Key</th>
                 <th>Value</th>
-                <th>Actions</th>
+                <th class="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -158,10 +158,12 @@
                       {/if}
                     </select>
                   </td>
-                  <td class="settings-actions-cell">
-                    {#if $canWrite}
-                      <button class="settings-btn-action settings-btn-delete" onclick={() => deletingPref = pref}>Delete</button>
-                    {/if}
+                  <td class="col-actions">
+                    <div class="row-actions">
+                      {#if $canWrite}
+                        <button class="settings-btn-action settings-btn-delete" onclick={() => deletingPref = pref}>Delete</button>
+                      {/if}
+                    </div>
                   </td>
                 </tr>
               {/each}

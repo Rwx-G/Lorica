@@ -92,7 +92,7 @@
           <th>Minted by</th>
           <th>Expires</th>
           <th>State</th>
-          <th>Actions</th>
+          <th class="col-actions">Actions</th>
         </tr>
       </thead>
       <tbody>
@@ -105,10 +105,12 @@
             <td>{token.created_by}</td>
             <td class="mono">{token.expires_at}</td>
             <td><span class="badge {STATE_BADGE[tokenState]}">{tokenState}</span></td>
-            <td>
-              {#if tokenState === 'live'}
-                <button class="btn btn-danger" onclick={() => (withdrawing = token)}>Withdraw</button>
-              {/if}
+            <td class="col-actions">
+              <div class="row-actions">
+                {#if tokenState === 'live'}
+                  <button class="btn btn-danger" onclick={() => (withdrawing = token)}>Withdraw</button>
+                {/if}
+              </div>
             </td>
           </tr>
         {/each}

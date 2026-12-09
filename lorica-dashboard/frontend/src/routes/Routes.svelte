@@ -312,7 +312,7 @@
             <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('enabled')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('enabled'); }}>
               Enabled {sortColumn === 'enabled' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
             </th>
-            <th>Actions</th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -361,45 +361,47 @@
                   {route.enabled ? 'Yes' : 'No'}
                 </span>
               </td>
-              <td class="actions">
-                {#if $canWrite}
-                  <button
-                    class="btn-icon"
-                    title={route.managed_by ? managedEditHint(route.managed_by) : 'Edit'}
-                    aria-label="Edit {route.hostname}{route.path_prefix}"
-                    disabled={!!route.managed_by}
-                    onclick={() => openEditForm(route)}
-                  >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html editIcon}
-                  </button>
-                  <button
-                    class="btn-icon btn-icon-maintenance"
-                    class:active={route.maintenance_mode}
-                    title={route.managed_by ? managedEditHint(route.managed_by) : route.maintenance_mode ? 'Disable maintenance mode' : 'Enable maintenance mode (returns 503 to all requests)'}
-                    aria-label={route.maintenance_mode ? 'Disable maintenance' : 'Enable maintenance'}
-                    aria-pressed={route.maintenance_mode}
-                    disabled={togglingRouteId === route.id || !!route.managed_by}
-                    onclick={() => requestMaintenanceToggle(route)}
-                  >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html wrenchIcon}
-                  </button>
-                  <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {route.hostname}{route.path_prefix}" onclick={() => { deletingRoute = route; }}>
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html trashIcon}
-                  </button>
-                {:else}
-                  <button
-                    class="btn-icon"
-                    title="View"
-                    aria-label="View {route.hostname}{route.path_prefix}"
-                    onclick={() => openViewForm(route)}
-                  >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html viewIcon}
-                  </button>
-                {/if}
+              <td class="col-actions">
+                <div class="row-actions">
+                  {#if $canWrite}
+                    <button
+                      class="btn-icon"
+                      title={route.managed_by ? managedEditHint(route.managed_by) : 'Edit'}
+                      aria-label="Edit {route.hostname}{route.path_prefix}"
+                      disabled={!!route.managed_by}
+                      onclick={() => openEditForm(route)}
+                    >
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html editIcon}
+                    </button>
+                    <button
+                      class="btn-icon btn-icon-maintenance"
+                      class:active={route.maintenance_mode}
+                      title={route.managed_by ? managedEditHint(route.managed_by) : route.maintenance_mode ? 'Disable maintenance mode' : 'Enable maintenance mode (returns 503 to all requests)'}
+                      aria-label={route.maintenance_mode ? 'Disable maintenance' : 'Enable maintenance'}
+                      aria-pressed={route.maintenance_mode}
+                      disabled={togglingRouteId === route.id || !!route.managed_by}
+                      onclick={() => requestMaintenanceToggle(route)}
+                    >
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html wrenchIcon}
+                    </button>
+                    <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {route.hostname}{route.path_prefix}" onclick={() => { deletingRoute = route; }}>
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html trashIcon}
+                    </button>
+                  {:else}
+                    <button
+                      class="btn-icon"
+                      title="View"
+                      aria-label="View {route.hostname}{route.path_prefix}"
+                      onclick={() => openViewForm(route)}
+                    >
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html viewIcon}
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
           {/each}

@@ -280,7 +280,7 @@
               <th>Hostnames</th>
               <th>Expires</th>
               <th>Last used</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -314,15 +314,17 @@
                 </td>
                 <td class="text-muted">{formatDateTime(token.expires_at)}</td>
                 <td class="text-muted">{formatDateTime(token.last_used_at)}</td>
-                <td class="settings-actions-cell">
-                  {#if $isSuperAdmin && token.revoked_at === null}
-                    <button
-                      class="settings-btn-action settings-btn-delete"
-                      onclick={() => (revokingId = token.public_id)}
-                    >
-                      Revoke
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $isSuperAdmin && token.revoked_at === null}
+                      <button
+                        class="settings-btn-action settings-btn-delete"
+                        onclick={() => (revokingId = token.public_id)}
+                      >
+                        Revoke
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}

@@ -314,7 +314,7 @@
               <th>UA pattern</th>
               <th>Verification</th>
               <th>Enabled</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -333,11 +333,13 @@
                     <span>{c.enabled ? 'On' : 'Off'}</span>
                   </label>
                 </td>
-                <td class="settings-actions-cell">
-                  {#if $canWrite}
-                    <button class="settings-btn-action settings-btn-edit" onclick={() => openEdit(c)}>Edit</button>
-                    <button class="settings-btn-action settings-btn-delete" onclick={() => (deletingId = c.id)}>Delete</button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $canWrite}
+                      <button class="settings-btn-action settings-btn-edit" onclick={() => openEdit(c)}>Edit</button>
+                      <button class="settings-btn-action settings-btn-delete" onclick={() => (deletingId = c.id)}>Delete</button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}

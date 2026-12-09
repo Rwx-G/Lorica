@@ -488,7 +488,7 @@
             <th>RPS</th>
             <th>Duration</th>
             <th>Schedule</th>
-            <th>Actions</th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -502,26 +502,28 @@
               <td>{c.requests_per_second}</td>
               <td>{c.duration_s}s</td>
               <td class="mono small">{c.schedule_cron ? `${c.schedule_cron} (UTC)` : 'Manual'}</td>
-              <td class="actions">
-                {#if $canWriteRole}
-                  <button class="btn btn-small btn-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run this test'}>
-                    Run
-                  </button>
-                {/if}
-                {#if $canWrite}
-                  <button class="btn-icon" onclick={() => openEditForm(c)} title="Edit" aria-label="Edit">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html editIcon}
-                  </button>
-                  <button class="btn-icon" onclick={() => handleClone(c.id, c.name)} title="Clone" aria-label="Clone">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html cloneIcon}
-                  </button>
-                  <button class="btn-icon btn-icon-danger" onclick={() => (deletingConfig = c)} title="Delete" aria-label="Delete">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html trashIcon}
-                  </button>
-                {/if}
+              <td class="col-actions">
+                <div class="row-actions">
+                  {#if $canWriteRole}
+                    <button class="btn btn-small btn-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run this test'}>
+                      Run
+                    </button>
+                  {/if}
+                  {#if $canWrite}
+                    <button class="btn-icon" onclick={() => openEditForm(c)} title="Edit" aria-label="Edit">
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html editIcon}
+                    </button>
+                    <button class="btn-icon" onclick={() => handleClone(c.id, c.name)} title="Clone" aria-label="Clone">
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html cloneIcon}
+                    </button>
+                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingConfig = c)} title="Delete" aria-label="Delete">
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html trashIcon}
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
           {/each}

@@ -92,7 +92,7 @@
               <th>Recorded controls</th>
               <th>Released by</th>
               <th>Released</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -119,15 +119,17 @@
                 </td>
                 <td>{record.deleted_by}</td>
                 <td class="text-muted">{when(record.deleted_at)}</td>
-                <td class="settings-actions-cell">
-                  {#if $canWrite}
-                    <button
-                      class="settings-btn-action settings-btn-delete"
-                      onclick={() => (clearing = record)}
-                    >
-                      Clear
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $canWrite}
+                      <button
+                        class="settings-btn-action settings-btn-delete"
+                        onclick={() => (clearing = record)}
+                      >
+                        Clear
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}

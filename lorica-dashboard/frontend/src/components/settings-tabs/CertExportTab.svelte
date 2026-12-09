@@ -458,7 +458,7 @@
               <th>UID</th>
               <th>GID</th>
               <th>Created</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -468,16 +468,18 @@
                 <td>{acl.allowed_uid ?? '-'}</td>
                 <td>{acl.allowed_gid ?? '-'}</td>
                 <td><time datetime={acl.created_at}>{formatDateTime(acl.created_at, '-')}</time></td>
-                <td class="acl-row-actions">
-                  {#if $isSuperAdmin}
-                    <button
-                      type="button"
-                      class="settings-btn-action settings-btn-delete"
-                      onclick={() => (deletingAcl = acl)}
-                    >
-                      Delete
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $isSuperAdmin}
+                      <button
+                        type="button"
+                        class="settings-btn-action settings-btn-delete"
+                        onclick={() => (deletingAcl = acl)}
+                      >
+                        Delete
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}
@@ -541,7 +543,7 @@
               <th>Hostname</th>
               <th>Size</th>
               <th>Last modified</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -550,16 +552,18 @@
                 <td><code>{o.name}</code></td>
                 <td>{formatBytes(o.size_bytes)}</td>
                 <td>{formatDateTime(o.modified_at, '-')}</td>
-                <td class="acl-row-actions">
-                  {#if $isSuperAdmin}
-                    <button
-                      type="button"
-                      class="settings-btn-action settings-btn-delete"
-                      onclick={() => (deletingOrphan = o)}
-                    >
-                      Delete
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $isSuperAdmin}
+                      <button
+                        type="button"
+                        class="settings-btn-action settings-btn-delete"
+                        onclick={() => (deletingOrphan = o)}
+                      >
+                        Delete
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}
@@ -625,9 +629,6 @@
   }
   .acl-add-actions {
     margin-top: 0.5rem;
-  }
-  .acl-row-actions {
-    text-align: right;
   }
   .acl-empty {
     font-size: var(--text-md);

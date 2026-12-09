@@ -192,7 +192,7 @@
                 <th>Name</th>
                 <th>Type</th>
                 <th>Created</th>
-                <th>Actions</th>
+                <th class="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -201,17 +201,19 @@
                   <td>{dp.name}</td>
                   <td class="settings-capitalize">{dp.provider_type}</td>
                   <td class="mono">{formatDate(dp.created_at)}</td>
-                  <td class="settings-actions-cell">
-                    <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
-                    {#if $isSuperAdminRole}
-                      <button class="settings-btn-action settings-btn-test" onclick={() => handleTestDnsProvider(dp.id)} disabled={testingDnsProvider === dp.id}>
-                        {testingDnsProvider === dp.id ? 'Testing...' : 'Test'}
-                      </button>
-                    {/if}
-                    {#if $isSuperAdmin}
-                      <button class="settings-btn-action settings-btn-edit" onclick={() => openDnsProviderEdit(dp)}>Edit</button>
-                      <button class="settings-btn-action settings-btn-delete" onclick={() => deletingDnsProvider = dp}>Delete</button>
-                    {/if}
+                  <td class="col-actions">
+                    <div class="row-actions">
+                      <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
+                      {#if $isSuperAdminRole}
+                        <button class="settings-btn-action settings-btn-test" onclick={() => handleTestDnsProvider(dp.id)} disabled={testingDnsProvider === dp.id}>
+                          {testingDnsProvider === dp.id ? 'Testing...' : 'Test'}
+                        </button>
+                      {/if}
+                      {#if $isSuperAdmin}
+                        <button class="settings-btn-action settings-btn-edit" onclick={() => openDnsProviderEdit(dp)}>Edit</button>
+                        <button class="settings-btn-action settings-btn-delete" onclick={() => deletingDnsProvider = dp}>Delete</button>
+                      {/if}
+                    </div>
                   </td>
                 </tr>
               {/each}
