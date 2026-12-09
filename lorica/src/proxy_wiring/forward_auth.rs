@@ -412,8 +412,11 @@ pub(crate) async fn run_forward_auth_keyed(
     let mut builder = client
         .get(&cfg.address)
         .timeout(Duration::from_millis(cfg.timeout_ms as u64));
+    // As bytes: `X-Forwarded-Uri` carries the request target, which may
+    // hold UTF-8, and `http` refuses that in a value built from a string
+    // since 1.6, which failed the sub-request and so the request.
     for (name, value) in &headers_out {
-        builder = builder.header(name, value);
+        builder = builder.header(name, value.as_bytes());
     }
 
     let resp = match builder.send().await {

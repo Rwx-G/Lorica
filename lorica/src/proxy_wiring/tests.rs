@@ -3541,6 +3541,53 @@ async fn test_run_forward_auth_timeout_is_fail_closed() {
 }
 
 #[tokio::test]
+async fn a_request_target_outside_ascii_reaches_the_auth_service_as_its_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (head_tx, head_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = head_tx.send(head);
+    });
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec![],
+        verdict_cache_ttl_ms: 0,
+    };
+    let req = fauth_req("GET", "/café?q=é", &[("host", "app.example.com")]);
+
+    let outcome = run_forward_auth(&cfg, &req, None, "http").await;
+
+    assert!(
+        matches!(outcome, ForwardAuthOutcome::Allow { .. }),
+        "expected Allow, got {outcome:?}"
+    );
+    let head = head_rx.await.expect("the auth service saw the request");
+    let expected: &[u8] = "\r\nx-forwarded-uri: /café?q=é\r\n".as_bytes();
+    assert!(
+        head.to_ascii_lowercase()
+            .windows(expected.len())
+            .any(|w| w == expected.to_ascii_lowercase()),
+        "head was {:?}",
+        String::from_utf8_lossy(&head)
+    );
+}
+
+#[tokio::test]
 async fn test_run_forward_auth_unreachable_is_fail_closed() {
     // Bind a port, immediately drop the listener -> next connect
     // gets refused. Must fail closed, NOT bypass auth.

@@ -35,6 +35,7 @@ use lorica_http::ResponseHeader;
 use lorica_proxy::Session;
 use tracing::{debug, info, warn};
 
+use super::filters::ascii_location;
 use crate::bot::{
     route_id_bytes, BotEngine, Pending, PendingEntry, BOT_CAPTCHA_PATH_PREFIX, BOT_SOLVE_PATH,
     VERDICT_COOKIE_NAME,
@@ -177,7 +178,7 @@ pub async fn handle_solve(
     );
 
     let mut header = ResponseHeader::build(302, None)?;
-    header.insert_header("Location", entry.return_url.clone())?;
+    header.insert_header("Location", &*ascii_location(&entry.return_url))?;
     header.insert_header("Set-Cookie", set_cookie)?;
     header.insert_header("Cache-Control", "no-store")?;
     header.insert_header("Content-Length", "0")?;

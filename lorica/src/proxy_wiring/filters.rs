@@ -13,6 +13,7 @@
 //! shared terminal-response helper (`write_error_response`) and the
 //! WAF event persistence helpers they depend on.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -243,6 +244,35 @@ pub(crate) fn build_redirect_location(
     let query_suffix = req_query.map(|q| format!("?{q}")).unwrap_or_default();
     let base = target.trim_end_matches('/');
     format!("{base}{req_path}{query_suffix}")
+}
+
+/// `location` with every byte outside visible ASCII percent-encoded, the
+/// form a `Location` header carries.
+///
+/// A redirect target can hold UTF-8: a request path may (the parser
+/// keeps a UTF-8 target), and so may a `redirect_to` the API accepted.
+/// `http` refuses such text in a header value built from a string since
+/// 1.6, which failed the redirect. A URI is ASCII (RFC 3986), and this
+/// is the form a browser gives the raw text itself (the WHATWG URL
+/// serializer), host included, so the client lands where it did when
+/// the bytes went out raw. `%` is left alone, so what was already
+/// encoded stays as it was. The result is always a valid header value.
+pub(crate) fn ascii_location(location: &str) -> Cow<'_, str> {
+    if location.bytes().all(|b| b.is_ascii_graphic()) {
+        return Cow::Borrowed(location);
+    }
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(location.len() + 16);
+    for b in location.bytes() {
+        if b.is_ascii_graphic() {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX_DIGITS[usize::from(b >> 4)]));
+            encoded.push(char::from(HEX_DIGITS[usize::from(b & 0x0F)]));
+        }
+    }
+    Cow::Owned(encoded)
 }
 
 /// Where an ACME CA fetches an HTTP-01 challenge token (RFC 8555
@@ -843,7 +873,7 @@ impl LoricaProxy {
                 let redir_query = req.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
                 let location = format!("https://{redir_host}{redir_path}{redir_query}");
                 let mut header = lorica_http::ResponseHeader::build(301, None)?;
-                header.insert_header("Location", &location)?;
+                header.insert_header("Location", &*ascii_location(&location))?;
                 session
                     .write_response_header(Box::new(header), true)
                     .await?;
@@ -859,7 +889,7 @@ impl LoricaProxy {
                 let scheme = ctx.forwarded_proto.unwrap_or("https");
                 let location = format!("{scheme}://{target}{redir_path}{redir_query}");
                 let mut header = lorica_http::ResponseHeader::build(301, None)?;
-                header.insert_header("Location", &location)?;
+                header.insert_header("Location", &*ascii_location(&location))?;
                 session
                     .write_response_header(Box::new(header), true)
                     .await?;
@@ -1597,7 +1627,7 @@ impl LoricaProxy {
                     ctx.path_rule_literal_redirect,
                 );
                 let mut header = lorica_http::ResponseHeader::build(status, None)?;
-                header.insert_header("Location", &location)?;
+                header.insert_header("Location", &*ascii_location(&location))?;
                 session
                     .write_response_header(Box::new(header), true)
                     .await?;
@@ -1641,7 +1671,7 @@ impl LoricaProxy {
                 ctx.path_rule_literal_redirect,
             );
             let mut header = lorica_http::ResponseHeader::build(301, None)?;
-            header.insert_header("Location", &location)?;
+            header.insert_header("Location", &*ascii_location(&location))?;
             session
                 .write_response_header(Box::new(header), true)
                 .await?;
@@ -2650,6 +2680,32 @@ mod tests {
     use super::*;
     use ipnet::IpNet;
     use regex::Regex;
+
+    #[test]
+    fn an_ascii_location_is_left_as_it_is() {
+        let location = "https://example.com/a%20b?q=1&r=%C3%A9#frag";
+        assert!(matches!(ascii_location(location), Cow::Borrowed(l) if l == location));
+    }
+
+    #[test]
+    fn a_location_outside_ascii_is_percent_encoded_byte_by_byte() {
+        assert_eq!(
+            ascii_location("https://exämple.com/café?q=é"),
+            "https://ex%C3%A4mple.com/caf%C3%A9?q=%C3%A9"
+        );
+        assert_eq!(ascii_location("/a b\t\u{7f}"), "/a%20b%09%7F");
+    }
+
+    #[test]
+    fn every_encoded_location_is_a_header_value_built_from_a_string() {
+        for location in ["https://exämple.com/café", "/\u{1}\u{1f}x", "/💯 100"] {
+            let encoded = ascii_location(location);
+            assert!(
+                http::HeaderValue::from_str(&encoded).is_ok(),
+                "{location:?} encoded as {encoded:?}"
+            );
+        }
+    }
 
     #[test]
     fn an_acme_challenge_is_one_under_both_readings() {

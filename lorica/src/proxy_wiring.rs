@@ -2403,8 +2403,11 @@ impl ProxyHttp for LoricaProxy {
             .collect();
         let remove_headers: Vec<String> = route.proxy_headers_remove.clone();
 
+        // As bytes: the API accepts UTF-8 in a configured value, and
+        // `http`'s string conversions refuse anything outside visible
+        // ASCII since 1.6, which would drop the header here.
         for (name, value) in custom_headers {
-            let _ = upstream_request.insert_header(name, value);
+            let _ = upstream_request.insert_header(name, value.as_bytes());
         }
         for name in remove_headers {
             upstream_request.remove_header(&name);
@@ -2430,8 +2433,10 @@ impl ProxyHttp for LoricaProxy {
         // bot's value also replaces rather than augments any client value.
         upstream_request.remove_header("X-Lorica-Verified-Bot");
         upstream_request.remove_header("X-Lorica-Bot-Verification");
+        // As bytes: a custom crawler's name may hold UTF-8, which
+        // `http`'s string conversions refuse since 1.6.
         for (name, value) in &ctx.ai_bot_inject {
-            let _ = upstream_request.insert_header(name.clone(), value);
+            let _ = upstream_request.insert_header(name.clone(), value.as_bytes());
         }
 
         Ok(())
@@ -2617,8 +2622,11 @@ impl ProxyHttp for LoricaProxy {
         for name in headers_to_remove {
             upstream_response.remove_header(&name);
         }
+        // As bytes: a route's response headers and a custom security
+        // preset may hold UTF-8, which `http`'s string conversions
+        // refuse since 1.6.
         for (name, value) in headers_to_set {
-            let _ = upstream_response.insert_header(name, value);
+            let _ = upstream_response.insert_header(name, value.as_bytes());
         }
         // Added to the upstream's own `Vary`, never in place of it.
         if vary_on_origin
