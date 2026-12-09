@@ -601,6 +601,11 @@ describe('Certificates New Certificate menu', () => {
     expect(menuChoices()).toEqual(["Let's Encrypt (ACME) Recommended", 'AD CS', 'Self-signed', 'Upload PEM']);
     expect(screen.getAllByRole('menuitem')[0]).toHaveClass('recommended');
     expect(screen.getAllByRole('menuitem')[0]).toHaveFocus();
+    // A rule parts the issuing authorities from what the operator makes or brings.
+    const menu = screen.getByRole('menu');
+    const separator = within(menu).getByRole('separator');
+    expect(separator.previousElementSibling).toHaveAccessibleName(/^AD CS/);
+    expect(separator.nextElementSibling).toHaveAccessibleName(/^Self-signed/);
   });
 
   it('opens the form each choice names', async () => {
