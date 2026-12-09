@@ -27,6 +27,7 @@
     type StreamRates,
   } from '../lib/streams';
   import { showToast } from '../lib/toast';
+  import Icon from '../components/Icon.svelte';
 
   /** As on the System page: the live counters move every 5 s. */
   const REFRESH_MS = 5000;
@@ -389,16 +390,13 @@
                     aria-label="{$canWrite ? 'Edit' : 'View'} {stream.name}"
                     onclick={() => void openDrawer(stream)}
                   >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html $canWrite ? editIcon : viewIcon}
+                    <Icon name={$canWrite ? 'edit' : 'eye'} />
                   </button>
                   <a class="btn-icon" href={streamLogsHref(stream.id)} title="Access log" aria-label="Access log of {stream.name}">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html logsIcon}
+                    <Icon name="list" />
                   </a>
                   <a class="btn-icon" href={streamSlaHref(stream.id)} title="SLA" aria-label="SLA of {stream.name}">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html slaIcon}
+                    <Icon name="activity" />
                   </a>
                   {#if $canWrite}
                     <button
@@ -409,12 +407,10 @@
                       disabled={togglingId === stream.id}
                       onclick={() => void toggleEnabled(stream)}
                     >
-                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html powerIcon}
+                      <Icon name="power" />
                     </button>
                     <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {stream.name}" onclick={() => (deleting = stream)}>
-                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html trashIcon}
+                      <Icon name="trash" />
                     </button>
                   {/if}
                 </div>
@@ -449,12 +445,6 @@
 <script lang="ts" module>
   // The logs and SLA icons are the navigation's own, so a row's link
   // shows the page it leads to.
-  const editIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
-  const viewIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
-  const logsIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>';
-  const slaIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>';
-  const powerIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>';
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
 </script>
 
 <style>

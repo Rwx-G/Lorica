@@ -11,11 +11,12 @@
   import Step2Analysis from './nginx-wizard/Step2Analysis.svelte';
   import Step3Preview from './nginx-wizard/Step3Preview.svelte';
   import Step4Results from './nginx-wizard/Step4Results.svelte';
-  import { CHECK_ICON, CLOSE_ICON, WIZARD_STEP_LABELS } from './nginx-wizard/maps';
+  import { WIZARD_STEP_LABELS } from './nginx-wizard/maps';
   import type { ApplyResult, BackendCheck, CertEntry, IncludeEntry } from './nginx-wizard/types';
   import { importedBackendTls, runImport } from './nginx-wizard/import-pipeline';
   import { isSuperAdmin } from '../lib/auth';
   import './nginx-wizard/wizard.css';
+  import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
@@ -209,8 +210,7 @@
       <div class="wizard-header">
         <h2>Import from Nginx</h2>
         <button class="wizard-close" onclick={handleClose} aria-label="Close">
-          <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-          {@html CLOSE_ICON}
+          <Icon name="x" size={20} />
         </button>
       </div>
 
@@ -221,8 +221,7 @@
           <div class="stepper-item" class:active={step === stepNum} class:completed={step > stepNum}>
             <div class="stepper-circle">
               {#if step > stepNum}
-                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html CHECK_ICON}
+                <Icon name="check" size={14} strokeWidth={3} />
               {:else}
                 {stepNum}
               {/if}

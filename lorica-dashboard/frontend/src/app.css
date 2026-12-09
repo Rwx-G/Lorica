@@ -484,6 +484,16 @@ td.col-actions {
   color: var(--color-red);
 }
 
+/* A managed row keeps its action buttons visible but inert, so the
+   operator reads the tooltip instead of wondering where Edit went. */
+.btn-icon:disabled,
+.btn-icon:disabled:hover {
+  opacity: 0.4;
+  cursor: not-allowed;
+  background: none;
+  color: var(--color-text-muted);
+}
+
 /* A table cell's name that opens its detail view */
 .link-btn {
   background: none;

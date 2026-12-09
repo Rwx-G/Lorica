@@ -3,6 +3,7 @@
   import type { BackendResponse } from '../../lib/api';
   import BackendCheckboxList from '../BackendCheckboxList.svelte';
   import { validateHttpHeaderName, validateRegex } from '../../lib/validators';
+  import Icon from '../Icon.svelte';
 
   /**
    * Compute per-field errors for a given header rule. Returns `null`
@@ -175,16 +176,13 @@
           {#if errs.value}<span class="field-error" role="alert">Regex value: {errs.value}</span>{/if}
           <div class="rule-header-right">
             <button class="btn-icon" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}>
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html upIcon}
+              <Icon name="chevron-up" size={14} />
             </button>
             <button class="btn-icon" title="Move down" aria-label="Move down" disabled={index === form.header_rules.length - 1} onclick={() => moveDown(index)}>
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html downIcon}
+              <Icon name="chevron-down" size={14} />
             </button>
             <button class="btn-icon btn-expand" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}>
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html expandedIndex === index ? collapseIcon : expandIcon}
+              <Icon name={expandedIndex === index ? 'minus' : 'plus'} size={14} strokeWidth={2.5} />
             </button>
             {#if pendingRemoveIndex === index}
               <button
@@ -200,8 +198,7 @@
                 aria-label="Remove"
                 onclick={() => requestRemove(index)}
               >
-                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html deleteIcon}
+                <Icon name="x" size={14} />
               </button>
             {/if}
           </div>
@@ -228,14 +225,6 @@
     {/each}
   {/if}
 </div>
-
-<script lang="ts" module>
-  const upIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>';
-  const downIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
-  const deleteIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-  const expandIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-  const collapseIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-</script>
 
 <style>
   .tab-content { display: flex; flex-direction: column; gap: 0; }

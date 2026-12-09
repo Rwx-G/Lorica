@@ -6,6 +6,7 @@
   import { showToast } from '../lib/toast';
   import { canReadFleet, canWrite, canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import { ALL_AUDIT_CHAINS, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
+  import Icon from '../components/Icon.svelte';
 
   /**
    * The events table. On a control plane showing followers the rows
@@ -802,8 +803,7 @@
                   <div class="row-actions">
                     {#if $canWrite}
                       <button class="btn-icon btn-icon-danger" onclick={() => (deletingCustomRule = rule)} title="Delete" aria-label="Delete">
-                        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                        {@html trashIcon}
+                        <Icon name="trash" />
                       </button>
                     {/if}
                   </div>
@@ -1255,7 +1255,6 @@
   /** How often the page re-reads the WAF counters alone. */
   export const STATS_REFRESH_MS = 30000;
 
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
 </script>
 
 <style>

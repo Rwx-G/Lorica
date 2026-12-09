@@ -21,6 +21,7 @@
   } from '../lib/cluster';
   import { BIND_STATE_BADGE, nodeStreamRows, streamEndpoint, unboundCounts } from '../lib/streams';
   import { showToast } from '../lib/toast';
+  import Icon from '../components/Icon.svelte';
 
   /** How often the roster refreshes while the page is open. */
   const REFRESH_MS = 10_000;
@@ -563,7 +564,7 @@
     <header class="drawer-header">
       <h2>{node.name}</h2>
       <button class="btn-icon" title="Close" aria-label="Close" onclick={() => (selected = null)}>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <Icon name="x" size={18} />
       </button>
     </header>
 

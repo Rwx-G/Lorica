@@ -21,6 +21,7 @@
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
+  import Icon from '../components/Icon.svelte';
 
   let probes: ProbeConfigResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
@@ -239,17 +240,14 @@
               <td class="col-actions">
                 <div class="row-actions">
                   <button class="btn-icon" onclick={() => showHistory(p)} title="History" aria-label="History">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html historyIcon}
+                    <Icon name="clock" />
                   </button>
                   {#if $canWrite}
                     <button class="btn-icon" onclick={() => openEditForm(p)} title="Edit" aria-label="Edit">
-                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html editIcon}
+                      <Icon name="edit" />
                     </button>
                     <button class="btn-icon btn-icon-danger" onclick={() => (deletingProbe = p)} title="Delete" aria-label="Delete">
-                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html trashIcon}
+                      <Icon name="trash" />
                     </button>
                   {/if}
                 </div>
@@ -388,12 +386,6 @@
     </div>
   {/if}
 </div>
-
-<script lang="ts" module>
-  const historyIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
-  const editIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-</script>
 
 <style>
   .probes-page { max-width: none; }

@@ -36,6 +36,7 @@
   import { managedDeleteHint, managedEditHint } from '../lib/managed-by';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
+  import Icon from '../components/Icon.svelte';
 
   let backends: BackendResponse[] = $state([]);
   // The routes and streams each backend serves (Story 12.10 D-j), joined
@@ -655,7 +656,7 @@
                     aria-label="Used by {b.name || b.address}: {usageTitle(u)}"
                     onclick={() => (usageExpanded[b.id] = !expanded)}
                   >
-                    <svg class="chevron" class:open={expanded} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18" /></svg>
+                    <span class="chevron" class:open={expanded}><Icon name="chevron-right" size={12} strokeWidth={2.5} /></span>
                     {usageTitle(u)}
                   </button>
                 {:else}
@@ -674,8 +675,7 @@
                       aria-label="Edit {b.name || b.address}"
                       disabled={!!b.managed_by}
                     >
-                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html editIcon}
+                      <Icon name="edit" />
                     </button>
                     <button
                       class="btn-icon btn-icon-danger"
@@ -684,8 +684,7 @@
                       aria-label="Delete {b.name || b.address}"
                       disabled={!!b.managed_by}
                     >
-                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html trashIcon}
+                      <Icon name="trash" />
                     </button>
                   {/if}
                 </div>
@@ -915,11 +914,6 @@
   {/if}
 </div>
 
-<script lang="ts" module>
-  const editIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-</script>
-
 <style>
   .backends-page { max-width: none; }
   .badge-lifecycle { display: inline-block; margin-left: var(--space-1); padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-orange-subtle); color: var(--color-orange-text); }
@@ -931,8 +925,6 @@
   .checkbox-row .checkbox-item { white-space: nowrap; }
   /* A managed row keeps its action buttons visible but inert, so the
      operator reads the tooltip instead of wondering where Edit went. */
-  .btn-icon:disabled { opacity: 0.4; cursor: not-allowed; }
-  .btn-icon:disabled:hover { background: none; color: var(--color-text-muted); }
   .template-bytes { margin-bottom: var(--space-4); }
   .template-bytes code { font-family: var(--font-mono, monospace); }
   .exchange { border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); margin: 0 0 var(--space-4); }
@@ -949,7 +941,7 @@
   .usage-toggle { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0; border: none; background: none; color: inherit; font: inherit; white-space: nowrap; cursor: pointer; }
   .usage-toggle:hover { color: var(--color-primary); }
   .usage-toggle:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; border-radius: var(--radius-sm); }
-  .chevron { flex: none; transition: transform var(--transition-base); }
+  .chevron { display: inline-flex; flex: none; transition: transform var(--transition-base); }
   .chevron.open { transform: rotate(90deg); }
   .usage-row td { padding: 0; }
   /* Rows animate from 0fr to 1fr: the panel opens to its content's

@@ -11,6 +11,7 @@
   } from '../../lib/cert-usage';
   import { downloadPartRefusal } from '../../lib/adcs-issuance';
   import { CERTIFICATE_SOURCE_LABELS } from '../../lib/adcs.generated';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     certificates: CertificateResponse[];
@@ -94,12 +95,6 @@
     ok: 'var(--color-green)',
   } as const;
 
-  const eyeIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
-  const editIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-  const renewIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>';
-  const revertIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
-  const downloadIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 </script>
 
 <div class="table-wrapper">
@@ -155,13 +150,11 @@
           <td class="col-actions">
             <div class="row-actions">
               <button class="btn-icon" title="View details" aria-label="View details" onclick={() => onView(cert)}>
-                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html eyeIcon}
+                <Icon name="eye" />
               </button>
               {#if $canWrite}
                 <button class="btn-icon" title="Edit" aria-label="Edit" onclick={() => onEdit(cert)}>
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html editIcon}
+                  <Icon name="edit" />
                 </button>
                 {#if cert.is_acme}
                   <!-- A manual DNS-01 certificate renews by running the manual flow again, in place. -->
@@ -172,19 +165,16 @@
                     onclick={() => onRenew(cert)}
                     disabled={renewingId === cert.id}
                   >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html renewIcon}
+                    <Icon name="rotate-cw" />
                   </button>
                 {:else if cert.source === 'adcs' && adcsRenewable}
                   <button class="btn-icon" title="Renew now from AD CS" aria-label="Renew certificate from AD CS" onclick={() => onRenew(cert)} disabled={renewingId === cert.id}>
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html renewIcon}
+                    <Icon name="rotate-cw" />
                   </button>
                 {/if}
                 {#if cert.source === 'adcs' && adcsRevertable}
                   <button class="btn-icon" title="Revert to manual" aria-label="Revert to manual" onclick={() => onRevert(cert)}>
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html revertIcon}
+                    <Icon name="corner-up-left" />
                   </button>
                 {/if}
               {/if}
@@ -203,8 +193,7 @@
                     aria-expanded={openMenuId === cert.id}
                     onclick={() => toggleMenu(cert.id)}
                   >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html downloadIcon}
+                    <Icon name="download" />
                   </button>
                   {#if openMenuId === cert.id}
                     {@const refusal = downloadRefusal(cert)}
@@ -228,8 +217,7 @@
               {/if}
               {#if $canWrite}
                 <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete" onclick={() => onDelete(cert)}>
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html trashIcon}
+                  <Icon name="trash" />
                 </button>
               {/if}
             </div>
