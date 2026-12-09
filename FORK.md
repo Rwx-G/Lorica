@@ -731,6 +731,30 @@ lives in.
   `lorica-core/tests/utils/tls_backend.rs`. On an upstream sync, a
   verifier or configuration an incoming hunk builds in `connect` goes
   through `verifying_config` or `server_verifier`.
+- **`lorica-core`, the backend connector derives a peer's configuration
+  once per distinct settings (v1.11.1).** Sites:
+  `lorica-core/src/connectors/tls/rustls/mod.rs`
+  (`TlsConnector::client_config`, the `derived` map of `Verification`,
+  `MAX_DERIVED_CONFIGS`, and the session store `derive_config` shares).
+  Upstream derives the configuration on every connection, and rustls
+  resumes a session only under the verifier and client certificate that
+  stored it, so a peer whose settings get a verifier of their own never
+  resumed: in Lorica, a backend with `tls_skip_verify` and the HTTP
+  health check of a TLS backend. The connector keeps each derived
+  configuration under its `DerivedConfigKey` (the peer's CA list, client
+  certificate and key, ALPN, whether it sends SNI, and the two checks),
+  at most `MAX_DERIVED_CONFIGS` of them, and starts over when that is
+  reached; they share the session store of the connector's own
+  configuration, which rustls bounds. The map belongs to the CRL
+  generation, so a reload starts over with new configurations and an
+  empty session store: rustls does not check a certificate again on
+  resumption, and a session from before the reload would outlive the
+  revocation. Tests: `an_unverified_backend_resumes` and the resumption
+  step of `a_crl_reload_reaches_derived_configurations` in
+  `lorica-core/tests/tls_connector_verification.rs`, and in the
+  connector's unit tests `a_per_peer_ca_list_resumes_only_under_itself`,
+  `derived_configurations_are_shared_per_settings_and_crl_generation` and
+  `the_derived_configurations_stay_bounded`.
 
 ## Upstream sync record
 

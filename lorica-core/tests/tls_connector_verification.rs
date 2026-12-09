@@ -90,8 +90,9 @@ async fn a_revoked_backend_is_refused_without_the_hostname_check() {
     );
 }
 
-/// A CRL reload reaches the configurations derived for a peer: after it,
-/// a certificate the new CRL revokes is refused.
+/// A CRL reload reaches the configurations derived for a peer and the
+/// sessions they stored: after it, a certificate the new CRL revokes is
+/// refused, though a session for it was cached.
 #[tokio::test]
 async fn a_crl_reload_reaches_derived_configurations() {
     let ca = Authority::new("Test CA");
@@ -105,6 +106,11 @@ async fn a_crl_reload_reaches_derived_configurations() {
     assert_eq!(
         exchange(&mut backend, &connector, &no_hostname_check).await,
         Ok(HandshakeKind::Full)
+    );
+    assert_eq!(
+        exchange(&mut backend, &connector, &no_hostname_check).await,
+        Ok(HandshakeKind::Resumed),
+        "the session is cached before the reload"
     );
 
     std::fs::write(&crl_file, ca.crl(&[7])).expect("test setup: the new CRL");
@@ -145,5 +151,28 @@ async fn a_crl_reload_keeps_the_client_certificate() {
     assert!(
         outcome.is_ok(),
         "the client certificate survives the reload: {outcome:?}"
+    );
+}
+
+/// A backend with certificate verification off (`tls_skip_verify`)
+/// resumes its sessions. Upstream built that path's verifier per
+/// connection, and rustls resumes a session only under the verifier
+/// that stored it.
+#[tokio::test]
+async fn an_unverified_backend_resumes() {
+    let ca = Authority::new("Test CA");
+    let connector = connector(None, None);
+    let mut backend = Backend::start(&ca.leaf(7), None).await;
+    let mut unverified = peer(&backend, BACKEND_NAME);
+    unverified.options.verify_cert = false;
+    unverified.options.verify_hostname = false;
+
+    assert_eq!(
+        exchange(&mut backend, &connector, &unverified).await,
+        Ok(HandshakeKind::Full)
+    );
+    assert_eq!(
+        exchange(&mut backend, &connector, &unverified).await,
+        Ok(HandshakeKind::Resumed)
     );
 }

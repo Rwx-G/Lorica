@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use log::debug;
@@ -57,6 +58,12 @@ impl Connector {
 /// Interval between CRL file change checks (seconds).
 const CRL_CHECK_INTERVAL_SECS: u64 = 60;
 
+/// Lorica: the most configurations one [`Verification`] derives for
+/// peers. The settings a configuration depends on take few distinct
+/// values in practice; only a caller that varies them per connection
+/// reaches the bound, and the cache then starts over rather than grow.
+const MAX_DERIVED_CONFIGS: usize = 64;
+
 pub struct TlsConnector {
     /// Lorica: the current CRL generation (FORK.md, the backend
     /// connector's CRL entry).
@@ -73,12 +80,15 @@ pub struct TlsConnector {
     last_crl_check: std::sync::Mutex<std::time::Instant>,
 }
 
-/// Lorica: one CRL generation. The CRLs and the connector's configuration
-/// built on them, swapped as one by a reload, so a connection never pairs
-/// the CRLs of one generation with the configuration of another.
+/// Lorica: one CRL generation. The CRLs, the connector's configuration
+/// built on them, and the configurations derived from it for peers, which
+/// share its session store. A reload swaps the whole, so no connection
+/// pairs the new CRLs with a configuration, or a session, of the old ones:
+/// rustls does not verify the certificate again on resumption.
 struct Verification {
     crls: Vec<CertificateRevocationListDer<'static>>,
     config: Arc<RusTlsClientConfig>,
+    derived: Mutex<HashMap<DerivedConfigKey, Arc<RusTlsClientConfig>>>,
 }
 
 impl Verification {
@@ -95,11 +105,17 @@ impl Verification {
         Ok(Verification {
             crls,
             config: Arc::new(config),
+            derived: Mutex::default(),
         })
     }
 }
 
 /// Lorica: everything a configuration derived for a peer depends on.
+/// Upstream derives one per connection, so every connection to a peer
+/// with its own settings (`tls_skip_verify` in Lorica) did a full
+/// handshake: rustls resumes a session only under the verifier and client
+/// certificate that stored it.
+#[derive(PartialEq, Eq, Hash)]
 struct DerivedConfigKey {
     peer_cas: Option<Vec<CertificateDer<'static>>>,
     client_cert: Option<(Vec<CertificateDer<'static>>, Vec<u8>)>,
@@ -335,18 +351,30 @@ impl TlsConnector {
     }
 
     /// Lorica: the configuration for a connection, the connector's own or
-    /// one derived for `key` from the current CRL generation.
+    /// the one derived for `key`. A derived configuration is built once per
+    /// key in a CRL generation and shared, so connections with the same
+    /// settings resume each other's sessions.
     fn client_config(&self, key: Option<DerivedConfigKey>) -> Result<Arc<RusTlsClientConfig>> {
         let verification = self.verification.load_full();
-        match key {
-            None => Ok(Arc::clone(&verification.config)),
-            Some(key) => Ok(Arc::new(self.derive_config(&verification, &key)?)),
+        let Some(key) = key else {
+            return Ok(Arc::clone(&verification.config));
+        };
+        if let Some(config) = verification.derived.lock().unwrap().get(&key) {
+            return Ok(Arc::clone(config));
         }
+        // Built outside the lock; two connections racing on one key keep
+        // whichever configuration lands first.
+        let config = Arc::new(self.derive_config(&verification, &key)?);
+        let mut derived = verification.derived.lock().unwrap();
+        if derived.len() >= MAX_DERIVED_CONFIGS && !derived.contains_key(&key) {
+            derived.clear();
+        }
+        Ok(Arc::clone(derived.entry(key).or_insert(config)))
     }
 
-    /// Upstream's per-connection derivation: the peer's CA list and
-    /// client certificate, its ALPN, and a custom verifier when a check is
-    /// off. Every verifier carries the CRLs.
+    /// Upstream's per-connection derivation, run once per key: the
+    /// peer's CA list and client certificate, its ALPN, and a custom
+    /// verifier when a check is off. Every verifier carries the CRLs.
     fn derive_config(
         &self,
         verification: &Verification,
@@ -387,6 +415,10 @@ impl TlsConnector {
         };
         // Preserve keylog setting from original config
         config.key_log = Arc::clone(&base.key_log);
+        // One session store per CRL generation, bounded by rustls; a
+        // session resumes only under the verifier and client certificate
+        // that stored it, so the configurations can share it.
+        config.resumption = base.resumption.clone();
 
         if let Some(alpn_protocols) = key.alpn.as_ref() {
             config.alpn_protocols = alpn_protocols.clone();
@@ -436,8 +468,8 @@ where
     // Check if CRL file changed on disk (rate-limited to every 60s)
     tls_ctx.maybe_reload_crl();
 
-    // Lorica: the connector derives the configuration, with its CRLs
-    // (FORK.md).
+    // Lorica: the configuration comes from the connector's cache rather
+    // than being derived here per connection (FORK.md).
     let derived_key = DerivedConfigKey::of(peer, alpn_override.as_ref())?;
 
     let mut domain = peer.sni().to_string();
@@ -574,6 +606,7 @@ mod tls_backend;
 mod tests {
     use super::tls_backend::{read_the_byte, Authority, Backend, Files, Outcome, BACKEND_NAME};
     use crate::connectors::{ConnectorOptions, TransportConnector};
+    use crate::protocols::tls::{CustomALPN, ALPN};
     use crate::upstreams::peer::HttpPeer;
     use crate::utils::tls::WrappedX509;
     use rustls::HandshakeKind;
@@ -637,5 +670,94 @@ mod tests {
             Ok(HandshakeKind::Full),
             "a certificate the CRL does not list passes under its per-peer CA"
         );
+    }
+
+    /// Peers with the same CA list share one configuration and resume; a
+    /// different list gets a configuration of its own, so a session
+    /// stored under one list is never resumed under another.
+    #[tokio::test]
+    async fn a_per_peer_ca_list_resumes_only_under_itself() {
+        let ca = Authority::new("Test CA");
+        let unrelated = Authority::new("Unrelated CA");
+        let connector = connector(None, None);
+        let mut backend = Backend::start(&ca.leaf(7), None).await;
+        let trusting = peer_trusting(&backend, &[&ca]);
+        let trusting_too = peer_trusting(&backend, &[&ca]);
+        let wider = peer_trusting(&backend, &[&ca, &unrelated]);
+        let distrusting = peer_trusting(&backend, &[&unrelated]);
+
+        assert_eq!(
+            exchange(&mut backend, &connector, &trusting).await,
+            Ok(HandshakeKind::Full)
+        );
+        assert_eq!(
+            exchange(&mut backend, &connector, &trusting_too).await,
+            Ok(HandshakeKind::Resumed),
+            "a second peer with the same CA list shares the configuration"
+        );
+        assert_eq!(
+            exchange(&mut backend, &connector, &wider).await,
+            Ok(HandshakeKind::Full),
+            "another CA list does not resume the first one's session"
+        );
+        let outcome = exchange(&mut backend, &connector, &distrusting).await;
+        assert!(
+            outcome.is_err(),
+            "a CA list that does not trust the backend is refused, session cached or not: {outcome:?}"
+        );
+    }
+
+    /// The cache itself: one configuration per distinct settings, a new
+    /// one for another CA list, and a new generation after a CRL reload.
+    #[tokio::test]
+    async fn derived_configurations_are_shared_per_settings_and_crl_generation() {
+        let ca = Authority::new("Test CA");
+        let unrelated = Authority::new("Unrelated CA");
+        let files = Files::new("derived-sharing");
+        let connector = connector(
+            Some(files.write("ca.pem", &ca.pem)),
+            Some(files.write("crl.pem", &ca.crl(&[]))),
+        );
+        let tls_ctx = &connector.tls_ctx.ctx;
+        let backend = Backend::start(&ca.leaf(7), None).await;
+        let config_of = |peer: &HttpPeer| {
+            let key = super::DerivedConfigKey::of(peer, None).expect("a key");
+            tls_ctx.client_config(key).expect("a configuration")
+        };
+        let trusting = peer_trusting(&backend, &[&ca]);
+
+        let first = config_of(&trusting);
+        assert!(Arc::ptr_eq(&first, &config_of(&trusting)));
+        assert!(Arc::ptr_eq(
+            &first,
+            &config_of(&peer_trusting(&backend, &[&ca]))
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &config_of(&peer_trusting(&backend, &[&unrelated]))
+        ));
+
+        tls_ctx.reload_crl().expect("the CRL reloads");
+        assert!(!Arc::ptr_eq(&first, &config_of(&trusting)));
+    }
+
+    /// A caller that varies a setting on every connection does not grow
+    /// the cache past its bound.
+    #[tokio::test]
+    async fn the_derived_configurations_stay_bounded() {
+        let connector = connector(None, None);
+        let tls_ctx = &connector.tls_ctx.ctx;
+        let peer = HttpPeer::new("127.0.0.1:443", true, BACKEND_NAME.to_string())
+            .expect("test setup: a peer");
+        for protocol in 0..=2 * super::MAX_DERIVED_CONFIGS {
+            let alpn = ALPN::Custom(CustomALPN::new(format!("p{protocol}").into_bytes()));
+            let key = super::DerivedConfigKey::of(&peer, Some(&alpn)).expect("a key");
+            tls_ctx.client_config(key).expect("a configuration");
+            let cached = tls_ctx.verification.load().derived.lock().unwrap().len();
+            assert!(
+                cached <= super::MAX_DERIVED_CONFIGS,
+                "{cached} configurations cached"
+            );
+        }
     }
 }
