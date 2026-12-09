@@ -40,6 +40,17 @@ describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
   });
 });
 
+describe('validateHttpHeaderValue caps the length as the API does', () => {
+  it('counts bytes of UTF-8, not UTF-16 units', () => {
+    expect(validateHttpHeaderValue('a'.repeat(4096))).toBeNull();
+    expect(validateHttpHeaderValue('a'.repeat(4097))).not.toBeNull();
+    // 2048 two-byte characters fill the cap; one more passes it, though
+    // the string is only 2049 UTF-16 units long.
+    expect(validateHttpHeaderValue('é'.repeat(2048))).toBeNull();
+    expect(validateHttpHeaderValue('é'.repeat(2049))).toBe('header value must be <= 4096 bytes of UTF-8');
+  });
+});
+
 describe('validateHttpHeaderName checks the name as it is stored', () => {
   it('refuses whitespace around a name, which the API refuses too', () => {
     for (const name of [' X-Note', 'X-Note ', '\tX-Note']) {

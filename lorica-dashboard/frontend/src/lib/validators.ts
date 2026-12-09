@@ -147,11 +147,14 @@ export function validateHttpHeaderName(s: string): string | null {
  * Validate an HTTP field-value: refused when one of its UTF-8 bytes is
  * one `http::HeaderValue::from_bytes` refuses, read from the vector set
  * the API's own check is pinned to, plus any value longer than 4096
- * chars. Mirrors `validate_http_header_value` in lorica-api.
+ * bytes of UTF-8, counted as the API counts them (a JavaScript string's
+ * length counts UTF-16 units). Mirrors `validate_http_header_value` in
+ * lorica-api.
  */
 export function validateHttpHeaderValue(input: string): string | null {
-  if (input.length > 4096) return 'header value must be <= 4096 characters';
-  const refused = UTF8.encode(input).find((byte) => HEADER_VALUE_REFUSED.has(byte));
+  const bytes = UTF8.encode(input);
+  if (bytes.length > 4096) return 'header value must be <= 4096 bytes of UTF-8';
+  const refused = bytes.find((byte) => HEADER_VALUE_REFUSED.has(byte));
   if (refused !== undefined) {
     const code = refused.toString(16).toUpperCase().padStart(2, '0');
     return `header value contains the control character 0x${code}, which an HTTP header cannot carry`;

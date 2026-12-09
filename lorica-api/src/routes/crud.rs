@@ -699,11 +699,11 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
 /// was skipped by the proxy without a word; asking the same function
 /// keeps the two from drifting. CR and LF are among what it refuses,
 /// which keeps response splitting out; UTF-8 is accepted and sent as
-/// its bytes. Length capped at 4096.
+/// its bytes. Length capped at 4096 bytes of UTF-8.
 fn validate_http_header_value(value: &str, field_label: &str) -> Result<(), ApiError> {
     if value.len() > 4096 {
         return Err(ApiError::BadRequest(format!(
-            "{field_label}: header value must be <= 4096 characters"
+            "{field_label}: header value must be <= 4096 bytes of UTF-8"
         )));
     }
     if http::HeaderValue::from_bytes(value.as_bytes()).is_ok() {
@@ -2354,6 +2354,19 @@ mod http_header_validation_tests {
     fn header_value_rejects_too_long() {
         let long = "a".repeat(5000);
         assert!(validate_http_header_value(&long, "h").is_err());
+    }
+
+    /// The cap counts bytes of UTF-8, and says so: the dashboard counts
+    /// the same bytes (`validators.ts`), not the UTF-16 units of a
+    /// JavaScript string's length.
+    #[test]
+    fn header_value_cap_counts_bytes_of_utf8() {
+        assert!(validate_http_header_value(&"é".repeat(2048), "h").is_ok());
+        let err = validate_http_header_value(&"é".repeat(2049), "h").expect_err("over the cap");
+        assert!(
+            matches!(err, ApiError::BadRequest(ref m) if m.ends_with("<= 4096 bytes of UTF-8")),
+            "{err:?}"
+        );
     }
 
     #[test]
