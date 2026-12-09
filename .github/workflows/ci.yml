@@ -47,9 +47,8 @@ jobs:
         with:
           node-version: 22
 
-      # pnpm, as the e2e image: its lock file is the one dependency updates
-      # refresh and the one the security overrides in pnpm-workspace.yaml
-      # apply to. package-lock.json resolves without them.
+      # pnpm, as the e2e image: pnpm-lock.yaml is the dashboard's only lock
+      # file, and the security overrides in pnpm-workspace.yaml apply to it.
       - name: Build frontend (needed by lorica-api dependency)
         run: |
           cd lorica-dashboard/frontend

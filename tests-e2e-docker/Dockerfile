@@ -1,6 +1,5 @@
 # Stage 1: Build frontend
-# Lorica's canonical package manager is pnpm (see CLAUDE.md); the
-# npm package-lock.json drifts because dep bumps only refresh
+# Lorica's package manager is pnpm, with one lock file,
 # pnpm-lock.yaml. Using pnpm here keeps the e2e image in sync with
 # the local dev build and the .deb build flow. pnpm itself comes from
 # Node's corepack, at the version and tarball hash package.json's

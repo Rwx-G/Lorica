@@ -153,8 +153,9 @@ target fails the Test and Coverage jobs even when clippy is clean:
 
 For the dashboard, run `pnpm install --frozen-lockfile`, `pnpm audit --prod`,
 `pnpm run check`, `pnpm run lint` and `pnpm exec vitest run` in
-`lorica-dashboard/frontend`, as CI does: `pnpm-lock.yaml` carries the
-security overrides, `package-lock.json` does not. The Docker e2e suite
+`lorica-dashboard/frontend`, as CI does: `pnpm-lock.yaml` is the only
+lock file and carries the security overrides; an `npm install` would
+resolve without them. The Docker e2e suite
 (`tests-e2e-docker/run.sh --build`) is the release gate.
 
 - New code has corresponding tests

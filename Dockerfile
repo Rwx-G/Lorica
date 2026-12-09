@@ -15,9 +15,9 @@
 # Stage 1: Build frontend
 FROM node:22-slim AS frontend
 WORKDIR /app/lorica-dashboard/frontend
-# pnpm and its lock file only, with no fallback: package-lock.json
-# resolves without the security overrides in pnpm-workspace.yaml, and a
-# silent fallback to it shipped exactly what they exist to keep out.
+# pnpm and its lock file only, with no fallback: npm would resolve
+# without the security overrides in pnpm-workspace.yaml, and a silent
+# fallback to it once shipped exactly what they exist to keep out.
 # pnpm itself comes from Node's corepack, at the version and tarball hash
 # package.json's `packageManager` pins.
 COPY lorica-dashboard/frontend/package.json lorica-dashboard/frontend/pnpm-lock.yaml lorica-dashboard/frontend/pnpm-workspace.yaml ./
