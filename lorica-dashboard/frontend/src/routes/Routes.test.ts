@@ -182,3 +182,24 @@ describe('Routes page: errors and read-only access (1.11.0 audit)', () => {
     expect(screen.queryByRole('button', { name: 'Update' })).not.toBeInTheDocument();
   });
 });
+
+describe('Routes page sort', () => {
+  it('orders by hostname regardless of case, and reverses on a second click', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue({
+      data: {
+        routes: [
+          route({ id: 'r-1', hostname: 'beta.example.com' }),
+          route({ id: 'r-2', hostname: 'Alpha.example.com' }),
+          route({ id: 'r-3', hostname: 'gamma.example.com' }),
+        ],
+      },
+    });
+    render(Routes);
+    await screen.findByText('gamma.example.com');
+    const order = () => screen.getAllByRole('button', { name: /^Edit / }).map((b) => b.getAttribute('aria-label'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Route' }));
+    expect(order()).toEqual(['Edit Alpha.example.com/', 'Edit beta.example.com/', 'Edit gamma.example.com/']);
+    await fireEvent.click(screen.getByRole('button', { name: /^Route/ }));
+    expect(order()).toEqual(['Edit gamma.example.com/', 'Edit beta.example.com/', 'Edit Alpha.example.com/']);
+  });
+});

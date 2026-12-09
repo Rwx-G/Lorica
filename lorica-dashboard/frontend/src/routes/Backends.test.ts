@@ -571,3 +571,24 @@ describe('Backends group filter', () => {
     expect(screen.queryByRole('combobox', { name: 'Filter by group' })).toBeNull();
   });
 });
+
+describe('Backends page sort', () => {
+  it('orders by name regardless of case, and reverses on a second click', async () => {
+    vi.mocked(api.listBackends).mockResolvedValue({
+      data: {
+        backends: [
+          backend({ id: 'b-1', name: 'beta', address: '10.0.0.21:80' }),
+          backend({ id: 'b-2', name: 'Alpha', address: '10.0.0.22:80' }),
+          backend({ id: 'b-3', name: 'gamma', address: '10.0.0.23:80' }),
+        ],
+      },
+    });
+    render(Backends);
+    await screen.findByText('gamma');
+    const order = () => screen.getAllByRole('button', { name: /^Edit / }).map((b) => b.getAttribute('aria-label'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Name' }));
+    expect(order()).toEqual(['Edit Alpha', 'Edit beta', 'Edit gamma']);
+    await fireEvent.click(screen.getByRole('button', { name: /^Name/ }));
+    expect(order()).toEqual(['Edit gamma', 'Edit beta', 'Edit Alpha']);
+  });
+});

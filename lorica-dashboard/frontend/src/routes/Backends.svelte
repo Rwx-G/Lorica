@@ -38,6 +38,7 @@
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
+  import { sortedByKey, type SortKey } from '../lib/sort';
   import Modal from '../components/Modal.svelte';
 
   let backends: BackendResponse[] = $state([]);
@@ -105,6 +106,14 @@
   let sortColumn = $state('');
   let sortDirection: 'asc' | 'desc' = $state('asc');
 
+  /** What each sortable column orders the backends by. */
+  const BACKEND_SORT_KEYS: Partial<Record<string, (backend: BackendResponse) => SortKey>> = {
+    name: (b) => (b.name ?? '').toLowerCase(),
+    group: (b) => (b.group_name ?? '').toLowerCase(),
+    address: (b) => b.address.toLowerCase(),
+    health: (b) => b.health_status,
+  };
+
   function toggleSort(col: string) {
     if (sortColumn === col) {
       sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
@@ -129,21 +138,8 @@
     } else if (groupFilter !== '') {
       result = result.filter((b) => b.group_name === groupFilter);
     }
-    if (sortColumn) {
-      result = [...result].sort((a, b) => {
-        let va: string | number = '';
-        let vb: string | number = '';
-        switch (sortColumn) {
-          case 'name': va = (a.name ?? '').toLowerCase(); vb = (b.name ?? '').toLowerCase(); break;
-          case 'group': va = (a.group_name ?? '').toLowerCase(); vb = (b.group_name ?? '').toLowerCase(); break;
-          case 'address': va = a.address.toLowerCase(); vb = b.address.toLowerCase(); break;
-          case 'health': va = a.health_status; vb = b.health_status; break;
-        }
-        if (va < vb) return sortDirection === 'asc' ? -1 : 1;
-        if (va > vb) return sortDirection === 'asc' ? 1 : -1;
-        return 0;
-      });
-    }
+    const keyOf = BACKEND_SORT_KEYS[sortColumn];
+    if (keyOf) result = sortedByKey(result, keyOf, sortDirection);
     return result;
   });
 

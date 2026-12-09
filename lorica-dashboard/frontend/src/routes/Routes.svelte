@@ -16,6 +16,7 @@
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
+  import { sortedByKey, type SortKey } from '../lib/sort';
 
   let routes: RouteResponse[] = $state([]);
   let backends: BackendResponse[] = $state([]);
@@ -38,6 +39,15 @@
   let groupFilter = $state('');
   let sortColumn = $state('');
   let sortDirection: 'asc' | 'desc' = $state('asc');
+
+  /** What each sortable column orders the routes by. */
+  const ROUTE_SORT_KEYS: Partial<Record<string, (route: RouteResponse) => SortKey>> = {
+    route: (r) => r.hostname.toLowerCase(),
+    path: (r) => r.path_prefix.toLowerCase(),
+    backends: (r) => r.backends.length,
+    health: (r) => resolveHealthStatus(r),
+    enabled: (r) => (r.enabled ? 1 : 0),
+  };
 
   function toggleSort(col: string) {
     if (sortColumn === col) {
@@ -234,22 +244,8 @@
         result = result.filter((r) => r.group_name === groupFilter);
       }
     }
-    if (sortColumn) {
-      result = [...result].sort((a, b) => {
-        let va: string | number = '';
-        let vb: string | number = '';
-        switch (sortColumn) {
-          case 'route': va = a.hostname.toLowerCase(); vb = b.hostname.toLowerCase(); break;
-          case 'path': va = a.path_prefix.toLowerCase(); vb = b.path_prefix.toLowerCase(); break;
-          case 'backends': va = a.backends.length; vb = b.backends.length; break;
-          case 'health': va = resolveHealthStatus(a); vb = resolveHealthStatus(b); break;
-          case 'enabled': va = a.enabled ? 1 : 0; vb = b.enabled ? 1 : 0; break;
-        }
-        if (va < vb) return sortDirection === 'asc' ? -1 : 1;
-        if (va > vb) return sortDirection === 'asc' ? 1 : -1;
-        return 0;
-      });
-    }
+    const keyOf = ROUTE_SORT_KEYS[sortColumn];
+    if (keyOf) result = sortedByKey(result, keyOf, sortDirection);
     return result;
   });
 </script>
