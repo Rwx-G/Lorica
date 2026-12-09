@@ -2392,6 +2392,24 @@ impl ProxyHttp for LoricaProxy {
             .collect();
         let remove_headers: Vec<String> = route.proxy_headers_remove.clone();
 
+        // A header the route copies from the auth service's answer is
+        // the auth service's to set, never the client's: drop every
+        // client-sent copy before anything is injected. An answer that
+        // leaves one out (a bypass policy, a user with no groups) used
+        // to let the client's `Remote-User: admin` through as is. Done
+        // on every request of the route, whether the verdict came from
+        // the auth service, the local cache or the supervisor's, and
+        // ahead of the route's own `proxy_headers`, which stay the
+        // operator's to set.
+        if let Some(ref forward_auth) = route.forward_auth {
+            for name in &forward_auth.response_headers {
+                let name = name.trim();
+                if !name.is_empty() {
+                    upstream_request.remove_header(name);
+                }
+            }
+        }
+
         // As bytes: the API accepts UTF-8 in a configured value, and
         // `http`'s string conversions refuse anything outside visible
         // ASCII since 1.6, which would drop the header here.
