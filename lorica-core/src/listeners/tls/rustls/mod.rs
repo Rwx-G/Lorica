@@ -20,6 +20,7 @@ use log::debug;
 use lorica_error::ErrorType::InternalError;
 use lorica_error::{Error, OrErr, Result};
 use lorica_tls::cert_resolver::{LocalIpConfigs, ResolvesServerCertByLocalIp};
+use lorica_tls::http_client::crypto_provider;
 use lorica_tls::load_certs_and_key_files;
 use lorica_tls::ClientCertVerifier;
 use lorica_tls::ServerConfig;
@@ -60,8 +61,13 @@ impl TlsSettings {
     ///
     /// Todo: Return a result instead of panicking XD
     pub fn build(self) -> Acceptor {
-        let builder =
-            ServerConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13]);
+        // Lorica: the provider is named, not read from the process (FORK.md).
+        let builder = ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&version::TLS12, &version::TLS13])
+            .explain_err(InternalError, |e| {
+                format!("Failed to create server listener config: {e}")
+            })
+            .unwrap();
         let builder = if let Some(verifier) = self.client_cert_verifier {
             builder.with_client_cert_verifier(verifier)
         } else {

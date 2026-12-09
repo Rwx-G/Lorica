@@ -150,10 +150,7 @@ impl RouteClientVerifier {
             );
             return None;
         }
-        // An explicit provider, unlike the listener's `builder`: this runs
-        // on every snapshot build, tests and reloads included, and must
-        // not depend on a process-wide default having been installed.
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = lorica_tls::http_client::crypto_provider();
         match WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build() {
             Ok(verifier) => Some(RouteClientVerifier {
                 verifier,
@@ -207,9 +204,12 @@ impl RouteClientVerifier {
 /// enforcement with `required = true` will correctly deny every
 /// request on affected routes.
 pub fn build_verifier(roots: RootCertStore) -> Option<Arc<dyn ClientCertVerifier>> {
-    match WebPkiClientVerifier::builder(Arc::new(roots))
-        .allow_unauthenticated()
-        .build()
+    match WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        lorica_tls::http_client::crypto_provider(),
+    )
+    .allow_unauthenticated()
+    .build()
     {
         Ok(v) => Some(v as Arc<dyn ClientCertVerifier>),
         Err(e) => {

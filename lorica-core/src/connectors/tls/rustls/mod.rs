@@ -21,9 +21,10 @@ use lorica_error::{
     ErrorType::{ConnectTimedout, InvalidCert},
     OrErr, Result,
 };
+use lorica_tls::http_client::{config_builder, crypto_provider};
 use lorica_tls::{
     load_ca_file_into_store, load_certs_and_key_files, load_crls_from_file,
-    load_platform_certs_incl_env_into_store, version, CertificateDer, CertificateError,
+    load_platform_certs_incl_env_into_store, CertificateDer, CertificateError,
     ClientConfig as RusTlsClientConfig, DigitallySignedStruct, KeyLogFile, PrivateKeyDer,
     RootCertStore, RusTlsError, ServerName, SignatureScheme, TlsConnector as RusTlsConnector,
     UnixTime, WebPkiServerVerifier,
@@ -104,15 +105,14 @@ impl TlsConnector {
         let builder = if let Some(crl_path) = options.as_ref().and_then(|o| o.crl_file.as_ref()) {
             let crls = lorica_tls::load_crls_from_file(crl_path)?;
             debug!("loaded {} CRL(s) from {}", crls.len(), crl_path);
-            let verifier = WebPkiServerVerifier::builder(ca_certs_arc)
-                .with_crls(crls)
-                .build()
-                .or_err(InvalidCert, "Failed to build server verifier with CRLs")?;
-            RusTlsClientConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
-                .with_webpki_verifier(verifier)
+            let verifier =
+                WebPkiServerVerifier::builder_with_provider(ca_certs_arc, crypto_provider())
+                    .with_crls(crls)
+                    .build()
+                    .or_err(InvalidCert, "Failed to build server verifier with CRLs")?;
+            config_builder().with_webpki_verifier(verifier)
         } else {
-            RusTlsClientConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
-                .with_root_certificates(ca_certs.clone())
+            config_builder().with_root_certificates(ca_certs.clone())
         };
 
         let mut config = match certs_key {
@@ -166,15 +166,17 @@ impl TlsConnector {
         let crls = load_crls_from_file(crl_path)?;
         debug!("reloaded {} CRL(s) from {}", crls.len(), crl_path);
 
-        let verifier = WebPkiServerVerifier::builder(Arc::clone(&self.ca_certs))
-            .with_crls(crls)
-            .build()
-            .or_err(InvalidCert, "Failed to rebuild server verifier with CRLs")?;
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::clone(&self.ca_certs),
+            crypto_provider(),
+        )
+        .with_crls(crls)
+        .build()
+        .or_err(InvalidCert, "Failed to rebuild server verifier with CRLs")?;
 
-        let mut new_config =
-            RusTlsClientConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
-                .with_webpki_verifier(verifier)
-                .with_no_client_auth();
+        let mut new_config = config_builder()
+            .with_webpki_verifier(verifier)
+            .with_no_client_auth();
 
         if self.debug_ssl_keylog {
             new_config.key_log = Arc::new(KeyLogFile::new());
@@ -295,11 +297,7 @@ where
                     "Failed to convert private key to PrivateKeyDer",
                 )?;
 
-            let builder = RusTlsClientConfig::builder_with_protocol_versions(&[
-                &version::TLS12,
-                &version::TLS13,
-            ])
-            .with_root_certificates(Arc::clone(effective_ca_store));
+            let builder = config_builder().with_root_certificates(Arc::clone(effective_ca_store));
             debug!("added root ca certificates");
 
             let mut updated_config = builder.with_client_auth_cert(certs, private_key).or_err(
@@ -314,10 +312,9 @@ where
 
     // Ensure config is updated if per-peer CA is set but no client cert
     if peer_ca_store.is_some() && updated_config_opt.is_none() {
-        let mut updated_config =
-            RusTlsClientConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
-                .with_root_certificates(Arc::clone(effective_ca_store))
-                .with_no_client_auth();
+        let mut updated_config = config_builder()
+            .with_root_certificates(Arc::clone(effective_ca_store))
+            .with_no_client_auth();
 
         updated_config.key_log = Arc::clone(&config.key_log);
         updated_config_opt = Some(updated_config);
@@ -360,9 +357,12 @@ where
 
         // Builds the custom_verifier when verification_mode is set.
         if let Some(mode) = verification_mode {
-            let delegate = WebPkiServerVerifier::builder(Arc::clone(effective_ca_store))
-                .build()
-                .or_err(InvalidCert, "Failed to build WebPkiServerVerifier")?;
+            let delegate = WebPkiServerVerifier::builder_with_provider(
+                Arc::clone(effective_ca_store),
+                crypto_provider(),
+            )
+            .build()
+            .or_err(InvalidCert, "Failed to build WebPkiServerVerifier")?;
 
             let custom_verifier = Arc::new(CustomServerCertVerifier::new(delegate, mode));
 

@@ -54,13 +54,7 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// probe, not an end-to-end TLS chain check). The probe target is the
 /// operator-configured backend; the trust boundary is the operator's
 /// network, not the public internet.
-static HEALTH_HTTP_CONNECTOR: Lazy<HttpConnector> = Lazy::new(|| {
-    // The binary installs the provider before anything else runs
-    // (`main`); a unit test has nobody to do it, and the connector's TLS
-    // context needs one.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    HttpConnector::new(None)
-});
+static HEALTH_HTTP_CONNECTOR: Lazy<HttpConnector> = Lazy::new(|| HttpConnector::new(None));
 
 /// How long a checked connection may idle in the connector's pool.
 const HEALTH_HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);

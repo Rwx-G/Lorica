@@ -482,9 +482,10 @@ mod tests {
     use super::*;
     use crate::upstreams::peer::BasicPeer;
 
-    // Install the process-default rustls CryptoProvider the binary installs
-    // first thing in `main`, which a test never runs, so the tests do not
-    // depend on rustls picking it from whatever features the build unifies.
+    // Upstream's connector reads the process-wide rustls provider, so its
+    // tests install one first. The fork's connector names its provider
+    // (FORK.md, the aws-lc-rs entry); the install is kept so these tests
+    // stay line for line with upstream's on a sync.
     fn init_crypto() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }

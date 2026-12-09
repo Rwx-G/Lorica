@@ -688,16 +688,26 @@ lives in.
   `lorica-core/src/listeners/mod.rs`, `lorica-core/tests/` and
   `lorica-lb/src/` (upstream's diff changes one test, in the test module
   of its `protocols/tls/rustls/server.rs`, which the fork's copy does
-  not carry). The manifest entries
-  carry a `Lorica:` comment (`lorica-tls/Cargo.toml`,
-  `lorica-lb/Cargo.toml`); the source sites carry none, and
-  `grep -rn aws_lc_rs lorica-core lorica-lb lorica-tls` lists them. The
-  fork runs on the one stack the rest of the workspace uses (audit M-6)
-  and its listeners negotiate X25519MLKEM768 with a client that offers
-  it (`lorica/tests/tls_key_exchange_test.rs`). On an upstream sync, a
-  hunk from `34bda86c` on is already on `aws-lc-rs`; a `ring` provider
-  or digest in an older hunk becomes its `aws_lc_rs` counterpart, and a
-  new `ring` dependency is not taken.
+  not carry). The backend connector
+  (`lorica-core/src/connectors/tls/rustls/mod.rs`) and the TLS listener
+  (`lorica-core/src/listeners/tls/rustls/mod.rs`) also name the provider
+  of every configuration and verifier they build, through
+  `lorica_tls::http_client::config_builder` and `crypto_provider`, where
+  upstream's `builder_with_protocol_versions` and
+  `WebPkiServerVerifier::builder` take the process-wide default. The
+  workspace `clippy.toml` refuses those constructors, so an incoming hunk
+  that uses one fails the lint until it names the provider. The manifest
+  entries carry a `Lorica:` comment; in the code the provider path is the
+  marker, and `grep -rnE 'aws_lc_rs|crypto_provider|config_builder'
+  lorica-core lorica-lb lorica-tls` lists the sites. Upstream's `ring` provider is
+  deprecated from rustls 0.23.48 for lacking post-quantum key exchange,
+  and `aws-lc-rs` was already in the binary through `jsonwebtoken` and
+  `rcgen`, so the fork runs on the one stack the rest of the workspace
+  uses (audit M-6) and its listeners negotiate the hybrid X25519MLKEM768
+  with a client that offers it (`lorica/tests/tls_key_exchange_test.rs`).
+  On an upstream sync, a hunk from `34bda86c` on is already on
+  `aws-lc-rs`; a `ring` provider or digest in an older hunk becomes its
+  `aws_lc_rs` counterpart, and a new `ring` dependency is not taken.
 
 ## Upstream sync record
 

@@ -392,7 +392,6 @@ MBFHMbCjYvz3MFZd10rdBXJn0gnJEnA/UeCub7A=\n\
     fn test_crl_verifier_construction() {
         // Verify that WebPkiServerVerifier can be built with CRLs.
         // Requires platform CA certificates (skipped in minimal containers).
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
             "test_lorica_crl_verifier_{}.pem",
@@ -412,9 +411,12 @@ MBFHMbCjYvz3MFZd10rdBXJn0gnJEnA/UeCub7A=\n\
             return;
         }
 
-        let result = WebPkiServerVerifier::builder(std::sync::Arc::new(root_store))
-            .with_crls(crls)
-            .build();
+        let result = WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(root_store),
+            crate::http_client::crypto_provider(),
+        )
+        .with_crls(crls)
+        .build();
 
         assert!(result.is_ok());
         std::fs::remove_file(&path).ok();

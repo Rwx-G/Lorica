@@ -639,10 +639,13 @@ mod tests {
                 .collect();
         let key = PrivateKeyDer::from_pem_slice(ca.leaf_key_pem.as_bytes())
             .expect("test setup: leaf key parses");
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("test setup: server config");
+        let config =
+            ServerConfig::builder_with_provider(lorica_tls::http_client::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("test setup: protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("test setup: server config");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("test setup: listener binds");

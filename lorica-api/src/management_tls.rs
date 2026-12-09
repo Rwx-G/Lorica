@@ -394,8 +394,8 @@ fn persist_self_signed(
 
 /// Assemble a single-cert rustls [`ServerConfig`] (no client auth) from
 /// PEM strings, advertising `h2` and `http/1.1` via ALPN so the
-/// `hyper-util` auto server can serve both. Relies on the process-wide
-/// aws-lc-rs crypto provider installed at startup.
+/// `hyper-util` auto server can serve both. The crypto provider is
+/// [`lorica_tls::http_client::crypto_provider`], not the process default.
 fn server_config_from_pem(
     cert_pem: &str,
     key_pem: &str,
@@ -413,10 +413,13 @@ fn server_config_from_pem(
     let key: PrivateKeyDer<'static> = lorica_tls::load_first_private_key(key_pem.as_bytes())
         .map_err(|e| ManagementTlsError::Parse(e.to_string()))?;
 
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| ManagementTlsError::Rustls(e.to_string()))?;
+    let mut config =
+        ServerConfig::builder_with_provider(lorica_tls::http_client::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ManagementTlsError::Rustls(e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| ManagementTlsError::Rustls(e.to_string()))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }

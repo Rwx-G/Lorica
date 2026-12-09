@@ -4,9 +4,14 @@
 # hands reqwest a finished rustls configuration; a client built from
 # reqwest's own constructors compiles and runs on reqwest's built-in
 # TLS instead, with other roots and the process-wide crypto provider.
-# `rustls::ClientConfig::builder` is refused for the same reason: it
-# takes whatever provider the process installed. The two constructors
-# in `http_client` carry the one `#[allow]`.
+# The two constructors in `http_client` carry the one `#[allow]`.
+#
+# The rustls entries are every rustls 0.23 constructor that takes the
+# process-wide crypto provider rather than one it is handed (they call
+# `CryptoProvider::get_default_or_install_from_crate_features`). Each has
+# a `builder_with_provider` twin; every rustls configuration and verifier
+# in the workspace names its provider through it, so none follows
+# whatever a third-party crate installed first.
 disallowed-methods = [
     { path = "reqwest::Client::builder", reason = "start from lorica_tls::http_client::client_builder, which carries the TLS policy" },
     { path = "reqwest::Client::new", reason = "start from lorica_tls::http_client::client_builder, which carries the TLS policy" },
@@ -17,4 +22,9 @@ disallowed-methods = [
     { path = "reqwest::blocking::ClientBuilder::new", reason = "start from lorica_tls::http_client::blocking_client_builder, which carries the TLS policy", allow-invalid = true },
     { path = "reqwest::blocking::get", reason = "build a client from lorica_tls::http_client::blocking_client_builder, which carries the TLS policy", allow-invalid = true },
     { path = "rustls::ClientConfig::builder", reason = "takes the process-wide crypto provider; use lorica_tls::http_client (config_builder for a client that is not HTTP)" },
+    { path = "rustls::ClientConfig::builder_with_protocol_versions", reason = "takes the process-wide crypto provider; use builder_with_provider(lorica_tls::http_client::crypto_provider()) and with_protocol_versions" },
+    { path = "rustls::ServerConfig::builder", reason = "takes the process-wide crypto provider; use builder_with_provider(lorica_tls::http_client::crypto_provider())" },
+    { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "takes the process-wide crypto provider; use builder_with_provider(lorica_tls::http_client::crypto_provider()) and with_protocol_versions" },
+    { path = "rustls::server::WebPkiClientVerifier::builder", reason = "takes the process-wide crypto provider; use builder_with_provider(roots, lorica_tls::http_client::crypto_provider())" },
+    { path = "rustls::client::WebPkiServerVerifier::builder", reason = "takes the process-wide crypto provider; use builder_with_provider(roots, lorica_tls::http_client::crypto_provider())" },
 ]

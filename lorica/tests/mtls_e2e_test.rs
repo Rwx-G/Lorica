@@ -161,7 +161,11 @@ fn server_config(pki: &TestPki, routes: &[Route]) -> Arc<RusTlsServerConfig> {
     let verifier = lorica::mtls::build_from_routes(routes)
         .expect("verifier should build when a route has mtls");
 
-    let builder = RusTlsServerConfig::builder().with_client_cert_verifier(verifier);
+    let builder =
+        RusTlsServerConfig::builder_with_provider(lorica_tls::http_client::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_client_cert_verifier(verifier);
     Arc::new(
         builder
             .with_single_cert(

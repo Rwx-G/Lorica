@@ -32,6 +32,9 @@
 //!
 //! Everything runs on the aws-lc-rs provider, matching the management
 //! listener so exactly one rustls crypto provider exists per process.
+//! Every config and verifier here names it (`crypto_provider`) rather
+//! than taking the process default; the workspace `clippy.toml` refuses
+//! the rustls constructors that take the default.
 //!
 //! # TLS 1.3 only, ALPN `lorica-cluster/1`
 //!
@@ -52,7 +55,7 @@ use arc_swap::ArcSwap;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::crypto::WebPkiSupportedAlgorithms;
+use tokio_rustls::rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
@@ -93,6 +96,14 @@ pub enum ClusterTlsError {
     /// rustls rejected the material or the verifier could not build.
     #[error("cluster TLS config rejected: {0}")]
     Rustls(String),
+}
+
+/// The crypto provider of every cluster config: aws-lc-rs, named here.
+/// The crate does not depend on `lorica-tls`, whose
+/// `http_client::crypto_provider` names the same one for the rest of
+/// the workspace.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn certs_from_pem(pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, ClusterTlsError> {
@@ -148,7 +159,7 @@ pub fn operational_server_config_with_crl(
     crl: Option<CertificateRevocationListDer<'static>>,
 ) -> Result<ServerConfig, ClusterTlsError> {
     let roots = ca_root_store(ca_pem)?;
-    let builder = WebPkiClientVerifier::builder(roots);
+    let builder = WebPkiClientVerifier::builder_with_provider(roots, crypto_provider());
     let builder = match crl {
         Some(crl) => builder.with_crls([crl]).only_check_end_entity_revocation(),
         None => builder,
@@ -156,7 +167,9 @@ pub fn operational_server_config_with_crl(
     let verifier = builder
         .build()
         .map_err(|e| ClusterTlsError::Rustls(format!("client verifier: {e}")))?;
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&version::TLS13])
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&version::TLS13])
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(
             certs_from_pem(server_cert_pem, "cluster server cert")?,
@@ -176,7 +189,9 @@ pub fn enrollment_server_config(
     server_cert_pem: &str,
     server_key_pem: &str,
 ) -> Result<ServerConfig, ClusterTlsError> {
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&version::TLS13])
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&version::TLS13])
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(
             certs_from_pem(server_cert_pem, "cluster server cert")?,
@@ -197,7 +212,9 @@ pub fn client_config(
     client_key_pem: &str,
 ) -> Result<ClientConfig, ClusterTlsError> {
     let roots = ca_root_store(ca_pem)?;
-    let mut config = ClientConfig::builder_with_protocol_versions(&[&version::TLS13])
+    let mut config = ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&version::TLS13])
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .with_root_certificates(roots)
         .with_client_auth_cert(
             certs_from_pem(client_cert_pem, "node client cert")?,
@@ -350,13 +367,13 @@ pub fn join_client_config(
             "the control-plane host must not be empty".into(),
         ));
     }
-    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let provider = crypto_provider();
     let verifier = SpkiPinVerifier {
         pin: *pin,
         expected_host: expected_host.to_string(),
         algorithms: provider.signature_verification_algorithms,
     };
-    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&version::TLS13])
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .dangerous()
