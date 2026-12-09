@@ -44,6 +44,8 @@ Author: Rwx-G
 
 ### Security
 
+- **`serde_json` 1.0.157**, for RUSTSEC-2026-0650 (a crafted JSON document overflows the stack of the parser that reads it into an untyped value, bypassing its nesting limit, which kills the process), RUSTSEC-2026-0649 and RUSTSEC-2026-0659. The first needs `serde_json`'s `raw_value` feature, which `axum` turns on for the whole build. `pin-project-lite` moves from the yanked 0.2.18 to 0.2.19.
+
 ## [1.11.0] - 2026-12-04
 
 Schema migrations 71 to 81: upgrade followers first and the control plane immediately after; configuration changes do not replicate in between (`docs/cluster.md`, "Running a Mixed-Version Fleet").
