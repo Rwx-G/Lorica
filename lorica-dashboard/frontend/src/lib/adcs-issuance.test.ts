@@ -11,7 +11,6 @@ import {
   adcsIpHostnameNotice,
   adcsIssuanceBlocker,
   adcsIssueOutcome,
-  adcsRenewalOffered,
   adcsRenewOutcome,
   adcsRequestSummary,
   adcsManagedCertificateNotice,
@@ -379,10 +378,10 @@ describe('adcsIssueOutcome failing step', () => {
   });
 });
 
-describe('adcsRenewalOffered', () => {
+describe('adcsIssuanceBlocker, which gates issuing and renewing alike', () => {
   const ready: AdcsAuthorityState = testAuthorityState();
 
-  it('follows the issuance rules exactly, case by case', () => {
+  it('lets only a configured, healthy authority on a non-follower through, to an Operator', () => {
     const cases: Parameters<typeof adcsIssuanceBlocker>[0][] = [
       { canIssue: true, follower: false, state: ready },
       { canIssue: false, follower: false, state: ready },
@@ -396,10 +395,7 @@ describe('adcsRenewalOffered', () => {
         state: testAuthorityState({ authority: testAuthority({ failed_since: '2026-10-20T08:00:00Z' }) }),
       },
     ];
-    for (const input of cases) {
-      expect(adcsRenewalOffered(input)).toBe(adcsIssuanceBlocker(input) === null);
-    }
-    expect(cases.filter(adcsRenewalOffered)).toEqual([cases[0]]);
+    expect(cases.filter((input) => adcsIssuanceBlocker(input) === null)).toEqual([cases[0]]);
   });
 });
 

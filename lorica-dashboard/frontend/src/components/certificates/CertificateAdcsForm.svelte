@@ -125,7 +125,7 @@
   {@attach modalFocus}
 >
   <div class="modal" role="document">
-    <h2 id="adcs-form-title">AD CS Certificate</h2>
+    <h2 id="adcs-form-title">New AD CS Certificate</h2>
 
     {#if loading}
       <p class="loading">Loading the AD CS authority...</p>

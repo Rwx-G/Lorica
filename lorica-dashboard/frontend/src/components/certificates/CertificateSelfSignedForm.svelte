@@ -42,7 +42,7 @@
 
 <div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" tabindex="-1">
   <div class="modal" role="document">
-    <h2>Generate Self-signed Certificate</h2>
+    <h2>New Self-signed Certificate</h2>
 
     {#if selfSignedError}
       <div class="form-error">{selfSignedError}</div>

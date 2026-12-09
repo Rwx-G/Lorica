@@ -11,6 +11,7 @@
     type DnsManualTxtRecord,
     type DnsProviderResponse,
   } from '../../lib/api';
+  import ConfirmDialog from '../ConfirmDialog.svelte';
 
   let {
     dnsProviders,
@@ -58,6 +59,31 @@
   let manualTxtRecords: DnsManualTxtRecord[] = $state([]);
   let manualPendingDomain = $state('');
   let manualStep: 1 | 2 = $state(1);
+  const titleId = $props.id();
+  /**
+   * Where the operator asked to go while a manual DNS-01 challenge is
+   * pending: back to the form or out of it. Either way the challenge is
+   * abandoned, so both ask first, whichever control was used.
+   */
+  let abandoning: 'back' | 'close' | null = $state(null);
+
+  function leave(to: 'back' | 'close') {
+    if (manualStep === 2 && !acmeSuccess) abandoning = to;
+    else if (to === 'close') onClose();
+  }
+
+  function abandonChallenge() {
+    const to = abandoning;
+    abandoning = null;
+    if (to === 'close') {
+      onClose();
+      return;
+    }
+    manualStep = 1;
+    manualTxtName = '';
+    manualTxtValue = '';
+    manualTxtRecords = [];
+  }
   let manualCopied = $state('');
   // Propagation check (`POST /acme/provision-dns-manual/check`): asks
   // a resolver, the system's or the one named, whether every TXT record
@@ -229,9 +255,9 @@
 </script>
 
 <!-- ACME Provisioning Modal -->
-<div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={(e) => { if (e.key === 'Escape') onClose(); }}>
+<div class="overlay" role="dialog" aria-modal="true" aria-labelledby={titleId} tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) leave('close'); }} onkeydown={(e) => { if (e.key === 'Escape' && abandoning === null) leave('close'); }}>
   <div class="modal">
-    <h2>{renewing ? `Renew ${renewing.domain} (manual DNS-01)` : "Let's Encrypt Certificate"}</h2>
+    <h2 id={titleId}>{renewing ? `Renew ${renewing.domain} (manual DNS-01)` : "New Let's Encrypt Certificate"}</h2>
 
     {#if acmeSuccess}
       <div class="success-banner">{acmeSuccess}</div>
@@ -322,7 +348,7 @@
       </div>
 
       <div class="form-actions">
-        <button class="btn btn-cancel" onclick={() => { if (window.confirm('Going back will abandon the current ACME challenge. Continue?')) { manualStep = 1; manualTxtName = ''; manualTxtValue = ''; manualTxtRecords = []; } }}>Back</button>
+        <button class="btn btn-cancel" onclick={() => leave('back')}>Back</button>
         <button class="btn btn-primary" onclick={handleManualDnsConfirm} disabled={acmeSubmitting}>
           {acmeSubmitting ? 'Verifying...' : `I have created the record${manualTxtRecords.length > 1 ? 's' : ''} - Confirm`}
         </button>
@@ -469,6 +495,16 @@
     {/if}
   </div>
 </div>
+
+{#if abandoning}
+  <ConfirmDialog
+    title="Abandon ACME Challenge"
+    message={`The TXT record${manualTxtRecords.length > 1 ? 's' : ''} shown here will not be checked: ${abandoning === 'back' ? 'going back' : 'closing'} abandons the pending challenge, and a new request starts a new one.`}
+    confirmLabel="Abandon"
+    onconfirm={abandonChallenge}
+    oncancel={() => (abandoning = null)}
+  />
+{/if}
 
 <style>
   .propagation-results {

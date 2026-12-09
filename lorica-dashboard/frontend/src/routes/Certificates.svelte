@@ -28,7 +28,7 @@
   import { nodeRole } from '../lib/cluster';
   import {
     adcsErrorMessage,
-    adcsRenewalOffered,
+    adcsIssuanceBlocker,
     adcsRenewOutcome,
     downloadPartRefusal,
     isAdcsFollower,
@@ -37,6 +37,7 @@
   import { ADCS_NO_ISSUING_CA_HINT, adcsAdoptionBanner } from '../lib/adcs-adoption';
   import { CERTIFICATE_SOURCE_LABELS } from '../lib/adcs.generated';
   import Icon from '../components/Icon.svelte';
+  import NewCertificateMenu from '../components/certificates/NewCertificateMenu.svelte';
 
   let certificates: CertificateResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
@@ -83,13 +84,17 @@
   // follower in a break-glass window regains `canWrite`, but the API
   // refuses every AD CS operation on a follower.
   let adcsState = $state<AdcsAuthorityState | null>(null);
-  let adcsRenewable = $derived(
-    adcsRenewalOffered({
+  // Why AD CS is greyed out in the New Certificate menu, `null` when it
+  // is offered. A renewal is an issuance at the authority, refused under
+  // the same conditions, so the same answer gates "Renew now".
+  let adcsBlocker = $derived(
+    adcsIssuanceBlocker({
       canIssue: $canWriteRole,
       follower: $nodeRole === 'follower',
       state: adcsState,
     }),
   );
+  let adcsRenewable = $derived(adcsBlocker === null);
   let adcsRenewConfirm: CertificateResponse | null = $state(null);
   let adcsRenewResult: { domain: string; outcome: AdcsRenewOutcome } | null = $state(null);
 
@@ -401,10 +406,13 @@
         </button>
       {/if}
       {#if $canWrite}
-        <button class="btn btn-secondary" onclick={openSelfSigned}>Self-signed</button>
-        <button class="btn btn-acme" onclick={openAcmeForm}>Let's Encrypt</button>
-        <button class="btn btn-secondary" onclick={() => showAdcsForm = true}>AD CS</button>
-        <button class="btn btn-primary" onclick={() => showUploadForm = true}>+ Upload Certificate</button>
+        <NewCertificateMenu
+          {adcsBlocker}
+          onacme={openAcmeForm}
+          onadcs={() => (showAdcsForm = true)}
+          onselfsigned={openSelfSigned}
+          onupload={() => (showUploadForm = true)}
+        />
       {/if}
     </div>
   </div>
@@ -471,9 +479,16 @@
   {:else if certificates.length === 0}
     <div class="empty-state">
       <p>No certificates configured yet.</p>
-      <p class="text-muted">You can upload a PEM certificate, generate a self-signed certificate for testing, or provision a free Let's Encrypt certificate.</p>
+      <p class="text-muted">You can provision a free Let's Encrypt certificate, issue one from an AD CS authority, generate a self-signed certificate for testing, or upload a PEM certificate.</p>
       {#if $canWrite}
-        <button class="btn btn-primary" onclick={() => showUploadForm = true}>Upload your first certificate</button>
+        <NewCertificateMenu
+          label="Create your first certificate"
+          {adcsBlocker}
+          onacme={openAcmeForm}
+          onadcs={() => (showAdcsForm = true)}
+          onselfsigned={openSelfSigned}
+          onupload={() => (showUploadForm = true)}
+        />
       {/if}
     </div>
   {:else}
@@ -682,18 +697,4 @@
     padding: 0;
   }
 
-  .btn-acme {
-    padding: 0.5rem 1rem;
-    border-radius: var(--radius-md);
-    font-weight: 500;
-    border: 1px solid var(--color-green);
-    background: var(--color-green-subtle);
-    color: var(--color-green);
-    font-size: var(--text-md);
-    cursor: pointer;
-    transition: background-color var(--transition-fast);
-  }
-  .btn-acme:hover {
-    opacity: 0.85;
-  }
 </style>

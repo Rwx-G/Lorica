@@ -259,14 +259,6 @@ export function adcsIssuanceBlocker(input: {
   return null;
 }
 
-/**
- * Whether "Renew now" is offered on an AD CS certificate: a renewal is
- * an issuance at the authority, refused by the API under exactly the
- * same conditions.
- */
-export function adcsRenewalOffered(input: Parameters<typeof adcsIssuanceBlocker>[0]): boolean {
-  return adcsIssuanceBlocker(input) === null;
-}
 
 /** A step the dashboard does not know shows as its raw name. */
 export function adcsStepLabel(step: string): string {
