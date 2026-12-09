@@ -170,7 +170,7 @@ count_audit() {
 }
 
 cp_cookie_header() {
-    awk -F'\t' '$6 == "lorica_session" { print "Cookie: " $6 "=" $7 }' "$CP_SESSION" | head -1
+    awk -F'\t' '$6 == "__Host-lorica_session" { print "Cookie: " $6 "=" $7 }' "$CP_SESSION" | head -1
 }
 cp_metric() {
     curl -sk -H "$(cp_cookie_header)" "$CP_API/metrics" 2>/dev/null \

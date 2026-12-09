@@ -134,7 +134,7 @@ LOGIN_HTTP=$(curl -s -o "$LOGIN_BODY" -D "$LOGIN_HEADERS" \
     -H "Content-Type: application/json" \
     -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PW}\"}")
 if [ "$LOGIN_HTTP" = "200" ]; then
-    SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o 'lorica_session=[^;]*' | head -1)
+    SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o '__Host-lorica_session=[^;]*' | head -1)
     if [ "$(jq -r '.data.must_change_password // false' "$LOGIN_BODY")" = "true" ]; then
         CHANGE_JSON=$(jq -nc --arg cur "$ADMIN_PW" --arg new "$ROTATED_PW" \
             '{"current_password":$cur,"new_password":$new}')

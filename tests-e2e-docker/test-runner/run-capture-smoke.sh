@@ -229,7 +229,7 @@ if [ "$LOGIN_HTTP" != "200" ]; then
     fail "login HTTP $LOGIN_HTTP: $(cat "$LOGIN_BODY")"
     print_results
 fi
-SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o 'lorica_session=[^;]*' | head -1)
+SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o '__Host-lorica_session=[^;]*' | head -1)
 [ -n "$SESSION" ] || { fail "no session cookie returned"; print_results; }
 ok "initial login succeeded"
 

@@ -8,7 +8,7 @@ use tower::ServiceExt;
 
 use crate::auth::{ensure_admin_user, hash_password, verify_password};
 use crate::logs::LogBuffer;
-use crate::middleware::auth::SessionStore;
+use crate::middleware::auth::{SessionStore, SESSION_COOKIE_NAME};
 use crate::middleware::rate_limit::RateLimiter;
 use crate::server::{build_router, AppState, Mode};
 use crate::system::SystemCache;
@@ -89,7 +89,10 @@ fn extract_session_cookie(response: &http::Response<Body>) -> Option<String> {
         .ok()?;
     for part in cookie.split(';') {
         let part = part.trim();
-        if let Some(value) = part.strip_prefix("lorica_session=") {
+        if let Some(value) = part
+            .strip_prefix(SESSION_COOKIE_NAME)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
             if !value.is_empty() {
                 return Some(value.to_string());
             }
@@ -149,7 +152,7 @@ pub(crate) async fn setup_admin_and_login(
     assert_eq!(response.status(), StatusCode::OK);
 
     let session_id = extract_session_cookie(&response).expect("test setup");
-    format!("lorica_session={session_id}")
+    format!("{SESSION_COOKIE_NAME}={session_id}")
 }
 
 // ---- Auth Tests ----
@@ -276,7 +279,7 @@ async fn test_change_password() {
         .expect("test setup");
     let response = router2.oneshot(req).await.expect("test setup");
     let cookie2 = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -338,7 +341,7 @@ async fn test_change_password_rotates_session_cookie() {
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     let cookie_a_value = extract_session_cookie(&response).expect("test setup");
-    let cookie_a = format!("lorica_session={cookie_a_value}");
+    let cookie_a = format!("{SESSION_COOKIE_NAME}={cookie_a_value}");
 
     // Change password - the response carries a fresh Set-Cookie
     // whose session id differs from cookie_A.
@@ -360,7 +363,7 @@ async fn test_change_password_rotates_session_cookie() {
     assert_eq!(response.status(), StatusCode::OK);
     let cookie_b_value = extract_session_cookie(&response)
         .expect("password change response must carry a Set-Cookie for the new session");
-    let cookie_b = format!("lorica_session={cookie_b_value}");
+    let cookie_b = format!("{SESSION_COOKIE_NAME}={cookie_b_value}");
     assert_ne!(
         cookie_a_value, cookie_b_value,
         "new session id must differ from old"
@@ -548,7 +551,7 @@ async fn test_a_first_run_session_may_only_change_its_password() {
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -625,7 +628,7 @@ async fn test_a_first_run_session_may_only_change_its_password() {
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::OK);
     let rotated = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("a fresh session")
     );
     let resp = send(
@@ -694,7 +697,7 @@ async fn test_change_password_missing_complexity_returns_400() {
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     let cookie = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -757,7 +760,7 @@ pub(crate) async fn create_user_and_login(
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::OK);
     format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     )
 }
@@ -1042,7 +1045,7 @@ async fn test_users_crud_super_admin_flow() {
         let response = router.oneshot(req).await.expect("test setup");
         assert_eq!(response.status(), StatusCode::OK);
         format!(
-            "lorica_session={}",
+            "{SESSION_COOKIE_NAME}={}",
             extract_session_cookie(&response).expect("test setup")
         )
     };
@@ -5163,7 +5166,7 @@ async fn test_change_password_too_short_returns_400() {
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     let cookie = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -5219,7 +5222,7 @@ async fn test_change_password_wrong_current_returns_400_and_keeps_the_session() 
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     let cookie = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 

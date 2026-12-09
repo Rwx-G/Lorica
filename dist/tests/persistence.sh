@@ -53,7 +53,7 @@ management_request() {
 
 # Print the session cookie the response on stdin sets, if any.
 session_cookie_set() {
-    tr -d '\r' | sed -n 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]: *\(lorica_session=[^;]*\).*/\1/p' | head -1
+    tr -d '\r' | sed -n 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]: *\(__Host-lorica_session=[^;]*\).*/\1/p' | head -1
 }
 
 # Log in as the first-run admin, which the node audits as `auth.login`,

@@ -37,7 +37,7 @@ the gap by widening the management plane, a management port on the
 network, a service account holding a dashboard session, a reverse proxy
 in front of the proxy, is worse than the problem it solves. So the two
 planes share no credential at all: a request on the automation listener
-carrying a valid `lorica_session` cookie and no `Authorization` header
+carrying a valid `__Host-lorica_session` cookie and no `Authorization` header
 is a 401, and the cookie is never read, because the automation router
 has no cookie layer, no CSRF layer and no session store to read it
 with. A valid automation credential presented to the management port is

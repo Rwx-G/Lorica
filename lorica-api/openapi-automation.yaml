@@ -7,7 +7,7 @@ info:
 
 
     This is NOT the management API. The two planes share no credential
-    and no socket. A request arriving here with a valid `lorica_session`
+    and no socket. A request arriving here with a valid `__Host-lorica_session`
     cookie and no `Authorization` header is a 401, and the cookie is
     never read. The management API is described in `openapi.yaml`.
 

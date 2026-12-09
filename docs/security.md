@@ -67,6 +67,13 @@ dashboard (Story 8.3):
 - Sessions carry the role at login; any role change, disable, or
   admin password reset invalidates every session of the target user
   immediately (no stale-privilege window).
+- **The session cookie is `__Host-lorica_session` (since 1.11.1)**,
+  `HttpOnly; Secure; SameSite=Strict; Path=/`. A browser stores a
+  `__Host-` cookie only when it is `Secure`, has `Path=/` and no
+  `Domain`, so no other host of the site (a sibling subdomain, a page
+  served over plain HTTP) can set or overwrite the session cookie. The
+  management listener terminates TLS on every connection and has no
+  plain-HTTP mode, so the `Secure` cookie always reaches the browser.
 - **The database holds no usable session (since 1.11.1).** The
   `sessions` table stores the SHA-256 of each session id, never the id
   the cookie carries, and every lookup hashes the cookie it is given,
@@ -840,11 +847,11 @@ which on a shared or multi-tenant host any local user could otherwise
 read. Since v1.7.0 the global setting `metrics_require_auth` defaults
 to `true` and every scrape must present ONE of:
 
-- a valid dashboard session cookie sent explicitly by an API client
-  (`curl -H "Cookie: lorica_session=..."`); the cookie is scoped to
-  `Path=/api`, so a browser does not send it to `/metrics`. An operator
-  who wants the document in a browser reads the same text at
-  `GET /api/v1/metrics`, behind the ordinary session gate, or
+- a valid dashboard session cookie, which a signed-in browser sends
+  and an API client sends as a header
+  (`curl -H "Cookie: __Host-lorica_session=..."`). The dashboard reads
+  the same text at `GET /api/v1/metrics`, behind the ordinary session
+  gate, whatever `metrics_require_auth` says, or
 - a static bearer token supplied as `Authorization: Bearer <token>`.
 
 The token is configured via the `prometheus_scrape_token` setting or,

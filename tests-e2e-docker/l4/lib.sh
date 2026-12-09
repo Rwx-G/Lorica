@@ -171,7 +171,7 @@ login() {
         echo "l4_api: login refused (HTTP $code)" >&2
         exit 1
     fi
-    grep -io "lorica_session=[^;]*" "$hdr" | head -n 1 > "$jar"
+    grep -io "__Host-lorica_session=[^;]*" "$hdr" | head -n 1 > "$jar"
     if [ "$(jq -r .data.must_change_password "$out")" = true ]; then
         new="L4-harness-Pw!42"
         code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT -b "$(cat "$jar")" \

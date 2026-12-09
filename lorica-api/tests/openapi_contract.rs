@@ -2929,3 +2929,18 @@ fn strip_exact_indent(line: &str, n: usize) -> Option<&str> {
     }
     Some(&line[n..])
 }
+
+/// The spec's `sessionCookie` scheme names the cookie the server sets,
+/// so a client generated from the spec sends the right one.
+#[test]
+fn the_session_cookie_scheme_names_the_cookie_the_server_sets() {
+    let openapi_src: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.yaml"));
+    let name: &str = openapi_src
+        .lines()
+        .skip_while(|line| line.trim() != "sessionCookie:")
+        .skip(1)
+        .take_while(|line| line.starts_with("      "))
+        .find_map(|line| line.trim().strip_prefix("name: "))
+        .expect("the sessionCookie scheme names its cookie");
+    assert_eq!(name, lorica_api::middleware::auth::SESSION_COOKIE_NAME);
+}

@@ -2,7 +2,7 @@
 //!
 //! Passwords are hashed with Argon2id using OWASP-recommended parameters.
 //! Sessions are tracked by [`SessionStore`] and exposed via an HTTP-only
-//! `lorica_session` cookie.
+//! cookie named [`crate::middleware::auth::SESSION_COOKIE_NAME`].
 
 use axum::extract::Extension;
 use axum::http::StatusCode;
@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
-use crate::middleware::auth::{clear_session_cookie, session_cookie, Session, SessionStore};
+use crate::middleware::auth::{
+    clear_session_cookie, session_cookie, session_cookie_value, Session, SessionStore,
+};
 use crate::middleware::rate_limit::RateLimiter;
 use crate::server::AppState;
 
@@ -119,7 +121,7 @@ pub struct PasswordChangedResponse {
 /// POST /api/v1/auth/login - verify credentials and issue a session cookie.
 ///
 /// Rate limited per source IP. On success returns a `Set-Cookie` header
-/// with the new `lorica_session` token and updates `last_login`.
+/// with the new session cookie and updates `last_login`.
 pub async fn login(
     connect_info: crate::audit::ClientConnectInfo,
     Extension(state): Extension<AppState>,
@@ -250,25 +252,14 @@ pub async fn logout(
     // from the session row looked up via the cookie BEFORE removal;
     // no valid session means nothing to audit.
     let mut audit_identity: Option<(crate::audit::AuditContext, String)> = None;
-    if let Some(cookie_header) = headers.get(http::header::COOKIE) {
-        if let Ok(cookies) = cookie_header.to_str() {
-            for cookie in cookies.split(';') {
-                let cookie = cookie.trim();
-                if let Some(session_id) = cookie.strip_prefix("lorica_session=") {
-                    if let Some(session) = session_store.get(session_id).await {
-                        audit_identity = Some((
-                            crate::audit::AuditContext::new(
-                                &session,
-                                connect_info.as_ref(),
-                                &headers,
-                            ),
-                            session.user_id.clone(),
-                        ));
-                    }
-                    session_store.remove(session_id).await;
-                }
-            }
+    if let Some(session_id) = session_cookie_value(&headers) {
+        if let Some(session) = session_store.get(&session_id).await {
+            audit_identity = Some((
+                crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers),
+                session.user_id.clone(),
+            ));
         }
+        session_store.remove(&session_id).await;
     }
 
     if let Some((audit_ctx, user_id)) = audit_identity {

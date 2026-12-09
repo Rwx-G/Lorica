@@ -117,7 +117,9 @@ paths:
             Set-Cookie:
               schema:
                 type: string
-              description: Session cookie (HttpOnly, SameSite=Strict)
+              description: >-
+                Session cookie `__Host-lorica_session` (HttpOnly, Secure,
+                SameSite=Strict, Path=/, no Domain).
           content:
             application/json:
               schema:
@@ -6970,7 +6972,7 @@ components:
     sessionCookie:
       type: apiKey
       in: cookie
-      name: lorica_session
+      name: __Host-lorica_session
       description: >-
         The session expires after 30 minutes without a request the user
         made. Every authenticated request slides that window, except one

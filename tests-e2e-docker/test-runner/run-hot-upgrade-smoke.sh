@@ -88,7 +88,7 @@ LOGIN_HTTP=$(curl -s -o "$LOGIN_BODY" -D "$LOGIN_HEADERS" \
     -H "Content-Type: application/json" \
     -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PW}\"}")
 [ "$LOGIN_HTTP" = "200" ] || { fail "login HTTP $LOGIN_HTTP: $(cat "$LOGIN_BODY")"; exit 1; }
-SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o 'lorica_session=[^;]*' | head -1)
+SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o '__Host-lorica_session=[^;]*' | head -1)
 [ -n "$SESSION" ] || { fail "no session cookie returned"; exit 1; }
 ok "initial login succeeded"
 
@@ -108,7 +108,7 @@ if [ "$MUST_CHANGE" = "true" ]; then
         -H "Content-Type: application/json" \
         -d "{\"username\":\"admin\",\"password\":\"${NEW_PW}\"}")
     [ "$RELOGIN_HTTP" = "200" ] || { fail "re-login HTTP $RELOGIN_HTTP"; exit 1; }
-    SESSION=$(grep -i 'Set-Cookie:' "$RELOGIN_HEADERS" | grep -o 'lorica_session=[^;]*' | head -1)
+    SESSION=$(grep -i 'Set-Cookie:' "$RELOGIN_HEADERS" | grep -o '__Host-lorica_session=[^;]*' | head -1)
     rm -f "$RELOGIN_HEADERS"
 fi
 rm -f "$LOGIN_HEADERS" "$LOGIN_BODY"
@@ -919,7 +919,7 @@ hr_api() {
         hdr=$(mktemp)
         curl -sk -o /dev/null -D "$hdr" "$API/api/v1/auth/login" -X POST -H "Content-Type: application/json" \
             -d "$(jq -nc --arg pw "${NEW_PW:-$ADMIN_PW}" '{username: "admin", password: $pw}')" 2>/dev/null || true
-        grep -io 'lorica_session=[^;]*' "$hdr" | head -1 | tr -d '\r\n' > "$HR_SESSION"
+        grep -io '__Host-lorica_session=[^;]*' "$hdr" | head -1 | tr -d '\r\n' > "$HR_SESSION"
         rm -f "$hdr"
         code=$(curl -sk -o "$HR_BODY" -w '%{http_code}' -b "$(cat "$HR_SESSION")" "$API$1" 2>/dev/null || echo 000)
     fi

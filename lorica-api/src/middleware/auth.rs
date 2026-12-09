@@ -15,7 +15,13 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 
-const SESSION_COOKIE_NAME: &str = "lorica_session";
+/// The session cookie's name. The `__Host-` prefix makes a browser
+/// refuse the cookie unless it is `Secure`, has `Path=/` and no
+/// `Domain`, so no other host of the site (a sibling subdomain, a page
+/// served over plain HTTP) can set or overwrite it. The management
+/// listener speaks TLS only (`crate::server::start_server`), so the
+/// `Secure` cookie the prefix requires always reaches the browser.
+pub const SESSION_COOKIE_NAME: &str = "__Host-lorica_session";
 const SESSION_TIMEOUT_MINUTES: i64 = 30;
 /// The longest a session lives after its login, however active it is.
 /// Without it a session in use, the break-glass SuperAdmin's included,
@@ -425,26 +431,27 @@ impl SessionStore {
     }
 }
 
-/// Extract the session cookie value from a request.
-fn extract_session_cookie(req: &Request) -> Option<String> {
-    let cookie_header = req.headers().get(http::header::COOKIE)?.to_str().ok()?;
-    for cookie in cookie_header.split(';') {
-        let cookie = cookie.trim();
-        if let Some(value) = cookie.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+/// The value of the session cookie ([`SESSION_COOKIE_NAME`]) among
+/// `headers`, if the request carries one.
+pub fn session_cookie_value(headers: &http::HeaderMap) -> Option<String> {
+    let cookie_header = headers.get(http::header::COOKIE)?.to_str().ok()?;
+    cookie_header.split(';').find_map(|cookie| {
+        cookie
+            .trim()
+            .strip_prefix(SESSION_COOKIE_NAME)
+            .and_then(|rest| rest.strip_prefix('='))
+            .map(str::to_string)
+    })
 }
 
 /// Build a Set-Cookie header value for the session.
 pub fn session_cookie(session_id: &str) -> String {
-    format!("{SESSION_COOKIE_NAME}={session_id}; HttpOnly; Secure; SameSite=Strict; Path=/api")
+    format!("{SESSION_COOKIE_NAME}={session_id}; HttpOnly; Secure; SameSite=Strict; Path=/")
 }
 
 /// Build a Set-Cookie header to clear the session.
 pub fn clear_session_cookie() -> String {
-    format!("{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=0")
+    format!("{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")
 }
 
 /// The header a client sets on a request no user action caused: a
@@ -467,7 +474,7 @@ pub async fn require_auth(req: Request, next: Next) -> Result<Response, ApiError
         .cloned()
         .ok_or_else(|| ApiError::Internal("session store not configured".into()))?;
 
-    let session_id = extract_session_cookie(&req)
+    let session_id = session_cookie_value(req.headers())
         .ok_or_else(|| ApiError::Unauthorized("missing session cookie".into()))?;
 
     let session = session_store
@@ -927,52 +934,86 @@ mod tests {
         );
     }
 
+    /// The `name=value` pair of a Set-Cookie value, and its attributes
+    /// as `(lowercased name, value)`.
+    fn parse_set_cookie(set_cookie: &str) -> (&str, Vec<(String, String)>) {
+        let mut parts = set_cookie.split(';').map(str::trim);
+        let pair = parts.next().expect("a name=value pair");
+        let attributes = parts
+            .map(|attribute| {
+                let (name, value) = attribute.split_once('=').unwrap_or((attribute, ""));
+                (name.to_ascii_lowercase(), value.to_string())
+            })
+            .collect();
+        (pair, attributes)
+    }
+
+    /// What a browser demands of a `__Host-` cookie before it stores
+    /// it (RFC 6265bis, "Cookie Name Prefixes"), and what the session
+    /// needs on top.
+    fn assert_host_prefixed_session_cookie(set_cookie: &str, value: &str) {
+        let (pair, attributes) = parse_set_cookie(set_cookie);
+        assert!(SESSION_COOKIE_NAME.starts_with("__Host-"));
+        assert_eq!(pair, format!("{SESSION_COOKIE_NAME}={value}"));
+        let has = |name: &str| attributes.iter().any(|(n, _)| n == name);
+        let value_of = |name: &str| {
+            attributes
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert!(has("secure"), "{set_cookie}");
+        assert_eq!(value_of("path"), Some("/"), "{set_cookie}");
+        assert!(!has("domain"), "{set_cookie}");
+        assert!(has("httponly"), "{set_cookie}");
+        assert_eq!(value_of("samesite"), Some("Strict"), "{set_cookie}");
+    }
+
     #[test]
-    fn test_session_cookie_format() {
+    fn the_session_cookie_meets_the_host_prefix_rules() {
         let cookie = session_cookie("abc-123");
-        assert!(cookie.contains("lorica_session=abc-123"));
-        assert!(cookie.contains("HttpOnly"));
-        assert!(cookie.contains("Secure"));
-        assert!(cookie.contains("SameSite=Strict"));
-        assert!(cookie.contains("Path=/api"));
+        assert_host_prefixed_session_cookie(&cookie, "abc-123");
+        assert!(!parse_set_cookie(&cookie)
+            .1
+            .iter()
+            .any(|(name, _)| name == "max-age" || name == "expires"));
     }
 
     #[test]
-    fn test_clear_session_cookie_format() {
+    fn the_clearing_cookie_meets_the_same_rules_or_a_browser_ignores_it() {
         let cookie = clear_session_cookie();
-        assert!(cookie.contains("lorica_session="));
-        assert!(cookie.contains("Max-Age=0"));
-        assert!(cookie.contains("HttpOnly"));
+        assert_host_prefixed_session_cookie(&cookie, "");
+        let (_, attributes) = parse_set_cookie(&cookie);
+        assert!(attributes.contains(&("max-age".to_string(), "0".to_string())));
+    }
+
+    fn cookie_headers(cookie: &str) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::COOKIE,
+            http::HeaderValue::from_str(cookie).expect("header"),
+        );
+        headers
     }
 
     #[test]
-    fn test_extract_session_cookie_from_request() {
-        let req = Request::builder()
-            .header(
-                http::header::COOKIE,
-                "lorica_session=test-sid-123; other=val",
-            )
-            .body(axum::body::Body::empty())
-            .expect("test setup");
-        let result = extract_session_cookie(&req);
-        assert_eq!(result.expect("test setup"), "test-sid-123");
-    }
+    fn the_session_cookie_value_is_read_by_its_exact_name() {
+        let headers = cookie_headers(&format!(
+            "other=val; {SESSION_COOKIE_NAME}=test-sid-123; x=y"
+        ));
+        assert_eq!(
+            session_cookie_value(&headers).as_deref(),
+            Some("test-sid-123")
+        );
 
-    #[test]
-    fn test_extract_session_cookie_missing() {
-        let req = Request::builder()
-            .body(axum::body::Body::empty())
-            .expect("test setup");
-        assert!(extract_session_cookie(&req).is_none());
-    }
-
-    #[test]
-    fn test_extract_session_cookie_wrong_name() {
-        let req = Request::builder()
-            .header(http::header::COOKIE, "other_cookie=val")
-            .body(axum::body::Body::empty())
-            .expect("test setup");
-        assert!(extract_session_cookie(&req).is_none());
+        assert!(session_cookie_value(&http::HeaderMap::new()).is_none());
+        assert!(session_cookie_value(&cookie_headers("other_cookie=val")).is_none());
+        // The name before the prefix, and a name that only starts with
+        // the right one, are other cookies.
+        assert!(session_cookie_value(&cookie_headers("lorica_session=old")).is_none());
+        assert!(
+            session_cookie_value(&cookie_headers(&format!("{SESSION_COOKIE_NAME}x=val"))).is_none()
+        );
     }
 
     // ------------------------------------------------------------------

@@ -33,10 +33,13 @@ because it is a different socket with a different credential; see
 ## Authentication
 
 **Login.** `POST /api/v1/auth/login` with `{"username": ..., "password": ...}`
-answers with the session cookie `lorica_session`, set
-`HttpOnly; Secure; SameSite=Strict; Path=/api`. The cookie is scoped to
-`/api`, so a browser does not send it to `/metrics`. Login is limited to 5
-attempts per minute per client address; past that it answers `429` with
+answers with the session cookie `__Host-lorica_session`, set
+`HttpOnly; Secure; SameSite=Strict; Path=/`. The `__Host-` prefix makes a
+browser refuse the cookie unless it is `Secure`, has `Path=/` and no
+`Domain`, so no other host of the site can set or overwrite it; the
+management listener speaks TLS only, which the `Secure` attribute needs.
+Before 1.11.1 the cookie was `lorica_session` with `Path=/api`. Login is
+limited to 5 attempts per minute per client address; past that it answers `429` with
 `Retry-After`.
 
 **Session lifetime.** A session expires after 30 minutes without a request
@@ -130,8 +133,8 @@ in the document.
 Outside the session gate sit only login, logout, the ACME HTTP-01 challenge
 path and `/metrics`. `/metrics` is authenticated by default since 1.7.0: the
 bearer token in `prometheus_scrape_token` (or
-`LORICA_PROMETHEUS_SCRAPE_TOKEN`), or a session cookie sent as a header (it
-is scoped to `/api`, so a browser does not send it here);
+`LORICA_PROMETHEUS_SCRAPE_TOKEN`), or a session cookie (a signed-in browser
+sends it, an API client sends it as a header);
 `metrics_require_auth = false` restores the open endpoint.
 `GET /api/v1/metrics` serves the same document behind the dashboard session,
 for a browser.
@@ -168,11 +171,11 @@ Create a route via the REST API:
 TOKEN=$(curl -sk https://127.0.0.1:9443/api/v1/auth/login \
   -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"your-admin-password"}' \
-  -c - | grep lorica_session | awk '{print $NF}')
+  -c - | grep __Host-lorica_session | awk '{print $NF}')
 
 # Create a backend
 curl -sk https://127.0.0.1:9443/api/v1/backends \
-  -b "lorica_session=$TOKEN" \
+  -b "__Host-lorica_session=$TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "address": "127.0.0.1:8080",
@@ -182,7 +185,7 @@ curl -sk https://127.0.0.1:9443/api/v1/backends \
 
 # Create a route (ids are server-assigned UUIDs returned by the creates above)
 curl -sk https://127.0.0.1:9443/api/v1/routes \
-  -b "lorica_session=$TOKEN" \
+  -b "__Host-lorica_session=$TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "hostname": "app.example.com",

@@ -103,10 +103,14 @@ fn session_cookie(response: &http::Response<Body>) -> String {
         .expect("test setup: login sets a cookie");
     let value = raw
         .split(';')
-        .filter_map(|part| part.trim().strip_prefix("lorica_session="))
+        .filter_map(|part| {
+            part.trim()
+                .strip_prefix(crate::middleware::auth::SESSION_COOKIE_NAME)
+                .and_then(|rest| rest.strip_prefix('='))
+        })
         .find(|value| !value.is_empty())
         .expect("test setup: cookie carries a session id");
-    format!("lorica_session={value}")
+    format!("{}={value}", crate::middleware::auth::SESSION_COOKIE_NAME)
 }
 
 async fn login(

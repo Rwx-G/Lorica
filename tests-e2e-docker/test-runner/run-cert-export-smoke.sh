@@ -67,7 +67,7 @@ if [ "$LOGIN_HTTP" != "200" ]; then
     fail "login HTTP $LOGIN_HTTP: $(cat "$LOGIN_BODY")"
     exit 1
 fi
-SESSION_COOKIE=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o 'lorica_session=[^;]*' | head -1)
+SESSION_COOKIE=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o '__Host-lorica_session=[^;]*' | head -1)
 [ -n "$SESSION_COOKIE" ] || { fail "no session cookie returned"; exit 1; }
 ok "initial login succeeded"
 
@@ -87,7 +87,7 @@ if [ "$MUST_CHANGE" = "true" ]; then
         -H "Content-Type: application/json" \
         -d "{\"username\":\"admin\",\"password\":\"${NEW_PW}\"}")
     [ "$RELOGIN_HTTP" = "200" ] || { fail "re-login HTTP $RELOGIN_HTTP"; exit 1; }
-    SESSION_COOKIE=$(grep -i 'Set-Cookie:' "$RELOGIN_HEADERS" | grep -o 'lorica_session=[^;]*' | head -1)
+    SESSION_COOKIE=$(grep -i 'Set-Cookie:' "$RELOGIN_HEADERS" | grep -o '__Host-lorica_session=[^;]*' | head -1)
     rm -f "$RELOGIN_HEADERS"
 fi
 rm -f "$LOGIN_HEADERS" "$LOGIN_BODY"

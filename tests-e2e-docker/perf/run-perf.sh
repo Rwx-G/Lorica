@@ -277,7 +277,7 @@ def login():
     status, text, headers = send("POST", "/api/v1/auth/login", json.dumps({"username": "admin", "password": pw}))
     if status != 200:
         sys.exit(f"perf api: login on {node} refused (HTTP {status}): {text}")
-    cookie = next(c.split(";", 1)[0] for c in headers.get_all("Set-Cookie") or [] if c.startswith("lorica_session="))
+    cookie = next(c.split(";", 1)[0] for c in headers.get_all("Set-Cookie") or [] if c.startswith("__Host-lorica_session="))
     with open(jar, "w") as f:
         f.write(cookie)
     if json.loads(text)["data"].get("must_change_password"):
