@@ -482,9 +482,9 @@ mod tests {
     use super::*;
     use crate::upstreams::peer::BasicPeer;
 
-    // Ensure the rustls CryptoProvider is installed before any TLS test runs.
-    // When multiple workspace crates enable both `ring` and `aws-lc-rs`,
-    // rustls cannot auto-detect the provider. This explicit call avoids that.
+    // Install the process-default rustls CryptoProvider the binary installs
+    // first thing in `main`, which a test never runs, so the tests do not
+    // depend on rustls picking it from whatever features the build unifies.
     fn init_crypto() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
