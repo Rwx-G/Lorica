@@ -965,3 +965,52 @@ async fn a_client_copy_of_a_copied_header_never_reaches_the_upstream() {
     assert_eq!(resp.status(), 200);
     assert_eq!(upstream_remote_user(&resp), "alice");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_allow_answers_only_the_request_it_was_given_for() {
+    let (auth, calls) = spawn_counting_mock_auth().await;
+    let harness = cached_route_harness(auth).await;
+    let client = plain_client();
+    let at = |path: &str| format!("http://127.0.0.1:{}{path}", harness.port);
+
+    // The cache still works for the very same request.
+    for _ in 0..2 {
+        let resp = client
+            .get(at("/public/page"))
+            .header("Cookie", "verdict=public")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(upstream_remote_user(&resp), "alice");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // A path the auth service refuses is asked about, not served the
+    // allow the same session earned on another path.
+    let resp = client
+        .get(at("/admin"))
+        .header("Cookie", "verdict=public")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403, "a per-path policy must hold");
+
+    // An allow earned with a bearer token does not admit the same
+    // cookie without it.
+    let resp = client
+        .get(at("/"))
+        .header("Cookie", "verdict=bearer")
+        .header("Authorization", "Bearer good")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = client
+        .get(at("/"))
+        .header("Cookie", "verdict=bearer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403, "the token must be asked for again");
+}

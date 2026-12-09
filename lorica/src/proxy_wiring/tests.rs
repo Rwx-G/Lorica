@@ -3781,41 +3781,99 @@ async fn test_run_forward_auth_unreachable_is_fail_closed() {
 
 // ---- Forward auth verdict cache ----
 
+/// The verdict identity of `req`, from the headers its sub-request
+/// would carry.
+fn identity_of(req: &lorica_http::RequestHeader) -> Option<String> {
+    verdict_identity(&build_forward_auth_headers(
+        req,
+        Some("192.0.2.10"),
+        "https",
+    ))
+}
+
 #[test]
 fn test_verdict_cache_key_without_cookie_is_none() {
     // No cookie = no session identity = we must refuse to cache
     // (otherwise an anonymous request could leak an earlier user's
     // Allow verdict to another anonymous request).
-    let req = fauth_req("GET", "/", &[("host", "x")]);
-    assert!(verdict_cache_key("route-a", &req).is_none());
+    let req = fauth_req("GET", "/", &[("host", "x"), ("authorization", "Bearer t")]);
+    assert!(identity_of(&req).is_none());
 }
 
 #[test]
 fn test_verdict_cache_key_varies_by_route() {
-    // Same cookie on two different routes must produce different
+    // Same request on two different routes must produce different
     // cache keys so a verdict allowed on route A cannot be served
     // on route B (different mTLS / forward-auth policy).
     let req = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=abc")]);
-    let k1 = verdict_cache_key("route-a", &req).unwrap();
-    let k2 = verdict_cache_key("route-b", &req).unwrap();
-    assert_ne!(k1, k2);
+    let identity = identity_of(&req).unwrap();
+    assert_ne!(
+        verdict_cache_key("route-a", &identity),
+        verdict_cache_key("route-b", &identity)
+    );
 }
 
 #[test]
 fn test_verdict_cache_key_varies_by_cookie() {
     let req_a = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=aaa")]);
     let req_b = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=bbb")]);
-    let k1 = verdict_cache_key("route-a", &req_a).unwrap();
-    let k2 = verdict_cache_key("route-a", &req_b).unwrap();
-    assert_ne!(k1, k2);
+    assert_ne!(identity_of(&req_a), identity_of(&req_b));
 }
 
 #[test]
 fn test_verdict_cache_key_stable_for_same_inputs() {
     let req = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=abc")]);
-    let k1 = verdict_cache_key("route-a", &req).unwrap();
-    let k2 = verdict_cache_key("route-a", &req).unwrap();
-    assert_eq!(k1, k2);
+    assert_eq!(identity_of(&req), identity_of(&req));
+}
+
+#[test]
+fn a_verdict_identity_changes_with_every_header_the_auth_service_is_sent() {
+    // Derived from the sub-request's own list, so a header added to it
+    // later is covered without this test naming it.
+    let req = fauth_req(
+        "POST",
+        "/admin?id=7",
+        &[
+            ("host", "app.example.com"),
+            ("cookie", "session=abc"),
+            ("authorization", "Bearer tok"),
+            ("user-agent", "curl/8"),
+        ],
+    );
+    let sent = build_forward_auth_headers(&req, Some("192.0.2.10"), "https");
+    let identity = verdict_identity(&sent).unwrap();
+    for (i, (name, _)) in sent.iter().enumerate() {
+        let mut changed = sent.clone();
+        changed[i].1.push('x');
+        assert_ne!(
+            verdict_identity(&changed).as_deref(),
+            Some(identity.as_str()),
+            "a different {name} must not share the verdict"
+        );
+        if name.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        let mut without = sent.clone();
+        without.remove(i);
+        assert_ne!(
+            verdict_identity(&without).as_deref(),
+            Some(identity.as_str()),
+            "a request without {name} must not share the verdict"
+        );
+    }
+}
+
+#[test]
+fn a_verdict_identity_cannot_be_forged_by_moving_a_boundary() {
+    let a = vec![
+        ("Cookie".to_string(), "ab".to_string()),
+        ("X".to_string(), "c".to_string()),
+    ];
+    let b = vec![
+        ("Cookie".to_string(), "a".to_string()),
+        ("bX".to_string(), "c".to_string()),
+    ];
+    assert_ne!(verdict_identity(&a), verdict_identity(&b));
 }
 
 #[tokio::test]
@@ -3949,16 +4007,118 @@ fn test_verdict_cache_key_concatenates_with_nul_separator() {
     // Regression: earlier versions used a 64-bit DefaultHasher as
     // the cache key, leaving a small birthday-collision window
     // where user B could receive user A's cached Allow headers.
-    // We now use a literal NUL-separated concat so two different
-    // (route_id, cookie) inputs produce strictly different keys
-    // regardless of hashing behaviour.
-    let req1 = fauth_req("GET", "/", &[("cookie", "abc")]);
-    let req2 = fauth_req("GET", "/", &[("cookie", "abc")]);
-    let k1 = verdict_cache_key("a", &req1).unwrap();
-    let k2 = verdict_cache_key("a", &req2).unwrap();
-    assert_eq!(k1, k2);
-    assert!(k1.contains('\0'), "key must carry the NUL boundary");
-    assert!(k1.starts_with("a\0"), "key must prefix with route_id");
+    // The identity is a full SHA-256, behind the route id and a NUL
+    // no route id can fake.
+    let req = fauth_req("GET", "/", &[("cookie", "abc")]);
+    let identity = identity_of(&req).unwrap();
+    assert_eq!(identity.len(), 64);
+    assert!(identity.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(verdict_cache_key("a", &identity), format!("a\0{identity}"));
+}
+
+/// Two requests through a route whose allow answers are cached, and
+/// how many sub-requests the auth service saw for them.
+async fn sub_requests_for(
+    first: &lorica_http::RequestHeader,
+    second: &lorica_http::RequestHeader,
+) -> u32 {
+    use std::sync::atomic::Ordering;
+
+    let (addr, calls) = spawn_canned_auth_service(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec![],
+        verdict_cache_ttl_ms: 30_000,
+    };
+    // A route id of its own per call, as the cache is process-wide.
+    let route_id = format!("identity-route-{addr}");
+    for req in [first, second] {
+        let outcome = run_forward_auth_keyed(
+            &cfg,
+            req,
+            Some("192.0.2.10"),
+            "https",
+            &route_id,
+            &VerdictCacheEngine::Local,
+        )
+        .await;
+        assert!(matches!(outcome, ForwardAuthOutcome::Allow { .. }));
+    }
+    calls.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_cached_allow_is_not_reused_for_another_path_method_or_host() {
+    let base = fauth_req(
+        "GET",
+        "/public",
+        &[("host", "app.example.com"), ("cookie", "session=abc")],
+    );
+    let other_path = fauth_req(
+        "GET",
+        "/admin",
+        &[("host", "app.example.com"), ("cookie", "session=abc")],
+    );
+    let other_query = fauth_req(
+        "GET",
+        "/public?as=admin",
+        &[("host", "app.example.com"), ("cookie", "session=abc")],
+    );
+    let other_method = fauth_req(
+        "DELETE",
+        "/public",
+        &[("host", "app.example.com"), ("cookie", "session=abc")],
+    );
+    let other_host = fauth_req(
+        "GET",
+        "/public",
+        &[("host", "admin.example.com"), ("cookie", "session=abc")],
+    );
+    for (what, second) in [
+        ("path", &other_path),
+        ("query", &other_query),
+        ("method", &other_method),
+        ("host", &other_host),
+    ] {
+        assert_eq!(
+            sub_requests_for(&base, second).await,
+            2,
+            "another {what} must be asked about, not served from the cache"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cached_allow_earned_with_a_token_is_not_reused_without_it() {
+    let with_token = fauth_req(
+        "GET",
+        "/",
+        &[
+            ("host", "app.example.com"),
+            ("cookie", "lang=en"),
+            ("authorization", "Bearer tok"),
+        ],
+    );
+    let without = fauth_req(
+        "GET",
+        "/",
+        &[("host", "app.example.com"), ("cookie", "lang=en")],
+    );
+    let other_token = fauth_req(
+        "GET",
+        "/",
+        &[
+            ("host", "app.example.com"),
+            ("cookie", "lang=en"),
+            ("authorization", "Bearer other"),
+        ],
+    );
+    assert_eq!(sub_requests_for(&with_token, &without).await, 2);
+    assert_eq!(sub_requests_for(&with_token, &other_token).await, 2);
 }
 
 // NOTE: a unit test exercising the bounded-FIFO insertion path

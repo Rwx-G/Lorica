@@ -279,6 +279,7 @@ pub mod forward_auth;
 #[cfg(test)]
 pub(crate) use forward_auth::{
     build_forward_auth_headers, run_forward_auth, verdict_cache_key, verdict_cache_reset_for_test,
+    verdict_identity,
 };
 pub(crate) use forward_auth::{run_forward_auth_keyed, ForwardAuthOutcome};
 
