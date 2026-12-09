@@ -16,6 +16,7 @@
   import { streamOf } from '../lib/stream-links';
   import { showToast } from '../lib/toast';
   import { visibleInterval } from '../lib/visible-interval';
+  import RefreshControl from '../components/RefreshControl.svelte';
 
   /** How often the figures on screen are re-read. */
   const REFRESH_MS = 30_000;
@@ -218,17 +219,17 @@
 
 <div class="sla-page">
   <div class="page-header">
-    <h1>SLA Monitoring</h1>
+    <h1>SLA</h1>
+    <div class="header-actions">
+      <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void refreshAll(false)} />
+    </div>
+  </div>
+
+  <div class="filter-bar">
     <NodeFilter
       value={selectedNode}
       onchange={(id) => (selectedNode = id)}
     />
-    {#if lastRefresh}
-      <span class="refresh-indicator" title="Auto-refresh every 30s">
-        <span class="refresh-dot"></span>
-        Last update: {lastRefresh.toLocaleTimeString()}
-      </span>
-    {/if}
   </div>
 
   {#if error}
@@ -463,13 +464,6 @@
 
 <style>
   .sla-page { max-width: none; }
-
-  .page-header { display: flex; align-items: baseline; gap: var(--space-4); margin-bottom: var(--space-2); }
-  .page-header h1 { margin: 0; }
-
-  .refresh-indicator { font-size: var(--text-xs); color: var(--color-text-muted); display: flex; align-items: center; gap: var(--space-2); }
-  .refresh-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-green); animation: pulse 2s ease-in-out infinite; }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
   .overview-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--space-4); margin-bottom: var(--space-8); }
   .sla-card { background: var(--color-bg-card); border: 1px solid var(--color-border); border-radius: var(--radius-xl); padding: var(--space-4); text-align: left; cursor: pointer; box-shadow: var(--shadow-sm); transition: border-color var(--transition-fast), box-shadow var(--transition-base), transform var(--transition-fast); }

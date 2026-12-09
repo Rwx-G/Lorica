@@ -22,12 +22,14 @@
   import { BIND_STATE_BADGE, nodeStreamRows, streamEndpoint, unboundCounts } from '../lib/streams';
   import { showToast } from '../lib/toast';
   import Icon from '../components/Icon.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
 
   /** How often the roster refreshes while the page is open. */
   const REFRESH_MS = 10_000;
 
   let nodes = $state<ClusterNodeResponse[]>([]);
   let loading = $state(true);
+  let lastRefresh: Date | null = $state(null);
   let loadError = $state<string | null>(null);
   let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -260,6 +262,7 @@
     } else {
       loadError = null;
       nodes = nodesRes.data ?? [];
+      lastRefresh = new Date();
       // Keep the open drawer pointing at fresh data rather than a
       // snapshot from whenever it was opened.
       if (selected) {
@@ -407,7 +410,7 @@
   const nodeNames = $derived(Object.fromEntries(nodes.map((n) => [n.node_id, n.name])));
 </script>
 
-<div class="page">
+<div>
   <header class="page-header">
     <div>
       <h1>Cluster</h1>
@@ -423,9 +426,14 @@
         {/if}
       </p>
     </div>
-    {#if status?.role === 'control_plane' && superAdmin}
-      <button class="btn btn-primary" onclick={openMint}>+ Add Node</button>
-    {/if}
+    <div class="header-actions">
+      {#if readsRoster}
+        <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void load()} />
+      {/if}
+      {#if status?.role === 'control_plane' && superAdmin}
+        <button class="btn btn-primary" onclick={openMint}>+ Add Node</button>
+      {/if}
+    </div>
   </header>
 
   {#if reissue}
@@ -1153,24 +1161,13 @@
     display: block;
     margin-bottom: 0.5rem;
   }
-  .page {
-    padding: 1.5rem;
-  }
-  .page-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 1rem;
-    margin-bottom: 1.25rem;
-  }
-  h1 {
-    margin: 0 0 0.25rem;
-    font-size: 1.5rem;
-  }
   .subtitle,
   .muted {
     color: var(--color-text-muted);
     margin: 0;
+  }
+  .subtitle {
+    margin-top: var(--space-1);
   }
   .error-text {
     color: var(--color-red);

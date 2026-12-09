@@ -7,6 +7,7 @@
   import { canReadFleet, canWrite, canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import { ALL_AUDIT_CHAINS, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
   import Icon from '../components/Icon.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
 
   /**
    * The events table. On a control plane showing followers the rows
@@ -56,6 +57,7 @@
   let customCategories: string[] = $state([]);
   let loading = $state(true);
   let error = $state('');
+  let lastRefresh: Date | null = $state(null);
   let filterCategory = $state('');
   /**
    * Node filter choice for events and bans (Story 9.7 AC #5): `''` for
@@ -219,6 +221,7 @@
     }
 
     loading = false;
+    lastRefresh = new Date();
   }
 
   async function loadStats() {
@@ -587,9 +590,9 @@
   <div class="page-header">
     <h1>Security</h1>
     <div class="header-actions">
-      <button class="btn btn-secondary" onclick={loadData}>Refresh</button>
+      <RefreshControl {lastRefresh} onrefresh={() => void loadData()} />
       {#if $canWrite && eventsSource === 'local' && activeTab === 'events' && events.length > 0}
-        <button class="btn btn-secondary" style="color: var(--color-red)" onclick={() => (showClearConfirm = true)}>Clear Events</button>
+        <button class="btn btn-danger" onclick={() => (showClearConfirm = true)}>Clear Events</button>
       {/if}
     </div>
   </div>
@@ -1259,11 +1262,6 @@
 
 <style>
   .security-page { max-width: none; }
-
-  .header-actions {
-    display: flex;
-    gap: var(--space-2);
-  }
 
   .fleet-ban-form {
     display: flex;

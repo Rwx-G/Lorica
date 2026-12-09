@@ -7,6 +7,7 @@
   import Card from '../components/Card.svelte';
   import StreamBudget from '../components/StreamBudget.svelte';
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
 
   /** How often the page re-reads while auto-refresh is on. */
   const REFRESH_MS = 5000;
@@ -16,6 +17,7 @@
   let error = $state('');
   let loading = $state(true);
   let autoRefresh = $state(true);
+  let lastRefresh: Date | null = $state(null);
 
   // The stream fd budget (Story 12.2 D-e) is node capacity, which the
   // server gives Operators and above only, the reasoning of the cluster
@@ -45,6 +47,7 @@
     } else if (sysRes.data) {
       system = sysRes.data;
       error = '';
+      lastRefresh = new Date();
     }
     if (workersRes.data) {
       workers = workersRes.data.workers;
@@ -85,11 +88,7 @@
   <div class="page-header">
     <h1>System</h1>
     <div class="header-actions">
-      <label class="auto-refresh">
-        <input type="checkbox" bind:checked={autoRefresh} />
-        <span>Auto-refresh (5s)</span>
-      </label>
-      <button class="btn btn-secondary" onclick={loadSystem}>Refresh</button>
+      <RefreshControl {lastRefresh} everyMs={REFRESH_MS} pausable bind:auto={autoRefresh} onrefresh={() => void loadSystem()} />
     </div>
   </div>
 
@@ -236,24 +235,6 @@
 
   .process-note { margin: 0 0 var(--space-3); font-size: var(--text-sm); }
 
-  .header-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-  }
-
-  .auto-refresh {
-    display: flex;
-    align-items: center;
-    gap: 0.375rem;
-    font-size: var(--text-base);
-    color: var(--color-text-muted);
-    cursor: pointer;
-  }
-
-  .auto-refresh input {
-    accent-color: var(--color-primary);
-  }
 
   h2 {
     margin-top: var(--space-6);

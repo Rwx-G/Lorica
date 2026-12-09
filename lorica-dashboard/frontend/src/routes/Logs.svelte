@@ -22,6 +22,7 @@
   import { logsViewOf, streamOf, type LogsView } from '../lib/stream-links';
   import { showToast } from '../lib/toast';
   import { visibleInterval } from '../lib/visible-interval';
+  import RefreshControl from '../components/RefreshControl.svelte';
 
   // HTTP access log or stream access log (Story 12.9), as the link that
   // opened the page asks; the stream table may arrive filtered on one
@@ -34,6 +35,7 @@
   let total = $state(0);
   let error = $state('');
   let loading = $state(true);
+  let lastRefresh: Date | null = $state(null);
   let showClearConfirm = $state(false);
 
   // Filters
@@ -215,6 +217,7 @@
     if (outcome.stale) return;
     error = outcome.error;
     loading = false;
+    lastRefresh = new Date();
   }
 
   /**
@@ -331,19 +334,21 @@
 
 <div class="logs-page">
   <div class="page-header">
-    <h1>Access Logs</h1>
+    <h1>Logs</h1>
     <div class="header-actions">
       <div class="view-switch" role="group" aria-label="Log table">
         <button class="btn btn-secondary" class:active={view === 'http'} aria-pressed={view === 'http'} onclick={() => (view = 'http')}>HTTP</button>
         <button class="btn btn-secondary" class:active={view === 'streams'} aria-pressed={view === 'streams'} onclick={() => (view = 'streams')}>Streams</button>
       </div>
-      <label class="auto-refresh">
-        <input type="checkbox" bind:checked={autoRefresh} />
-        <span>{wsConnected ? 'Live (WebSocket)' : 'Auto-refresh (5s)'}</span>
-        {#if wsConnected}<span class="ws-dot" title="WebSocket connected"></span>{/if}
-      </label>
+      <RefreshControl
+        lastRefresh={view === 'http' ? lastRefresh : null}
+        everyMs={POLL_INTERVAL_MS}
+        pausable
+        bind:auto={autoRefresh}
+        liveLabel={wsConnected ? 'Live (WebSocket)' : null}
+        onrefresh={view === 'http' ? () => void loadLogs() : undefined}
+      />
       {#if view === 'http'}
-        <button class="btn btn-secondary" onclick={loadLogs}>Refresh</button>
         <!-- Export and Clear act on this node's own log, so they are
              absent while the table shows followers' rows rather than
              wired to a target other than the one displayed. -->
@@ -532,12 +537,6 @@
 <style>
   .logs-page { max-width: none; }
 
-  .header-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-  }
-
   .view-switch {
     display: flex;
   }
@@ -560,18 +559,6 @@
     border-color: var(--color-primary);
   }
 
-  .auto-refresh {
-    display: flex;
-    align-items: center;
-    gap: 0.375rem;
-    font-size: var(--text-base);
-    color: var(--color-text-muted);
-    cursor: pointer;
-  }
-
-  .auto-refresh input {
-    accent-color: var(--color-primary);
-  }
 
   .export-panel {
     padding: var(--space-3) var(--space-4);
@@ -765,21 +752,5 @@
     white-space: nowrap;
     display: block;
     max-width: 200px;
-  }
-
-  .ws-dot {
-    display: inline-block;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--color-green);
-    margin-left: 6px;
-    vertical-align: middle;
-    animation: pulse 2s ease-in-out infinite;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
   }
 </style>

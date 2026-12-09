@@ -17,6 +17,7 @@
   import Card from '../components/Card.svelte';
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import { visibleInterval } from '../lib/visible-interval';
+  import RefreshControl from '../components/RefreshControl.svelte';
 
   let status: StatusResponse | null = $state(null);
   let system: SystemResponse | null = $state(null);
@@ -312,6 +313,7 @@
   });
 
   const refreshedEvery = `every ${REFRESH_MS / 1000}s`;
+
 </script>
 
 <script lang="ts" module>
@@ -324,14 +326,11 @@
 </script>
 
 <div class="overview">
-  <div class="overview-header">
+  <div class="page-header">
     <h1>Overview</h1>
-    {#if lastRefresh}
-      <span class="refresh-indicator" title="Auto-refresh {refreshedEvery}">
-        <span class="refresh-dot"></span>
-        Last update: {lastRefresh.toLocaleTimeString()}
-      </span>
-    {/if}
+    <div class="header-actions">
+      <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void fetchAll()} />
+    </div>
   </div>
 
   <ThisNodeNote />
@@ -619,38 +618,6 @@
 <style>
   .overview {
     max-width: none;
-  }
-
-  .overview-header {
-    display: flex;
-    align-items: baseline;
-    gap: var(--space-4);
-    margin-bottom: var(--space-2);
-  }
-
-  .overview-header h1 {
-    margin: 0;
-  }
-
-  .refresh-indicator {
-    font-size: var(--text-xs);
-    color: var(--color-text-muted);
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-  }
-
-  .refresh-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--color-green);
-    animation: pulse 2s ease-in-out infinite;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
   }
 
   .section-group {

@@ -182,7 +182,7 @@
 
 <div class="probes-page">
   <div class="page-header">
-    <h1>Active Probes</h1>
+    <h1>Probes</h1>
     {#if $canWrite}
       <button class="btn btn-primary" onclick={openCreateForm} disabled={routes.length === 0}>+ New Probe</button>
     {/if}
