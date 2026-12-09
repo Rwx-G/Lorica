@@ -252,11 +252,16 @@ pub(crate) fn build_redirect_location(
 /// A redirect target can hold UTF-8: a request path may (the parser
 /// keeps a UTF-8 target), and so may a `redirect_to` the API accepted.
 /// `http` refuses such text in a header value built from a string since
-/// 1.6, which failed the redirect. A URI is ASCII (RFC 3986), and this
-/// is the form a browser gives the raw text itself (the WHATWG URL
-/// serializer), host included, so the client lands where it did when
-/// the bytes went out raw. `%` is left alone, so what was already
-/// encoded stays as it was. The result is always a valid header value.
+/// 1.6, which failed the redirect. A URI is ASCII (RFC 3986), and for a
+/// path or a query this is the form a browser gives the raw text itself
+/// (the WHATWG URL serializer), so the client lands where it did when
+/// the bytes went out raw. A host is not serialized that way: a browser
+/// writes a host outside ASCII as punycode (`xn--`), not as percent
+/// escapes. A WHATWG URL parser percent-decodes a host before its IDNA
+/// step, so a browser still reaches the same domain from the escaped
+/// form; a client with a stricter parser may refuse it. `%` is left
+/// alone, so what was already encoded stays as it was. The result is
+/// always a valid header value.
 pub(crate) fn ascii_location(location: &str) -> Cow<'_, str> {
     if location.bytes().all(|b| b.is_ascii_graphic()) {
         return Cow::Borrowed(location);
