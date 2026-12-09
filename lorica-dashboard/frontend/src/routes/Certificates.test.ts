@@ -12,6 +12,7 @@ import {
 } from '../lib/api';
 import { ADCS_KEY_NOT_EXPORTABLE_HINT, ADCS_RATE_LIMITED, ADCS_RENEWAL_STILL_FINISHING } from '../lib/adcs-issuance';
 import { ADCS_NO_ISSUING_CA_HINT } from '../lib/adcs-adoption';
+import { CERTIFICATE_SOURCE_LABELS } from '../lib/adcs.generated';
 import { testAuthority, testAuthorityState, testCandidate, testCertificate } from '../test-adcs-fixtures';
 import { get } from 'svelte/store';
 import { toasts } from '../lib/toast';
@@ -538,3 +539,25 @@ describe('Certificates self-signed preference (L7)', () => {
   });
 });
 
+
+describe('Certificates search', () => {
+  const web = testCertificate('www.example.com', ['shop.example.com']);
+  const api01 = testCertificate('api.example.org', [], { san_ips: ['192.0.2.10'], issuer: 'CN=Other Root' });
+  const adcs = testCertificate('app.corp.example.org', [], { source: 'adcs', adcs_authority_id: 'adcs-1' });
+
+  async function search(query: string): Promise<string[]> {
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Search certificates' }), { target: { value: query } });
+    const rows = screen.getAllByRole('row').slice(1);
+    return rows.map((row) => within(row).getAllByRole('button')[0].textContent ?? '');
+  }
+
+  it('matches the domain, a SAN name or IP, the issuer and the source, ignoring case', async () => {
+    await rendered([web, api01, adcs]);
+    expect(await search('WWW.EXAMPLE')).toEqual(['www.example.com']);
+    expect(await search('shop.example')).toEqual(['www.example.com']);
+    expect(await search('192.0.2.10')).toEqual(['api.example.org']);
+    expect(await search('other root')).toEqual(['api.example.org']);
+    expect(await search(CERTIFICATE_SOURCE_LABELS.adcs.toLowerCase())).toEqual(['app.corp.example.org']);
+    expect(await search('  ')).toEqual(['www.example.com', 'api.example.org', 'app.corp.example.org']);
+  });
+});

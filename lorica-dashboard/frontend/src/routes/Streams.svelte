@@ -423,10 +423,6 @@
 <style>
   .streams-page { max-width: none; }
   .fleet-note { margin: 0 0 var(--space-4); font-size: var(--text-sm); }
-  .filter-bar { display: flex; gap: var(--space-2); margin-bottom: var(--space-4); }
-  .search-input { width: 100%; max-width: 400px; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg-input); color: var(--color-text); font-size: var(--text-md); }
-  .search-input:focus { outline: none; border-color: var(--color-primary); box-shadow: 0 0 0 3px var(--color-primary-subtle); }
-  .group-filter { padding: 0.375rem 0.5rem; border: 1px solid var(--color-border); border-radius: 0.375rem; background: var(--color-bg-input); color: var(--color-text); font-size: 0.875rem; }
   .sortable { cursor: pointer; user-select: none; white-space: nowrap; }
   .sortable:hover { color: var(--color-text-heading); }
   .name { font-weight: 600; color: var(--color-text-heading); }

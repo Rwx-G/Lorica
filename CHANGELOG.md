@@ -11,10 +11,13 @@ Author: Rwx-G
 
 ### Added
 
+- **The Certificates page has a search**, as the Backends, Routes and Streams pages do: by domain, SAN name or IP, issuer or source.
+
 ### Changed
 
 - **The Backends page's "Used by" column names only what a backend serves and opens without moving the table.** The count leaves out a kind of user the backend has none of (`2 routes`, not `2 routes, 0 streams`). The routes and streams open, animated, in a row of their own under the backend, from the "Used by" column to the end of the table, grouped by kind, instead of in the cell, where a long list widened the column and shifted every other one.
 - **Every action column of the dashboard is headed "Actions"**, as on the Routes, Streams and Certificates pages; ten tables left it blank.
+- **The list pages share one header and one search bar.** The Certificates page drew its own header and buttons, so its "+ Upload Certificate" was not the colour of "+ New Route"; it now uses the same ones as every other page.
 
 ### Fixed
 

@@ -578,7 +578,7 @@
     </div>
   {:else}
     <div class="filter-bar">
-      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by name, group, or address..." />
+      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by name, group, or address..." aria-label="Search backends" />
     </div>
     <div class="table-wrapper">
       <table>
@@ -923,9 +923,6 @@
   .badge-lifecycle { display: inline-block; margin-left: var(--space-1); padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-orange-subtle); color: var(--color-orange-text); }
   .badge-on { display: inline-block; padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-green-subtle); color: var(--color-green-text); }
   .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-  .filter-bar { margin-bottom: var(--space-4); }
-  .search-input { width: 100%; max-width: 400px; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg-input); color: var(--color-text); font-size: var(--text-md); }
-  .search-input:focus { outline: none; border-color: var(--color-primary); box-shadow: 0 0 0 3px var(--color-primary-subtle); }
   .sortable { cursor: pointer; user-select: none; }
   .sortable:hover { color: var(--color-text-heading); }
   .checkbox-row { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-6); margin-top: var(--space-2); margin-bottom: var(--space-4); }

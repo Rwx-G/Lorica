@@ -280,7 +280,7 @@
     </div>
   {:else}
     <div class="filter-bar">
-      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by hostname, path, or route id..." />
+      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by hostname, path, or route id..." aria-label="Search routes" />
       {#if availableGroups.length > 0}
         <select class="group-filter" bind:value={groupFilter} aria-label="Filter by group">
           <option value="">All groups</option>
@@ -455,17 +455,8 @@
 <style>
   .routes-page { max-width: none; }
 
-  .filter-bar { margin-bottom: var(--space-4); }
-  .search-input { width: 100%; max-width: 400px; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg-input); color: var(--color-text); font-size: var(--text-md); }
-  .search-input:focus { outline: none; border-color: var(--color-primary); box-shadow: 0 0 0 3px var(--color-primary-subtle); }
   .sortable { cursor: pointer; user-select: none; }
   .sortable:hover { color: var(--color-text-heading); }
-
-  .header-actions {
-    display: flex;
-    gap: var(--space-2);
-    align-items: center;
-  }
 
   .hostname {
     font-weight: 600;
@@ -499,16 +490,6 @@
     font-size: var(--text-xs);
     font-weight: 600;
     cursor: help;
-  }
-
-  .group-filter {
-    padding: 0.375rem 0.5rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-    margin-left: var(--space-2);
   }
 
   .backend-count {

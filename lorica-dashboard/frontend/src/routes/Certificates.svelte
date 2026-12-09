@@ -35,6 +35,7 @@
     type AdcsRenewOutcome,
   } from '../lib/adcs-issuance';
   import { ADCS_NO_ISSUING_CA_HINT, adcsAdoptionBanner } from '../lib/adcs-adoption';
+  import { CERTIFICATE_SOURCE_LABELS } from '../lib/adcs.generated';
 
   let certificates: CertificateResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
@@ -42,6 +43,16 @@
   let dnsProviders: DnsProviderResponse[] = $state([]);
   let error = $state('');
   let loading = $state(true);
+
+  let searchQuery = $state('');
+  const filteredCertificates: CertificateResponse[] = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return certificates;
+    return certificates.filter((cert) =>
+      [cert.domain, cert.issuer, CERTIFICATE_SOURCE_LABELS[cert.source], ...cert.san_domains, ...cert.san_ips]
+        .some((field) => field.toLowerCase().includes(q)),
+    );
+  });
 
   // Threshold configuration
   let warningDays = $state(30);
@@ -466,8 +477,17 @@
       {/if}
     </div>
   {:else}
+    <div class="filter-bar">
+      <input
+        type="text"
+        class="search-input"
+        bind:value={searchQuery}
+        placeholder="Search by domain, SAN, issuer or source..."
+        aria-label="Search certificates"
+      />
+    </div>
     <CertificateList
-      {certificates}
+      certificates={filteredCertificates}
       {routes}
       {streams}
       {warningDays}
@@ -614,23 +634,6 @@
     max-width: none;
   }
 
-  .page-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 1.5rem;
-  }
-
-  .page-header h1 {
-    margin: 0;
-  }
-
-  .header-actions {
-    display: flex;
-    gap: 0.5rem;
-    align-items: center;
-  }
-
   .text-muted {
     color: var(--color-text-muted);
   }
@@ -681,32 +684,6 @@
     font-size: 1.125rem;
     line-height: 1;
     padding: 0;
-  }
-
-  .btn {
-    padding: 0.5rem 1rem;
-    border-radius: 0.375rem;
-    font-weight: 500;
-    border: none;
-    font-size: 0.875rem;
-  }
-
-  .btn-primary {
-    background: var(--color-primary);
-    color: white;
-  }
-
-  .btn-primary:hover {
-    background: var(--color-primary-hover);
-  }
-
-  .btn-secondary {
-    background: var(--color-bg-input);
-    color: var(--color-text);
-  }
-
-  .btn-secondary:hover {
-    background: var(--color-bg-hover);
   }
 
   .btn-acme {
