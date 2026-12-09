@@ -68,7 +68,7 @@ describe('AD CS renew action on the list', () => {
     auth.set({ status: 'authenticated', username: 'op', role: 'operator' });
     const adcs = testCertificate('adcs.corp.example.org', [], { source: 'adcs' });
     const onRenew = list(true, [adcs, testCertificate('manual.corp.example.org')]);
-    const buttons = screen.getAllByRole('button', { name: 'Renew certificate from AD CS' });
+    const buttons = screen.getAllByRole('button', { name: 'Renew adcs.corp.example.org from AD CS' });
     expect(buttons).toHaveLength(1);
     buttons[0].click();
     expect(onRenew).toHaveBeenCalledWith(adcs);
@@ -80,14 +80,14 @@ describe('AD CS renew action on the list', () => {
       testCertificate('adcs.corp.example.org', [], { source: 'adcs' }),
       testCertificate('acme.corp.example.org', [], { source: 'acme', is_acme: true }),
     ]);
-    expect(screen.queryByRole('button', { name: 'Renew certificate from AD CS' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Renew certificate' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Renew adcs.corp.example.org from AD CS' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Renew acme.corp.example.org' })).toBeInTheDocument();
   });
 
   it('hides it from a Viewer', () => {
     auth.set({ status: 'authenticated', username: 'viewer', role: 'viewer' });
     list(true, [testCertificate('adcs.corp.example.org', [], { source: 'adcs' })]);
-    expect(screen.queryByRole('button', { name: 'Renew certificate from AD CS' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Renew adcs.corp.example.org from AD CS' })).not.toBeInTheDocument();
   });
 });
 

@@ -511,13 +511,13 @@
                     </button>
                   {/if}
                   {#if $canWrite}
-                    <button class="btn-icon" onclick={() => openEditForm(c)} title="Edit" aria-label="Edit">
+                    <button class="btn-icon" onclick={() => openEditForm(c)} title="Edit" aria-label="Edit {c.name}">
                       <Icon name="edit" />
                     </button>
-                    <button class="btn-icon" onclick={() => handleClone(c.id, c.name)} title="Clone" aria-label="Clone">
+                    <button class="btn-icon" onclick={() => handleClone(c.id, c.name)} title="Clone" aria-label="Clone {c.name}">
                       <Icon name="copy" />
                     </button>
-                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingConfig = c)} title="Delete" aria-label="Delete">
+                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingConfig = c)} title="Delete" aria-label="Delete {c.name}">
                       <Icon name="trash" />
                     </button>
                   {/if}

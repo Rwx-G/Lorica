@@ -40,7 +40,7 @@ async function rendered(certificates: CertificateResponse[] = [adcsCert]): Promi
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-const renewButton = () => screen.queryByRole('button', { name: 'Renew certificate from AD CS' });
+const renewButton = () => screen.queryByRole('button', { name: /^Renew .+ from AD CS$/ });
 
 async function confirmRenewal(): Promise<void> {
   const button = renewButton();
@@ -292,13 +292,13 @@ describe('Certificates AD CS adoption banner', () => {
   });
 });
 
-const revertButton = () => screen.queryByRole('button', { name: 'Revert to manual' });
+const revertButton = () => screen.queryByRole('button', { name: `Revert ${adcsCert.domain} to manual` });
 
 describe('Certificates AD CS "Revert to manual"', () => {
   it('is offered on AD CS certificates only', async () => {
     served();
     await rendered([adcsCert, manualCert]);
-    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Revert to manual' })).toHaveLength(1));
+    await waitFor(() => expect(screen.getAllByRole('button', { name: /^Revert .+ to manual$/ })).toHaveLength(1));
   });
 
   it('stays offered while the authority is in the failed state', async () => {
@@ -350,7 +350,7 @@ describe('Certificates AD CS "Revert to manual"', () => {
 
 describe('Certificates download of an AD CS certificate (D16)', () => {
   async function openMenu(): Promise<HTMLElement> {
-    await fireEvent.click(screen.getByRole('button', { name: 'Download certificate' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Download / }));
     return screen.getByRole('menu');
   }
 
@@ -399,14 +399,14 @@ describe('Certificates delete dialog', () => {
   it('says that deleting an AD CS certificate does not revoke it', async () => {
     served();
     await rendered();
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     expect(screen.getByRole('dialog')).toHaveTextContent('does not revoke it');
   });
 
   it('says nothing about revocation for a manual certificate', async () => {
     served();
     await rendered([manualCert]);
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     expect(screen.getByRole('dialog')).not.toHaveTextContent('revoke');
   });
 });
@@ -444,7 +444,7 @@ describe('Certificates, what uses a certificate (L4)', () => {
     });
     await rendered([manualCert]);
     await waitFor(() => expect(screen.getByTestId('cert-usage')).toHaveTextContent('1 stream'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     expect(screen.getByRole('dialog')).toHaveTextContent('stream pg');
     expect(screen.getByRole('dialog')).not.toHaveTextContent('No route or stream');
   });
@@ -455,15 +455,15 @@ describe('Certificates on a read-only follower (M3)', () => {
     clusterStatus.set({ role: 'follower', break_glass_until: null } as ClusterStatus);
     served(testAuthorityState({ follower: true }));
     await rendered([manualCert]);
-    expect(screen.getByRole('button', { name: 'Download certificate' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Download / })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Edit / })).not.toBeInTheDocument();
   });
 
   it('offers no download to a Viewer, whom the server refuses', async () => {
     as('viewer');
     served();
     await rendered([manualCert]);
-    expect(screen.queryByRole('button', { name: 'Download certificate' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Download / })).not.toBeInTheDocument();
   });
 });
 
@@ -517,7 +517,7 @@ describe('Certificates ACME renewal badge and manual DNS-01 renewal (M2, L5)', (
       acme_method: 'dns01-manual',
     });
     await rendered([manual]);
-    await fireEvent.click(screen.getByRole('button', { name: 'Renew certificate via manual DNS-01' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Renew manual.example.com via manual DNS-01' }));
     expect(renew).not.toHaveBeenCalled();
     expect(screen.getByText('Renew manual.example.com (manual DNS-01)')).toBeInTheDocument();
     expect(screen.getByLabelText(/Domain\(s\)/)).toHaveValue('manual.example.com, www.manual.example.com');

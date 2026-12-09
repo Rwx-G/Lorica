@@ -114,7 +114,7 @@ afterEach(() => {
 async function openEdit(stored: LoadTestConfigResponse): Promise<void> {
   vi.spyOn(api, 'listLoadTestConfigs').mockResolvedValue({ data: [stored] });
   render(LoadTest);
-  await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+  await fireEvent.click(await screen.findByRole('button', { name: 'Edit Nightly' }));
 }
 
 describe('Load Testing page: the form', () => {
@@ -186,8 +186,8 @@ describe('Load Testing page: a run', () => {
     await screen.findByText('Nightly');
     socket().send(progress());
     await fireEvent.click(await screen.findByRole('button', { name: 'Abort' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Clone' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Clone Nightly' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete Nightly' }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() =>
       expect(toastMessages()).toEqual([

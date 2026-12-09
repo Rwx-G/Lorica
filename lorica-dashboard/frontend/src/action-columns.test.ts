@@ -39,4 +39,15 @@ describe('table action columns', () => {
       .map((f) => `${f.file}: ${f.headers} headers, ${f.cells} cells`);
     expect(mismatched).toEqual([]);
   });
+
+  // Ten rows of "Delete" buttons are ten identical names to a screen
+  // reader: a row action's name says which row it acts on.
+  it('name the row each action acts on', () => {
+    const unnamed = Object.entries(sources).flatMap(([file, source]) =>
+      [...source.matchAll(/<td class="col-actions">([\s\S]*?)<\/td>/g)].flatMap((cell) =>
+        [...cell[1].matchAll(/aria-label="([^"{]*)"/g)].map((label) => `${file}: ${label[1]}`),
+      ),
+    );
+    expect(unnamed).toEqual([]);
+  });
 });

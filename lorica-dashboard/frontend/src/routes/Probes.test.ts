@@ -83,7 +83,7 @@ describe('Probes page', () => {
     vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [probe()] });
     vi.spyOn(api, 'deleteProbe').mockResolvedValue({ error: { code: 'not_found', message: 'probe probe-1' } });
     render(Probes);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete the probe of shop.example.com/ /healthz' }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(toastMessages()).toContain('Probe not deleted: probe probe-1'));
     expect(toastMessages()).not.toContain('Probe deleted');
@@ -93,7 +93,7 @@ describe('Probes page', () => {
     vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [probe()] });
     vi.spyOn(api, 'probeHistory').mockResolvedValue({ error: { code: 'internal', message: 'store locked' } });
     render(Probes);
-    await fireEvent.click(await screen.findByRole('button', { name: 'History' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'History of the probe of shop.example.com/ /healthz' }));
     expect(await screen.findByText('History not loaded: store locked')).toBeInTheDocument();
     expect(screen.queryByText('No execution history yet.')).toBeNull();
   });

@@ -149,11 +149,11 @@
           </td>
           <td class="col-actions">
             <div class="row-actions">
-              <button class="btn-icon" title="View details" aria-label="View details" onclick={() => onView(cert)}>
+              <button class="btn-icon" title="View details" aria-label="View {cert.domain}" onclick={() => onView(cert)}>
                 <Icon name="eye" />
               </button>
               {#if $canWrite}
-                <button class="btn-icon" title="Edit" aria-label="Edit" onclick={() => onEdit(cert)}>
+                <button class="btn-icon" title="Edit" aria-label="Edit {cert.domain}" onclick={() => onEdit(cert)}>
                   <Icon name="edit" />
                 </button>
                 {#if cert.is_acme}
@@ -161,19 +161,19 @@
                   <button
                     class="btn-icon"
                     title={acmeRenewable(cert) ? 'Renew' : 'Renew via manual DNS-01'}
-                    aria-label={acmeRenewable(cert) ? 'Renew certificate' : 'Renew certificate via manual DNS-01'}
+                    aria-label={acmeRenewable(cert) ? `Renew ${cert.domain}` : `Renew ${cert.domain} via manual DNS-01`}
                     onclick={() => onRenew(cert)}
                     disabled={renewingId === cert.id}
                   >
                     <Icon name="rotate-cw" />
                   </button>
                 {:else if cert.source === 'adcs' && adcsRenewable}
-                  <button class="btn-icon" title="Renew now from AD CS" aria-label="Renew certificate from AD CS" onclick={() => onRenew(cert)} disabled={renewingId === cert.id}>
+                  <button class="btn-icon" title="Renew now from AD CS" aria-label="Renew {cert.domain} from AD CS" onclick={() => onRenew(cert)} disabled={renewingId === cert.id}>
                     <Icon name="rotate-cw" />
                   </button>
                 {/if}
                 {#if cert.source === 'adcs' && adcsRevertable}
-                  <button class="btn-icon" title="Revert to manual" aria-label="Revert to manual" onclick={() => onRevert(cert)}>
+                  <button class="btn-icon" title="Revert to manual" aria-label="Revert {cert.domain} to manual" onclick={() => onRevert(cert)}>
                     <Icon name="corner-up-left" />
                   </button>
                 {/if}
@@ -188,7 +188,7 @@
                   <button
                     class="btn-icon"
                     title="Download PEM"
-                    aria-label="Download certificate"
+                    aria-label="Download {cert.domain}"
                     aria-haspopup="menu"
                     aria-expanded={openMenuId === cert.id}
                     onclick={() => toggleMenu(cert.id)}
@@ -216,7 +216,7 @@
                 </div>
               {/if}
               {#if $canWrite}
-                <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete" onclick={() => onDelete(cert)}>
+                <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {cert.domain}" onclick={() => onDelete(cert)}>
                   <Icon name="trash" />
                 </button>
               {/if}

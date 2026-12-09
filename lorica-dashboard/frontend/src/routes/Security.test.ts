@@ -398,7 +398,7 @@ describe('Security page, failures are said, never shown as success (G1)', () => 
     });
     render(Security);
     (screen.getByText('Custom Rules') as HTMLElement).click();
-    await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Delete rule / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(lastToast()?.type).toBe('error'));

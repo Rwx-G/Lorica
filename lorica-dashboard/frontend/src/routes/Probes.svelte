@@ -239,14 +239,14 @@
               </td>
               <td class="col-actions">
                 <div class="row-actions">
-                  <button class="btn-icon" onclick={() => showHistory(p)} title="History" aria-label="History">
+                  <button class="btn-icon" onclick={() => showHistory(p)} title="History" aria-label="History of the probe of {getRouteLabel(p.route_id)} {p.path}">
                     <Icon name="clock" />
                   </button>
                   {#if $canWrite}
-                    <button class="btn-icon" onclick={() => openEditForm(p)} title="Edit" aria-label="Edit">
+                    <button class="btn-icon" onclick={() => openEditForm(p)} title="Edit" aria-label="Edit the probe of {getRouteLabel(p.route_id)} {p.path}">
                       <Icon name="edit" />
                     </button>
-                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingProbe = p)} title="Delete" aria-label="Delete">
+                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingProbe = p)} title="Delete" aria-label="Delete the probe of {getRouteLabel(p.route_id)} {p.path}">
                       <Icon name="trash" />
                     </button>
                   {/if}

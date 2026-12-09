@@ -805,7 +805,7 @@
                 <td class="col-actions">
                   <div class="row-actions">
                     {#if $canWrite}
-                      <button class="btn-icon btn-icon-danger" onclick={() => (deletingCustomRule = rule)} title="Delete" aria-label="Delete">
+                      <button class="btn-icon btn-icon-danger" onclick={() => (deletingCustomRule = rule)} title="Delete" aria-label="Delete rule {rule.id}">
                         <Icon name="trash" />
                       </button>
                     {/if}
