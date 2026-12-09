@@ -25,8 +25,7 @@
   import { showToast } from '../lib/toast';
   import { canWrite, canWriteRole } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
-
-  const dialogTitleId = $props.id();
+  import Modal from '../components/Modal.svelte';
 
   let configs: LoadTestConfigResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
@@ -641,87 +640,84 @@
   {/if}
 
   {#if showForm}
-    <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) { showForm = false; editingConfig = null; } }} onkeydown={(e) => { if (e.key === 'Escape') { showForm = false; editingConfig = null; } }}>
-      <div class="modal">
-        <h2 id={dialogTitleId}>{editingConfig ? 'Edit Load Test' : 'New Load Test'}</h2>
-        {#if formError}
-          <div class="form-error">{formError}</div>
+    <Modal title={editingConfig ? 'Edit Load Test' : 'New Load Test'} onrequestclose={() => { showForm = false; editingConfig = null; }}>
+      {#if formError}
+        <div class="form-error">{formError}</div>
+      {/if}
+
+      <div class="form-group">
+        <label for="loadtest-name">Name <span class="required">*</span></label>
+        <input id="loadtest-name" type="text" bind:value={formName} placeholder="Weekly backend stress test" />
+      </div>
+
+      <div class="form-group">
+        <label for="loadtest-route">Route <span class="required">*</span></label>
+        <select id="loadtest-route" bind:value={formRouteId}>
+          <option value="">Select a route...</option>
+          {#each routes as route (route.id)}
+            <option value={route.id}>{route.hostname}{route.path_prefix !== '/' ? route.path_prefix : ''}</option>
+          {/each}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="loadtest-path">Path</label>
+        <input id="loadtest-path" type="text" bind:value={formPathSuffix} placeholder="/" />
+        <span class="hint">Path under the route's prefix, e.g. /health.</span>
+        {#if formTarget}
+          <span class="hint" data-testid="loadtest-target">Target: <code>{formTarget}</code></span>
         {/if}
+      </div>
 
+      <div class="form-row">
         <div class="form-group">
-          <label for="loadtest-name">Name <span class="required">*</span></label>
-          <input id="loadtest-name" type="text" bind:value={formName} placeholder="Weekly backend stress test" />
-        </div>
-
-        <div class="form-group">
-          <label for="loadtest-route">Route <span class="required">*</span></label>
-          <select id="loadtest-route" bind:value={formRouteId}>
-            <option value="">Select a route...</option>
-            {#each routes as route (route.id)}
-              <option value={route.id}>{route.hostname}{route.path_prefix !== '/' ? route.path_prefix : ''}</option>
+          <label for="loadtest-method">Method</label>
+          <select id="loadtest-method" bind:value={formMethod}>
+            {#each LOAD_TEST_METHODS as m (m)}
+              <option value={m}>{m}</option>
             {/each}
           </select>
         </div>
         <div class="form-group">
-          <label for="loadtest-path">Path</label>
-          <input id="loadtest-path" type="text" bind:value={formPathSuffix} placeholder="/" />
-          <span class="hint">Path under the route's prefix, e.g. /health.</span>
-          {#if formTarget}
-            <span class="hint" data-testid="loadtest-target">Target: <code>{formTarget}</code></span>
-          {/if}
-        </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="loadtest-method">Method</label>
-            <select id="loadtest-method" bind:value={formMethod}>
-              {#each LOAD_TEST_METHODS as m (m)}
-                <option value={m}>{m}</option>
-              {/each}
-            </select>
-          </div>
-          <div class="form-group">
-            <label for="loadtest-duration">Duration (s)</label>
-            <input id="loadtest-duration" type="number" bind:value={formDuration} min={LOAD_TEST_DURATION_S_MIN} max={LOAD_TEST_DURATION_S_MAX} />
-          </div>
-        </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="loadtest-concurrency">Concurrency</label>
-            <input id="loadtest-concurrency" type="number" bind:value={formConcurrency} min={LOAD_TEST_CONCURRENCY_MIN} max={LOAD_TEST_CONCURRENCY_MAX} />
-            <span class="hint">Number of simultaneous connections to the target.</span>
-          </div>
-          <div class="form-group">
-            <label for="loadtest-rps">Requests/sec</label>
-            <input id="loadtest-rps" type="number" bind:value={formRps} min={LOAD_TEST_RPS_MIN} max={LOAD_TEST_RPS_MAX} />
-            <span class="hint">Target throughput. Total requests = RPS x Duration.</span>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label for="loadtest-error-threshold">Error Abort Threshold (%)</label>
-          <input id="loadtest-error-threshold" type="number" bind:value={formErrorThreshold} min={LOAD_TEST_ERROR_THRESHOLD_PCT_MIN} max={LOAD_TEST_ERROR_THRESHOLD_PCT_MAX} step="0.5" />
-        </div>
-
-        <div class="form-group">
-          <label for="loadtest-cron">Schedule (cron in UTC, optional)</label>
-          <input id="loadtest-cron" type="text" bind:value={formCron} placeholder="0 3 * * 1 (Mon 03:00 UTC)" />
-          <span class="hint">
-            5 fields, min hour dom month dow, evaluated in UTC. A field takes *, a number, a list (0,30),
-            a range (1-5) or a step (*/15). A run beyond the safe limits (Settings) is skipped, since
-            nobody is there to confirm it. Empty for manual runs only.
-          </span>
-        </div>
-
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => { showForm = false; editingConfig = null; }}>Cancel</button>
-          <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
-            {formSubmitting ? 'Saving...' : editingConfig ? 'Update' : 'Create'}
-          </button>
+          <label for="loadtest-duration">Duration (s)</label>
+          <input id="loadtest-duration" type="number" bind:value={formDuration} min={LOAD_TEST_DURATION_S_MIN} max={LOAD_TEST_DURATION_S_MAX} />
         </div>
       </div>
-    </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="loadtest-concurrency">Concurrency</label>
+          <input id="loadtest-concurrency" type="number" bind:value={formConcurrency} min={LOAD_TEST_CONCURRENCY_MIN} max={LOAD_TEST_CONCURRENCY_MAX} />
+          <span class="hint">Number of simultaneous connections to the target.</span>
+        </div>
+        <div class="form-group">
+          <label for="loadtest-rps">Requests/sec</label>
+          <input id="loadtest-rps" type="number" bind:value={formRps} min={LOAD_TEST_RPS_MIN} max={LOAD_TEST_RPS_MAX} />
+          <span class="hint">Target throughput. Total requests = RPS x Duration.</span>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="loadtest-error-threshold">Error Abort Threshold (%)</label>
+        <input id="loadtest-error-threshold" type="number" bind:value={formErrorThreshold} min={LOAD_TEST_ERROR_THRESHOLD_PCT_MIN} max={LOAD_TEST_ERROR_THRESHOLD_PCT_MAX} step="0.5" />
+      </div>
+
+      <div class="form-group">
+        <label for="loadtest-cron">Schedule (cron in UTC, optional)</label>
+        <input id="loadtest-cron" type="text" bind:value={formCron} placeholder="0 3 * * 1 (Mon 03:00 UTC)" />
+        <span class="hint">
+          5 fields, min hour dom month dow, evaluated in UTC. A field takes *, a number, a list (0,30),
+          a range (1-5) or a step (*/15). A run beyond the safe limits (Settings) is skipped, since
+          nobody is there to confirm it. Empty for manual runs only.
+        </span>
+      </div>
+
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => { showForm = false; editingConfig = null; }}>Cancel</button>
+        <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
+          {formSubmitting ? 'Saving...' : editingConfig ? 'Update' : 'Create'}
+        </button>
+      </div>
+    </Modal>
   {/if}
 </div>
 

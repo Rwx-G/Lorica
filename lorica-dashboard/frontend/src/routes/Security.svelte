@@ -8,8 +8,7 @@
   import { ALL_AUDIT_CHAINS, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
   import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
-
-  const dialogTitleId = $props.id();
+  import Modal from '../components/Modal.svelte';
 
   /**
    * The events table. On a control plane showing followers the rows
@@ -831,52 +830,49 @@
     {/if}
 
     {#if showCustomForm}
-      <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showCustomForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showCustomForm = false; }}>
-        <div class="modal">
-          <h2 id={dialogTitleId}>New Custom WAF Rule</h2>
-          {#if crError}
-            <div class="form-error">{crError}</div>
-          {/if}
+      <Modal title="New Custom WAF Rule" onrequestclose={() => (showCustomForm = false)}>
+        {#if crError}
+          <div class="form-error">{crError}</div>
+        {/if}
 
-          <div class="form-row">
-            <div class="form-group">
-              <label for="custom-rule-id">Rule ID</label>
-              <input id="custom-rule-id" type="number" bind:value={crId} min="10000" />
-            </div>
-            <div class="form-group">
-              <label for="custom-rule-severity">Severity (1-5)</label>
-              <input id="custom-rule-severity" type="number" bind:value={crSeverity} min="1" max="5" />
-            </div>
-          </div>
-
+        <div class="form-row">
           <div class="form-group">
-            <label for="custom-rule-category">Category</label>
-            <select id="custom-rule-category" bind:value={crCategory}>
-              {#each customCategories as cat (cat)}
-                <option value={cat}>{categoryLabel(cat)}</option>
-              {/each}
-            </select>
+            <label for="custom-rule-id">Rule ID</label>
+            <input id="custom-rule-id" type="number" bind:value={crId} min="10000" />
           </div>
-
           <div class="form-group">
-            <label for="custom-rule-description">Description <span class="required">*</span></label>
-            <input id="custom-rule-description" type="text" bind:value={crDescription} placeholder="Block known exploit pattern" />
-          </div>
-
-          <div class="form-group">
-            <label for="custom-rule-pattern">Regex Pattern <span class="required">*</span></label>
-            <input id="custom-rule-pattern" type="text" bind:value={crPattern} placeholder="(?i)malicious_pattern" />
-            <span class="hint">Rust regex syntax. Case-insensitive with (?i) prefix.</span>
-          </div>
-
-          <div class="form-actions">
-            <button class="btn btn-cancel" onclick={() => (showCustomForm = false)}>Cancel</button>
-            <button class="btn btn-primary" onclick={handleCreateCustomRule} disabled={crSubmitting}>
-              {crSubmitting ? 'Creating...' : 'Create'}
-            </button>
+            <label for="custom-rule-severity">Severity (1-5)</label>
+            <input id="custom-rule-severity" type="number" bind:value={crSeverity} min="1" max="5" />
           </div>
         </div>
-      </div>
+
+        <div class="form-group">
+          <label for="custom-rule-category">Category</label>
+          <select id="custom-rule-category" bind:value={crCategory}>
+            {#each customCategories as cat (cat)}
+              <option value={cat}>{categoryLabel(cat)}</option>
+            {/each}
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="custom-rule-description">Description <span class="required">*</span></label>
+          <input id="custom-rule-description" type="text" bind:value={crDescription} placeholder="Block known exploit pattern" />
+        </div>
+
+        <div class="form-group">
+          <label for="custom-rule-pattern">Regex Pattern <span class="required">*</span></label>
+          <input id="custom-rule-pattern" type="text" bind:value={crPattern} placeholder="(?i)malicious_pattern" />
+          <span class="hint">Rust regex syntax. Case-insensitive with (?i) prefix.</span>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn btn-cancel" onclick={() => (showCustomForm = false)}>Cancel</button>
+          <button class="btn btn-primary" onclick={handleCreateCustomRule} disabled={crSubmitting}>
+            {crSubmitting ? 'Creating...' : 'Create'}
+          </button>
+        </div>
+      </Modal>
     {/if}
 
   {:else if activeTab === 'blocklist'}

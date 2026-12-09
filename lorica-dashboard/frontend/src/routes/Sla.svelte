@@ -17,8 +17,7 @@
   import { showToast } from '../lib/toast';
   import { visibleInterval } from '../lib/visible-interval';
   import RefreshControl from '../components/RefreshControl.svelte';
-
-  const dialogTitleId = $props.id();
+  import Modal from '../components/Modal.svelte';
 
   /** How often the figures on screen are re-read. */
   const REFRESH_MS = 30_000;
@@ -412,55 +411,49 @@
 
   <!-- Config modal -->
   {#if showConfigModal}
-    <div class="overlay" role="dialog" aria-labelledby="{dialogTitleId}-0" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showConfigModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showConfigModal = false; }}>
-      <div class="modal">
-        <h2 id="{dialogTitleId}-0">SLA Configuration</h2>
-        {#if cfgError}
-          <div class="error-banner">{cfgError}</div>
-        {/if}
+    <Modal title="SLA Configuration" onrequestclose={() => (showConfigModal = false)}>
+      {#if cfgError}
+        <div class="error-banner">{cfgError}</div>
+      {/if}
+      <div class="form-group">
+        <label for="sla-target-pct">Target SLA (%)</label>
+        <input id="sla-target-pct" type="number" bind:value={cfgTargetPct} step="0.1" min="0" max="100" />
+      </div>
+      <div class="form-group">
+        <label for="sla-max-latency">Max Latency (ms)</label>
+        <input id="sla-max-latency" type="number" bind:value={cfgMaxLatency} min="1" />
+      </div>
+      <div class="form-row">
         <div class="form-group">
-          <label for="sla-target-pct">Target SLA (%)</label>
-          <input id="sla-target-pct" type="number" bind:value={cfgTargetPct} step="0.1" min="0" max="100" />
+          <label for="sla-status-min">Success Status Min</label>
+          <input id="sla-status-min" type="number" bind:value={cfgStatusMin} min="100" max="599" />
         </div>
         <div class="form-group">
-          <label for="sla-max-latency">Max Latency (ms)</label>
-          <input id="sla-max-latency" type="number" bind:value={cfgMaxLatency} min="1" />
-        </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label for="sla-status-min">Success Status Min</label>
-            <input id="sla-status-min" type="number" bind:value={cfgStatusMin} min="100" max="599" />
-          </div>
-          <div class="form-group">
-            <label for="sla-status-max">Success Status Max</label>
-            <input id="sla-status-max" type="number" bind:value={cfgStatusMax} min="100" max="599" />
-          </div>
-        </div>
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => (showConfigModal = false)}>Cancel</button>
-          <button class="btn btn-primary" onclick={saveConfig} disabled={cfgSaving}>
-            {cfgSaving ? 'Saving...' : 'Save'}
-          </button>
+          <label for="sla-status-max">Success Status Max</label>
+          <input id="sla-status-max" type="number" bind:value={cfgStatusMax} min="100" max="599" />
         </div>
       </div>
-    </div>
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => (showConfigModal = false)}>Cancel</button>
+        <button class="btn btn-primary" onclick={saveConfig} disabled={cfgSaving}>
+          {cfgSaving ? 'Saving...' : 'Save'}
+        </button>
+      </div>
+    </Modal>
   {/if}
 
   <!-- Clear SLA confirmation modal -->
   {#if showClearModal}
-    <div class="overlay" role="dialog" aria-labelledby="{dialogTitleId}-1" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showClearModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showClearModal = false; }}>
-      <div class="modal">
-        <h2 id="{dialogTitleId}-1">Clear SLA Data</h2>
-        <p>This will permanently delete all SLA buckets for <strong>{getRouteHostname(selectedRouteId)}</strong>.</p>
-        <p class="text-muted">This action cannot be undone.</p>
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => (showClearModal = false)}>Cancel</button>
-          <button class="btn btn-danger" onclick={clearSlaData} disabled={clearing}>
-            {clearing ? 'Clearing...' : 'Clear all data'}
-          </button>
-        </div>
+    <Modal title="Clear SLA Data" onrequestclose={() => (showClearModal = false)}>
+      <p>This will permanently delete all SLA buckets for <strong>{getRouteHostname(selectedRouteId)}</strong>.</p>
+      <p class="text-muted">This action cannot be undone.</p>
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => (showClearModal = false)}>Cancel</button>
+        <button class="btn btn-danger" onclick={clearSlaData} disabled={clearing}>
+          {clearing ? 'Clearing...' : 'Clear all data'}
+        </button>
       </div>
-    </div>
+    </Modal>
   {/if}
 </div>
 

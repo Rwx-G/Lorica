@@ -38,8 +38,7 @@
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
-
-  const dialogTitleId = $props.id();
+  import Modal from '../components/Modal.svelte';
 
   let backends: BackendResponse[] = $state([]);
   // The routes and streams each backend serves (Story 12.10 D-j), joined
@@ -756,175 +755,171 @@
   {/if}
 
   {#if showForm}
-    <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
-      <div class="modal">
-        <h2 id={dialogTitleId}>{editingBackend ? 'Edit Backend' : 'New Backend'}</h2>
+    <Modal title={editingBackend ? 'Edit Backend' : 'New Backend'} onrequestclose={() => (showForm = false)}>
+      {#if formError}
+        <div class="form-error">{formError}</div>
+      {/if}
 
-        {#if formError}
-          <div class="form-error">{formError}</div>
-        {/if}
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="backend-name">Name</label>
-            <input id="backend-name" type="text" bind:value={formName} placeholder="e.g. web-server-01, wazuh-node" />
-          </div>
-          <div class="form-group">
-            <label for="backend-group">Group</label>
-            <input id="backend-group" type="text" bind:value={formGroupName} placeholder="e.g. kubernetes, production, dmz" />
-          </div>
-        </div>
-
+      <div class="form-row">
         <div class="form-group">
-          <label for="backend-address">Address <span class="required">*</span></label>
-          <input id="backend-address" type="text" bind:value={formAddress} placeholder="10.0.0.1:8080" onblur={handleAddressBlur} oninput={handleAddressBlur} />
-          <span class="hint">host:port, or a host with no port for a port-range stream, which forwards each listen port to the same port of its backends.</span>
-          {#if addressError}
-            <span class="field-error">{addressError}</span>
-          {/if}
+          <label for="backend-name">Name</label>
+          <input id="backend-name" type="text" bind:value={formName} placeholder="e.g. web-server-01, wazuh-node" />
         </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="backend-weight">Weight</label>
-            <input id="backend-weight" type="number" bind:value={formWeight} min={BACKEND_WEIGHT_MIN} max={BACKEND_WEIGHT_MAX} onblur={handleWeightBlur} oninput={handleWeightBlur} />
-            {#if weightError}<span class="field-error">{weightError}</span>{/if}
-          </div>
-          <div class="form-group">
-            <label for="backend-healthcheck-interval">Health Check Interval (s)</label>
-            <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder="Default (Settings)" onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
-            {#if hcIntervalError}<span class="field-error">{hcIntervalError}</span>{/if}
-          </div>
-        </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="backend-healthcheck-kind">Health Check Type</label>
-            <select id="backend-healthcheck-kind" bind:value={formHealthCheckKind}>
-              <option value="tcp_connect">TCP connect</option>
-              <option value="http">HTTP GET (HTTP routes only)</option>
-              <option value="tcp_template">TCP protocol template</option>
-              <option value="tcp_send_expect">TCP send/expect (custom bytes)</option>
-            </select>
-          </div>
-          {#if formHealthCheckKind === 'http'}
-            <div class="form-group">
-              <label for="backend-healthcheck-path">Health Check Path <span class="required">*</span></label>
-              <input id="backend-healthcheck-path" type="text" bind:value={formHealthCheckPath} placeholder="/healthz" onblur={handleHcPathBlur} oninput={handleHcPathBlur} />
-              {#if hcPathError}<span class="field-error">{hcPathError}</span>{/if}
-            </div>
-          {:else if formHealthCheckKind === 'tcp_template'}
-            <div class="form-group">
-              <label for="backend-healthcheck-template">Template</label>
-              <select id="backend-healthcheck-template" bind:value={formTemplate}>
-                {#each TCP_CHECK_TEMPLATES as template (template.name)}
-                  <option value={template.name}>{template.name}</option>
-                {/each}
-              </select>
-            </div>
-          {/if}
-        </div>
-
-        {#if formHealthCheckKind === 'tcp_template' && selectedTemplate}
-          <div class="template-bytes" data-testid="template-bytes">
-            <p class="hint">{selectedTemplate.summary}</p>
-            <p class="hint">
-              Sends {#if selectedTemplate.send}<code>{selectedTemplate.send.shown}</code>{:else}nothing{/if};
-              expects {describeAnswers(selectedTemplate)}.
-            </p>
-          </div>
-        {/if}
-
-        {#if formHealthCheckKind === 'tcp_send_expect'}
-          <fieldset class="exchange">
-            <legend>Send/expect exchange (plaintext TCP)</legend>
-            <div class="form-row">
-              <div class="form-group">
-                <label for="backend-healthcheck-send">Send</label>
-                <input id="backend-healthcheck-send" type="text" class="mono" bind:value={formSend} placeholder={formSendEncoding === 'hex' ? '0000000804d2162f' : 'PING\\r\\n'} />
-              </div>
-              <div class="form-group encoding">
-                <label for="backend-healthcheck-send-encoding">Send as</label>
-                <select id="backend-healthcheck-send-encoding" bind:value={formSendEncoding}>
-                  <option value="text">Text</option>
-                  <option value="hex">Hex</option>
-                </select>
-              </div>
-            </div>
-            <span class="hint">
-              Leave empty to send nothing. Text takes the escapes \r, \n, \t and \\; use hex for any
-              other byte. At most {SEND_MAX_BYTES} bytes. Never put a credential here: it is stored in
-              clear and shown to every operator.
-            </span>
-
-            <p class="exchange-label">Healthy when the backend answers, any of (at most {EXPECT_MAX_ALTERNATIVES}, {EXPECT_MAX_BYTES} bytes each):</p>
-            {#each formExpect as answer, index (index)}
-              <div class="answer-row">
-                <select aria-label="Answer {index + 1} match" bind:value={answer.match}>
-                  <option value="prefix">starts with</option>
-                  <option value="contains">contains</option>
-                </select>
-                <input type="text" class="mono" aria-label="Answer {index + 1} bytes" bind:value={answer.value} />
-                <select aria-label="Answer {index + 1} encoding" bind:value={answer.encoding}>
-                  <option value="text">Text</option>
-                  <option value="hex">Hex</option>
-                </select>
-                <button type="button" class="link-btn" aria-label="Remove answer {index + 1}" disabled={formExpect.length === 1} onclick={() => { formExpect = formExpect.filter((_, i) => i !== index); }}>Remove</button>
-              </div>
-            {/each}
-            <button type="button" class="btn btn-secondary" disabled={formExpect.length >= EXPECT_MAX_ALTERNATIVES} onclick={() => { formExpect = [...formExpect, newExpectDraft()]; }}>Add an answer</button>
-          </fieldset>
-        {/if}
-
-        {#if formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect'}
-          <div class="form-group">
-            <label for="backend-healthcheck-timeout">Probe Timeout (ms)</label>
-            <input id="backend-healthcheck-timeout" type="number" bind:value={formProbeTimeout} min={PROBE_TIMEOUT_MS_MIN} max={PROBE_TIMEOUT_MS_MAX} placeholder="Default ({PROBE_TIMEOUT_MS_DEFAULT})" />
-            <span class="hint">Connect, send and read within this deadline, {PROBE_TIMEOUT_MS_MIN} to {PROBE_TIMEOUT_MS_MAX} ms.</span>
-          </div>
-        {/if}
-
-        <div class="checkbox-row">
-          <label class="checkbox-item" title={checksBlockedBy || undefined}>
-            <input type="checkbox" bind:checked={formHealthCheckEnabled} disabled={checksBlockedBy !== ''} />
-            Health check enabled
-          </label>
-          <label class="checkbox-item">
-            <input type="checkbox" bind:checked={formTlsUpstream} />
-            TLS upstream (HTTP routes only; streams ignore it)
-          </label>
-          <label class="checkbox-item">
-            <input type="checkbox" bind:checked={formH2Upstream} />
-            HTTP/2 upstream (h2c for plaintext, ALPN h2 for TLS; HTTP routes only; streams ignore it)
-          </label>
-        </div>
-
-        {#if checksBlockedBy}
-          <p class="hint checks-blocked" role="note">{checksBlockedBy}</p>
-        {/if}
-
-        {#if formTlsUpstream}
-          <div class="form-group">
-            <label class="checkbox-item">
-              <input type="checkbox" bind:checked={formTlsSkipVerify} />
-              Skip TLS verification (self-signed certificates; HTTP routes only; streams ignore it)
-            </label>
-          </div>
-          <div class="form-group">
-            <label for="form-tls-sni">TLS SNI override (HTTP routes only; streams ignore it)</label>
-            <input id="form-tls-sni" type="text" bind:value={formTlsSni} placeholder="Leave empty to use route hostname" />
-            <span class="hint">Override the server name sent during TLS handshake to the backend</span>
-          </div>
-        {/if}
-
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
-          <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
-            {formSubmitting ? 'Saving...' : editingBackend ? 'Update' : 'Create'}
-          </button>
+        <div class="form-group">
+          <label for="backend-group">Group</label>
+          <input id="backend-group" type="text" bind:value={formGroupName} placeholder="e.g. kubernetes, production, dmz" />
         </div>
       </div>
-    </div>
+
+      <div class="form-group">
+        <label for="backend-address">Address <span class="required">*</span></label>
+        <input id="backend-address" type="text" bind:value={formAddress} placeholder="10.0.0.1:8080" onblur={handleAddressBlur} oninput={handleAddressBlur} />
+        <span class="hint">host:port, or a host with no port for a port-range stream, which forwards each listen port to the same port of its backends.</span>
+        {#if addressError}
+          <span class="field-error">{addressError}</span>
+        {/if}
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="backend-weight">Weight</label>
+          <input id="backend-weight" type="number" bind:value={formWeight} min={BACKEND_WEIGHT_MIN} max={BACKEND_WEIGHT_MAX} onblur={handleWeightBlur} oninput={handleWeightBlur} />
+          {#if weightError}<span class="field-error">{weightError}</span>{/if}
+        </div>
+        <div class="form-group">
+          <label for="backend-healthcheck-interval">Health Check Interval (s)</label>
+          <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder="Default (Settings)" onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
+          {#if hcIntervalError}<span class="field-error">{hcIntervalError}</span>{/if}
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="backend-healthcheck-kind">Health Check Type</label>
+          <select id="backend-healthcheck-kind" bind:value={formHealthCheckKind}>
+            <option value="tcp_connect">TCP connect</option>
+            <option value="http">HTTP GET (HTTP routes only)</option>
+            <option value="tcp_template">TCP protocol template</option>
+            <option value="tcp_send_expect">TCP send/expect (custom bytes)</option>
+          </select>
+        </div>
+        {#if formHealthCheckKind === 'http'}
+          <div class="form-group">
+            <label for="backend-healthcheck-path">Health Check Path <span class="required">*</span></label>
+            <input id="backend-healthcheck-path" type="text" bind:value={formHealthCheckPath} placeholder="/healthz" onblur={handleHcPathBlur} oninput={handleHcPathBlur} />
+            {#if hcPathError}<span class="field-error">{hcPathError}</span>{/if}
+          </div>
+        {:else if formHealthCheckKind === 'tcp_template'}
+          <div class="form-group">
+            <label for="backend-healthcheck-template">Template</label>
+            <select id="backend-healthcheck-template" bind:value={formTemplate}>
+              {#each TCP_CHECK_TEMPLATES as template (template.name)}
+                <option value={template.name}>{template.name}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
+      </div>
+
+      {#if formHealthCheckKind === 'tcp_template' && selectedTemplate}
+        <div class="template-bytes" data-testid="template-bytes">
+          <p class="hint">{selectedTemplate.summary}</p>
+          <p class="hint">
+            Sends {#if selectedTemplate.send}<code>{selectedTemplate.send.shown}</code>{:else}nothing{/if};
+            expects {describeAnswers(selectedTemplate)}.
+          </p>
+        </div>
+      {/if}
+
+      {#if formHealthCheckKind === 'tcp_send_expect'}
+        <fieldset class="exchange">
+          <legend>Send/expect exchange (plaintext TCP)</legend>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="backend-healthcheck-send">Send</label>
+              <input id="backend-healthcheck-send" type="text" class="mono" bind:value={formSend} placeholder={formSendEncoding === 'hex' ? '0000000804d2162f' : 'PING\\r\\n'} />
+            </div>
+            <div class="form-group encoding">
+              <label for="backend-healthcheck-send-encoding">Send as</label>
+              <select id="backend-healthcheck-send-encoding" bind:value={formSendEncoding}>
+                <option value="text">Text</option>
+                <option value="hex">Hex</option>
+              </select>
+            </div>
+          </div>
+          <span class="hint">
+            Leave empty to send nothing. Text takes the escapes \r, \n, \t and \\; use hex for any
+            other byte. At most {SEND_MAX_BYTES} bytes. Never put a credential here: it is stored in
+            clear and shown to every operator.
+          </span>
+
+          <p class="exchange-label">Healthy when the backend answers, any of (at most {EXPECT_MAX_ALTERNATIVES}, {EXPECT_MAX_BYTES} bytes each):</p>
+          {#each formExpect as answer, index (index)}
+            <div class="answer-row">
+              <select aria-label="Answer {index + 1} match" bind:value={answer.match}>
+                <option value="prefix">starts with</option>
+                <option value="contains">contains</option>
+              </select>
+              <input type="text" class="mono" aria-label="Answer {index + 1} bytes" bind:value={answer.value} />
+              <select aria-label="Answer {index + 1} encoding" bind:value={answer.encoding}>
+                <option value="text">Text</option>
+                <option value="hex">Hex</option>
+              </select>
+              <button type="button" class="link-btn" aria-label="Remove answer {index + 1}" disabled={formExpect.length === 1} onclick={() => { formExpect = formExpect.filter((_, i) => i !== index); }}>Remove</button>
+            </div>
+          {/each}
+          <button type="button" class="btn btn-secondary" disabled={formExpect.length >= EXPECT_MAX_ALTERNATIVES} onclick={() => { formExpect = [...formExpect, newExpectDraft()]; }}>Add an answer</button>
+        </fieldset>
+      {/if}
+
+      {#if formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect'}
+        <div class="form-group">
+          <label for="backend-healthcheck-timeout">Probe Timeout (ms)</label>
+          <input id="backend-healthcheck-timeout" type="number" bind:value={formProbeTimeout} min={PROBE_TIMEOUT_MS_MIN} max={PROBE_TIMEOUT_MS_MAX} placeholder="Default ({PROBE_TIMEOUT_MS_DEFAULT})" />
+          <span class="hint">Connect, send and read within this deadline, {PROBE_TIMEOUT_MS_MIN} to {PROBE_TIMEOUT_MS_MAX} ms.</span>
+        </div>
+      {/if}
+
+      <div class="checkbox-row">
+        <label class="checkbox-item" title={checksBlockedBy || undefined}>
+          <input type="checkbox" bind:checked={formHealthCheckEnabled} disabled={checksBlockedBy !== ''} />
+          Health check enabled
+        </label>
+        <label class="checkbox-item">
+          <input type="checkbox" bind:checked={formTlsUpstream} />
+          TLS upstream (HTTP routes only; streams ignore it)
+        </label>
+        <label class="checkbox-item">
+          <input type="checkbox" bind:checked={formH2Upstream} />
+          HTTP/2 upstream (h2c for plaintext, ALPN h2 for TLS; HTTP routes only; streams ignore it)
+        </label>
+      </div>
+
+      {#if checksBlockedBy}
+        <p class="hint checks-blocked" role="note">{checksBlockedBy}</p>
+      {/if}
+
+      {#if formTlsUpstream}
+        <div class="form-group">
+          <label class="checkbox-item">
+            <input type="checkbox" bind:checked={formTlsSkipVerify} />
+            Skip TLS verification (self-signed certificates; HTTP routes only; streams ignore it)
+          </label>
+        </div>
+        <div class="form-group">
+          <label for="form-tls-sni">TLS SNI override (HTTP routes only; streams ignore it)</label>
+          <input id="form-tls-sni" type="text" bind:value={formTlsSni} placeholder="Leave empty to use route hostname" />
+          <span class="hint">Override the server name sent during TLS handshake to the backend</span>
+        </div>
+      {/if}
+
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
+        <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
+          {formSubmitting ? 'Saving...' : editingBackend ? 'Update' : 'Create'}
+        </button>
+      </div>
+    </Modal>
   {/if}
 </div>
 

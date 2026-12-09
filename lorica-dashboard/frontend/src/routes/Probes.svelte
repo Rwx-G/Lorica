@@ -22,8 +22,7 @@
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
-
-  const dialogTitleId = $props.id();
+  import Modal from '../components/Modal.svelte';
 
   let probes: ProbeConfigResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
@@ -284,120 +283,113 @@
   {/if}
 
   {#if showForm}
-    <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
-      <div class="modal">
-        <h2 id={dialogTitleId}>{editingProbe ? 'Edit Probe' : 'New Probe'}</h2>
+    <Modal title={editingProbe ? 'Edit Probe' : 'New Probe'} onrequestclose={() => (showForm = false)}>
+      {#if formError}
+        <div class="form-error">{formError}</div>
+      {/if}
 
-        {#if formError}
-          <div class="form-error">{formError}</div>
-        {/if}
-
-        {#if !editingProbe}
-          <div class="form-group">
-            <label for="probe-route">Route <span class="required">*</span></label>
-            <select id="probe-route" bind:value={formRouteId}>
-              {#each routes as r (r.id)}
-                <option value={r.id}>{r.hostname}{r.path_prefix}</option>
-              {/each}
-            </select>
-          </div>
-        {/if}
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="probe-method">Method</label>
-            <select id="probe-method" bind:value={formMethod}>
-              {#each PROBE_METHODS as m (m)}
-                <option value={m}>{m}</option>
-              {/each}
-            </select>
-          </div>
-          <div class="form-group">
-            <label for="probe-expected-status">Expected Status</label>
-            <input id="probe-expected-status" type="number" bind:value={formExpectedStatus} min={PROBE_EXPECTED_STATUS_MIN} max={PROBE_EXPECTED_STATUS_MAX} />
-          </div>
-        </div>
-
+      {#if !editingProbe}
         <div class="form-group">
-          <label for="probe-path">Path</label>
-          <input id="probe-path" type="text" bind:value={formPath} placeholder="/" />
+          <label for="probe-route">Route <span class="required">*</span></label>
+          <select id="probe-route" bind:value={formRouteId}>
+            {#each routes as r (r.id)}
+              <option value={r.id}>{r.hostname}{r.path_prefix}</option>
+            {/each}
+          </select>
         </div>
+      {/if}
 
-        <div class="form-row">
-          <div class="form-group">
-            <label for="probe-interval">Interval (s)</label>
-            <input id="probe-interval" type="number" bind:value={formInterval} min={PROBE_INTERVAL_S_MIN} max={PROBE_INTERVAL_S_MAX} />
-          </div>
-          <div class="form-group">
-            <label for="probe-timeout">Timeout (ms)</label>
-            <input id="probe-timeout" type="number" bind:value={formTimeout} min={PROBE_REQUEST_TIMEOUT_MS_MIN} max={PROBE_REQUEST_TIMEOUT_MS_MAX} />
-          </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="probe-method">Method</label>
+          <select id="probe-method" bind:value={formMethod}>
+            {#each PROBE_METHODS as m (m)}
+              <option value={m}>{m}</option>
+            {/each}
+          </select>
         </div>
-
-        {#if editingProbe}
-          <div class="form-group">
-            <label class="checkbox-item">
-              <input type="checkbox" bind:checked={formEnabled} />
-              Enabled
-            </label>
-          </div>
-        {/if}
-
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
-          <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
-            {formSubmitting ? 'Saving...' : editingProbe ? 'Update' : 'Create'}
-          </button>
+        <div class="form-group">
+          <label for="probe-expected-status">Expected Status</label>
+          <input id="probe-expected-status" type="number" bind:value={formExpectedStatus} min={PROBE_EXPECTED_STATUS_MIN} max={PROBE_EXPECTED_STATUS_MAX} />
         </div>
       </div>
-    </div>
+
+      <div class="form-group">
+        <label for="probe-path">Path</label>
+        <input id="probe-path" type="text" bind:value={formPath} placeholder="/" />
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="probe-interval">Interval (s)</label>
+          <input id="probe-interval" type="number" bind:value={formInterval} min={PROBE_INTERVAL_S_MIN} max={PROBE_INTERVAL_S_MAX} />
+        </div>
+        <div class="form-group">
+          <label for="probe-timeout">Timeout (ms)</label>
+          <input id="probe-timeout" type="number" bind:value={formTimeout} min={PROBE_REQUEST_TIMEOUT_MS_MIN} max={PROBE_REQUEST_TIMEOUT_MS_MAX} />
+        </div>
+      </div>
+
+      {#if editingProbe}
+        <div class="form-group">
+          <label class="checkbox-item">
+            <input type="checkbox" bind:checked={formEnabled} />
+            Enabled
+          </label>
+        </div>
+      {/if}
+
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
+        <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
+          {formSubmitting ? 'Saving...' : editingProbe ? 'Update' : 'Create'}
+        </button>
+      </div>
+    </Modal>
   {/if}
 
   {#if historyProbe}
-    <div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) historyProbe = null; }} onkeydown={(e) => { if (e.key === 'Escape') historyProbe = null; }} role="dialog" aria-modal="true" aria-labelledby="{dialogTitleId}-history" tabindex="-1">
-      <div class="modal modal-wide" role="document">
-        <h2 id="{dialogTitleId}-history">Probe History - {historyProbe.method} {historyProbe.path}</h2>
-        {#if historyLoading}
-          <p class="loading">Loading the probe history...</p>
-        {:else if historyError}
-          <div class="error-banner">History not loaded: {historyError}</div>
-        {:else if historyResults.length === 0}
-          <p class="empty-text">No execution history yet.</p>
-        {:else}
-          <div class="table-wrap">
-            <table>
-              <thead>
+    <Modal title={`Probe History - ${historyProbe.method} ${historyProbe.path}`} size="lg" onrequestclose={() => (historyProbe = null)}>
+      {#if historyLoading}
+        <p class="loading">Loading the probe history...</p>
+      {:else if historyError}
+        <div class="error-banner">History not loaded: {historyError}</div>
+      {:else if historyResults.length === 0}
+        <p class="empty-text">No execution history yet.</p>
+      {:else}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Status</th>
+                <th>Latency</th>
+                <th>Result</th>
+                <th>Error</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each historyResults as r, i (i)}
                 <tr>
-                  <th>Time</th>
-                  <th>Status</th>
-                  <th>Latency</th>
-                  <th>Result</th>
-                  <th>Error</th>
+                  <td>{new Date(r.executed_at).toLocaleString()}</td>
+                  <td>{r.status_code}</td>
+                  <td>{r.latency_ms} ms</td>
+                  <td>
+                    <span class="badge {r.success ? 'badge-green' : 'badge-red'}">
+                      {r.success ? 'OK' : 'FAIL'}
+                    </span>
+                  </td>
+                  <td class="error-cell">{r.error ?? '-'}</td>
                 </tr>
-              </thead>
-              <tbody>
-                {#each historyResults as r, i (i)}
-                  <tr>
-                    <td>{new Date(r.executed_at).toLocaleString()}</td>
-                    <td>{r.status_code}</td>
-                    <td>{r.latency_ms} ms</td>
-                    <td>
-                      <span class="badge {r.success ? 'badge-green' : 'badge-red'}">
-                        {r.success ? 'OK' : 'FAIL'}
-                      </span>
-                    </td>
-                    <td class="error-cell">{r.error ?? '-'}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        {/if}
-        <div class="actions">
-          <button class="btn btn-cancel" onclick={() => historyProbe = null}>Close</button>
+              {/each}
+            </tbody>
+          </table>
         </div>
+      {/if}
+      <div class="actions">
+        <button class="btn btn-cancel" onclick={() => historyProbe = null}>Close</button>
       </div>
-    </div>
+    </Modal>
   {/if}
 </div>
 
@@ -408,7 +400,6 @@
   .status-on { color: var(--color-green); font-weight: 500; }
   .status-off { color: var(--color-text-muted); }
   .status-over-cap { color: var(--color-orange-text); font-weight: 500; cursor: help; }
-  .modal-wide { max-width: 700px; }
   .badge-green { background: rgba(34, 197, 94, 0.1); color: var(--color-green-text); padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 500; }
   .badge-red { background: rgba(239, 68, 68, 0.1); color: var(--color-red-text); padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 500; }
   .error-cell { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--color-text-muted); }
