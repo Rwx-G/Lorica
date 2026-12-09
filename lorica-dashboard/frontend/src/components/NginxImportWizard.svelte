@@ -17,6 +17,7 @@
   import { isSuperAdmin } from '../lib/auth';
   import './nginx-wizard/wizard.css';
   import Icon from './Icon.svelte';
+  import Modal from './Modal.svelte';
 
   interface Props {
     open: boolean;
@@ -204,74 +205,74 @@
 </script>
 
 {#if open}
-  <div class="wizard-overlay" role="dialog" aria-modal="true" aria-label="Nginx Import Wizard">
-    <div class="wizard-container">
-      <!-- Header -->
-      <div class="wizard-header">
-        <h2>Import from Nginx</h2>
-        <button class="wizard-close" onclick={handleClose} aria-label="Close">
-          <Icon name="x" size={20} />
-        </button>
-      </div>
-
-      <!-- Stepper -->
-      <div class="stepper">
-        {#each WIZARD_STEP_LABELS as label, i (i)}
-          {@const stepNum = i + 1}
-          <div class="stepper-item" class:active={step === stepNum} class:completed={step > stepNum}>
-            <div class="stepper-circle">
-              {#if step > stepNum}
-                <Icon name="check" size={14} strokeWidth={3} />
-              {:else}
-                {stepNum}
-              {/if}
-            </div>
-            <span class="stepper-label">{label}</span>
+  <!-- Neither Escape nor the backdrop closes it: one stray press would
+       throw away the pasted configuration and every choice made since. -->
+  <Modal
+    title="Import from Nginx"
+    size="full"
+    layout="sectioned"
+    closeLabel="Close"
+    closeOnEscape={false}
+    closeOnBackdrop={false}
+    onrequestclose={handleClose}
+  >
+    <!-- Stepper -->
+    <div class="stepper">
+      {#each WIZARD_STEP_LABELS as label, i (i)}
+        {@const stepNum = i + 1}
+        <div class="stepper-item" class:active={step === stepNum} class:completed={step > stepNum}>
+          <div class="stepper-circle">
+            {#if step > stepNum}
+              <Icon name="check" size={14} strokeWidth={3} />
+            {:else}
+              {stepNum}
+            {/if}
           </div>
-          {#if i < WIZARD_STEP_LABELS.length - 1}
-            <div class="stepper-line" class:completed={step > stepNum}></div>
-          {/if}
-        {/each}
-      </div>
-
-      <!-- Step content -->
-      <div class="wizard-body">
-        {#if step === 1}
-          <Step1Paste bind:configText onCancel={handleClose} onParse={parseAndAnalyze} />
-        {:else if step === 2}
-          <Step2Analysis
-            {configText}
-            {parseResult}
-            {importRoutes}
-            bind:unresolvedIncludes
-            bind:certEntries
-            bind:backendChecks
-            {tlsSkipVerifyAddressesPreview}
-            {tlsAddressesPreview}
-            {hasBlockingErrors}
-            onReparse={reparseWithIncludes}
-            onBack={() => { step = 1; }}
-            onContinue={goToPreview}
-          />
-        {:else if step === 3}
-          <Step3Preview
-            {importRoutes}
-            bind:previewTab
-            {applying}
-            onBack={() => { step = 2; }}
-            onApply={applyImport}
-          />
-        {:else if step === 4}
-          <Step4Results
-            {applyResults}
-            {certEntries}
-            {importRoutes}
-            {backendChecks}
-            {tlsSkipVerifyAddressesPreview}
-            onFinish={handleFinish}
-          />
+          <span class="stepper-label">{label}</span>
+        </div>
+        {#if i < WIZARD_STEP_LABELS.length - 1}
+          <div class="stepper-line" class:completed={step > stepNum}></div>
         {/if}
-      </div>
+      {/each}
     </div>
-  </div>
+
+    <!-- Step content -->
+    <div class="wizard-body">
+      {#if step === 1}
+        <Step1Paste bind:configText onCancel={handleClose} onParse={parseAndAnalyze} />
+      {:else if step === 2}
+        <Step2Analysis
+          {configText}
+          {parseResult}
+          {importRoutes}
+          bind:unresolvedIncludes
+          bind:certEntries
+          bind:backendChecks
+          {tlsSkipVerifyAddressesPreview}
+          {tlsAddressesPreview}
+          {hasBlockingErrors}
+          onReparse={reparseWithIncludes}
+          onBack={() => { step = 1; }}
+          onContinue={goToPreview}
+        />
+      {:else if step === 3}
+        <Step3Preview
+          {importRoutes}
+          bind:previewTab
+          {applying}
+          onBack={() => { step = 2; }}
+          onApply={applyImport}
+        />
+      {:else if step === 4}
+        <Step4Results
+          {applyResults}
+          {certEntries}
+          {importRoutes}
+          {backendChecks}
+          {tlsSkipVerifyAddressesPreview}
+          onFinish={handleFinish}
+        />
+      {/if}
+    </div>
+  </Modal>
 {/if}

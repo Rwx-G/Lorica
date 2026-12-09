@@ -3,9 +3,9 @@
   import { api } from '../lib/api';
   import { auth, canWriteRole } from '../lib/auth';
   import { clusterStatus, isClustered } from '../lib/cluster';
-  import { modalFocus } from '../lib/modal-focus';
   import { showToast } from '../lib/toast';
   import PasswordChangeForm from './PasswordChangeForm.svelte';
+  import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
   import type { IconName } from '../lib/icons';
 
@@ -120,24 +120,13 @@
 </nav>
 
 {#if changingPassword}
-  <div
-    class="overlay"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="change-password-title"
-    tabindex="-1"
-    onkeydown={(e) => { if (e.key === 'Escape') changingPassword = false; }}
-    {@attach modalFocus}
-  >
-    <div class="modal" role="document">
-      <h2 id="change-password-title">Change your password</h2>
-      <PasswordChangeForm
-        idPrefix="self"
-        onchanged={passwordChanged}
-        oncancel={() => (changingPassword = false)}
-      />
-    </div>
-  </div>
+  <Modal title="Change your password" closeOnBackdrop={false} onrequestclose={() => (changingPassword = false)}>
+    <PasswordChangeForm
+      idPrefix="self"
+      onchanged={passwordChanged}
+      oncancel={() => (changingPassword = false)}
+    />
+  </Modal>
 {/if}
 
 <style>

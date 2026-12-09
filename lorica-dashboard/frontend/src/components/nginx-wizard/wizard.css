@@ -9,63 +9,7 @@
  * from app.css, and a generic name here would restyle every page.
  */
 
-/* Wizard chrome (overlay, container, header, stepper, body) */
-.wizard-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 200;
-  background: rgba(0, 0, 0, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-4);
-}
-
-.wizard-container {
-  background: var(--color-bg-card);
-  border-radius: var(--radius-xl);
-  box-shadow: 0 25px 50px rgba(0, 0, 0, 0.25);
-  max-width: 1200px;
-  width: 100%;
-  max-height: 90vh;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.wizard-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-5) var(--space-6);
-  border-bottom: 1px solid var(--color-border);
-}
-
-.wizard-header h2 {
-  margin: 0;
-  font-size: var(--text-lg);
-  color: var(--color-text-heading);
-}
-
-.wizard-close {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 2rem;
-  height: 2rem;
-  border: none;
-  border-radius: var(--radius-md);
-  background: none;
-  color: var(--color-text-muted);
-  cursor: pointer;
-}
-
-.wizard-close:hover {
-  background: var(--color-bg-hover);
-  color: var(--color-text);
-}
-
-/* Stepper */
+/* Stepper (the dialog shell itself is Modal) */
 .stepper {
   display: flex;
   align-items: center;
