@@ -11,6 +11,18 @@ Author: Rwx-G
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+### Security
+
+## [1.11.1] - 2026-12-09
+
+### Added
+
 - **The Certificates page has a search**, as the Backends, Routes and Streams pages do: by domain, SAN name or IP, issuer or source.
 - **The Probes page has a search** (route, method or path), **the Backends page a group filter** as the Routes and Streams pages have, and **the certificate list sorts** by domain, issuer or expiry, as the Backends, Routes and Streams lists do.
 - **A sortable column says how it is sorted to a screen reader.** Its header stays a column header, announcing ascending or descending, and the button inside it sorts; the header itself used to be the button, so the column lost its name for every cell under it.
@@ -54,8 +66,6 @@ Author: Rwx-G
 - **A WebSocket connection to an HTTP/1 backend no longer closes right after the `101 Switching Protocols`.** When the backend's `101` reached the proxy before it had passed on the end of the upgrade request, which carries no body, the proxy took that end for the end of the tunnel and closed both connections as soon as the client got the `101`. It happened at random, depending on which of the two the proxy handled first. Ported from upstream Pingora `8f6abe2f` and `69b58ed4`. Affected releases: 0.1.2 to 1.11.0.
 - **The dashboard keeps its session when a request carries its cookies in several `Cookie` fields, or a cookie holding characters outside ASCII.** The session cookie was read from the first `Cookie` field only, and only when that whole field was plain ASCII text: a client that sends each cookie in a field of its own, as HTTP/2 allows, or another cookie of the same host holding an accented value, left every API call answering `401`. Every field is now read, cookie by cookie. Sign-in and sign-out also expire the `lorica_session` cookie 1.11.0 and earlier set on `Path=/api`, which a browser kept sending beside the new one.
 - **A session expiring during a binary upgrade upload says so.** The sign-in screen the upload fell back to on a `401` gave no reason, and the upload's own message said "log in" where the rest of the dashboard says "sign in"; it now ends the session the way every other request does, and the sign-in screen says "Your session expired".
-
-### Removed
 
 ### Security
 
