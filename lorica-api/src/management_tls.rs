@@ -428,13 +428,6 @@ fn server_config_from_pem(
 mod tests {
     use super::*;
 
-    fn install_crypto_provider() {
-        // The management ServerConfig builder needs a default crypto
-        // provider; the binary installs aws-lc-rs at startup, tests do it
-        // here.
-        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
-
     /// The management key is P-256 whatever rcgen's default is: 0.14.12
     /// moved `KeyPair::generate` to P-384 in a patch release.
     #[test]
@@ -513,7 +506,6 @@ mod tests {
 
     #[test]
     fn self_signed_is_generated_persisted_and_reused() {
-        install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
 
         // First call generates and persists.
@@ -552,7 +544,6 @@ mod tests {
 
     #[test]
     fn the_listener_records_the_certificate_it_serves() {
-        install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
         build_and_record_management_server_config(dir.path(), None, None).expect("self-signed");
         let served = std::fs::read_to_string(served_certificate_path(dir.path())).expect("pin");
@@ -581,7 +572,6 @@ mod tests {
     #[test]
     fn the_record_lives_in_a_directory_only_the_node_can_enter() {
         use std::os::unix::fs::PermissionsExt;
-        install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
         let (cert_pem, key_pem) = generate_self_signed(SELF_SIGNED_VALIDITY_DAYS).expect("gen");
         let cert_path = dir.path().join("operator-cert.pem");
@@ -608,7 +598,6 @@ mod tests {
 
     #[test]
     fn operator_override_is_loaded_and_skips_generation() {
-        install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
 
         // Produce a valid cert/key pair to act as the operator override.
