@@ -95,30 +95,42 @@
     return t?.label ?? id;
   }
 
+  let drawerEl: HTMLElement | undefined = $state();
+
   /**
-   * Jump from the validation banner to the offending tab, wait one
-   * animation frame for the new tab's DOM to mount, then scroll the
-   * first `.field-error` (or the `.invalid` input fallback) into
-   * view and focus it. Covers both blur-time inline errors added in
-   * the guard-rails pass and the per-row `.invalid` class used by
-   * PathRules / HeaderRules / Canary.
+   * Jump from the validation banner to the offending field: switch to
+   * its tab, wait one animation frame for the tab to mount, then
+   * scroll the field into view, focus it and flash its form group.
+   * The validator names the field, because a required field left
+   * empty shows no inline error until it is blurred. A row of a list
+   * has no field id: the first `.field-error` or `.invalid` stands in.
    */
-  function jumpToErrorTab(targetTab: string) {
+  function jumpToError(targetTab: string, field: string | null) {
     activeTab = targetTab;
     requestAnimationFrame(() => {
-      const drawer = document.querySelector('.drawer');
-      if (!drawer) return;
-      const target = drawer.querySelector<HTMLElement>('.field-error, .invalid');
+      if (!drawerEl) return;
+      const byId = field ? document.getElementById(field) : null;
+      const named = byId && drawerEl.contains(byId) ? byId : null;
+      const shown = drawerEl.querySelector<HTMLElement>('.field-error, .invalid');
+      const input = named ?? (shown?.classList.contains('field-error')
+        ? (shown.previousElementSibling as HTMLElement | null)
+        : shown);
+      const target = input ?? shown;
       if (!target) return;
       target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      // Focus the related input when the error is a sibling of one.
-      const input = target.classList.contains('invalid')
-        ? target
-        : (target.previousElementSibling as HTMLElement | null);
-      if (input && typeof (input as HTMLInputElement).focus === 'function') {
-        (input as HTMLInputElement).focus({ preventScroll: true });
-      }
+      input?.focus({ preventScroll: true });
+      flash(target.closest<HTMLElement>('.form-group') ?? target);
     });
+  }
+
+  function flash(element: HTMLElement) {
+    element.classList.remove('field-flash');
+    // Restart the animation when the same field is shown twice.
+    void element.offsetWidth;
+    element.classList.add('field-flash');
+    // The pulse ends by itself; the outline drawn instead under reduced
+    // motion stays until the user moves on from the field.
+    element.addEventListener('focusout', () => element.classList.remove('field-flash'), { once: true });
   }
 
   // Reset form when drawer opens - untrack body so form/editing changes
@@ -363,7 +375,7 @@
         // gives us an identifiable field name. Falls back to staying
         // put when the message doesn't map to a known field.
         const inferredTab = inferTabFromBackendError(res.error.message);
-        if (inferredTab) jumpToErrorTab(inferredTab);
+        if (inferredTab) jumpToError(inferredTab, null);
         formSubmitting = false;
         return;
       }
@@ -374,7 +386,7 @@
       if (res.error) {
         formError = res.error.message;
         const inferredTab = inferTabFromBackendError(res.error.message);
-        if (inferredTab) jumpToErrorTab(inferredTab);
+        if (inferredTab) jumpToError(inferredTab, null);
         formSubmitting = false;
         return;
       }
@@ -397,7 +409,7 @@
   >
     <!-- Backdrop: separate DOM branch so clicks don't interfere with drawer buttons (Svelte 5 event delegation) -->
     <div class="drawer-backdrop" role="presentation" onclick={handleClose} onkeydown={(e) => { if (e.key === 'Escape') handleClose(); }}></div>
-    <div class="drawer" role="document">
+    <div class="drawer" role="document" bind:this={drawerEl}>
       <!-- Header -->
       <div class="drawer-header">
         <div class="drawer-header-left">
@@ -501,7 +513,7 @@
               <button
                 type="button"
                 class="validation-banner-jump"
-                onclick={() => { if (liveValidation.tab) jumpToErrorTab(liveValidation.tab); }}
+                onclick={() => { if (liveValidation.tab) jumpToError(liveValidation.tab, liveValidation.field); }}
               >{liveValidation.tab !== activeTab ? `Go to ${tabLabel(liveValidation.tab)}` : 'Show'}</button>
             {/if}
           </div>

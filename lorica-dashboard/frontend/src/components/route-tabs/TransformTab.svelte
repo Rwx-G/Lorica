@@ -333,7 +333,7 @@
             <FieldHelpButton fieldLabel="Encodings" onhelp={() => { activeHelp = 'compression_encodings'; }} />
           </span>
           {#if isImported('compression_encodings') || isImported('compression_gzip_level')}<span class="imported-badge">imported</span>{/if}
-          <ol class="compression-encodings" data-testid="compression-encodings">
+          <ol id="compression-encodings" class="compression-encodings" data-testid="compression-encodings">
             {#each compressionRows as spec (spec.token)}
               {@const position = form.compression_encodings.indexOf(spec.token)}
               {@const listed = position >= 0}

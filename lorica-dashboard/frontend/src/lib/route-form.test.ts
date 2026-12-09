@@ -2322,6 +2322,7 @@ describe('route drawer contract fixes (1.11.0 audit)', () => {
     expect(validateRouteFormWithTab(cleared)).toEqual({
       message: expect.stringContaining('Cache TTL'),
       tab: 'cache',
+      field: 'cache-ttl',
     });
     expect(validateRouteForm(form({ connect_timeout_s: null as unknown as number }))).toContain('Connect timeout');
   });

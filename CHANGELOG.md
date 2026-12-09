@@ -34,6 +34,7 @@ Author: Rwx-G
 
 - **Opening the dashboard without a session no longer says the session expired.** Since 1.11.0 the sign-in screen of a first visit, or of a browser that never signed in, read "Your session expired": the check for a session to restore answers 401 when there is none, and every 401 was taken for an expiry. Only a session the dashboard held is now said to have expired.
 - **Opening the Routes page no longer restyles the rest of the dashboard.** The Nginx import wizard's stylesheet, loaded with that page, redefined the shared buttons and badges for every page: after a visit to Routes, primary buttons took an older colour whose contrast was never checked, and badges shrank. The wizard now uses the dashboard's buttons and badges, and its Cancel and Back buttons look like every other dialog's.
+- **"Show" in the route form now puts you on the field to fix.** On a new route, "Fix before saving: Hostname is required" offered a Show button that did nothing, because a field left empty shows no error of its own until it is left. The button now switches to the tab, focuses the field and makes it pulse (an outline instead under reduced motion), and so does a save the server refuses. The IP allowlist and denylist labels now point at their inputs.
 
 ### Removed
 

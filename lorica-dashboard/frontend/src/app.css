@@ -1144,6 +1144,23 @@ td.col-actions {
   margin-top: var(--space-1);
 }
 
+/* The field a "Show" or "Go to" button jumps to, pulsing so the eye
+   lands on it. Without motion it is outlined until focus leaves it. */
+.field-flash {
+  border-radius: var(--radius-sm);
+  animation: field-flash 0.6s ease-in-out 3;
+}
+@keyframes field-flash {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; background-color: transparent; }
+  50% { box-shadow: 0 0 0 4px var(--color-primary); background-color: var(--color-primary-subtle); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .field-flash {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 4px;
+  }
+}
+
 /* A sub-heading inside a settings section, with the rule above it that
    separates it from the fields before. The flush variant has no rule,
    for a section that draws its own separators. */

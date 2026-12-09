@@ -257,6 +257,7 @@
           <label for="ip-allow">IP allowlist</label>
           {#if isImported('ip_allowlist')}<span class="imported-badge">imported</span>{/if}
           <ChipListInput
+            id="ip-allow"
             bind:value={form.ip_allowlist}
             separator="lines"
             validator={validateCidr}
@@ -269,6 +270,7 @@
           <label for="ip-deny">IP denylist</label>
           {#if isImported('ip_denylist')}<span class="imported-badge">imported</span>{/if}
           <ChipListInput
+            id="ip-deny"
             bind:value={form.ip_denylist}
             separator="lines"
             validator={validateCidr}

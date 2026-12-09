@@ -92,7 +92,7 @@ function drawer(props: Partial<{ editing: RouteResponse | null; readOnly: boolea
   return render(RouteDrawer, {
     props: {
       open: true,
-      editing: props.editing ?? route(),
+      editing: props.editing === undefined ? route() : props.editing,
       readOnly: props.readOnly ?? false,
       backends: [],
       certificates: [],
@@ -161,6 +161,24 @@ describe('RouteDrawer validation banner', () => {
     const jump = screen.getByRole('button', { name: 'Go to Routing' });
     await fireEvent.click(jump);
     expect(screen.getByRole('button', { name: /^Routing/ })).toHaveClass('active');
+  });
+
+  it('puts a new route on its empty hostname, which shows no error of its own yet', async () => {
+    // jsdom lays nothing out and has no scrollIntoView.
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = scrolled;
+    drawer({ editing: null });
+    expect(screen.getByRole('alert')).toHaveTextContent('Hostname is required');
+    const hostname = document.getElementById('hostname') as HTMLInputElement;
+    expect(hostname.closest('.form-group')?.querySelector('.field-error')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Show' }));
+
+    await vi.waitFor(() => expect(hostname).toHaveFocus());
+    expect(scrolled.mock.contexts[0]).toBe(hostname);
+    expect(hostname.closest('.form-group')).toHaveClass('field-flash');
+    await fireEvent.focusOut(hostname);
+    expect(hostname.closest('.form-group')).not.toHaveClass('field-flash');
   });
 });
 
