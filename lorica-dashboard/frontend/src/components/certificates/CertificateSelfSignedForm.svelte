@@ -1,7 +1,6 @@
 <script lang="ts">
   import { api, type GenerateSelfSignedRequest } from '../../lib/api';
-
-  const dialogTitleId = $props.id();
+  import Modal from '../Modal.svelte';
 
   interface Props {
     onClose: () => void;
@@ -13,10 +12,6 @@
   let selfSignedDomain = $state('');
   let selfSignedError = $state('');
   let selfSignedSubmitting = $state(false);
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
-  }
 
   async function handleSubmit() {
     if (!selfSignedDomain.trim()) {
@@ -42,27 +37,23 @@
   }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1">
-  <div class="modal" role="document">
-    <h2 id={dialogTitleId}>New Self-signed Certificate</h2>
+<Modal title="New Self-signed Certificate" onrequestclose={onClose}>
+  {#if selfSignedError}
+    <div class="form-error">{selfSignedError}</div>
+  {/if}
 
-    {#if selfSignedError}
-      <div class="form-error">{selfSignedError}</div>
-    {/if}
-
-    <div class="form-group">
-      <label for="selfsign-domain">Domain <span class="required">*</span></label>
-      <input id="selfsign-domain" type="text" bind:value={selfSignedDomain} placeholder="localhost" />
-    </div>
-
-    <div class="form-actions">
-      <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
-      <button class="btn btn-primary" disabled={selfSignedSubmitting} onclick={handleSubmit}>
-        {selfSignedSubmitting ? 'Generating...' : 'Generate'}
-      </button>
-    </div>
+  <div class="form-group">
+    <label for="selfsign-domain">Domain <span class="required">*</span></label>
+    <input id="selfsign-domain" type="text" bind:value={selfSignedDomain} placeholder="localhost" />
   </div>
-</div>
+
+  <div class="form-actions">
+    <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
+    <button class="btn btn-primary" disabled={selfSignedSubmitting} onclick={handleSubmit}>
+      {selfSignedSubmitting ? 'Generating...' : 'Generate'}
+    </button>
+  </div>
+</Modal>
 
 <style>
   .form-error {

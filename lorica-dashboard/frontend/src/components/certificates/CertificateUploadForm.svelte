@@ -1,8 +1,7 @@
 <script lang="ts">
   import { api, type CreateCertificateRequest } from '../../lib/api';
   import { validCertificateDomain } from '../../lib/cert-usage';
-
-  const dialogTitleId = $props.id();
+  import Modal from '../Modal.svelte';
 
   interface Props {
     onClose: () => void;
@@ -16,10 +15,6 @@
   let formKeyPem = $state('');
   let formError = $state('');
   let formSubmitting = $state(false);
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
-  }
 
   async function handleFileInput(e: Event, target: 'cert' | 'key') {
     const input = e.target as HTMLInputElement;
@@ -69,43 +64,39 @@
   }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1">
-  <div class="modal" role="document">
-    <h2 id={dialogTitleId}>Upload Certificate</h2>
+<Modal title="Upload Certificate" onrequestclose={onClose}>
+  {#if formError}
+    <div class="form-error">{formError}</div>
+  {/if}
 
-    {#if formError}
-      <div class="form-error">{formError}</div>
-    {/if}
-
-    <div class="form-group">
-      <label for="upload-domain">Domain <span class="required">*</span></label>
-      <input id="upload-domain" type="text" bind:value={formDomain} placeholder="example.com" />
-    </div>
-
-    <div class="form-group">
-      <label for="upload-cert">Certificate PEM <span class="required">*</span></label>
-      <div class="file-input-row">
-        <input type="file" accept=".pem,.crt,.cer" onchange={(e) => handleFileInput(e, 'cert')} />
-      </div>
-      <textarea id="upload-cert" bind:value={formCertPem} placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----" rows="4"></textarea>
-    </div>
-
-    <div class="form-group">
-      <label for="upload-key">Private Key PEM <span class="required">*</span></label>
-      <div class="file-input-row">
-        <input type="file" accept=".pem,.key" onchange={(e) => handleFileInput(e, 'key')} />
-      </div>
-      <textarea id="upload-key" bind:value={formKeyPem} placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----" rows="4"></textarea>
-    </div>
-
-    <div class="form-actions">
-      <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
-      <button class="btn btn-primary" disabled={formSubmitting} onclick={handleSubmit}>
-        {formSubmitting ? 'Uploading...' : 'Upload'}
-      </button>
-    </div>
+  <div class="form-group">
+    <label for="upload-domain">Domain <span class="required">*</span></label>
+    <input id="upload-domain" type="text" bind:value={formDomain} placeholder="example.com" />
   </div>
-</div>
+
+  <div class="form-group">
+    <label for="upload-cert">Certificate PEM <span class="required">*</span></label>
+    <div class="file-input-row">
+      <input type="file" accept=".pem,.crt,.cer" onchange={(e) => handleFileInput(e, 'cert')} />
+    </div>
+    <textarea id="upload-cert" bind:value={formCertPem} placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----" rows="4"></textarea>
+  </div>
+
+  <div class="form-group">
+    <label for="upload-key">Private Key PEM <span class="required">*</span></label>
+    <div class="file-input-row">
+      <input type="file" accept=".pem,.key" onchange={(e) => handleFileInput(e, 'key')} />
+    </div>
+    <textarea id="upload-key" bind:value={formKeyPem} placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----" rows="4"></textarea>
+  </div>
+
+  <div class="form-actions">
+    <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
+    <button class="btn btn-primary" disabled={formSubmitting} onclick={handleSubmit}>
+      {formSubmitting ? 'Uploading...' : 'Upload'}
+    </button>
+  </div>
+</Modal>
 
 <style>
   .form-error {
