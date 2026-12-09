@@ -19,6 +19,7 @@ Author: Rwx-G
 - **Every action column of the dashboard is headed "Actions"**, as on the Routes, Streams and Certificates pages; ten tables left it blank.
 - **The list pages share one header and one search bar.** The Certificates page drew its own header and buttons, so its "+ Upload Certificate" was not the colour of "+ New Route"; it now uses the same ones as every other page.
 - **Every button that creates something reads the same way**: `+ New Backend`, `+ New Probe`, `+ New Rule`, `+ New Token`, and so on, where the pages said "Add Backend", "New rule" or "Create Token"; an empty list offers `Create your first …`, the Streams page included. `+ Upload Certificate` and `+ Add Node` keep their verb: a certificate is uploaded, a node joins.
+- **The Streams page's row actions are icons, as on every other list page.** Edit (or View), the access log, the SLA, enable or disable, and delete, each with its tooltip; the log and SLA links take the navigation's icons for those pages, and the power icon of a disabled stream is orange.
 
 ### Fixed
 
