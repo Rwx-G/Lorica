@@ -18,8 +18,11 @@ WORKDIR /app/lorica-dashboard/frontend
 # pnpm and its lock file only, with no fallback: package-lock.json
 # resolves without the security overrides in pnpm-workspace.yaml, and a
 # silent fallback to it shipped exactly what they exist to keep out.
+# pnpm itself comes from Node's corepack, at the version and tarball hash
+# package.json's `packageManager` pins.
 COPY lorica-dashboard/frontend/package.json lorica-dashboard/frontend/pnpm-lock.yaml lorica-dashboard/frontend/pnpm-workspace.yaml ./
-RUN npm i -g pnpm@10 && pnpm install --frozen-lockfile
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable pnpm && pnpm install --frozen-lockfile
 COPY lorica-dashboard/frontend/ ./
 RUN pnpm run build
 

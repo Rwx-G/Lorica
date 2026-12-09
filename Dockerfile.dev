@@ -8,10 +8,13 @@
 # Stage 1: Build frontend (needed by lorica-dashboard)
 FROM node:22-slim AS frontend
 WORKDIR /app/lorica-dashboard/frontend
-COPY lorica-dashboard/frontend/package.json lorica-dashboard/frontend/package-lock.json* ./
-RUN npm ci
+# As the production Dockerfile: pnpm and its lock file only, pnpm from
+# Node's corepack at the version package.json's `packageManager` pins.
+COPY lorica-dashboard/frontend/package.json lorica-dashboard/frontend/pnpm-lock.yaml lorica-dashboard/frontend/pnpm-workspace.yaml ./
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable pnpm && pnpm install --frozen-lockfile
 COPY lorica-dashboard/frontend/ ./
-RUN npm run build
+RUN pnpm run build
 
 # Stage 2: Rust development environment
 FROM rust:1-bookworm

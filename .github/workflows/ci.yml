@@ -20,6 +20,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # pnpm comes from the corepack Node 22 ships, at the version and tarball
+  # hash `packageManager` pins in lorica-dashboard/frontend/package.json;
+  # corepack fetches it without asking.
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
 
 jobs:
   lint:
@@ -49,7 +53,7 @@ jobs:
       - name: Build frontend (needed by lorica-api dependency)
         run: |
           cd lorica-dashboard/frontend
-          npm install -g pnpm@10
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm run build
 
@@ -208,7 +212,7 @@ jobs:
       - name: Build frontend
         run: |
           cd lorica-dashboard/frontend
-          npm install -g pnpm@10
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm run build
 
@@ -274,7 +278,7 @@ jobs:
       - name: Build frontend (needed by lorica-api dependency)
         run: |
           cd lorica-dashboard/frontend
-          npm install -g pnpm@10
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm run build
 
@@ -524,7 +528,7 @@ jobs:
       - name: Build frontend
         run: |
           cd lorica-dashboard/frontend
-          npm install -g pnpm@10
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm run build
 

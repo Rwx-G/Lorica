@@ -2,12 +2,14 @@
 # Lorica's canonical package manager is pnpm (see CLAUDE.md); the
 # npm package-lock.json drifts because dep bumps only refresh
 # pnpm-lock.yaml. Using pnpm here keeps the e2e image in sync with
-# the local dev build and the .deb build flow.
+# the local dev build and the .deb build flow. pnpm itself comes from
+# Node's corepack, at the version and tarball hash package.json's
+# `packageManager` pins.
 FROM node:22-slim AS frontend
-RUN npm install -g pnpm@10
 WORKDIR /app/lorica-dashboard/frontend
 COPY lorica-dashboard/frontend/package.json lorica-dashboard/frontend/pnpm-lock.yaml lorica-dashboard/frontend/pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable pnpm && pnpm install --frozen-lockfile
 COPY lorica-dashboard/frontend/ ./
 RUN pnpm run build
 

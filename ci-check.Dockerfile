@@ -47,8 +47,8 @@ COPY . .
 # ===== JOB 1: LINT =====
 RUN echo "===== LINT: Build, check and lint the frontend =====" \
     && cd lorica-dashboard/frontend \
-    && npm install -g pnpm@10 \
-    && pnpm install --frozen-lockfile \
+    && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack enable pnpm \
+    && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm install --frozen-lockfile \
     && pnpm run build \
     && pnpm run check \
     && pnpm run lint
