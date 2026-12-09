@@ -2,6 +2,8 @@
   import { api } from '../../lib/api';
   import { showToast } from '../../lib/toast';
 
+  const dialogTitleId = $props.id();
+
   interface Props {
     warningDays: number;
     criticalDays: number;
@@ -51,9 +53,9 @@
   }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" tabindex="-1">
+<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1">
   <div class="modal" role="document">
-    <h2>Expiration Thresholds</h2>
+    <h2 id={dialogTitleId}>Expiration Thresholds</h2>
 
     <div class="form-group">
       <label for="thresh-warn">Warning threshold (days)</label>

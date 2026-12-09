@@ -9,6 +9,8 @@
   import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
 
+  const dialogTitleId = $props.id();
+
   /**
    * The events table. On a control plane showing followers the rows
    * come from the fan-in store and carry their row id and the node that
@@ -829,9 +831,9 @@
     {/if}
 
     {#if showCustomForm}
-      <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showCustomForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showCustomForm = false; }}>
+      <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showCustomForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showCustomForm = false; }}>
         <div class="modal">
-          <h2>New Custom WAF Rule</h2>
+          <h2 id={dialogTitleId}>New Custom WAF Rule</h2>
           {#if crError}
             <div class="form-error">{crError}</div>
           {/if}

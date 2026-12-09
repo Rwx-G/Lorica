@@ -26,6 +26,8 @@
   import { canWrite, canWriteRole } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
 
+  const dialogTitleId = $props.id();
+
   let configs: LoadTestConfigResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
   let proxyHttpPort = $state(8080);
@@ -639,9 +641,9 @@
   {/if}
 
   {#if showForm}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) { showForm = false; editingConfig = null; } }} onkeydown={(e) => { if (e.key === 'Escape') { showForm = false; editingConfig = null; } }}>
+    <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) { showForm = false; editingConfig = null; } }} onkeydown={(e) => { if (e.key === 'Escape') { showForm = false; editingConfig = null; } }}>
       <div class="modal">
-        <h2>{editingConfig ? 'Edit Load Test' : 'New Load Test'}</h2>
+        <h2 id={dialogTitleId}>{editingConfig ? 'Edit Load Test' : 'New Load Test'}</h2>
         {#if formError}
           <div class="form-error">{formError}</div>
         {/if}

@@ -2,6 +2,8 @@
   import { api, type CreateCertificateRequest } from '../../lib/api';
   import { validCertificateDomain } from '../../lib/cert-usage';
 
+  const dialogTitleId = $props.id();
+
   interface Props {
     onClose: () => void;
     onReload: () => Promise<void>;
@@ -67,9 +69,9 @@
   }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" tabindex="-1">
+<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1">
   <div class="modal" role="document">
-    <h2>Upload Certificate</h2>
+    <h2 id={dialogTitleId}>Upload Certificate</h2>
 
     {#if formError}
       <div class="form-error">{formError}</div>

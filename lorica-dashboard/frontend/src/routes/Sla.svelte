@@ -18,6 +18,8 @@
   import { visibleInterval } from '../lib/visible-interval';
   import RefreshControl from '../components/RefreshControl.svelte';
 
+  const dialogTitleId = $props.id();
+
   /** How often the figures on screen are re-read. */
   const REFRESH_MS = 30_000;
   /** How many of the newest minute buckets the detail table lists. */
@@ -410,9 +412,9 @@
 
   <!-- Config modal -->
   {#if showConfigModal}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showConfigModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showConfigModal = false; }}>
+    <div class="overlay" role="dialog" aria-labelledby="{dialogTitleId}-0" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showConfigModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showConfigModal = false; }}>
       <div class="modal">
-        <h2>SLA Configuration</h2>
+        <h2 id="{dialogTitleId}-0">SLA Configuration</h2>
         {#if cfgError}
           <div class="error-banner">{cfgError}</div>
         {/if}
@@ -446,9 +448,9 @@
 
   <!-- Clear SLA confirmation modal -->
   {#if showClearModal}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showClearModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showClearModal = false; }}>
+    <div class="overlay" role="dialog" aria-labelledby="{dialogTitleId}-1" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showClearModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showClearModal = false; }}>
       <div class="modal">
-        <h2>Clear SLA Data</h2>
+        <h2 id="{dialogTitleId}-1">Clear SLA Data</h2>
         <p>This will permanently delete all SLA buckets for <strong>{getRouteHostname(selectedRouteId)}</strong>.</p>
         <p class="text-muted">This action cannot be undone.</p>
         <div class="form-actions">

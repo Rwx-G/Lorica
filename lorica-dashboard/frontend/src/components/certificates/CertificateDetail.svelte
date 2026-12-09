@@ -4,6 +4,8 @@
   import { acmeAutoRenews, certificateUsers } from '../../lib/cert-usage';
   import CertExpiryBadge from '../CertExpiryBadge.svelte';
 
+  const dialogTitleId = $props.id();
+
   interface Props {
     detailCert: CertificateDetailResponse | null;
     detailLoading: boolean;
@@ -44,12 +46,12 @@
   }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" tabindex="-1">
+<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1">
   <div class="modal modal-wide" role="document">
     {#if detailLoading}
       <p class="loading">Loading certificate details...</p>
     {:else if detailCert}
-      <h2>Certificate: {detailCert.domain}</h2>
+      <h2 id={dialogTitleId}>Certificate: {detailCert.domain}</h2>
 
       <div class="detail-grid">
         <div class="detail-row">

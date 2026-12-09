@@ -24,6 +24,8 @@
   import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
 
+  const dialogTitleId = $props.id();
+
   /** How often the roster refreshes while the page is open. */
   const REFRESH_MS = 10_000;
 
@@ -894,10 +896,10 @@
 {/if}
 
 {#if showMint}
-  <div class="overlay" role="dialog" aria-modal="true">
+  <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true">
     <div class="modal" role="document">
       {#if !minted}
-        <h2>Add Node</h2>
+        <h2 id={dialogTitleId}>Add Node</h2>
         <p class="text-muted">
           The token names the node it may enrol. That name is what route
           selectors resolve against, so it decides which certificate keys the

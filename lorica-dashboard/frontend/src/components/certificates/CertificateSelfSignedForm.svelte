@@ -1,6 +1,8 @@
 <script lang="ts">
   import { api, type GenerateSelfSignedRequest } from '../../lib/api';
 
+  const dialogTitleId = $props.id();
+
   interface Props {
     onClose: () => void;
     onReload: () => Promise<void>;
@@ -40,9 +42,9 @@
   }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" tabindex="-1">
+<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1">
   <div class="modal" role="document">
-    <h2>New Self-signed Certificate</h2>
+    <h2 id={dialogTitleId}>New Self-signed Certificate</h2>
 
     {#if selfSignedError}
       <div class="form-error">{selfSignedError}</div>

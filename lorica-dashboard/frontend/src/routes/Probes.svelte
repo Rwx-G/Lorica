@@ -23,6 +23,8 @@
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
 
+  const dialogTitleId = $props.id();
+
   let probes: ProbeConfigResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
   let searchQuery = $state('');
@@ -282,9 +284,9 @@
   {/if}
 
   {#if showForm}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
+    <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
       <div class="modal">
-        <h2>{editingProbe ? 'Edit Probe' : 'New Probe'}</h2>
+        <h2 id={dialogTitleId}>{editingProbe ? 'Edit Probe' : 'New Probe'}</h2>
 
         {#if formError}
           <div class="form-error">{formError}</div>
@@ -352,9 +354,9 @@
   {/if}
 
   {#if historyProbe}
-    <div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) historyProbe = null; }} onkeydown={(e) => { if (e.key === 'Escape') historyProbe = null; }} role="dialog" aria-modal="true" tabindex="-1">
+    <div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) historyProbe = null; }} onkeydown={(e) => { if (e.key === 'Escape') historyProbe = null; }} role="dialog" aria-modal="true" aria-labelledby="{dialogTitleId}-history" tabindex="-1">
       <div class="modal modal-wide" role="document">
-        <h3>Probe History - {historyProbe.method} {historyProbe.path}</h3>
+        <h2 id="{dialogTitleId}-history">Probe History - {historyProbe.method} {historyProbe.path}</h2>
         {#if historyLoading}
           <p class="loading">Loading the probe history...</p>
         {:else if historyError}

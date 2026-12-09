@@ -14,6 +14,8 @@
   } from '../../lib/capture';
   import { showToast } from '../../lib/toast';
 
+  const dialogTitleId = $props.id();
+
   interface Props {
     routes: RouteResponse[];
     /** The rule being edited, or `null` for a new one. */
@@ -67,14 +69,14 @@
 
 <div
   class="overlay"
-  role="dialog"
+  role="dialog" aria-labelledby={dialogTitleId}
   aria-modal="true"
   tabindex="-1"
   onclick={(e) => { if (e.target === e.currentTarget) oncancel(); }}
   onkeydown={(e) => { if (e.key === 'Escape') oncancel(); }}
 >
   <div class="modal modal-wide" role="document">
-    <h2>{editing ? 'Edit Capture Rule' : 'New Capture Rule'}</h2>
+    <h2 id={dialogTitleId}>{editing ? 'Edit Capture Rule' : 'New Capture Rule'}</h2>
     <p class="hint">
       A capture rule records real request and response bodies on one route. It stops on its own at
       its total, its rate throttles it, and its clock disables it; every one of the three is required.

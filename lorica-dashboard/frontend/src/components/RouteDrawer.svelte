@@ -27,6 +27,9 @@
   import ProtectionTab from './route-tabs/ProtectionTab.svelte';
   import UpstreamTab from './route-tabs/UpstreamTab.svelte';
   import Icon from './Icon.svelte';
+
+  const dialogTitleId = $props.id();
+
   // Former standalone tabs (HeadersTab, CorsTab, TimeoutsTab) have
   // been absorbed as inline subsections and their files deleted.
   // Still-alive tab components that live as embedded panels inside
@@ -403,7 +406,7 @@
   <div
     class="drawer-overlay"
     onkeydown={handleKeydown}
-    role="dialog"
+    role="dialog" aria-labelledby={dialogTitleId}
     aria-modal="true"
     tabindex="-1"
   >
@@ -414,7 +417,7 @@
       <div class="drawer-header">
         <div class="drawer-header-left">
           <div class="drawer-title-row">
-            <h2>{readOnly ? 'Route' : editing ? 'Edit Route' : 'New Route'}</h2>
+            <h2 id={dialogTitleId}>{readOnly ? 'Route' : editing ? 'Edit Route' : 'New Route'}</h2>
             {#if form.hostname}
               <span class="hostname-preview">{form.hostname}{form.path_prefix !== '/' ? form.path_prefix : ''}</span>
             {/if}

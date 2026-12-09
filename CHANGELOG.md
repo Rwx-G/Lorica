@@ -38,6 +38,7 @@ Author: Rwx-G
 - **Opening the Routes page no longer restyles the rest of the dashboard.** The Nginx import wizard's stylesheet, loaded with that page, redefined the shared buttons and badges for every page: after a visit to Routes, primary buttons took an older colour whose contrast was never checked, and badges shrank. The wizard now uses the dashboard's buttons and badges, and its Cancel and Back buttons look like every other dialog's.
 - **"Show" in the route form now puts you on the field to fix.** On a new route, "Fix before saving: Hostname is required" offered a Show button that did nothing, because a field left empty shows no error of its own until it is left. The button now switches to the tab, focuses the field and makes it pulse (an outline instead under reduced motion), and so does a save the server refuses. The IP allowlist and denylist labels now point at their inputs.
 - **The Logs page keeps its header when you switch to the Streams table.** Refresh, Export, Clear and the last-update time used to drop out of the header, the stream table drawing its own Refresh, Export and Clear in a row underneath, and the header kept saying "Live (WebSocket)" about the HTTP log. Both tables now share the same header actions, which act on the table shown.
+- **A screen reader names every dialog after its title.** Fifteen of them, the New and Edit forms of Backends, Probes, Load Test and Capture among them, the route drawer, the certificate forms and the probe history, were announced as a bare "dialog".
 
 ### Removed
 

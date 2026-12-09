@@ -39,6 +39,8 @@
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
 
+  const dialogTitleId = $props.id();
+
   let backends: BackendResponse[] = $state([]);
   // The routes and streams each backend serves (Story 12.10 D-j), joined
   // here rather than carried by the backend view.
@@ -754,9 +756,9 @@
   {/if}
 
   {#if showForm}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
+    <div class="overlay" role="dialog" aria-labelledby={dialogTitleId} aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
       <div class="modal">
-        <h2>{editingBackend ? 'Edit Backend' : 'New Backend'}</h2>
+        <h2 id={dialogTitleId}>{editingBackend ? 'Edit Backend' : 'New Backend'}</h2>
 
         {#if formError}
           <div class="form-error">{formError}</div>
