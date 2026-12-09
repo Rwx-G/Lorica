@@ -2430,20 +2430,22 @@ impl LoricaProxy {
             }
         }
 
-        // Whether the WAF looks at this body at all. The engine
-        // passes on anything that does not decode as UTF-8, so a
-        // binary upload is buffered, capped and possibly rejected for
-        // a scan that was never going to fire. Deciding on the
-        // declared media type moves that verdict in front of the
-        // buffer: a 500 MB `application/octet-stream` PUT now flows
-        // through a WAF-Blocking route untouched, bounded by
-        // `max_request_body_bytes` alone.
-        ctx.waf_body_inspect = entry.route.waf_enabled
-            && lorica_waf::body_is_inspectable(
-                req.headers
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok()),
-            );
+        // Whether the WAF looks at this body at all. The engine scans
+        // text, so buffering a binary upload is work for a scan that
+        // has nothing to find, and a reason to reject it on size.
+        // Deciding on the declared media type moves that verdict in
+        // front of the buffer: a 500 MB `application/octet-stream` PUT
+        // now flows through a WAF-Blocking route untouched, bounded by
+        // `max_request_body_bytes` alone. The header is read lossily:
+        // through `to_str`, one byte outside visible ASCII in a
+        // parameter made `application/json` read as no type at all,
+        // and the body went upstream unscanned.
+        let content_type = req
+            .headers
+            .get("content-type")
+            .map(|v| String::from_utf8_lossy(v.as_bytes()));
+        ctx.waf_body_inspect =
+            entry.route.waf_enabled && lorica_waf::body_is_inspectable(content_type.as_deref());
 
         // The effective scan window for this request, resolved once
         // (Story 10.6 AC #5). `None` on the route means the crate
@@ -2532,18 +2534,28 @@ impl LoricaProxy {
         let path = req.uri.path();
         let query = req.uri.query();
 
-        // Collect headers for inspection. Every header carrying a valid
-        // UTF-8 value is scanned; non-UTF-8 (binary) values are skipped
-        // by `to_str().ok()`. A fixed name allowlist was a WAF bypass:
-        // any header a backend trusts but that was not on the list
-        // (`Forwarded`, `True-Client-IP`, app-specific headers, ...)
-        // carried injection payloads straight upstream with no event.
+        // Every header field is scanned, each field of a repeated name
+        // (the `cookie` fields of an HTTP/2 request) on its own. A fixed
+        // name allowlist was a WAF bypass: any header a backend trusts
+        // but that was not on the list (`Forwarded`, `True-Client-IP`,
+        // app-specific headers, ...) carried injection payloads straight
+        // upstream with no event. So was reading values through
+        // `to_str`, which refuses any byte outside visible ASCII: one
+        // such byte took the whole field out of the scan while the
+        // field still went upstream. A value is read lossily instead,
+        // each invalid byte becoming U+FFFD, which is what the engine's
+        // own percent-decoding makes of `%E9`, so a payload ends up
+        // matched the same whichever way its stray byte was spelled.
         // The Aho-Corasick prefilter short-circuits clean values cheaply,
         // so scanning every header is affordable on the hot path.
-        let headers: Vec<(&str, &str)> = req
+        let lossy_values: Vec<(&str, Cow<'_, str>)> = req
             .headers
             .iter()
-            .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v)))
+            .map(|(name, value)| (name.as_str(), String::from_utf8_lossy(value.as_bytes())))
+            .collect();
+        let headers: Vec<(&str, &str)> = lossy_values
+            .iter()
+            .map(|(name, value)| (*name, value.as_ref()))
             .collect();
 
         let waf_mode = match entry.route.waf_mode {

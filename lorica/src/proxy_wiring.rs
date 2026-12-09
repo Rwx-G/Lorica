@@ -61,8 +61,8 @@ const CACHE_SIZE_LIMIT: usize = 128 * 1024 * 1024; // 128 MiB
 /// Applies only to bodies the engine can parse, that is those whose
 /// declared `Content-Type` passes `lorica_waf::body_is_inspectable`.
 /// A body outside that set is never buffered and never measured
-/// against the cap: `evaluate_body` passes on anything that is not
-/// UTF-8, so the buffer would be wasted and the oversize rejection
+/// against the cap: `evaluate_body` scans text, so the buffer would be
+/// spent on a scan with nothing to find and the oversize rejection
 /// below would be a false positive with no rule behind it.
 ///
 /// When a route has the WAF on, the body IS inspectable, and it

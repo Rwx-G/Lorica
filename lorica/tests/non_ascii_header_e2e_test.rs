@@ -22,6 +22,11 @@
 //! the wire are what is asserted: a configured value reaches the backend
 //! and the client as its UTF-8 bytes, and a redirect carries its target
 //! percent-encoded rather than failing.
+//!
+//! The WAF reads what a client sends the same way: a byte outside
+//! visible ASCII in a header, in one `cookie` field of several, in a
+//! `Content-Type` parameter or in a body does not take the request out
+//! of the scan while the byte and the payload beside it go upstream.
 
 #![cfg(unix)]
 
@@ -226,12 +231,77 @@ fn init_crypto_provider_once() {
     });
 }
 
+/// A `LoricaProxy` serving `routes`, every one linked to `origin`.
+struct Proxy {
+    port: u16,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Proxy {
+    async fn start(routes: Vec<Route>, origin: SocketAddr) -> Self {
+        init_crypto_provider_once();
+        let links = routes
+            .iter()
+            .map(|r| (r.id.clone(), "b-echo".to_string()))
+            .collect();
+        let config = ProxyConfig::from_store(
+            routes,
+            vec![backend("b-echo", origin)],
+            vec![],
+            links,
+            ProxyConfigGlobals::default(),
+        );
+        let config = Arc::new(ArcSwap::from_pointee(config));
+        let log_buffer = Arc::new(lorica_api::logs::LogBuffer::new(128));
+        let active_conns = Arc::new(AtomicU64::new(0));
+        let sla = Arc::new(lorica_bench::passive_sla::SlaCollector::new());
+        let proxy = LoricaProxy::new(config, log_buffer, active_conns, sla);
+
+        let port = reserve_port();
+        let proxy_addr = format!("127.0.0.1:{port}");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let thread = std::thread::spawn(move || {
+            let server_conf = Arc::new(lorica_core::server::configuration::ServerConf {
+                upstream_keepalive_pool_size: 0,
+                ..Default::default()
+            });
+            let mut proxy_service = lorica_proxy::http_proxy_service(&server_conf, proxy);
+            proxy_service.add_tcp(&proxy_addr);
+            let mut server = Server::new(None).expect("pingora Server::new failed");
+            server.add_service(proxy_service);
+            server.bootstrap();
+            server.run(RunArgs {
+                shutdown_signal: Box::new(ManualShutdown { rx: shutdown_rx }),
+            });
+        });
+        wait_for_port(port).await;
+        Self {
+            port,
+            shutdown_tx,
+            thread,
+        }
+    }
+
+    async fn stop(self) {
+        self.shutdown_tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = self.thread.join();
+    }
+}
+
 /// Send `target` to `host` through the proxy on a fresh connection and
 /// return the whole response, head and body, as it came off the wire.
 async fn exchange(port: u16, host: &str, target: &str) -> Vec<u8> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let request = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.unwrap();
+    exchange_raw(port, request.as_bytes()).await
+}
+
+/// Send `request` as it is on a fresh connection and return the whole
+/// response.
+async fn exchange_raw(port: u16, request: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request).await.unwrap();
     let mut response = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
         .await
@@ -261,7 +331,6 @@ fn has_field_line(haystack: &[u8], name: &str, value: &[u8]) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn header_values_outside_ascii_reach_the_wire_end_to_end() {
-    init_crypto_provider_once();
     let origin = spawn_echo_backend().await;
 
     let mut headers_route = route("r-headers", "headers.example.com");
@@ -276,41 +345,8 @@ async fn header_values_outside_ascii_reach_the_wire_end_to_end() {
     let mut moved_route = route("r-moved", "moved.example.com");
     moved_route.redirect_to = Some("https://exämple.com/über".into());
 
-    let config = ProxyConfig::from_store(
-        vec![headers_route, https_route, moved_route],
-        vec![backend("b-echo", origin)],
-        vec![],
-        vec![
-            ("r-headers".into(), "b-echo".into()),
-            ("r-https".into(), "b-echo".into()),
-            ("r-moved".into(), "b-echo".into()),
-        ],
-        ProxyConfigGlobals::default(),
-    );
-    let config = Arc::new(ArcSwap::from_pointee(config));
-    let log_buffer = Arc::new(lorica_api::logs::LogBuffer::new(128));
-    let active_conns = Arc::new(AtomicU64::new(0));
-    let sla = Arc::new(lorica_bench::passive_sla::SlaCollector::new());
-    let proxy = LoricaProxy::new(config, log_buffer, active_conns, sla);
-
-    let proxy_port = reserve_port();
-    let proxy_addr = format!("127.0.0.1:{proxy_port}");
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let server_thread = std::thread::spawn(move || {
-        let server_conf = Arc::new(lorica_core::server::configuration::ServerConf {
-            upstream_keepalive_pool_size: 0,
-            ..Default::default()
-        });
-        let mut proxy_service = lorica_proxy::http_proxy_service(&server_conf, proxy);
-        proxy_service.add_tcp(&proxy_addr);
-        let mut server = Server::new(None).expect("pingora Server::new failed");
-        server.add_service(proxy_service);
-        server.bootstrap();
-        server.run(RunArgs {
-            shutdown_signal: Box::new(ManualShutdown { rx: shutdown_rx }),
-        });
-    });
-    wait_for_port(proxy_port).await;
+    let proxy = Proxy::start(vec![headers_route, https_route, moved_route], origin).await;
+    let proxy_port = proxy.port;
 
     // A configured value goes upstream, and back to the client, as the
     // UTF-8 bytes it was saved with.
@@ -367,7 +403,109 @@ async fn header_values_outside_ascii_reach_the_wire_end_to_end() {
         String::from_utf8_lossy(&response)
     );
 
-    shutdown_tx.send(true).unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let _ = server_thread.join();
+    proxy.stop().await;
+}
+
+/// A payload the built-in SQL injection rules block.
+const SQLI: &[u8] = b"1' UNION SELECT password FROM users--";
+
+/// A request to the WAF route: `fields` are extra header lines,
+/// written as given, and `body` goes with a `Content-Length`.
+fn waf_request(fields: &[&[u8]], body: &[u8]) -> Vec<u8> {
+    let method: &[u8] = if body.is_empty() { b"GET" } else { b"POST" };
+    let mut request = method.to_vec();
+    request
+        .extend_from_slice(b" /search HTTP/1.1\r\nHost: waf.example.com\r\nConnection: close\r\n");
+    for field in fields {
+        request.extend_from_slice(field);
+        request.extend_from_slice(b"\r\n");
+    }
+    if !body.is_empty() {
+        request.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(body);
+    request
+}
+
+/// `prefix`, then `payload`, then the byte 0xE9, which is neither
+/// visible ASCII nor UTF-8 on its own.
+fn with_stray_byte(prefix: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(payload);
+    out.push(0xE9);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_byte_outside_ascii_does_not_take_a_payload_out_of_the_waf_scan() {
+    let origin = spawn_echo_backend().await;
+    let mut waf_route = route("r-waf", "waf.example.com");
+    waf_route.waf_enabled = true;
+    waf_route.waf_mode = WafMode::Blocking;
+    let proxy = Proxy::start(vec![waf_route], origin).await;
+
+    let form: &[u8] = b"Content-Type: application/x-www-form-urlencoded";
+    let cases: [(&str, Vec<u8>); 4] = [
+        (
+            "a header",
+            waf_request(&[&with_stray_byte(b"X-Api-Filter: ", SQLI)], b""),
+        ),
+        (
+            "the second of two cookie fields",
+            waf_request(
+                &[
+                    b"Cookie: theme=dark",
+                    &with_stray_byte(b"Cookie: id=", SQLI),
+                ],
+                b"",
+            ),
+        ),
+        (
+            "a form body",
+            waf_request(&[form], &with_stray_byte(b"q=", SQLI)),
+        ),
+        (
+            "a body whose Content-Type carries the byte",
+            waf_request(
+                &[&with_stray_byte(
+                    b"Content-Type: application/x-www-form-urlencoded; x=",
+                    b"",
+                )],
+                &[&b"q="[..], SQLI].concat(),
+            ),
+        ),
+    ];
+    let mut let_through = Vec::new();
+    for (place, request) in cases {
+        let response = exchange_raw(proxy.port, &request).await;
+        if !response.starts_with(b"HTTP/1.1 403") {
+            let status = String::from_utf8_lossy(&response[..response.len().min(12)]).into_owned();
+            let_through.push(format!("{place} ({status})"));
+        }
+    }
+    assert!(
+        let_through.is_empty(),
+        "a payload went past the WAF in: {}",
+        let_through.join(", ")
+    );
+
+    // The byte alone is no reason to refuse anything.
+    let clean = waf_request(
+        &[
+            &with_stray_byte(b"X-Display-Name: Ren", b""),
+            b"Cookie: theme=dark",
+            &with_stray_byte(b"Cookie: name=Ren", b""),
+            form,
+        ],
+        &with_stray_byte(b"q=Ren", b""),
+    );
+    let response = exchange_raw(proxy.port, &clean).await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+
+    proxy.stop().await;
 }

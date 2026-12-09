@@ -989,12 +989,51 @@ fn test_body_sqli_still_caught() {
 }
 
 #[test]
-fn test_body_binary_skipped() {
+fn test_body_binary_without_a_signature_passes() {
     let e = engine();
-    // Invalid UTF-8 body (binary data) should be skipped
     let body: &[u8] = &[0xff, 0xfe, 0x00, 0x01, 0x80, 0x90];
     let verdict = e.evaluate_body(WafMode::Blocking, body, "example.com", "10.0.0.1");
     assert_eq!(verdict, WafVerdict::Pass);
+}
+
+#[test]
+fn a_byte_outside_utf8_does_not_hide_a_body_payload() {
+    // One stray byte used to turn the whole body into a Pass, while a
+    // backend parsing the form read the payload all the same.
+    let e = engine();
+    let mut body = b"search=1 UNION SELECT * FROM users&lang=".to_vec();
+    body.push(0xE9);
+    let verdict = e.evaluate_body(WafMode::Blocking, &body, "example.com", "10.0.0.1");
+    assert!(matches!(verdict, WafVerdict::Blocked(_)), "{verdict:?}");
+}
+
+#[test]
+fn a_stray_byte_scans_as_its_percent_escape_does() {
+    // A raw invalid byte and its `%E9` escape reach the rules as the
+    // same text, so a signature cut by one is cut by the other alike.
+    let e = engine();
+    let shapes: [(&[u8], &[u8]); 3] = [
+        (b"q=", b"1 UNION SELECT * FROM users"),
+        (b"q=1 UNION", b"SELECT * FROM users"),
+        (b"q=1 UNION SELECT * FROM users", b""),
+    ];
+    for (before, after) in shapes {
+        let mut raw = before.to_vec();
+        raw.push(0xE9);
+        raw.extend_from_slice(after);
+        let mut escaped = before.to_vec();
+        escaped.extend_from_slice(b"%E9");
+        escaped.extend_from_slice(after);
+        let raw_verdict = e.evaluate_body(WafMode::Blocking, &raw, "example.com", "10.0.0.1");
+        let escaped_verdict =
+            e.evaluate_body(WafMode::Blocking, &escaped, "example.com", "10.0.0.1");
+        assert_eq!(
+            matches!(raw_verdict, WafVerdict::Blocked(_)),
+            matches!(escaped_verdict, WafVerdict::Blocked(_)),
+            "{}: raw {raw_verdict:?}, escaped {escaped_verdict:?}",
+            String::from_utf8_lossy(&escaped)
+        );
+    }
 }
 
 #[test]

@@ -110,9 +110,8 @@ pub struct RequestCtx {
     ///
     /// `false` means the body is never buffered, never counted
     /// against `waf_body_scan_max`, and never handed to
-    /// `evaluate_body` - which would have returned `Pass` on it
-    /// anyway. The route's `max_request_body_bytes` is then the only
-    /// ceiling that applies.
+    /// `evaluate_body`. The route's `max_request_body_bytes` is then
+    /// the only ceiling that applies.
     ///
     /// It is also cleared mid-body when the node-wide scan budget
     /// refuses the next chunk, which is how the fail-open path stops

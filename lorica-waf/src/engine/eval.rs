@@ -229,10 +229,12 @@ impl WafEngine {
     /// Scans the body content using the same rules as
     /// [`Self::evaluate`], but skips rules whose category does not
     /// apply to bodies (path traversal, protocol violations) to avoid
-    /// false positives on CMS articles or JSON payloads. Non-UTF-8
-    /// bodies (binary uploads) short-circuit to [`WafVerdict::Pass`].
-    /// Intended to be called from `request_body_filter` once the full
-    /// body is buffered.
+    /// false positives on CMS articles or JSON payloads. A byte that
+    /// is not valid UTF-8 is read as U+FFFD and the rest of the body is
+    /// scanned as usual. Intended to be called from
+    /// `request_body_filter` once the full body is buffered; which
+    /// bodies reach it at all is decided on the declared type by
+    /// [`crate::body_is_inspectable`].
     pub fn evaluate_body(
         &self,
         mode: WafMode,
@@ -240,13 +242,12 @@ impl WafEngine {
         host: &str,
         client_ip: &str,
     ) -> WafVerdict {
-        // Only scan bodies that look like text (UTF-8 decodable).
-        // Binary uploads (images, protobuf, etc.) are skipped to avoid
-        // false positives and wasted CPU.
-        let text = match std::str::from_utf8(body) {
-            Ok(t) => t,
-            Err(_) => return WafVerdict::Pass,
-        };
+        // Lossy rather than refusing the body: a single stray byte in
+        // a form or JSON body used to return Pass for the whole body,
+        // payload included, while the backend still parsed it.
+        // U+FFFD is also what the percent-decoding below makes of an
+        // escaped invalid byte, so both spellings scan the same.
+        let text = String::from_utf8_lossy(body);
 
         let start = Instant::now();
         let mut events = Vec::new();
@@ -262,7 +263,7 @@ impl WafEngine {
         // patterns rarely anchor on a literal `+`). PERF-9 + audit
         // M-4 : built-in body rules only run when the prefilter
         // hits ; custom rules run unconditionally when present.
-        let decoded = Self::url_decode_form(text);
+        let decoded = Self::url_decode_form(&text);
         if self.prefilter.matches(&decoded) {
             self.scan_builtin_rules("body", &decoded, now, &mut events);
         }
