@@ -174,6 +174,12 @@ lives in.
   restarts the idle sleep on every loop iteration, so each stream
   rejected during acceptance (ambiguous `Content-Length`, conflicting
   authority) started the period over, up to the malformed-stream budget.
+  The deadline is a Tokio `Instant` awaited with `sleep_until`, where
+  upstream sleeps on `lorica_timeout`'s fast timer (since 1.11.1): the
+  fast timer truncates a deadline to the millisecond before rounding it
+  to its 10 ms tick, so it could fire just short of the period, and its
+  wall clock kept `test_rejected_streams_do_not_restart_the_idle_period`
+  off Tokio's paused clock, which the test now runs on.
 - **`lorica-core`, the HTTP/2 request body read timeout (v1.9.0).**
   Sites: `lorica-core/src/protocols/http/v2/server.rs`
   (`HttpSession::read_body_bytes`, where upstream leaves
