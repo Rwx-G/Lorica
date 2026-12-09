@@ -159,7 +159,10 @@ fn check_imported_streams(
 /// back clean is an import that will not be refused for a header.
 fn check_imported_headers(import: &ImportData) -> Result<(), ApiError> {
     for route in &import.routes {
-        crate::routes::crud::validate_route_headers(route)?;
+        crate::routes::crud::validate_route_headers(
+            route,
+            &format!("route {} ({}) ", route.hostname, route.id),
+        )?;
     }
     crate::settings::validate_security_presets(&import.global_settings.custom_security_presets)
 }

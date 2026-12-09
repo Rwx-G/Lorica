@@ -71,7 +71,8 @@ pub struct PathRuleRequest {
 
 /// Validate a list of `PathRuleRequest`s and convert to the stored
 /// `PathRule` model. Rejects paths that don't start with `/` and
-/// unknown match-type strings.
+/// unknown match-type strings. The rules' headers are checked with the
+/// rest of the route's, by `crud::validate_route_headers`.
 pub(super) fn build_path_rules(
     prs: &[PathRuleRequest],
 ) -> Result<Vec<lorica_config::models::PathRule>, ApiError> {
@@ -111,18 +112,6 @@ pub(super) fn build_path_rules(
             }
             None => None,
         };
-        if let Some(ref h) = pr.response_headers {
-            super::crud::validate_http_headers_map(
-                h,
-                &format!("path_rules[{i}].response_headers"),
-            )?;
-        }
-        if let Some(ref h) = pr.response_headers_remove {
-            super::crud::validate_http_header_name_list(
-                h,
-                &format!("path_rules[{i}].response_headers_remove"),
-            )?;
-        }
         if let Some(status) = pr.return_status {
             if !(100..=599).contains(&status) {
                 return Err(ApiError::BadRequest(format!(

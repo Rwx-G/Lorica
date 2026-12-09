@@ -730,10 +730,7 @@ pub(crate) fn validate_http_headers_map(
 
 /// Validate a list of header names (e.g. `proxy_headers_remove`,
 /// `response_headers_remove`, `cache_vary_headers`).
-pub(super) fn validate_http_header_name_list(
-    names: &[String],
-    field_label: &str,
-) -> Result<(), ApiError> {
+fn validate_http_header_name_list(names: &[String], field_label: &str) -> Result<(), ApiError> {
     for name in names {
         let trimmed = name.trim();
         validate_http_header_name(trimmed, field_label)?;
@@ -3393,13 +3390,18 @@ async fn validate_security_headers_preset(state: &AppState, name: &str) -> Resul
     )))
 }
 
-/// Refuse a stored route whose header fields the route API would refuse:
-/// the config import writes rows without going through the route
-/// handlers, and a header the proxy cannot send would be saved, then
-/// skipped on every request or response without a word. The error
-/// names the route and the header.
-pub(crate) fn validate_route_headers(route: &lorica_config::models::Route) -> Result<(), ApiError> {
-    let label = |field: &str| format!("route {} ({}) {field}", route.hostname, route.id);
+/// Refuse a route whose header fields the proxy could not send or strip:
+/// such a header would be saved, then skipped on every request or
+/// response without a word. The one list of a route's header fields,
+/// checked on the route as it is about to be stored by create, update
+/// and the config import alike. The error names the field and the
+/// header, after `label_prefix` (empty for a request about one route;
+/// the import names the route).
+pub(crate) fn validate_route_headers(
+    route: &lorica_config::models::Route,
+    label_prefix: &str,
+) -> Result<(), ApiError> {
+    let label = |field: &str| format!("{label_prefix}{field}");
     validate_http_headers_map(&route.proxy_headers, &label("proxy_headers"))?;
     validate_http_headers_map(&route.response_headers, &label("response_headers"))?;
     validate_http_header_name_list(&route.proxy_headers_remove, &label("proxy_headers_remove"))?;
@@ -4051,21 +4053,6 @@ pub(crate) async fn create_route_as(
         .parse::<lorica_config::models::WafMode>()
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    if let Some(ref h) = body.proxy_headers {
-        validate_http_headers_map(h, "proxy_headers")?;
-    }
-    if let Some(ref h) = body.response_headers {
-        validate_http_headers_map(h, "response_headers")?;
-    }
-    if let Some(ref h) = body.proxy_headers_remove {
-        validate_http_header_name_list(h, "proxy_headers_remove")?;
-    }
-    if let Some(ref h) = body.response_headers_remove {
-        validate_http_header_name_list(h, "response_headers_remove")?;
-    }
-    if let Some(ref h) = body.cache_vary_headers {
-        validate_http_header_name_list(h, "cache_vary_headers")?;
-    }
     if let Some(ref origins) = body.cors_allowed_origins {
         for o in origins {
             validate_cors_origin(o.trim(), "cors_allowed_origins")?;
@@ -4308,6 +4295,7 @@ pub(crate) async fn create_route_as(
         updated_at: now,
     };
 
+    validate_route_headers(&route, "")?;
     route
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;
@@ -4755,11 +4743,9 @@ fn apply_route_patch(
         }
     }
     if let Some(proxy_headers) = body.proxy_headers {
-        validate_http_headers_map(&proxy_headers, "proxy_headers")?;
         route.proxy_headers = proxy_headers;
     }
     if let Some(response_headers) = body.response_headers {
-        validate_http_headers_map(&response_headers, "response_headers")?;
         route.response_headers = response_headers;
     }
     if let Some(security_headers) = body.security_headers {
@@ -4804,11 +4790,9 @@ fn apply_route_patch(
         route.access_log_enabled = access_log_enabled;
     }
     if let Some(proxy_headers_remove) = body.proxy_headers_remove {
-        validate_http_header_name_list(&proxy_headers_remove, "proxy_headers_remove")?;
         route.proxy_headers_remove = proxy_headers_remove;
     }
     if let Some(response_headers_remove) = body.response_headers_remove {
-        validate_http_header_name_list(&response_headers_remove, "response_headers_remove")?;
         route.response_headers_remove = response_headers_remove;
     }
     if let Some(max_request_body_bytes) = body.max_request_body_bytes {
@@ -4969,13 +4953,11 @@ fn apply_route_patch(
         // Normalise on write: trim whitespace, drop empties. Downstream
         // variance logic lowercases on the hot path so no need to do it
         // here - keeps the dashboard showing exactly what the operator typed.
-        let normalised: Vec<String> = headers
+        route.cache_vary_headers = headers
             .iter()
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty())
             .collect();
-        validate_http_header_name_list(&normalised, "cache_vary_headers")?;
-        route.cache_vary_headers = normalised;
     }
     if let Some(ref rules) = body.header_rules {
         route.header_rules = rules
@@ -5088,6 +5070,7 @@ fn apply_route_patch(
     if let Some(b) = body.case_insensitive_paths {
         route.case_insensitive_paths = b;
     }
+    validate_route_headers(&route, "")?;
     route
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;
