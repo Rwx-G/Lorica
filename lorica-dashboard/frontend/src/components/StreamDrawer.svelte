@@ -113,7 +113,7 @@
             </div>
           {/if}
         </div>
-        <button class="btn-close" onclick={onclose} title="Close" aria-label="Close drawer">
+        <button class="btn-icon" onclick={onclose} title="Close" aria-label="Close drawer">
           <Icon name="x" size={20} />
         </button>
       </div>
@@ -193,19 +193,6 @@
   .endpoint-preview { font-size: 0.8125rem; color: var(--color-text-muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .drawer-badges { display: flex; flex-wrap: wrap; gap: 0.3125rem; }
   .drawer-badges .badge { cursor: help; font-size: var(--text-xs); }
-  .btn-close {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2rem;
-    height: 2rem;
-    border: none;
-    border-radius: 0.375rem;
-    background: none;
-    color: var(--color-text-muted);
-    cursor: pointer;
-  }
-  .btn-close:hover { background: var(--color-bg-hover); color: var(--color-text); }
   .tab-bar { display: flex; padding: 0 1.5rem; border-bottom: 1px solid var(--color-border); overflow-x: auto; flex-shrink: 0; }
   .tab-btn {
     padding: 0.75rem 1rem;

@@ -199,9 +199,4 @@
     gap: 0.5rem;
     margin-top: 0.5rem;
   }
-
-  .btn-full {
-    width: 100%;
-    padding: 0.625rem;
-  }
 </style>

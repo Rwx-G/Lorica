@@ -276,7 +276,27 @@ input, select, textarea {
   font-size: var(--text-sm);
 }
 
+/* The one action of a form that has no other, as Sign in: it spans the
+   form. */
+.btn-full {
+  width: 100%;
+  padding: 0.625rem;
+}
+
+/* The second click of a two-click remove in a rule editor: the first
+   click arms it, and it disarms on its own after a few seconds, which
+   the pulse says. Composes with .btn-danger-solid. */
+.btn-armed {
+  animation: pulse-arm 1s ease-in-out infinite;
+}
+
+@keyframes pulse-arm {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.7; }
+}
+
 .btn-primary:disabled,
+.btn-secondary:disabled,
 .btn-warning:disabled,
 .btn-danger-solid:disabled {
   opacity: 0.5;
@@ -497,6 +517,18 @@ td.col-actions {
    row reads at a glance, as a route in maintenance shows its wrench. */
 .btn-icon-power.off {
   color: var(--color-orange);
+}
+
+/* The wrench of a route in maintenance, the colour the toggle above
+   borrows. It stays orange on a managed route, whose button is inert. */
+.btn-icon-maintenance[aria-pressed="true"],
+.btn-icon-maintenance[aria-pressed="true"]:disabled {
+  color: var(--color-orange);
+}
+
+/* Starts something (a load test): green while it can. */
+.btn-icon-run:not(:disabled) {
+  color: var(--color-green);
 }
 
 .btn-icon-danger:hover {

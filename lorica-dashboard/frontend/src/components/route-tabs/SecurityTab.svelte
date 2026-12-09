@@ -331,7 +331,7 @@
     <div class="inline-action">
       <button
         type="button"
-        class="btn-inline-action"
+        class="btn btn-secondary btn-sm"
         onclick={runForwardAuthTest}
         disabled={form.forward_auth_address.trim() === '' || faTest.status === 'running'}
       >
@@ -425,7 +425,7 @@
     <div class="inline-action">
       <button
         type="button"
-        class="btn-inline-action"
+        class="btn btn-secondary btn-sm"
         onclick={runMtlsValidate}
         disabled={form.mtls_ca_cert_pem.trim() === '' || mtlsValidation.status === 'running'}
       >
@@ -615,18 +615,6 @@
      by the Test connection / Validate PEM affordances. Kept low-key
      visually so it doesn't compete with primary form controls. */
   .inline-action { margin-top: 0.375rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
-  .btn-inline-action {
-    padding: 0.25rem 0.625rem;
-    font-size: 0.75rem;
-    font-weight: 500;
-    color: var(--color-primary);
-    background: transparent;
-    border: 1px solid var(--color-primary);
-    border-radius: 0.25rem;
-    cursor: pointer;
-  }
-  .btn-inline-action:hover:not(:disabled) { background: rgba(59, 130, 246, 0.08); }
-  .btn-inline-action:disabled { opacity: 0.5; cursor: not-allowed; }
   .action-result {
     font-size: 0.75rem;
     padding: 0.125rem 0.5rem;

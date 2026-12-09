@@ -216,9 +216,7 @@
     color: var(--color-text);
   }
 
-  .btn-full {
-    width: 100%;
-    padding: 0.625rem;
+  form > .btn-full {
     margin-top: 0.5rem;
   }
 </style>

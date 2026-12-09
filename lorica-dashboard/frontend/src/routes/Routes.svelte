@@ -367,7 +367,6 @@
                     </button>
                     <button
                       class="btn-icon btn-icon-maintenance"
-                      class:active={route.maintenance_mode}
                       title={route.managed_by ? managedEditHint(route.managed_by) : route.maintenance_mode ? 'Disable maintenance mode' : 'Enable maintenance mode (returns 503 to all requests)'}
                       aria-label={route.maintenance_mode ? 'Disable maintenance' : 'Enable maintenance'}
                       aria-pressed={route.maintenance_mode}
@@ -535,9 +534,5 @@
     background: var(--color-orange-subtle);
     color: var(--color-orange-text);
     cursor: help;
-  }
-
-  .btn-icon-maintenance.active {
-    color: var(--color-orange);
   }
 </style>

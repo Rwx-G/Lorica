@@ -18,6 +18,7 @@
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import { visibleInterval } from '../lib/visible-interval';
   import RefreshControl from '../components/RefreshControl.svelte';
+  import Icon from '../components/Icon.svelte';
 
   let status: StatusResponse | null = $state(null);
   let system: SystemResponse | null = $state(null);
@@ -355,7 +356,7 @@
             <h2>Welcome to Lorica</h2>
             <p class="helper-subtitle">A reverse proxy sits between your users and your application servers. It handles TLS, load balancing, caching, rate limiting, and security - so your apps don't have to. Follow these steps to get started:</p>
           </div>
-          <button class="btn-close" onclick={dismissHelper} title="Dismiss" aria-label="Dismiss guide">&times;</button>
+          <button class="btn-icon" onclick={dismissHelper} title="Dismiss" aria-label="Dismiss guide"><Icon name="x" size={18} /></button>
         </div>
         <ol class="setup-steps">
           {#each setupSteps as step (step.key)}
@@ -738,24 +739,8 @@
     line-height: 1.5;
   }
 
-  .helper-banner .btn-close {
+  .helper-banner .btn-icon {
     flex-shrink: 0;
-    width: 2rem;
-    height: 2rem;
-    border: none;
-    border-radius: var(--radius-md);
-    background: none;
-    color: var(--color-text-muted);
-    font-size: 1.25rem;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .helper-banner .btn-close:hover {
-    background: var(--color-bg-hover);
-    color: var(--color-text);
   }
 
   .setup-steps {

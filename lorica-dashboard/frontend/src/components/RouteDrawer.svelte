@@ -431,7 +431,7 @@
           {/if}
         </div>
         <div class="drawer-header-right">
-          <button class="btn-close" onclick={handleClose} title="Close" aria-label="Close drawer">
+          <button class="btn-icon" onclick={handleClose} title="Close" aria-label="Close drawer">
             <Icon name="x" size={20} />
           </button>
         </div>
@@ -663,25 +663,6 @@
     align-items: center;
     gap: 0.75rem;
     flex-shrink: 0;
-  }
-
-  .btn-close {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2rem;
-    height: 2rem;
-    border: none;
-    border-radius: 0.375rem;
-    background: none;
-    color: var(--color-text-muted);
-    cursor: pointer;
-    transition: background-color 0.15s, color 0.15s;
-  }
-
-  .btn-close:hover {
-    background: var(--color-bg-hover);
-    color: var(--color-text);
   }
 
   .form-error {

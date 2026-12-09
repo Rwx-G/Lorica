@@ -507,7 +507,7 @@
               <td class="col-actions">
                 <div class="row-actions">
                   {#if $canWriteRole}
-                    <button class="btn-icon btn-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run'} aria-label="Run {c.name}">
+                    <button class="btn-icon btn-icon-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run'} aria-label="Run {c.name}">
                       <Icon name="play" />
                     </button>
                   {/if}
@@ -738,7 +738,6 @@
 
   /* Config table extras */
   tr.selected td { background: var(--color-primary-subtle); }
-  .btn-run:not(:disabled) { color: var(--color-green); }
 
   /* Comparison card */
   .results-section { margin-top: var(--space-8); }

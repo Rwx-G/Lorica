@@ -116,7 +116,7 @@
 
 <div class="tab-content">
   <div class="top-bar">
-    <button class="btn btn-add" onclick={addRule}>+ Add header rule</button>
+    <button class="btn btn-secondary" onclick={addRule}>+ Add header rule</button>
     {#if isImported('header_rules')}<span class="imported-badge">imported</span>{/if}
   </div>
 
@@ -186,7 +186,7 @@
             </button>
             {#if pendingRemoveIndex === index}
               <button
-                class="btn-icon btn-icon-sm btn-delete-confirm"
+                class="btn btn-sm btn-danger-solid btn-armed"
                 title="Click again within 3 s to remove"
                 aria-label="Confirm remove"
                 onclick={() => requestRemove(index)}
@@ -235,20 +235,6 @@
     gap: 0.75rem;
     margin-bottom: 1rem;
   }
-
-  .btn-add {
-    padding: 0.375rem 0.75rem;
-    border: 1px solid var(--color-primary);
-    border-radius: 0.375rem;
-    background: transparent;
-    color: var(--color-primary);
-    font-size: 0.8125rem;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background-color 0.15s;
-  }
-
-  .btn-add:hover { background: rgba(59, 130, 246, 0.1); }
 
   .empty-state {
     padding: 1.5rem;
@@ -348,21 +334,6 @@
   .rule-header-right {
     display: flex;
     gap: 0.25rem;
-  }
-
-  .btn-delete-confirm {
-    width: auto;
-    padding: 0 0.5rem;
-    font-size: 0.6875rem;
-    font-weight: 600;
-    color: white;
-    background: var(--color-danger, #dc2626);
-    border-radius: 0.25rem;
-    animation: pulse-arm 1s ease-in-out infinite;
-  }
-  @keyframes pulse-arm {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.7; }
   }
 
   .rule-body {

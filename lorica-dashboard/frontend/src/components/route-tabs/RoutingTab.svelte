@@ -261,7 +261,7 @@
                   <option value={name}>{name}{name === adcsState?.authority?.default_template ? ' (default)' : ''}</option>
                 {/each}
               </select>
-              <button type="button" class="btn-adcs" onclick={openAdcsConfirm}>Issue from AD CS</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick={openAdcsConfirm}>Issue from AD CS</button>
             </span>
           </div>
         {/if}
@@ -649,24 +649,13 @@
     color: var(--color-text);
     line-height: 1.45;
   }
-  .btn-adcs {
-    flex: none;
-    padding: 0.375rem 0.75rem;
-    border: 1px solid var(--color-primary);
-    border-radius: 0.375rem;
-    background: transparent;
-    color: var(--color-primary);
-    font-size: 0.8125rem;
-    font-weight: 500;
-    cursor: pointer;
-  }
-  .btn-adcs:hover { background: var(--color-primary-subtle); }
   .adcs-result {
     margin-top: 0.5rem;
     font-size: 0.8125rem;
     line-height: 1.45;
   }
   .adcs-result.ok { color: var(--color-green); }
+  .adcs-offer-actions .btn { flex: none; }
   .adcs-offer-actions {
     display: flex;
     flex: none;

@@ -470,7 +470,7 @@
           Renewing {domain} from AD CS did not complete: {outcome.message}
         {/if}
       </span>
-      <button class="btn-dismiss" aria-label="Dismiss" onclick={() => (adcsRenewResult = null)}>&times;</button>
+      <button class="btn-icon btn-icon-sm" aria-label="Dismiss" onclick={() => (adcsRenewResult = null)}><Icon name="x" size={14} /></button>
     </div>
   {/if}
 
@@ -687,14 +687,4 @@
   .adcs-renew-result code {
     word-break: break-all;
   }
-
-  .btn-dismiss {
-    background: none;
-    border: none;
-    color: inherit;
-    font-size: 1.125rem;
-    line-height: 1;
-    padding: 0;
-  }
-
 </style>

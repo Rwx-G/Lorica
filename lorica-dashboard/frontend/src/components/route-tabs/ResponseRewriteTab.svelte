@@ -78,7 +78,7 @@
 
 <div class="tab-content">
   <div class="top-bar">
-    <button class="btn btn-add" onclick={addRule}>+ Add rewrite rule</button>
+    <button class="btn btn-secondary" onclick={addRule}>+ Add rewrite rule</button>
     {#if isImported('response_rewrite')}<span class="imported-badge">imported</span>{/if}
   </div>
 
@@ -133,7 +133,7 @@
             <button class="btn-icon btn-icon-sm" title="Move down" aria-label="Move down" disabled={index === form.response_rewrite_rules.length - 1} onclick={() => moveDown(index)}><Icon name="chevron-down" size={14} /></button>
             <button class="btn-icon btn-icon-sm" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}><Icon name={expandedIndex === index ? 'minus' : 'plus'} size={14} strokeWidth={2.5} /></button>
             {#if pendingRemoveIndex === index}
-              <button class="btn-icon btn-icon-sm btn-delete-confirm" title="Click again within 3 s to remove" aria-label="Confirm remove" onclick={() => requestRemove(index)}>Confirm?</button>
+              <button class="btn btn-sm btn-danger-solid btn-armed" title="Click again within 3 s to remove" aria-label="Confirm remove" onclick={() => requestRemove(index)}>Confirm?</button>
             {:else}
               <button class="btn-icon btn-icon-sm btn-icon-danger" title="Remove" aria-label="Remove" onclick={() => requestRemove(index)}><Icon name="x" size={14} /></button>
             {/if}
@@ -174,8 +174,6 @@
   .tab-content { display: flex; flex-direction: column; gap: 0; }
   .top-bar { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
   .intro { font-size: 0.8125rem; color: var(--color-text-muted); margin-bottom: 1rem; line-height: 1.4; }
-  .btn-add { padding: 0.375rem 0.75rem; border: 1px solid var(--color-primary); border-radius: 0.375rem; background: transparent; color: var(--color-primary); font-size: 0.8125rem; font-weight: 500; cursor: pointer; transition: background-color 0.15s; }
-  .btn-add:hover { background: rgba(59, 130, 246, 0.1); }
   .empty-state { padding: 1.5rem; text-align: center; color: var(--color-text-muted); font-size: 0.8125rem; background: var(--color-bg-input); border: 1px dashed var(--color-border); border-radius: 0.375rem; }
 
   .global-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-bottom: 1rem; padding: 0.75rem; background: var(--color-bg-input); border-radius: 0.375rem; }
@@ -187,8 +185,6 @@
   .override-pill { padding: 0.125rem 0.375rem; border-radius: 9999px; background: rgba(59, 130, 246, 0.15); color: var(--color-primary); font-size: 0.6875rem; font-weight: 500; font-family: ui-monospace, monospace; white-space: nowrap; }
 
   .rule-header-right { display: flex; gap: 0.25rem; }
-  .btn-delete-confirm { width: auto; padding: 0 0.5rem; font-size: 0.6875rem; font-weight: 600; color: white; background: var(--color-danger, #dc2626); border-radius: 0.25rem; animation: pulse-arm 1s ease-in-out infinite; }
-  @keyframes pulse-arm { 0%, 100% { opacity: 1; } 50% { opacity: 0.7; } }
 
   .rule-body { padding: 0.75rem; border-top: 1px solid var(--color-border); display: flex; flex-direction: column; gap: 0.75rem; }
 
