@@ -1236,8 +1236,10 @@ impl LoricaProxy {
                 } => {
                     ctx.block_reason = Some(format!("forward auth denied ({status})"));
                     let mut resp_header = ResponseHeader::build(status, None)?;
+                    // As bytes, which `from_bytes` checks again on the
+                    // way in: a value it refuses is skipped.
                     for (name, value) in &headers {
-                        let _ = resp_header.insert_header(name.clone(), value);
+                        let _ = resp_header.insert_header(name.clone(), value.as_slice());
                     }
                     let _ = resp_header.insert_header("Content-Length", body.len().to_string());
                     session

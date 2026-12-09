@@ -3587,6 +3587,145 @@ async fn a_request_target_outside_ascii_reaches_the_auth_service_as_its_bytes() 
     );
 }
 
+/// An auth service that answers every sub-request with `reply`, and
+/// the number of sub-requests it has seen.
+async fn spawn_canned_auth_service(
+    reply: &'static [u8],
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicU32>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let calls_seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            calls_seen.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(reply).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, calls)
+}
+
+#[tokio::test]
+async fn an_auth_reply_header_outside_ascii_is_kept_as_its_bytes() {
+    // One value in UTF-8, one holding a lone obs-text byte: both are
+    // valid header values, and `to_str` refuses both.
+    let (addr, _) = spawn_canned_auth_service(
+        b"HTTP/1.1 200 OK\r\n\
+          Remote-Name: \xc3\x9cn\xc3\xafcode User\r\n\
+          Remote-Groups: caf\xe9\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec!["Remote-Name".into(), "Remote-Groups".into()],
+        verdict_cache_ttl_ms: 0,
+    };
+    let req = fauth_req("GET", "/", &[("host", "app.example.com")]);
+
+    let outcome = run_forward_auth(&cfg, &req, None, "http").await;
+
+    match outcome {
+        ForwardAuthOutcome::Allow { response_headers } => assert_eq!(
+            response_headers,
+            vec![
+                (
+                    "Remote-Name".to_string(),
+                    "Ünïcode User".as_bytes().to_vec()
+                ),
+                ("Remote-Groups".to_string(), b"caf\xe9".to_vec()),
+            ]
+        ),
+        other => panic!("expected Allow, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_denying_reply_header_outside_ascii_reaches_the_client_as_its_bytes() {
+    let (addr, _) = spawn_canned_auth_service(
+        b"HTTP/1.1 302 Found\r\n\
+          Location: https://auth.example.com/login?rd=/caf\xc3\xa9\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec![],
+        verdict_cache_ttl_ms: 0,
+    };
+    let req = fauth_req("GET", "/", &[("host", "app.example.com")]);
+
+    let outcome = run_forward_auth(&cfg, &req, None, "http").await;
+
+    match outcome {
+        ForwardAuthOutcome::Deny {
+            status, headers, ..
+        } => {
+            assert_eq!(status, 302);
+            let location = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .map(|(_, value)| value.as_slice());
+            assert_eq!(
+                location,
+                Some("https://auth.example.com/login?rd=/café".as_bytes())
+            );
+        }
+        other => panic!("expected Deny, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_no_store_directive_beside_a_byte_outside_ascii_still_bars_the_cache() {
+    use std::sync::atomic::Ordering;
+
+    let (addr, calls) = spawn_canned_auth_service(
+        b"HTTP/1.1 200 OK\r\n\
+          Cache-Control: no-store, x-note=\"caf\xc3\xa9\"\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec![],
+        verdict_cache_ttl_ms: 30_000,
+    };
+    let req = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=abc")]);
+
+    for _ in 0..2 {
+        let outcome = run_forward_auth_keyed(
+            &cfg,
+            &req,
+            None,
+            "http",
+            "no-store-outside-ascii-route",
+            &VerdictCacheEngine::Local,
+        )
+        .await;
+        assert!(matches!(outcome, ForwardAuthOutcome::Allow { .. }));
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "a verdict the auth service marked no-store must not be served from the cache"
+    );
+}
+
 #[tokio::test]
 async fn test_run_forward_auth_unreachable_is_fail_closed() {
     // Bind a port, immediately drop the listener -> next connect

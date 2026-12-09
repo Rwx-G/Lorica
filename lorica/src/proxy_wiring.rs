@@ -2418,8 +2418,10 @@ impl ProxyHttp for LoricaProxy {
         // static proxy_headers with the same name (an operator would be
         // surprised if their basic `X-User: static` overrode the
         // authenticated user's identity).
+        // As bytes, which `from_bytes` checks again on the way in: a
+        // value it refuses is skipped rather than failing the request.
         for (name, value) in &ctx.forward_auth_inject {
-            let _ = upstream_request.insert_header(name.clone(), value);
+            let _ = upstream_request.insert_header(name.clone(), value.as_slice());
         }
 
         // Story 8.2 AC #11 trust-laundering defense. Strip any

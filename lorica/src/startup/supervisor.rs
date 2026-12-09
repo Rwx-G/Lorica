@@ -2376,11 +2376,11 @@ const SUPERVISOR_VERDICT_CACHE_MAX_ENTRIES: usize = 16_384;
 
 /// Triple returned by [`SupervisorVerdictCache::lookup`]: encoded
 /// `Verdict`, response-header pairs, and remaining TTL in ms.
-type VerdictLookupResult = (i32, Vec<(String, String)>, u64);
+type VerdictLookupResult = (i32, Vec<(String, Vec<u8>)>, u64);
 
 struct SupervisorVerdictCacheEntry {
     verdict: i32,
-    response_headers: Vec<(String, String)>,
+    response_headers: Vec<(String, Vec<u8>)>,
     expires_at: Instant,
 }
 
@@ -2437,7 +2437,7 @@ impl SupervisorVerdictCache {
         route_id: &str,
         cookie: &str,
         verdict: i32,
-        response_headers: Vec<(String, String)>,
+        response_headers: Vec<(String, Vec<u8>)>,
         ttl_ms: u64,
     ) {
         let key = Self::key(route_id, cookie);

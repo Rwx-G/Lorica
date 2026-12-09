@@ -89,7 +89,7 @@ static FORWARD_AUTH_VERDICT_ORDER: Lazy<parking_lot::Mutex<std::collections::Vec
 struct CachedVerdict {
     /// The injected headers that should be added to the upstream
     /// request. Matches `ForwardAuthOutcome::Allow.response_headers`.
-    response_headers: Vec<(String, String)>,
+    response_headers: Vec<(String, Vec<u8>)>,
     /// Monotonic-time expiry; entry is treated as miss when
     /// `Instant::now() >= expires_at`.
     expires_at: std::time::Instant,
@@ -179,15 +179,18 @@ pub(crate) fn verdict_cache_key(
 pub(crate) enum ForwardAuthOutcome {
     /// Request is authorised. `response_headers` lists headers harvested
     /// from the auth response that the caller should inject into the
-    /// upstream request (owner-configured whitelist).
+    /// upstream request (owner-configured whitelist). Values are the
+    /// bytes the auth service sent: one may hold obs-text, such as a
+    /// UTF-8 display name in `Remote-Name`, which a `to_str` read drops.
     Allow {
-        response_headers: Vec<(String, String)>,
+        response_headers: Vec<(String, Vec<u8>)>,
     },
     /// The auth service rejected the request. Status + headers + body
-    /// are forwarded verbatim to the downstream client.
+    /// are forwarded verbatim to the downstream client, values as bytes
+    /// for the same reason.
     Deny {
         status: u16,
-        headers: Vec<(String, String)>,
+        headers: Vec<(String, Vec<u8>)>,
         body: Vec<u8>,
     },
     /// The auth service is unreachable, timed out, or returned an
@@ -436,12 +439,14 @@ pub(crate) async fn run_forward_auth_keyed(
         // Honor `Cache-Control: no-store` / `no-cache` from the auth
         // service: if Authelia explicitly asks us not to cache this
         // verdict, we don't, even when the route opted in.
+        // Read lossily rather than through `to_str`: a directive list
+        // holding one byte outside visible ASCII would otherwise read as
+        // no header at all, and so as cacheable.
         let cacheable = resp
             .headers()
             .get("cache-control")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| {
-                let lower = s.to_ascii_lowercase();
+            .map(|v| {
+                let lower = String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase();
                 !lower.contains("no-store") && !lower.contains("no-cache")
             })
             .unwrap_or(true);
@@ -453,9 +458,7 @@ pub(crate) async fn run_forward_auth_keyed(
                 continue;
             }
             if let Some(v) = resp_headers.get(trimmed) {
-                if let Ok(s) = v.to_str() {
-                    inject.push((trimmed.to_string(), s.to_string()));
-                }
+                inject.push((trimmed.to_string(), v.as_bytes().to_vec()));
             }
         }
         if cache_enabled && cacheable {
@@ -526,7 +529,7 @@ pub(crate) async fn run_forward_auth_keyed(
     // traffic, and we must propagate that response body+headers so the
     // client is sent to the login page.
     if matches!(status, 300..=399) || matches!(status, 401 | 403) {
-        let mut fwd_headers: Vec<(String, String)> = Vec::new();
+        let mut fwd_headers: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, value) in resp.headers().iter() {
             // Skip hop-by-hop headers and Content-Length (re-computed
             // from body below).
@@ -544,9 +547,7 @@ pub(crate) async fn run_forward_auth_keyed(
             ) {
                 continue;
             }
-            if let Ok(v) = value.to_str() {
-                fwd_headers.push((n.to_string(), v.to_string()));
-            }
+            fwd_headers.push((n.to_string(), value.as_bytes().to_vec()));
         }
         let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
         return ForwardAuthOutcome::Deny {
