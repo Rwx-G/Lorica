@@ -90,6 +90,28 @@ jobs:
             exit 1
           fi
 
+      # One crypto stack: the binaries run on aws-lc-rs, and `ring` stays
+      # in Cargo.lock only as an optional dependency no enabled feature
+      # reaches. A feature or a bump that builds it again fails here, for
+      # the binaries as the release builds them and with the otel feature
+      # CI builds them with. The whole tree is read, and must hold
+      # aws-lc-rs, so a query that went wrong cannot pass for "no ring";
+      # a cargo error fails the assignment, and with it the step.
+      - name: The binaries do not build ring
+        run: |
+          for features in "" "lorica/otel"; do
+            tree=$(cargo tree -p lorica -p lorica-mcp -e normal --prefix none --features "$features")
+            if ! grep -q '^aws-lc-rs v' <<<"$tree"; then
+              echo "FAIL: no aws-lc-rs in the tree (features: '${features:-default}'), so it is not the binaries' tree"
+              exit 1
+            fi
+            if grep -q '^ring v' <<<"$tree"; then
+              echo "FAIL: ring is built (features: '${features:-default}'), through:"
+              cargo tree -p lorica -p lorica-mcp -e normal --features "$features" -i ring
+              exit 1
+            fi
+          done
+
       - name: Cargo audit
         run: |
           cargo install cargo-audit --locked
