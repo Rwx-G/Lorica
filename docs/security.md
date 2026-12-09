@@ -588,11 +588,14 @@ so `charset` parameters do not matter, and the comparison is
 case-insensitive. Everything else, **an absent or malformed
 `Content-Type` included**, is not inspected.
 
-**Why the list is that list.** The engine scans text. A body that
-does not decode as UTF-8 returns a Pass on the first byte, so every
-byte buffered for a binary upload was wasted work, and on a
-WAF-Blocking route the `413` that followed was a rejection with no
-rule behind it. That is the choice this removes: a route serving
+**Why the list is that list.** The engine scans text, and a binary
+upload is not text: before 1.11.1 a body that did not decode as UTF-8
+returned a Pass on its first byte, so every byte buffered for it was
+wasted work, and on a WAF-Blocking route the `413` that followed was a
+rejection with no rule behind it. Since 1.11.1 an inspected body is
+read lossily (a stray byte becomes U+FFFD and the rest is still
+scanned, so one byte no longer hides a payload), which makes scanning
+a binary upload pure cost: the list keeps it out. That is the choice this removes: a route serving
 Nextcloud, ownCloud, Seafile, WebDAV or any S3-style upload endpoint
 no longer has to pick between "WAF on the route" and "uploads work".
 
@@ -678,8 +681,8 @@ your upstream, the WAF is not the control to rely on for its request
 bodies: the application's own input handling is.
 
 A second gap of the same family: a `Content-Encoding: gzip` body is
-not valid UTF-8, so it was already passing uninspected before this
-change. Decompressing before inspection needs a decompression-bomb
+scanned in its compressed form, where no signature can match, so it
+passes uninspected in effect. Decompressing before inspection needs a decompression-bomb
 budget of its own and is backlog, not shipped.
 
 **What the backend sees (v1.9.0).** In Blocking mode an inspectable

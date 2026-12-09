@@ -9317,8 +9317,11 @@ components:
           maximum: 60000
           default: 0
           description: >-
-            How long an allow answer is reused for the same session cookie;
-            `0` asks the service on every request. Absent reads as 0.
+            How long an allow answer is reused for a request that would send
+            the auth service the same sub-request (same method, host, URI,
+            client address, Cookie, Authorization and User-Agent); a request
+            without a cookie is always asked. `0` asks the service on every
+            request. Absent reads as 0.
 
     MirrorConfig:
       type: object

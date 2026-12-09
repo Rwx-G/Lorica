@@ -349,7 +349,11 @@ pub struct ForwardAuthConfig {
     #[serde(default)]
     pub response_headers: Vec<String>,
     /// Cache successful (`Allow`) verdicts for this many milliseconds,
-    /// keyed on the downstream session cookie. `0` (default) disables
+    /// keyed on everything the sub-request sends the auth service
+    /// (method, host, URI, client address, `Cookie`, `Authorization`,
+    /// `User-Agent`), and only for a request carrying a cookie: a
+    /// verdict is reused only for a request the service would have been
+    /// asked about identically. `0` (default) disables
     /// caching so every request is verified by the auth service - the
     /// correct behavior for strict zero-trust deployments.
     ///

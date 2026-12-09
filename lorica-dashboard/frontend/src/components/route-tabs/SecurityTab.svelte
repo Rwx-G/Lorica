@@ -387,9 +387,9 @@
       title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
     />
     <span class="hint">
-      How long an allow answer is reused for the same session cookie before
-      the auth service is asked again; a request without a cookie is always
-      asked. 0 = ask on every request (default). At most
+      How long an allow answer is reused for an identical request (same
+      method, host, path, client, cookie and authorization) before the auth
+      service is asked again; a request without a cookie is always asked. 0 = ask on every request (default). At most
       {FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms; a session revoked at the auth
       service stays admitted until its cached verdict expires.
     </span>
