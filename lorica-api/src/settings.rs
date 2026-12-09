@@ -1099,10 +1099,10 @@ pub(crate) async fn update_settings_as(
             ),
         )?;
         apply_sla_purge_schedule(body.sla_purge_schedule, &mut settings.sla_purge_schedule)?;
-        apply_plain(
+        apply_security_presets(
             body.custom_security_presets,
             &mut settings.custom_security_presets,
-        );
+        )?;
         apply_cidr_list(
             body.trusted_proxies,
             &mut settings.trusted_proxies,
@@ -1544,6 +1544,27 @@ fn apply_string_choice(
             )));
         }
         *target = v;
+    }
+    Ok(())
+}
+
+/// Assign the custom security header presets when present. Each
+/// preset's headers answer to the rule a route's headers do: a name or
+/// value the proxy cannot send would be saved, then skipped on every
+/// response without a word. The first refusal names the preset and the
+/// header.
+fn apply_security_presets(
+    value: Option<Vec<lorica_config::models::SecurityHeaderPreset>>,
+    target: &mut Vec<lorica_config::models::SecurityHeaderPreset>,
+) -> Result<(), ApiError> {
+    if let Some(presets) = value {
+        for preset in &presets {
+            crate::routes::crud::validate_http_headers_map(
+                &preset.headers,
+                &format!("custom_security_presets[{}]", preset.name),
+            )?;
+        }
+        *target = presets;
     }
     Ok(())
 }
@@ -2730,6 +2751,57 @@ mod tests {
         let lifted =
             parse_data(put(serde_json::json!({ "connection_limits_per_ip": 0 })).await).await;
         assert!(lifted["connection_limits_per_ip"].is_null(), "{lifted}");
+    }
+
+    #[tokio::test]
+    async fn a_custom_preset_header_the_proxy_cannot_send_is_refused_naming_it() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |name: &str, value: &str| {
+            let body = serde_json::json!({
+                "custom_security_presets": [
+                    { "name": "p1", "headers": { name: value } }
+                ]
+            });
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(body),
+            )
+        };
+        for (name, value, named) in [
+            ("X-Note", "a\u{1}b", "custom_security_presets[p1][X-Note]"),
+            (
+                "X-Note",
+                "a\r\nX-Admin: yes",
+                "custom_security_presets[p1][X-Note]",
+            ),
+            ("X Bad", "ok", "custom_security_presets[p1]"),
+        ] {
+            let answer = put(name, value).await;
+            assert_eq!(
+                answer.status(),
+                StatusCode::BAD_REQUEST,
+                "{name:?}: {value:?}"
+            );
+            let message = String::from_utf8(
+                axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .expect("body")
+                    .to_vec(),
+            )
+            .expect("utf-8");
+            assert!(message.contains(named), "{message}");
+        }
+        let stored = parse_data(put("X-Note", "café\tau lait").await).await;
+        assert_eq!(
+            stored["custom_security_presets"][0]["headers"]["X-Note"],
+            "café\tau lait"
+        );
     }
 
     #[tokio::test]
