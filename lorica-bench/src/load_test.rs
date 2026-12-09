@@ -425,10 +425,7 @@ impl LoadTestEngine {
                         _ => client.get(&url),
                     };
 
-                    request = request.header("X-Lorica-Source", "loadtest");
-                    for (key, value) in &headers {
-                        request = request.header(key.as_str(), value.as_str());
-                    }
+                    request = with_configured_headers(request, &headers);
 
                     if let Some(ref b) = body {
                         request = request.body(b.clone());
@@ -537,6 +534,22 @@ impl Default for LoadTestEngine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `request` with the load-test marker and the run's configured headers.
+///
+/// A value goes out as its bytes: the API accepts UTF-8 in it, and
+/// `http` refuses that in a value built from a string since 1.6, which
+/// failed every request of the run.
+fn with_configured_headers(
+    request: reqwest::RequestBuilder,
+    headers: &std::collections::HashMap<String, String>,
+) -> reqwest::RequestBuilder {
+    let mut request = request.header("X-Lorica-Source", "loadtest");
+    for (key, value) in headers {
+        request = request.header(key.as_str(), value.as_bytes());
+    }
+    request
 }
 
 /// Compare two load test results.
@@ -1018,5 +1031,32 @@ mod tests {
         let engine = LoadTestEngine::new();
         assert!(!engine.is_running().await);
         assert!(engine.progress().await.is_none());
+    }
+
+    #[test]
+    fn a_configured_header_value_outside_ascii_goes_out_as_its_utf8_bytes() {
+        let client = lorica_tls::http_client::client_builder(lorica_tls::http_client::unverified())
+            .build()
+            .expect("test setup: a client builds");
+        let headers = std::collections::HashMap::from([
+            ("X-Tenant".to_string(), "Zoë Café".to_string()),
+            ("X-Plain".to_string(), "ascii".to_string()),
+        ]);
+        let request = with_configured_headers(client.get("http://192.0.2.10/"), &headers)
+            .build()
+            .expect("every configured header is accepted");
+        let sent = request.headers();
+        assert_eq!(
+            sent.get("x-tenant").map(|v| v.as_bytes()),
+            Some("Zoë Café".as_bytes())
+        );
+        assert_eq!(
+            sent.get("x-plain").map(|v| v.as_bytes()),
+            Some(&b"ascii"[..])
+        );
+        assert_eq!(
+            sent.get("x-lorica-source").map(|v| v.as_bytes()),
+            Some(&b"loadtest"[..])
+        );
     }
 }
