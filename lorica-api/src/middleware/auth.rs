@@ -440,14 +440,21 @@ impl SessionStore {
         purged
     }
 
-    /// Spawn a background task that purges expired sessions at a fixed
-    /// interval, until the process's shutdown begins ([`crate::shutdown`]).
-    pub fn spawn_gc(self, interval: std::time::Duration) -> tokio::task::JoinHandle<()> {
-        let tracker = self.task_tracker.clone();
+    /// Spawn a background task on `tracker` that purges expired sessions
+    /// at a fixed interval, until the process's shutdown begins
+    /// ([`crate::shutdown`]). The tracker is named here, as for the
+    /// other periodic tasks, so the drain that waits on it does not
+    /// depend on [`SessionStore::with_task_tracker`] having run first.
+    pub fn spawn_gc(
+        &self,
+        tracker: &tokio_util::task::TaskTracker,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let store = self.clone();
         tracker.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             while crate::shutdown::tick(&mut ticker).await {
-                let purged = self.purge_expired().await;
+                let purged = store.purge_expired().await;
                 if purged > 0 {
                     tracing::debug!(purged, "session GC: removed expired sessions");
                 }

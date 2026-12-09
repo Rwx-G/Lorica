@@ -215,9 +215,10 @@ pub(crate) async fn run_api_server(
     let session_store = SessionStore::new(Arc::clone(&state.store))
         .await
         .with_task_tracker(state.task_tracker.clone());
-    session_store
-        .clone()
-        .spawn_gc(lorica_api::middleware::auth::SESSION_GC_INTERVAL);
+    session_store.spawn_gc(
+        &state.task_tracker,
+        lorica_api::middleware::auth::SESSION_GC_INTERVAL,
+    );
     let rate_limiter = RateLimiter::new();
 
     // Issuance belongs to the control plane (Story 9.5 AC #3). A
@@ -1872,7 +1873,7 @@ mod tests {
         let sessions = lorica_api::middleware::auth::SessionStore::new(Arc::clone(&store))
             .await
             .with_task_tracker(tracker.clone())
-            .spawn_gc(IDLE);
+            .spawn_gc(&tracker, IDLE);
         let capture = lorica::capture::spawn_capture_disable_task(
             Arc::clone(lorica::capture::node_budgets()),
             Arc::clone(&store),
