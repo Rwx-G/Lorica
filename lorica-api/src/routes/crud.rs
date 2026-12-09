@@ -3393,6 +3393,35 @@ async fn validate_security_headers_preset(state: &AppState, name: &str) -> Resul
     )))
 }
 
+/// Refuse a stored route whose header fields the route API would refuse:
+/// the config import writes rows without going through the route
+/// handlers, and a header the proxy cannot send would be saved, then
+/// skipped on every request or response without a word. The error
+/// names the route and the header.
+pub(crate) fn validate_route_headers(route: &lorica_config::models::Route) -> Result<(), ApiError> {
+    let label = |field: &str| format!("route {} ({}) {field}", route.hostname, route.id);
+    validate_http_headers_map(&route.proxy_headers, &label("proxy_headers"))?;
+    validate_http_headers_map(&route.response_headers, &label("response_headers"))?;
+    validate_http_header_name_list(&route.proxy_headers_remove, &label("proxy_headers_remove"))?;
+    validate_http_header_name_list(
+        &route.response_headers_remove,
+        &label("response_headers_remove"),
+    )?;
+    validate_http_header_name_list(&route.cache_vary_headers, &label("cache_vary_headers"))?;
+    for (i, rule) in route.path_rules.iter().enumerate() {
+        if let Some(ref h) = rule.response_headers {
+            validate_http_headers_map(h, &label(&format!("path_rules[{i}].response_headers")))?;
+        }
+        if let Some(ref h) = rule.response_headers_remove {
+            validate_http_header_name_list(
+                h,
+                &label(&format!("path_rules[{i}].response_headers_remove")),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a route whose Basic auth names a user but holds no password
 /// hash. The proxy enforces Basic auth only with both, so such a row
 /// would show as protected while it lets every request through.

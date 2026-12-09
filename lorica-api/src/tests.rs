@@ -5417,6 +5417,108 @@ updated_at = "2026-01-01T00:00:00Z"
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// An import file with one route, `route_extra` appended to its table,
+/// and one custom security preset whose headers are `preset_header`.
+fn import_toml_with_headers(route_extra: &str, preset_header: &str) -> String {
+    format!(
+        r#"version = 1
+
+[global_settings]
+management_port = 9443
+log_level = "info"
+default_health_check_interval_s = 10
+
+[[global_settings.custom_security_presets]]
+name = "p1"
+
+[global_settings.custom_security_presets.headers]
+{preset_header}
+
+[[routes]]
+id = "r1"
+hostname = "app.example.com"
+path_prefix = "/"
+load_balancing = "round_robin"
+waf_enabled = false
+waf_mode = "detection"
+enabled = true
+created_at = "2026-01-01T00:00:00Z"
+updated_at = "2026-01-01T00:00:00Z"
+{route_extra}
+"#
+    )
+}
+
+/// `toml_content` posted to `uri` by an admin of a node of its own: the
+/// import endpoints share a rate budget a few requests exhaust.
+async fn post_import_on_a_fresh_node(uri: &str, toml_content: &str) -> axum::response::Response {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .body(Body::from(
+            serde_json::json!({ "toml_content": toml_content }).to_string(),
+        ))
+        .expect("test setup");
+    app(state, session_store, rate_limiter)
+        .oneshot(req)
+        .await
+        .expect("test setup")
+}
+
+/// The import writes routes and presets past the handlers that check
+/// their headers, so it runs the same checks: a header the proxy cannot
+/// send is refused, naming where it is, by the import and its preview.
+#[tokio::test]
+async fn test_import_refuses_a_header_the_proxy_cannot_send_naming_it() {
+    let refused = [
+        (
+            import_toml_with_headers(
+                "\n[routes.proxy_headers]\nX-Note = \"a\\u0001b\"",
+                "X-Frame-Options = \"DENY\"",
+            ),
+            "route app.example.com (r1) proxy_headers[X-Note]",
+        ),
+        (
+            import_toml_with_headers(
+                "\n[[routes.path_rules]]\npath = \"/a\"\n\n\
+                 [routes.path_rules.response_headers]\nX-Note = \"a\\u007fb\"",
+                "X-Frame-Options = \"DENY\"",
+            ),
+            "route app.example.com (r1) path_rules[0].response_headers[X-Note]",
+        ),
+        (
+            import_toml_with_headers("", "X-Note = \"a\\u001bb\""),
+            "custom_security_presets[p1][X-Note]",
+        ),
+    ];
+    for uri in ["/api/v1/config/import/preview", "/api/v1/config/import"] {
+        for (toml_content, named) in &refused {
+            let response = post_import_on_a_fresh_node(uri, toml_content).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri} {named}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("test setup");
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("test setup");
+            let message = json["error"]["message"].as_str().expect("test setup");
+            assert!(message.contains(named), "{uri}: {message}");
+        }
+    }
+    // The same file with sendable values, UTF-8 included, imports: the
+    // refusals above are about the headers and nothing else.
+    let accepted = import_toml_with_headers(
+        "\n[routes.proxy_headers]\nX-Note = \"caf\u{e9}\"",
+        "X-Note = \"caf\u{e9}\"",
+    );
+    for uri in ["/api/v1/config/import/preview", "/api/v1/config/import"] {
+        let response = post_import_on_a_fresh_node(uri, &accepted).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+}
+
 // ---- Settings Validation Error Tests ----
 
 #[tokio::test]

@@ -151,6 +151,19 @@ fn check_imported_streams(
     Ok(warnings)
 }
 
+/// Refuse an import holding a route or custom security preset header the
+/// proxy could not send, with the checks the route and settings
+/// handlers apply: the import writes rows past those handlers, and such
+/// a header would be saved, then skipped on every request or response.
+/// One function for the import and its preview, so a preview that comes
+/// back clean is an import that will not be refused for a header.
+fn check_imported_headers(import: &ImportData) -> Result<(), ApiError> {
+    for route in &import.routes {
+        crate::routes::crud::validate_route_headers(route)?;
+    }
+    crate::settings::validate_security_presets(&import.global_settings.custom_security_presets)
+}
+
 /// One stream an import created, changed or removed, as the audit row
 /// a stream handler writes for the same change.
 struct ImportedStreamChange {
@@ -229,6 +242,7 @@ pub async fn import_config(
 
     let import_data = lorica_config::import::parse_toml(&body.toml_content)
         .map_err(|e| ApiError::BadRequest(format!("invalid TOML: {e}")))?;
+    check_imported_headers(&import_data)?;
 
     // Validate every cert+key bundle with the worker's loader before
     // touching the store so a single bad row in a bulk import cannot
@@ -320,6 +334,7 @@ pub async fn import_preview(
 
     let import_data = lorica_config::import::parse_toml_for_preview(&body.toml_content)
         .map_err(|e| ApiError::BadRequest(format!("invalid TOML: {e}")))?;
+    check_imported_headers(&import_data)?;
 
     let role = crate::streams::LocalRole::of(&state);
     let budget = crate::streams::BudgetInputs::of(&state);

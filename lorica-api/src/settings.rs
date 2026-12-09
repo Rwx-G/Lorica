@@ -1548,23 +1548,32 @@ fn apply_string_choice(
     Ok(())
 }
 
-/// Assign the custom security header presets when present. Each
-/// preset's headers answer to the rule a route's headers do: a name or
-/// value the proxy cannot send would be saved, then skipped on every
-/// response without a word. The first refusal names the preset and the
-/// header.
+/// Assign the custom security header presets when present, each
+/// checked by [`validate_security_presets`].
 fn apply_security_presets(
     value: Option<Vec<lorica_config::models::SecurityHeaderPreset>>,
     target: &mut Vec<lorica_config::models::SecurityHeaderPreset>,
 ) -> Result<(), ApiError> {
     if let Some(presets) = value {
-        for preset in &presets {
-            crate::routes::crud::validate_http_headers_map(
-                &preset.headers,
-                &format!("custom_security_presets[{}]", preset.name),
-            )?;
-        }
+        validate_security_presets(&presets)?;
         *target = presets;
+    }
+    Ok(())
+}
+
+/// Refuse custom security header presets the proxy could not send.
+/// Each preset's headers answer to the rule a route's headers do: a
+/// name or value the proxy cannot send would be saved, then skipped on
+/// every response without a word. The first refusal names the preset
+/// and the header. Shared by `PUT /settings` and the config import.
+pub(crate) fn validate_security_presets(
+    presets: &[lorica_config::models::SecurityHeaderPreset],
+) -> Result<(), ApiError> {
+    for preset in presets {
+        crate::routes::crud::validate_http_headers_map(
+            &preset.headers,
+            &format!("custom_security_presets[{}]", preset.name),
+        )?;
     }
     Ok(())
 }
