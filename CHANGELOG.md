@@ -13,6 +13,8 @@ Author: Rwx-G
 
 ### Changed
 
+- **The Backends page's "Used by" column names only what a backend serves and opens without moving the table.** The count leaves out a kind of user the backend has none of (`2 routes`, not `2 routes, 0 streams`). The routes and streams open, animated, in a row of their own under the backend, from the "Used by" column to the end of the table, grouped by kind, instead of in the cell, where a long list widened the column and shifted every other one.
+
 ### Fixed
 
 - **Opening the dashboard without a session no longer says the session expired.** Since 1.11.0 the sign-in screen of a first visit, or of a browser that never signed in, read "Your session expired": the check for a session to restore answers 401 when there is none, and every 401 was taken for an expiry. Only a session the dashboard held is now said to have expired.

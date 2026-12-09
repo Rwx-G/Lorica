@@ -387,16 +387,60 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...pg, bind: null }, { ...dns, bind: null }] } });
   });
 
-  it('counts the routes and streams each backend serves, and lists them', async () => {
+  it('counts the routes and streams each backend serves, and lists them in a row of their own', async () => {
     render(Backends);
-    const summary = await screen.findByLabelText('Used by web-01: 1 route, 2 streams');
-    const list = summary.closest('details') as HTMLElement;
-    expect(within(list).getByRole('link', { name: 'app.example.com' })).toHaveAttribute('href', '#/routes');
-    expect(within(list).getByRole('link', { name: 'pg' })).toHaveAttribute('href', '#/streams');
-    expect(list.textContent).toContain('stream, backup, UDP');
-    const managed = screen.getByText('pr-42-app').closest('tr') as HTMLElement;
-    expect(within(managed).queryByRole('group')).toBeNull();
-    expect(managed.querySelector('details')).toBeNull();
+    const toggle = await screen.findByRole('button', { name: 'Used by web-01: 1 route, 2 streams' });
+    const panel = document.getElementById(toggle.getAttribute('aria-controls') ?? '') as HTMLElement;
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(panel.inert).toBe(true);
+    expect(panel.closest('tr')).not.toBe(toggle.closest('tr'));
+
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(panel.inert).toBe(false);
+    expect(within(panel).getByRole('link', { name: 'app.example.com' })).toHaveAttribute('href', '#/routes');
+    expect(within(panel).getByRole('link', { name: 'pg' })).toHaveAttribute('href', '#/streams');
+    expect(panel.textContent).toContain('backup, UDP');
+
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(panel.inert).toBe(true);
+
+    const managed = screen.getByText('pr-42-app').closest('tbody') as HTMLElement;
+    expect(within(managed).queryByRole('button', { name: /^Used by/ })).toBeNull();
+    expect(within(managed).queryByTestId('usage-panel')).toBeNull();
+  });
+
+  it('opens the usage under the "Used by" column, to the end of the table', async () => {
+    render(Backends);
+    const toggle = await screen.findByRole('button', { name: /^Used by web-01/ });
+    const cell = document.getElementById(toggle.getAttribute('aria-controls') ?? '')?.closest('td') as HTMLTableCellElement;
+    const headers = [...document.querySelectorAll('thead th')];
+    const spanBefore = [...(cell.parentElement as HTMLTableRowElement).cells]
+      .slice(0, cell.cellIndex)
+      .reduce((sum, c) => sum + c.colSpan, 0);
+    expect(spanBefore).toBe(headers.findIndex((th) => th.textContent?.trim() === 'Used by'));
+    expect(spanBefore + cell.colSpan).toBe(headers.length);
+  });
+
+  it('leaves out a kind of user the backend has none of', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [] } });
+    const { unmount } = render(Backends);
+    const routesOnly = await screen.findByRole('button', { name: 'Used by web-01: 1 route' });
+    await fireEvent.click(routesOnly);
+    const routesPanel = document.getElementById(routesOnly.getAttribute('aria-controls') ?? '') as HTMLElement;
+    expect(within(routesPanel).getByText('Routes')).toBeInTheDocument();
+    expect(within(routesPanel).queryByText('Streams')).toBeNull();
+    unmount();
+
+    vi.mocked(api.listRoutes).mockResolvedValue({ data: { routes: [] } });
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...pg, bind: null }] } });
+    render(Backends);
+    const streamsOnly = await screen.findByRole('button', { name: 'Used by web-01: 1 stream' });
+    await fireEvent.click(streamsOnly);
+    const streamsPanel = document.getElementById(streamsOnly.getAttribute('aria-controls') ?? '') as HTMLElement;
+    expect(within(streamsPanel).getByText('Streams')).toBeInTheDocument();
+    expect(within(streamsPanel).queryByText('Routes')).toBeNull();
   });
 
   it('names the streams that lose the backend in the delete confirmation, and their drain', async () => {

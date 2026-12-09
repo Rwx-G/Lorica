@@ -164,13 +164,17 @@
     if (checksBlockedBy !== '') formHealthCheckEnabled = false;
   });
 
-  function usageTitle(u: BackendUsage | undefined): string {
-    const routeCount = u?.routes.length ?? 0;
-    const streamCount = new Set((u?.streams ?? []).map((l) => l.stream.id)).size;
-    return `${routeCount} route${routeCount === 1 ? '' : 's'}, ${streamCount} stream${streamCount === 1 ? '' : 's'}`;
+  /** The kinds of user a backend has, a kind it has none of left out. */
+  function usageTitle(u: BackendUsage): string {
+    const routeCount = u.routes.length;
+    const streamCount = new Set(u.streams.map((l) => l.stream.id)).size;
+    const parts = [];
+    if (routeCount > 0) parts.push(`${routeCount} route${routeCount === 1 ? '' : 's'}`);
+    if (streamCount > 0) parts.push(`${streamCount} stream${streamCount === 1 ? '' : 's'}`);
+    return parts.join(', ');
   }
 
-  /** Each stream once, with how it links the backend. */
+  /** Each link of a stream to the backend, with how it links it. */
   function streamLinks(u: BackendUsage): { name: string; how: string }[] {
     return u.streams.map((l) => ({
       name: l.stream.name,
@@ -179,6 +183,15 @@
         .join(', '),
     }));
   }
+
+  // The users of a backend open in a row of their own under it, from the
+  // "Used by" column to the end of the table, so the list never widens
+  // the columns.
+  let usageExpanded: Record<string, boolean> = $state({});
+  let headerRow: HTMLTableRowElement | undefined = $state();
+  let usedByHeader: HTMLTableCellElement | undefined = $state();
+  const columnsBeforeUsage = $derived(usedByHeader?.cellIndex ?? 0);
+  const columnsFromUsage = $derived((headerRow?.cells.length ?? 1) - columnsBeforeUsage);
 
   function validate(): string {
     const addrErr = validateAddress(formAddress);
@@ -570,7 +583,7 @@
     <div class="table-wrapper">
       <table>
         <thead>
-          <tr>
+          <tr bind:this={headerRow}>
             <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('name')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('name'); }}>
               Name {sortColumn === 'name' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
             </th>
@@ -586,14 +599,16 @@
             <th>Weight</th>
             <th>Health Check</th>
             <th>TLS</th>
-            <th>Used by</th>
+            <th bind:this={usedByHeader}>Used by</th>
             <th>Connections</th>
             <th>EWMA</th>
             <th></th>
           </tr>
         </thead>
-        <tbody>
-          {#each filteredBackends as b (b.id)}
+        {#each filteredBackends as b (b.id)}
+          {@const u = usage[b.id]}
+          {@const expanded = !!usageExpanded[b.id]}
+          <tbody class="backend-group">
             <tr>
               <td>
                 {b.name || '-'}
@@ -631,19 +646,18 @@
                 {/if}
               </td>
               <td class="used-by">
-                {#if usage[b.id]}
-                  {@const u = usage[b.id]}
-                  <details>
-                    <summary aria-label="Used by {b.name || b.address}: {usageTitle(u)}">{usageTitle(u)}</summary>
-                    <ul class="usage-list">
-                      {#each u.routes as r (r.id)}
-                        <li><a href="#/routes">{r.hostname}</a> <span class="text-muted">route</span></li>
-                      {/each}
-                      {#each streamLinks(u) as link, i (i)}
-                        <li><a href="#/streams">{link.name}</a> <span class="text-muted">stream, {link.how}</span></li>
-                      {/each}
-                    </ul>
-                  </details>
+                {#if u}
+                  <button
+                    type="button"
+                    class="usage-toggle"
+                    aria-expanded={expanded}
+                    aria-controls="usage-{b.id}"
+                    aria-label="Used by {b.name || b.address}: {usageTitle(u)}"
+                    onclick={() => (usageExpanded[b.id] = !expanded)}
+                  >
+                    <svg class="chevron" class:open={expanded} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18" /></svg>
+                    {usageTitle(u)}
+                  </button>
                 {:else}
                   <span class="text-muted">-</span>
                 {/if}
@@ -675,8 +689,43 @@
                 {/if}
               </td>
             </tr>
-          {/each}
-        </tbody>
+            {#if u}
+              <tr class="usage-row">
+                {#if columnsBeforeUsage > 0}
+                  <td colspan={columnsBeforeUsage}></td>
+                {/if}
+                <td colspan={columnsFromUsage}>
+                  <div id="usage-{b.id}" class="usage-panel" class:open={expanded} inert={!expanded} data-testid="usage-panel">
+                    <div class="usage-clip">
+                      <div class="usage-content">
+                        {#if u.routes.length > 0}
+                          <div class="usage-group">
+                            <span class="usage-label">Routes</span>
+                            <ul>
+                              {#each u.routes as r (r.id)}
+                                <li><a href="#/routes">{r.hostname}</a></li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                        {#if u.streams.length > 0}
+                          <div class="usage-group">
+                            <span class="usage-label">Streams</span>
+                            <ul>
+                              {#each streamLinks(u) as link, i (i)}
+                                <li><a href="#/streams">{link.name}</a> <span class="text-muted">{link.how}</span></li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                      </div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            {/if}
+          </tbody>
+        {/each}
       </table>
     </div>
   {/if}
@@ -893,7 +942,28 @@
   .exchange-label { margin: var(--space-3) 0 var(--space-2); font-size: var(--text-sm); }
   .answer-row { display: flex; gap: var(--space-2); align-items: center; margin-bottom: var(--space-2); }
   .answer-row input { flex: 1; min-width: 0; }
-  .used-by summary { cursor: pointer; white-space: nowrap; }
-  .usage-list { margin: var(--space-1) 0 0; padding-left: var(--space-4); font-size: var(--text-sm); }
+  /* One tbody per backend, its usage row included: the separator and the
+     hover belong to the pair, never between a backend and its users. */
+  .backend-group td { border-bottom: none; }
+  .backend-group + .backend-group { border-top: 1px solid var(--color-border-subtle); }
+  .backend-group:hover td { background: var(--color-bg-hover); }
+  .usage-toggle { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0; border: none; background: none; color: inherit; font: inherit; white-space: nowrap; cursor: pointer; }
+  .usage-toggle:hover { color: var(--color-primary); }
+  .usage-toggle:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; border-radius: var(--radius-sm); }
+  .chevron { flex: none; transition: transform var(--transition-base); }
+  .chevron.open { transform: rotate(90deg); }
+  .usage-row td { padding: 0; }
+  /* Rows animate from 0fr to 1fr: the panel opens to its content's
+     height, whatever it is, without measuring it. */
+  .usage-panel { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--transition-base); }
+  .usage-panel.open { grid-template-rows: 1fr; }
+  .usage-clip { min-height: 0; overflow: hidden; }
+  /* `width: 0; min-width: 100%` fills the cell without counting in the
+     table's column sizing: the list wraps in the space the columns
+     already have instead of widening them. */
+  .usage-content { display: flex; flex-direction: column; gap: var(--space-2); width: 0; min-width: 100%; box-sizing: border-box; padding: 0 var(--space-4) var(--space-3); }
+  .usage-group { display: flex; align-items: baseline; gap: var(--space-3); }
+  .usage-label { flex: none; min-width: 4.5rem; font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--color-text-muted); }
+  .usage-group ul { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-width: 0; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); overflow-wrap: anywhere; }
   .checks-blocked { margin-top: 0; }
 </style>
