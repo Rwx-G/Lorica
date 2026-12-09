@@ -919,7 +919,8 @@ hr_api() {
         hdr=$(mktemp)
         curl -sk -o /dev/null -D "$hdr" "$API/api/v1/auth/login" -X POST -H "Content-Type: application/json" \
             -d "$(jq -nc --arg pw "${NEW_PW:-$ADMIN_PW}" '{username: "admin", password: $pw}')" 2>/dev/null || true
-        grep -io '__Host-lorica_session=[^;]*' "$hdr" | head -1 | tr -d '\r\n' > "$HR_SESSION"
+        # Whichever binary answers: 1.10.7 names its cookie lorica_session.
+        grep -ioE '(__Host-)?lorica_session=[^;]+' "$hdr" | head -1 | tr -d '\r\n' > "$HR_SESSION"
         rm -f "$hdr"
         code=$(curl -sk -o "$HR_BODY" -w '%{http_code}' -b "$(cat "$HR_SESSION")" "$API$1" 2>/dev/null || echo 000)
     fi
