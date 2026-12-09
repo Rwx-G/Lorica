@@ -268,7 +268,7 @@
         <div class="settings-form-error">{loadError}</div>
       {/if}
       {#if loading}
-        <p class="settings-hint">Loading...</p>
+        <p class="loading">Loading automation tokens...</p>
       {/if}
 
       <div class="settings-table-wrap">

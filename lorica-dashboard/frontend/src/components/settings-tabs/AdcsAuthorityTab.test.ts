@@ -64,7 +64,7 @@ function props() {
 
 async function rendered(): Promise<void> {
   render(AdcsAuthorityTab, { props: props() });
-  await waitFor(() => expect(screen.queryByText('Loading...')).not.toBeInTheDocument());
+  await waitFor(() => expect(screen.queryByText('Loading the AD CS authority...')).not.toBeInTheDocument());
 }
 
 beforeEach(() => {

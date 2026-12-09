@@ -307,7 +307,7 @@
         <div class="settings-form-error" role="alert">{loadError}</div>
       {/if}
       {#if loading}
-        <p class="settings-hint">Loading...</p>
+        <p class="loading">Loading the AD CS authority...</p>
       {/if}
 
       {#if follower}

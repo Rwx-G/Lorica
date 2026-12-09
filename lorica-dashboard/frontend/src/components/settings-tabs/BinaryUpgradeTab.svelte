@@ -199,7 +199,7 @@
           <div><span class="info-label">PID</span><span class="info-value">{proxy.pid}</span></div>
         </div>
       {:else}
-        <p class="hint">Loading...</p>
+        <p class="loading">Loading the upgrade status...</p>
       {/if}
 
       {#if settingsForm}

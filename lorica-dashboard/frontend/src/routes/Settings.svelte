@@ -330,7 +330,7 @@
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading settings...</p>
   {:else}
     <AppearanceTab
       {theme}

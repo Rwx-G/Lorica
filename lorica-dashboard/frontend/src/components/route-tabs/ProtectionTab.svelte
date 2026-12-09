@@ -856,7 +856,7 @@
 {#if showRobotsPreview}
   <HelpModal title="robots.txt preview" onclose={() => { showRobotsPreview = false; }}>
     {#if robotsPreviewLoading}
-      <p>Loading...</p>
+      <p class="loading">Loading robots.txt...</p>
     {:else if robotsPreviewError}
       <p class="preview-error">{robotsPreviewError}</p>
     {:else}

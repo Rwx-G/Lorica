@@ -128,7 +128,7 @@
     <h2 id="adcs-form-title">AD CS Certificate</h2>
 
     {#if loading}
-      <p class="hint">Loading the AD CS authority...</p>
+      <p class="loading">Loading the AD CS authority...</p>
     {:else if loadError}
       <div class="form-error" role="alert">{loadError}</div>
       <div class="form-actions">

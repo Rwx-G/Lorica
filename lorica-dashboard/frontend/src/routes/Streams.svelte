@@ -278,7 +278,7 @@
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading streams...</p>
   {:else if streams.length === 0}
     <div class="empty-state">
       <p>No streams configured yet. A stream forwards TCP connections or UDP datagrams from a listening port to its backends.</p>

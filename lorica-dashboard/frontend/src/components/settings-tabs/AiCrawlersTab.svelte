@@ -272,7 +272,7 @@
         <div class="settings-form-error">{loadError}</div>
       {/if}
       {#if loading}
-        <p class="settings-hint">Loading...</p>
+        <p class="loading">Loading AI crawlers...</p>
       {/if}
 
       <h3 class="settings-subheading">Built-in crawlers</h3>

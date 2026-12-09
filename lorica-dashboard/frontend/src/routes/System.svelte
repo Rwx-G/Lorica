@@ -99,7 +99,7 @@
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading system status...</p>
   {:else if system}
     <h2>Proxy</h2>
     <div class="card-grid">

@@ -251,7 +251,7 @@
       {#if loadError}
         <div class="settings-form-error">{loadError}</div>
       {:else if !loaded}
-        <p class="hint">Loading...</p>
+        <p class="loading">Loading users...</p>
       {:else}
         <div class="settings-table-wrap users-table-wrap">
           <table class="settings-table settings-table-wide">

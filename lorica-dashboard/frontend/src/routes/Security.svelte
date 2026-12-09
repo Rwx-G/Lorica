@@ -677,7 +677,7 @@
 
     <!-- Events table -->
     {#if loading}
-      <p class="loading">Loading...</p>
+      <p class="loading">Loading WAF events...</p>
     {:else if events.length === 0}
       <div class="empty-state">
         <p>No WAF events recorded.</p>
@@ -734,7 +734,7 @@
   {:else if activeTab === 'rules'}
     <!-- Rules table -->
     {#if loading}
-      <p class="loading">Loading...</p>
+      <p class="loading">Loading WAF rules...</p>
     {:else}
       <div class="table-wrapper">
         <table>
@@ -953,7 +953,7 @@
 
       {#if bansSource === 'fan-in'}
         {#if bansLoading && fleetBans.length === 0}
-          <p class="loading">Loading...</p>
+          <p class="loading">Loading the fleet's bans...</p>
         {:else if fleetBans.length === 0 && !bansError}
           <div class="empty-state">
             <p>No node reports a banned IP.</p>
@@ -985,7 +985,7 @@
           </div>
         {/if}
       {:else if bansLoading && bans.length === 0}
-        <p class="loading">Loading...</p>
+        <p class="loading">Loading bans...</p>
       {:else if bans.length === 0 && !bansError}
         <div class="empty-state">
           <p>No IPs currently banned.</p>
@@ -1184,7 +1184,7 @@
       {/if}
 
       {#if auditLoading}
-        <p class="loading">Loading...</p>
+        <p class="loading">Loading the audit log...</p>
       {:else if auditEntries.length === 0}
         <div class="empty-state">
           <p>No audit records match the current filters.</p>

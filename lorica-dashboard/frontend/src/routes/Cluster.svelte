@@ -472,7 +472,7 @@
       is shown to Operators and above.
     </p>
   {:else if loading}
-    <p class="muted">Loading the fleet…</p>
+    <p class="loading">Loading the fleet...</p>
   {:else if loadError}
     <p class="error-text">{loadError}</p>
   {:else if nodes.length === 0}

@@ -467,7 +467,7 @@
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading certificates...</p>
   {:else if certificates.length === 0}
     <div class="empty-state">
       <p>No certificates configured yet.</p>

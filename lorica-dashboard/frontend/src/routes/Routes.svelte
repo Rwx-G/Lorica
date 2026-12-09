@@ -269,7 +269,7 @@
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading routes...</p>
   {:else if routes.length === 0 && routesLoadFailed}
     <!-- The banner above says why; "no routes" would be a claim. -->
   {:else if routes.length === 0}

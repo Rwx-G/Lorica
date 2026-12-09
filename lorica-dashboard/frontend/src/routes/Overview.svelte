@@ -338,7 +338,7 @@
   {#if error}
     <div class="error-banner">{error}</div>
   {:else if loading}
-    <p class="loading">Loading dashboard...</p>
+    <p class="loading">Loading the overview...</p>
   {:else}
     {#if failedList.length > 0}
       <div class="error-banner">

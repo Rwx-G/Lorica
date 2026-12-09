@@ -452,7 +452,7 @@
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading logs...</p>
   {:else if entries.length === 0 && !error}
     <div class="empty-state">
       <p>No log entries yet. Logs appear when requests are proxied.</p>

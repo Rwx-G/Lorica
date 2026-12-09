@@ -278,7 +278,7 @@
 {/if}
 
 {#if loading}
-  <p class="loading">Loading...</p>
+  <p class="loading">Loading stream logs...</p>
 {:else if entries.length === 0 && !error}
   <div class="empty-state">
     <p>No stream log entries. A row is written when a stream connection or UDP session ends, or is refused.</p>

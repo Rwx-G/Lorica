@@ -445,7 +445,7 @@
       {/if}
 
       {#if aclsLoading && acls.length === 0}
-        <p class="settings-hint">Loading ACLs...</p>
+        <p class="loading">Loading ACLs...</p>
       {:else if acls.length === 0}
         <p class="acl-empty">
           No ACL rules yet. Without at least one pattern, no

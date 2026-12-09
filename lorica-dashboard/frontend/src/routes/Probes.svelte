@@ -344,7 +344,7 @@
       <div class="modal modal-wide" role="document">
         <h3>Probe History - {historyProbe.method} {historyProbe.path}</h3>
         {#if historyLoading}
-          <p class="loading">Loading...</p>
+          <p class="loading">Loading the probe history...</p>
         {:else if historyError}
           <div class="error-banner">History not loaded: {historyError}</div>
         {:else if historyResults.length === 0}
