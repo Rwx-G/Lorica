@@ -395,7 +395,8 @@ fn test_ca_pem() -> String {
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Lorica Issuer Test CA");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key = rcgen::KeyPair::generate().expect("test setup: CA key");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: CA key");
     params
         .self_signed(&key)
         .expect("test setup: CA self-signs")

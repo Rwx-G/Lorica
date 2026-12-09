@@ -322,7 +322,7 @@ mod tests {
     }
 
     fn issue(name: &str) -> Issued {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = CertificateParams::new(vec![name.into()])
             .unwrap()
             .self_signed(&key)

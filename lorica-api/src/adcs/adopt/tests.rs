@@ -67,7 +67,8 @@ fn ca_params(name: &str) -> rcgen::CertificateParams {
 }
 
 fn root(name: &str) -> Ca {
-    let key = rcgen::KeyPair::generate().expect("test setup: root key");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: root key");
     let params = ca_params(name);
     let cert = params.self_signed(&key).expect("test setup: root");
     Ca {
@@ -142,7 +143,8 @@ fn leaf(
     names: &[&str],
     template: TemplateExtension,
 ) -> (String, String) {
-    let key = rcgen::KeyPair::generate().expect("test setup: leaf key");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: leaf key");
     let mut params = rcgen::CertificateParams::new(
         names
             .iter()

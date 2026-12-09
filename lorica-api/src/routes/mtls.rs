@@ -262,7 +262,7 @@ mod tests {
             .distinguished_name
             .push(rcgen::DnType::CommonName, "Test CA");
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let key = rcgen::KeyPair::generate().expect("test setup");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup");
         let cert = params.self_signed(&key).expect("test setup");
         cert.pem()
     }
@@ -384,7 +384,7 @@ mod tests {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, cn);
-        let key = rcgen::KeyPair::generate().expect("test setup");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup");
         let cert = match parent {
             Some(parent) => params.signed_by(&key, parent),
             None => params.self_signed(&key),

@@ -2697,6 +2697,17 @@ async fn test_generate_self_signed_certificate() {
         1
     );
 
+    // The key is P-256 whatever rcgen's default is: 0.14.12 moved
+    // `KeyPair::generate` to P-384 in a patch release.
+    let stored = state
+        .store
+        .lock()
+        .await
+        .list_certificates()
+        .expect("test setup");
+    let key = rcgen::KeyPair::from_pem(&stored[0].key_pem).expect("stored key parses");
+    assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+
     // Verify detail contains valid PEM
     let cert_id = json["data"]["certificates"][0]["id"]
         .as_str()

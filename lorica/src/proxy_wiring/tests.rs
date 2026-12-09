@@ -3037,7 +3037,7 @@ fn mtls_test_ca(cn: &str) -> MtlsTestCa {
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, cn);
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pem = params.self_signed(&key).unwrap().pem();
     MtlsTestCa {
         pem,
@@ -3091,7 +3091,7 @@ fn client_digest_full(
             *second,
         );
     }
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let der = params.signed_by(&key, &ca.issuer).unwrap().der().to_vec();
     let (peer_organizations, serial) =
         lorica_core::utils::tls::get_organizations_serial_bytes(&der).unwrap();

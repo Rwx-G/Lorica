@@ -276,7 +276,8 @@ mod tests {
 
     /// A stored client certificate `CLIENT_CERT_ID`, and its leaf's DER.
     fn client_certificate() -> (lorica_config::models::Certificate, Vec<u8>) {
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let cert = rcgen::CertificateParams::new(vec!["client.example.test".to_string()])
             .expect("test setup: params")
             .self_signed(&key)

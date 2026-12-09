@@ -44,7 +44,8 @@ struct Identity {
 /// A self-signed certificate for `127.0.0.1`. `subject` tells two of
 /// them apart, so one is never taken for the issuer of the other.
 fn self_signed(subject: &str) -> Identity {
-    let key: rcgen::KeyPair = rcgen::KeyPair::generate().expect("test setup: key");
+    let key: rcgen::KeyPair =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
     let mut params: rcgen::CertificateParams = rcgen::CertificateParams::default();
     params.subject_alt_names = vec![rcgen::SanType::IpAddress(Ipv4Addr::LOCALHOST.into())];
     params

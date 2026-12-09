@@ -596,7 +596,8 @@ mod tests {
             .distinguished_name
             .push(rcgen::DnType::CommonName, "Lorica JWKS Test CA");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_key = rcgen::KeyPair::generate().expect("test setup: CA key");
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test setup: CA key");
         let ca_cert = ca_params
             .self_signed(&ca_key)
             .expect("test setup: CA self-signs");
@@ -611,7 +612,8 @@ mod tests {
         leaf_params.subject_alt_names = vec![rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(
             127, 0, 0, 1,
         )))];
-        let leaf_key = rcgen::KeyPair::generate().expect("test setup: leaf key");
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test setup: leaf key");
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), &ca_key)
             .expect("test setup: issuer from CA");
         let leaf_cert = leaf_params

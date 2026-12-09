@@ -322,8 +322,8 @@ fn generate_self_signed(validity_days: i64) -> Result<(String, String), Manageme
         not_after.day() as u8,
     );
 
-    let key_pair: KeyPair =
-        KeyPair::generate().map_err(|e| ManagementTlsError::Generate(e.to_string()))?;
+    let key_pair: KeyPair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| ManagementTlsError::Generate(e.to_string()))?;
     let cert = params
         .self_signed(&key_pair)
         .map_err(|e| ManagementTlsError::Generate(e.to_string()))?;
@@ -430,6 +430,15 @@ mod tests {
         // provider; the binary installs aws-lc-rs at startup, tests do it
         // here.
         let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    /// The management key is P-256 whatever rcgen's default is: 0.14.12
+    /// moved `KeyPair::generate` to P-384 in a patch release.
+    #[test]
+    fn the_generated_management_key_is_p256() {
+        let (_cert, key_pem) = generate_self_signed(SELF_SIGNED_VALIDITY_DAYS).expect("generate");
+        let key = rcgen::KeyPair::from_pem(&key_pem).expect("generated key parses");
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
     }
 
     #[test]

@@ -101,7 +101,8 @@ fn generate_csr(domains: &[String]) -> Result<(Vec<u8>, String), AcmeError> {
     let mut params = rcgen::CertificateParams::new(domains.to_vec())
         .map_err(|e| AcmeError::Csr(e.to_string()))?;
     params.distinguished_name = rcgen::DistinguishedName::new();
-    let private_key = rcgen::KeyPair::generate().map_err(|e| AcmeError::Csr(e.to_string()))?;
+    let private_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| AcmeError::Csr(e.to_string()))?;
     let csr = params
         .serialize_request(&private_key)
         .map_err(|e| AcmeError::Csr(e.to_string()))?;
@@ -596,6 +597,15 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// An ACME certificate's key is P-256 whatever rcgen's default is:
+    /// 0.14.12 moved `KeyPair::generate` to P-384 in a patch release.
+    #[test]
+    fn a_csr_key_is_p256() {
+        let (_csr, key_pem) = generate_csr(&["example.com".to_string()]).expect("csr");
+        let key = rcgen::KeyPair::from_pem(&key_pem).expect("generated key parses");
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+    }
 
     /// Creates the first record, refuses every later one, and remembers
     /// what it was asked to delete.

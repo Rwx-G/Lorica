@@ -89,7 +89,7 @@ fn build_ca(cn: &str) -> (rcgen::Certificate, rcgen::Issuer<'static, KeyPair>, S
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, cn);
     params.distinguished_name = dn;
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let pem = cert.pem();
     let issuer = rcgen::Issuer::new(params, key);
@@ -109,7 +109,7 @@ fn sign_cert(
         dn.push(DnType::OrganizationName, o);
     }
     params.distinguished_name = dn;
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.signed_by(&key, issuer).unwrap();
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));

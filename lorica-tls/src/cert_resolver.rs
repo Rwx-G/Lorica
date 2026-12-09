@@ -1233,7 +1233,8 @@ mod tests {
     }
 
     fn ip_cert(domain: &str, dns: &[&str], ips: &[IpAddr], not_after_epoch: i64) -> IpCert {
-        let key: rcgen::KeyPair = rcgen::KeyPair::generate().expect("test setup: key");
+        let key: rcgen::KeyPair =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let mut params: rcgen::CertificateParams = rcgen::CertificateParams::new(
             dns.iter()
                 .map(|d: &&str| d.to_string())

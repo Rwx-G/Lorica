@@ -78,7 +78,7 @@ impl Pki {
     fn new() -> Pki {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.self_signed(&key).unwrap();
         Pki {
             ca_der: cert.der().clone(),
@@ -88,7 +88,7 @@ impl Pki {
 
     /// A stored certificate row `id` for `name`, and its leaf's DER.
     fn row(&self, id: &str, name: &str) -> (Certificate, CertificateDer<'static>) {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = CertificateParams::new(vec![name.to_string()])
             .unwrap()
             .signed_by(&key, &self.issuer)

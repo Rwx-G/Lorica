@@ -44,7 +44,8 @@ fn make_self_signed_pem(cn: &str) -> (String, String) {
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, cn);
     params.distinguished_name = dn;
-    let key = KeyPair::generate().expect("rcgen::KeyPair::generate");
+    let key =
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("rcgen::KeyPair::generate");
     let cert = params.self_signed(&key).expect("rcgen self_signed");
     (cert.pem(), key.serialize_pem())
 }

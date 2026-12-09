@@ -307,7 +307,8 @@ mod tests {
     /// tells two servers apart, so one is never taken for the issuer of
     /// the other.
     fn server_named(subject: &str) -> Server {
-        let key: KeyPair = KeyPair::generate().expect("test setup: key");
+        let key: KeyPair =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let mut params: CertificateParams =
             CertificateParams::new(vec![SERVER_NAME.into()]).expect("test setup: params");
         params.distinguished_name.push(DnType::CommonName, subject);

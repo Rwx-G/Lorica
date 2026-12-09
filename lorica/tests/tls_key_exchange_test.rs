@@ -50,7 +50,8 @@ fn init_crypto() {
 /// for [`HOST`], and that certificate as the only root a client needs.
 async fn listener() -> (SocketAddr, RootCertStore) {
     init_crypto();
-    let key: KeyPair = KeyPair::generate().expect("test setup: key");
+    let key: KeyPair =
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
     let cert: rcgen::Certificate = CertificateParams::new(vec![HOST.to_string()])
         .expect("test setup: params")
         .self_signed(&key)

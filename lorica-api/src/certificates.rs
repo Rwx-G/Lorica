@@ -967,7 +967,7 @@ pub async fn generate_self_signed(
         .map_err(|e| ApiError::Internal(format!("failed to create cert params: {e}")))?;
     params.is_ca = rcgen::IsCa::NoCa;
 
-    let key_pair = rcgen::KeyPair::generate()
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| ApiError::Internal(format!("failed to generate key pair: {e}")))?;
 
     let cert = params
@@ -1244,7 +1244,8 @@ mod download_tests {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, " #web.corp.example.org");
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let cert = params.self_signed(&key).expect("test setup: certificate");
         assert_eq!(
             subject_of(&cert.pem()),
@@ -1274,7 +1275,8 @@ mod download_tests {
                     .expect("test setup: v6"),
             ),
         ]);
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let pem: String = params
             .self_signed(&key)
             .expect("test setup: certificate")
@@ -1306,7 +1308,8 @@ mod download_tests {
         params.subject_alt_names.push(rcgen::SanType::IpAddress(
             "::ffff:192.0.2.10".parse().expect("test setup: mapped"),
         ));
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let pem: String = params
             .self_signed(&key)
             .expect("test setup: certificate")
@@ -1337,7 +1340,8 @@ mod download_tests {
     fn refresh_derived_metadata_follows_the_leaf() {
         let params = rcgen::CertificateParams::new(vec!["fresh.example.com".to_string()])
             .expect("test setup: params");
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let pem = params.self_signed(&key).expect("test setup: cert").pem();
         let now = Utc::now();
         let mut row = lorica_config::models::Certificate {
