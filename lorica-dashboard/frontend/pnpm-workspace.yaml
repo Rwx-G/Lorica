@@ -4,3 +4,9 @@
 # future resolution from sliding back under.
 overrides:
   postcss: '>=8.5.10'
+
+# A version is resolved only once it has been public for a day (in
+# minutes), so a hijacked release that its registry pulls within hours
+# never reaches the lockfile. pnpm 11 and later apply the same cutoff by
+# default and refuse a lockfile that breaks it.
+minimumReleaseAge: 1440
