@@ -4,12 +4,12 @@
     type NotificationConfigResponse,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
-  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { validateUrl } from '../../lib/validators';
   import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
   import { ALERT_TYPE_CHOICES, choiceSelected, mergeAlertTypes } from '../../lib/alert-types';
   import Icon from '../Icon.svelte';
+  import Modal from '../Modal.svelte';
 
   let {
     notifications = $bindable([]),
@@ -25,9 +25,6 @@
     toggleSection: (key: string) => void;
     onReload: () => Promise<void>;
   } = $props();
-
-  // Names the open dialog after its title (aria-labelledby).
-  const dialogTitleId = $props.id();
 
   // Notification form state
   let showNotifForm = $state(false);
@@ -290,113 +287,110 @@
 
 <!-- Notification form modal -->
 {#if showNotifForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showNotifForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showNotifForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
-    <div class="settings-dialog" role="document">
-      <h3 id={dialogTitleId}>{notifEditing ? 'Edit' : 'New'} Notification Channel</h3>
-      <div class="settings-form-row">
-        <label for="notif-channel">Channel</label>
-        <select id="notif-channel" bind:value={notifChannel}>
-          <option value="email">Email (SMTP)</option>
-          <option value="webhook">Webhook (HTTP)</option>
-          <option value="slack">Slack</option>
-        </select>
-      </div>
-      <div class="settings-form-row">
-        <label for="notif-enabled">
-          <input id="notif-enabled" type="checkbox" bind:checked={notifEnabled} />
-          Enabled
-        </label>
-      </div>
+  <Modal title={`${notifEditing ? 'Edit' : 'New'} Notification Channel`} onrequestclose={() => (showNotifForm = false)}>
+    <div class="settings-form-row">
+      <label for="notif-channel">Channel</label>
+      <select id="notif-channel" bind:value={notifChannel}>
+        <option value="email">Email (SMTP)</option>
+        <option value="webhook">Webhook (HTTP)</option>
+        <option value="slack">Slack</option>
+      </select>
+    </div>
+    <div class="settings-form-row">
+      <label for="notif-enabled">
+        <input id="notif-enabled" type="checkbox" bind:checked={notifEnabled} />
+        Enabled
+      </label>
+    </div>
 
-      {#if notifChannel === 'email'}
-        <fieldset class="settings-fieldset">
-          <legend>SMTP server</legend>
-          <div class="settings-form-row">
-            <label for="notif-smtp-host">SMTP host <span class="settings-required">*</span></label>
-            <input id="notif-smtp-host" type="text" bind:value={notifSmtpHost} placeholder="smtp.example.com" required />
-          </div>
-          <div class="settings-form-row">
-            <label for="notif-smtp-encryption">Encryption</label>
-            <select id="notif-smtp-encryption" bind:value={notifSmtpEncryption}>
-              <option value="starttls">STARTTLS (port 587)</option>
-              <option value="tls">Implicit TLS / SMTPS (port 465)</option>
-              <option value="none">None (plaintext, port 25)</option>
-            </select>
-            <span class="settings-form-hint">
-              {#if notifSmtpEncryption === 'none'}
-                Plaintext SMTP for LAN relays (Postfix, sendmail, mailhog). Never use over an untrusted network.
-              {:else if notifSmtpEncryption === 'tls'}
-                Implicit TLS from the start of the connection.
-              {:else}
-                Start plaintext then upgrade to TLS via STARTTLS.
-              {/if}
-            </span>
-          </div>
-          <div class="settings-form-row">
-            <label for="notif-smtp-port">SMTP port</label>
-            <input id="notif-smtp-port" type="number" bind:value={notifSmtpPort} placeholder="587" min="1" max="65535" />
-            <span class="settings-form-hint">Leave at the default for the selected encryption (587 / 465 / 25) unless your relay uses a custom port.</span>
-          </div>
-          <div class="settings-form-row">
-            <label for="notif-smtp-user">Username</label>
-            <input id="notif-smtp-user" type="text" bind:value={notifSmtpUsername} placeholder="user@example.com" />
-          </div>
-          <div class="settings-form-row">
-            <label for="notif-smtp-pass">Password</label>
-            <input id="notif-smtp-pass" type="password" bind:value={notifSmtpPassword} placeholder={notifEditing ? 'Leave empty to keep current' : ''} />
-          </div>
-        </fieldset>
-        <fieldset class="settings-fieldset">
-          <legend>Addresses</legend>
-          <div class="settings-form-row">
-            <label for="notif-from">From <span class="settings-required">*</span></label>
-            <input id="notif-from" type="email" bind:value={notifFromAddress} placeholder="noreply@example.com" required />
-          </div>
-          <div class="settings-form-row">
-            <label for="notif-to">To <span class="settings-required">*</span></label>
-            <input id="notif-to" type="email" bind:value={notifToAddress} placeholder="admin@example.com" required />
-          </div>
-        </fieldset>
-      {:else}
-        <div class="settings-form-row">
-          <label for="notif-url">URL <span class="settings-required">*</span></label>
-          <input id="notif-url" type="url" bind:value={notifUrl} placeholder={notifEditing ? 'Leave empty to keep current' : (notifChannel === 'slack' ? 'https://hooks.slack.com/services/T.../B.../xxx' : 'https://example.com/webhook')} required={!notifEditing} onblur={checkNotifUrl} oninput={checkNotifUrl} />
-          {#if notifUrlError}<span class="field-error" role="alert">{notifUrlError}</span>{/if}
-        </div>
-        {#if notifChannel === 'webhook'}
-          <div class="settings-form-row">
-            <label for="notif-auth">Authorization header</label>
-            <input id="notif-auth" type="text" bind:value={notifAuthHeader} placeholder={notifEditing ? 'Leave empty to keep current' : 'Bearer your-token'} onblur={checkNotifAuthHeader} oninput={checkNotifAuthHeader} />
-            {#if notifAuthHeaderError}<span class="field-error" role="alert">{notifAuthHeaderError}</span>{/if}
-            <span class="settings-form-hint">Optional - sent as Authorization header</span>
-          </div>
-        {/if}
-      {/if}
-
+    {#if notifChannel === 'email'}
       <fieldset class="settings-fieldset">
-        <legend>Alert types</legend>
-        <div class="settings-alert-select-all">
-          <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(true)}>Select all</button>
-          <span class="settings-separator">|</span>
-          <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(false)}>None</button>
+        <legend>SMTP server</legend>
+        <div class="settings-form-row">
+          <label for="notif-smtp-host">SMTP host <span class="settings-required">*</span></label>
+          <input id="notif-smtp-host" type="text" bind:value={notifSmtpHost} placeholder="smtp.example.com" required />
         </div>
-        <div class="settings-alert-checkboxes">
-          {#each ALERT_TYPE_CHOICES as choice (choice.label)}
-            <label><input type="checkbox" bind:checked={notifAlerts[choice.label]} /> {choice.label}</label>
-          {/each}
+        <div class="settings-form-row">
+          <label for="notif-smtp-encryption">Encryption</label>
+          <select id="notif-smtp-encryption" bind:value={notifSmtpEncryption}>
+            <option value="starttls">STARTTLS (port 587)</option>
+            <option value="tls">Implicit TLS / SMTPS (port 465)</option>
+            <option value="none">None (plaintext, port 25)</option>
+          </select>
+          <span class="settings-form-hint">
+            {#if notifSmtpEncryption === 'none'}
+              Plaintext SMTP for LAN relays (Postfix, sendmail, mailhog). Never use over an untrusted network.
+            {:else if notifSmtpEncryption === 'tls'}
+              Implicit TLS from the start of the connection.
+            {:else}
+              Start plaintext then upgrade to TLS via STARTTLS.
+            {/if}
+          </span>
+        </div>
+        <div class="settings-form-row">
+          <label for="notif-smtp-port">SMTP port</label>
+          <input id="notif-smtp-port" type="number" bind:value={notifSmtpPort} placeholder="587" min="1" max="65535" />
+          <span class="settings-form-hint">Leave at the default for the selected encryption (587 / 465 / 25) unless your relay uses a custom port.</span>
+        </div>
+        <div class="settings-form-row">
+          <label for="notif-smtp-user">Username</label>
+          <input id="notif-smtp-user" type="text" bind:value={notifSmtpUsername} placeholder="user@example.com" />
+        </div>
+        <div class="settings-form-row">
+          <label for="notif-smtp-pass">Password</label>
+          <input id="notif-smtp-pass" type="password" bind:value={notifSmtpPassword} placeholder={notifEditing ? 'Leave empty to keep current' : ''} />
         </div>
       </fieldset>
-      {#if notifError}
-        <div class="settings-form-error">{notifError}</div>
-      {/if}
-      <div class="settings-dialog-actions">
-        <button class="btn btn-cancel" onclick={() => showNotifForm = false}>Cancel</button>
-        <button class="btn btn-primary" onclick={saveNotification} disabled={notifSaving}>
-          {notifSaving ? 'Saving...' : notifEditing ? 'Update' : 'Create'}
-        </button>
+      <fieldset class="settings-fieldset">
+        <legend>Addresses</legend>
+        <div class="settings-form-row">
+          <label for="notif-from">From <span class="settings-required">*</span></label>
+          <input id="notif-from" type="email" bind:value={notifFromAddress} placeholder="noreply@example.com" required />
+        </div>
+        <div class="settings-form-row">
+          <label for="notif-to">To <span class="settings-required">*</span></label>
+          <input id="notif-to" type="email" bind:value={notifToAddress} placeholder="admin@example.com" required />
+        </div>
+      </fieldset>
+    {:else}
+      <div class="settings-form-row">
+        <label for="notif-url">URL <span class="settings-required">*</span></label>
+        <input id="notif-url" type="url" bind:value={notifUrl} placeholder={notifEditing ? 'Leave empty to keep current' : (notifChannel === 'slack' ? 'https://hooks.slack.com/services/T.../B.../xxx' : 'https://example.com/webhook')} required={!notifEditing} onblur={checkNotifUrl} oninput={checkNotifUrl} />
+        {#if notifUrlError}<span class="field-error" role="alert">{notifUrlError}</span>{/if}
       </div>
+      {#if notifChannel === 'webhook'}
+        <div class="settings-form-row">
+          <label for="notif-auth">Authorization header</label>
+          <input id="notif-auth" type="text" bind:value={notifAuthHeader} placeholder={notifEditing ? 'Leave empty to keep current' : 'Bearer your-token'} onblur={checkNotifAuthHeader} oninput={checkNotifAuthHeader} />
+          {#if notifAuthHeaderError}<span class="field-error" role="alert">{notifAuthHeaderError}</span>{/if}
+          <span class="settings-form-hint">Optional - sent as Authorization header</span>
+        </div>
+      {/if}
+    {/if}
+
+    <fieldset class="settings-fieldset">
+      <legend>Alert types</legend>
+      <div class="settings-alert-select-all">
+        <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(true)}>Select all</button>
+        <span class="settings-separator">|</span>
+        <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(false)}>None</button>
+      </div>
+      <div class="settings-alert-checkboxes">
+        {#each ALERT_TYPE_CHOICES as choice (choice.label)}
+          <label><input type="checkbox" bind:checked={notifAlerts[choice.label]} /> {choice.label}</label>
+        {/each}
+      </div>
+    </fieldset>
+    {#if notifError}
+      <div class="settings-form-error">{notifError}</div>
+    {/if}
+    <div class="settings-dialog-actions">
+      <button class="btn btn-cancel" onclick={() => showNotifForm = false}>Cancel</button>
+      <button class="btn btn-primary" onclick={saveNotification} disabled={notifSaving}>
+        {notifSaving ? 'Saving...' : notifEditing ? 'Update' : 'Create'}
+      </button>
     </div>
-  </div>
+  </Modal>
 {/if}
 
 <!-- Delete notification confirm -->

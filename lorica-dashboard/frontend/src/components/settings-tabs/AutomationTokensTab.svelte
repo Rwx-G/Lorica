@@ -90,10 +90,10 @@
     type AutomationTokenResponse,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
-  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { formatDateTime } from '../../lib/format';
   import { isSuperAdmin } from '../../lib/auth';
+  import Modal from '../Modal.svelte';
 
   interface Props {
     expanded: boolean;
@@ -101,9 +101,6 @@
   }
 
   let { expanded, toggleSection }: Props = $props();
-
-  // Names the open dialog after its title (aria-labelledby).
-  const dialogTitleId = $props.id();
 
   let tokens = $state<AutomationTokenResponse[]>([]);
   let loading = $state(false);
@@ -349,145 +346,132 @@
 
 <!-- Create form -->
 {#if showForm}
-  <div
-    class="settings-overlay"
-    onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }}
-    onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby={dialogTitleId}
-    tabindex="-1"
-    {@attach modalFocus}
-  >
-    <div class="settings-dialog" role="document">
-      <h3 id={dialogTitleId}>New Automation Token</h3>
+  <Modal title="New Automation Token" onrequestclose={() => (showForm = false)}>
+    <div class="settings-form-row">
+      <label for="automation-token-name">Name <span class="settings-required">*</span></label>
+      <input
+        id="automation-token-name"
+        type="text"
+        bind:value={formName}
+        placeholder="e.g. ci pipeline"
+        autocomplete="off"
+        spellcheck="false"
+      />
+    </div>
 
+    <fieldset class="settings-form-row">
+      <legend>Scopes <span class="settings-required">*</span></legend>
+      {#each ALL_SCOPES as scope (scope.value)}
+        <label class="toggle-cell">
+          <input
+            type="checkbox"
+            checked={formScopes.includes(scope.value)}
+            onchange={() => toggleScope(scope.value)}
+          />
+          <span>{scope.label}</span>
+        </label>
+      {/each}
+    </fieldset>
+
+    <!--
+      A hint and never a block: the automation plane accepts a token
+      spanning two tiers, and only lorica-mcp refuses one.
+    -->
+    {#if formTier.tier !== null && formTier.offending.length === 0}
+      <p class="settings-hint" data-testid="mcp-tier-hint">
+        MCP tier: <strong>{formTier.tier}</strong>. lorica-mcp serves a token carrying
+        these scopes as its {formTier.tier} tier.
+      </p>
+    {:else if formTier.tier !== null}
+      <p class="tier-warning" role="status" data-testid="mcp-tier-warning">
+        These scopes span more than one MCP tier: {formTier.anchoring.join(', ')}
+        {formTier.anchoring.length === 1 ? 'makes' : 'make'} it the {formTier.tier} tier,
+        which does not allow {formTier.offending.join(', ')}. The automation plane
+        accepts this token, but it cannot start lorica-mcp; mint one token per tier
+        to use it there.
+      </p>
+    {/if}
+
+    {#if carriesGrants(formScopes)}
       <div class="settings-form-row">
-        <label for="automation-token-name">Name <span class="settings-required">*</span></label>
-        <input
-          id="automation-token-name"
-          type="text"
-          bind:value={formName}
-          placeholder="e.g. ci pipeline"
+        <label for="automation-token-hostnames">
+          Allowed hostnames <span class="settings-required">*</span>
+        </label>
+        <textarea
+          id="automation-token-hostnames"
+          rows="3"
+          bind:value={formHostnames}
+          placeholder="api.example.com&#10;*.preview.example.com"
           autocomplete="off"
           spellcheck="false"
-        />
-      </div>
-
-      <fieldset class="settings-form-row">
-        <legend>Scopes <span class="settings-required">*</span></legend>
-        {#each ALL_SCOPES as scope (scope.value)}
-          <label class="toggle-cell">
-            <input
-              type="checkbox"
-              checked={formScopes.includes(scope.value)}
-              onchange={() => toggleScope(scope.value)}
-            />
-            <span>{scope.label}</span>
-          </label>
-        {/each}
-      </fieldset>
-
-      <!--
-        A hint and never a block: the automation plane accepts a token
-        spanning two tiers, and only lorica-mcp refuses one.
-      -->
-      {#if formTier.tier !== null && formTier.offending.length === 0}
-        <p class="settings-hint" data-testid="mcp-tier-hint">
-          MCP tier: <strong>{formTier.tier}</strong>. lorica-mcp serves a token carrying
-          these scopes as its {formTier.tier} tier.
-        </p>
-      {:else if formTier.tier !== null}
-        <p class="tier-warning" role="status" data-testid="mcp-tier-warning">
-          These scopes span more than one MCP tier: {formTier.anchoring.join(', ')}
-          {formTier.anchoring.length === 1 ? 'makes' : 'make'} it the {formTier.tier} tier,
-          which does not allow {formTier.offending.join(', ')}. The automation plane
-          accepts this token, but it cannot start lorica-mcp; mint one token per tier
-          to use it there.
-        </p>
-      {/if}
-
-      {#if carriesGrants(formScopes)}
-        <div class="settings-form-row">
-          <label for="automation-token-hostnames">
-            Allowed hostnames <span class="settings-required">*</span>
-          </label>
-          <textarea
-            id="automation-token-hostnames"
-            rows="3"
-            bind:value={formHostnames}
-            placeholder="api.example.com&#10;*.preview.example.com"
-            autocomplete="off"
-            spellcheck="false"
-          ></textarea>
-          <span class="settings-hint">
-            One per line. An exact name, or a single leading <code>*.</code> wildcard
-            covering one label, the way a certificate wildcard reads.
-          </span>
-        </div>
-
-        <div class="settings-form-row">
-          <label for="automation-token-cidrs">
-            Allowed backend CIDRs <span class="settings-required">*</span>
-          </label>
-          <textarea
-            id="automation-token-cidrs"
-            rows="2"
-            bind:value={formBackendCidrs}
-            placeholder="10.0.0.0/8"
-            autocomplete="off"
-            spellcheck="false"
-          ></textarea>
-          <span class="settings-hint">
-            One per line. An empty list admits no address: there is no node-wide
-            default to fall back on.
-          </span>
-        </div>
-      {:else}
-        <p class="settings-hint">
-          Hostname and backend grants: not applicable. None of the selected scopes
-          reaches a path that reads them, so the token carries none.
-        </p>
-      {/if}
-
-      <div class="settings-form-row">
-        <label for="automation-token-lifetime">Lifetime (days)</label>
-        <input
-          id="automation-token-lifetime"
-          type="text"
-          inputmode="numeric"
-          bind:value={formLifetimeDays}
-          placeholder="365"
-          autocomplete="off"
-        />
-        <span class="settings-hint">Leave empty for the default.</span>
-      </div>
-
-      <div class="settings-form-row">
-        <label for="automation-token-max-ttl">Environment TTL ceiling (seconds)</label>
-        <input
-          id="automation-token-max-ttl"
-          type="text"
-          inputmode="numeric"
-          bind:value={formMaxTtlSeconds}
-          placeholder="604800"
-          autocomplete="off"
-        />
+        ></textarea>
         <span class="settings-hint">
-          The longest lifetime an environment this token creates may request.
-          Leave empty for the default.
+          One per line. An exact name, or a single leading <code>*.</code> wildcard
+          covering one label, the way a certificate wildcard reads.
         </span>
-        {#if formError}<span class="field-error" role="alert">{formError}</span>{/if}
       </div>
 
-      <div class="settings-dialog-actions">
-        <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
-        <button class="btn btn-primary" onclick={create} disabled={saving}>
-          {saving ? 'Creating...' : 'Create'}
-        </button>
+      <div class="settings-form-row">
+        <label for="automation-token-cidrs">
+          Allowed backend CIDRs <span class="settings-required">*</span>
+        </label>
+        <textarea
+          id="automation-token-cidrs"
+          rows="2"
+          bind:value={formBackendCidrs}
+          placeholder="10.0.0.0/8"
+          autocomplete="off"
+          spellcheck="false"
+        ></textarea>
+        <span class="settings-hint">
+          One per line. An empty list admits no address: there is no node-wide
+          default to fall back on.
+        </span>
       </div>
+    {:else}
+      <p class="settings-hint">
+        Hostname and backend grants: not applicable. None of the selected scopes
+        reaches a path that reads them, so the token carries none.
+      </p>
+    {/if}
+
+    <div class="settings-form-row">
+      <label for="automation-token-lifetime">Lifetime (days)</label>
+      <input
+        id="automation-token-lifetime"
+        type="text"
+        inputmode="numeric"
+        bind:value={formLifetimeDays}
+        placeholder="365"
+        autocomplete="off"
+      />
+      <span class="settings-hint">Leave empty for the default.</span>
     </div>
-  </div>
+
+    <div class="settings-form-row">
+      <label for="automation-token-max-ttl">Environment TTL ceiling (seconds)</label>
+      <input
+        id="automation-token-max-ttl"
+        type="text"
+        inputmode="numeric"
+        bind:value={formMaxTtlSeconds}
+        placeholder="604800"
+        autocomplete="off"
+      />
+      <span class="settings-hint">
+        The longest lifetime an environment this token creates may request.
+        Leave empty for the default.
+      </span>
+      {#if formError}<span class="field-error" role="alert">{formError}</span>{/if}
+    </div>
+
+    <div class="settings-dialog-actions">
+      <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
+      <button class="btn btn-primary" onclick={create} disabled={saving}>
+        {saving ? 'Creating...' : 'Create'}
+      </button>
+    </div>
+  </Modal>
 {/if}
 
 <!--
@@ -497,23 +481,20 @@
   credential they just created. Only the explicit button closes it.
 -->
 {#if mintedToken !== null}
-  <div class="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="minted-token-title" tabindex="-1" {@attach modalFocus}>
-    <div class="settings-dialog" role="document">
-      <h3 id="minted-token-title">Copy this token now</h3>
-      <p class="warning" role="alert">
-        This is the only time this token will be shown. Lorica stores a hash of
-        it and cannot display it again. If you lose it, revoke this token and
-        create another.
-      </p>
-      <pre class="token" data-testid="minted-token">{mintedToken}</pre>
-      <div class="settings-dialog-actions">
-        <button class="btn btn-cancel" onclick={copyToken}>
-          {copied ? 'Copied' : 'Copy'}
-        </button>
-        <button class="btn btn-primary" onclick={dismissToken}>I have saved it</button>
-      </div>
+  <Modal title="Copy this token now" closeOnEscape={false} closeOnBackdrop={false} onrequestclose={dismissToken}>
+    <p class="warning" role="alert">
+      This is the only time this token will be shown. Lorica stores a hash of
+      it and cannot display it again. If you lose it, revoke this token and
+      create another.
+    </p>
+    <pre class="token" data-testid="minted-token">{mintedToken}</pre>
+    <div class="settings-dialog-actions">
+      <button class="btn btn-cancel" onclick={copyToken}>
+        {copied ? 'Copied' : 'Copy'}
+      </button>
+      <button class="btn btn-primary" onclick={dismissToken}>I have saved it</button>
     </div>
-  </div>
+  </Modal>
 {/if}
 
 <!-- Revoke confirm -->

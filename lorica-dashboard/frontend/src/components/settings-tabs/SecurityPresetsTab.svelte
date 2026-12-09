@@ -6,11 +6,11 @@
     type SecurityHeaderPreset,
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
-  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { validateHeadersMapText } from '../../lib/validators';
   import { isSuperAdmin } from '../../lib/auth';
   import Icon from '../Icon.svelte';
+  import Modal from '../Modal.svelte';
 
   interface Props {
     customPresets: SecurityHeaderPreset[];
@@ -29,9 +29,6 @@
     toggleSection,
     onSaved,
   }: Props = $props();
-
-  // Names the open dialog after its title (aria-labelledby).
-  const dialogTitleId = $props.id();
 
   /** A preset's headers as one line, the way the table lists them. */
   function describeHeaders(headers: Record<string, string>): string {
@@ -218,30 +215,27 @@
 
 <!-- Preset form modal -->
 {#if showPresetForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showPresetForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showPresetForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
-    <div class="settings-dialog" role="document">
-      <h3 id={dialogTitleId}>{presetEditing !== null ? 'Edit' : 'New'} Security Header Preset</h3>
-      <div class="settings-form-row">
-        <label for="preset-name">Preset name <span class="settings-required">*</span></label>
-        <input id="preset-name" type="text" bind:value={presetName} placeholder="e.g. my-api-preset" onblur={checkPresetName} oninput={checkPresetName} />
-        {#if presetNameError}<span class="field-error" role="alert">{presetNameError}</span>{/if}
-      </div>
-      <div class="settings-form-row">
-        <label for="preset-headers">Headers (one per line, Key=Value) <span class="settings-required">*</span></label>
-        <textarea id="preset-headers" bind:value={presetHeaders} rows="6" placeholder="X-Frame-Options=DENY&#10;X-Content-Type-Options=nosniff&#10;Referrer-Policy=no-referrer" onblur={checkPresetHeaders} oninput={checkPresetHeaders}></textarea>
-        {#if presetHeadersError}<span class="field-error" role="alert">{presetHeadersError}</span>{/if}
-      </div>
-      {#if presetError}
-        <div class="settings-form-error">{presetError}</div>
-      {/if}
-      <div class="settings-dialog-actions">
-        <button class="btn btn-cancel" onclick={() => showPresetForm = false}>Cancel</button>
-        <button class="btn btn-primary" onclick={savePreset} disabled={presetSaving || presetNameError !== null || presetHeadersError !== null}>
-          {presetSaving ? 'Saving...' : presetEditing !== null ? 'Update' : 'Create'}
-        </button>
-      </div>
+  <Modal title={`${presetEditing !== null ? 'Edit' : 'New'} Security Header Preset`} onrequestclose={() => (showPresetForm = false)}>
+    <div class="settings-form-row">
+      <label for="preset-name">Preset name <span class="settings-required">*</span></label>
+      <input id="preset-name" type="text" bind:value={presetName} placeholder="e.g. my-api-preset" onblur={checkPresetName} oninput={checkPresetName} />
+      {#if presetNameError}<span class="field-error" role="alert">{presetNameError}</span>{/if}
     </div>
-  </div>
+    <div class="settings-form-row">
+      <label for="preset-headers">Headers (one per line, Key=Value) <span class="settings-required">*</span></label>
+      <textarea id="preset-headers" bind:value={presetHeaders} rows="6" placeholder="X-Frame-Options=DENY&#10;X-Content-Type-Options=nosniff&#10;Referrer-Policy=no-referrer" onblur={checkPresetHeaders} oninput={checkPresetHeaders}></textarea>
+      {#if presetHeadersError}<span class="field-error" role="alert">{presetHeadersError}</span>{/if}
+    </div>
+    {#if presetError}
+      <div class="settings-form-error">{presetError}</div>
+    {/if}
+    <div class="settings-dialog-actions">
+      <button class="btn btn-cancel" onclick={() => showPresetForm = false}>Cancel</button>
+      <button class="btn btn-primary" onclick={savePreset} disabled={presetSaving || presetNameError !== null || presetHeadersError !== null}>
+        {presetSaving ? 'Saving...' : presetEditing !== null ? 'Update' : 'Create'}
+      </button>
+    </div>
+  </Modal>
 {/if}
 
 <!-- Delete preset confirm -->

@@ -13,8 +13,8 @@
   import { showToast } from '../../lib/toast';
   import { formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
-  import { modalFocus } from '../../lib/modal-focus';
   import Icon from '../Icon.svelte';
+  import Modal from '../Modal.svelte';
 
   /** The policy the server applies where a password is set. */
   interface PasswordPolicy {
@@ -57,9 +57,6 @@
     dirty = false,
     onSave = () => {},
   }: Props = $props();
-
-  // Names the open dialog after its title (aria-labelledby).
-  const dialogTitleId = $props.id();
 
   // The server's ceiling is a fixed 128 bytes (`password_policy.rs`);
   // the floor is the schema's, with a UI fallback before it loads.
@@ -419,18 +416,8 @@
 </section>
 
 {#if resetTarget !== null}
-  <div
-    class="settings-overlay"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby={dialogTitleId}
-    tabindex="-1"
-    onclick={(e) => { if (e.target === e.currentTarget) resetTarget = null; }}
-    onkeydown={(e) => { if (e.key === 'Escape') resetTarget = null; }}
-    {@attach modalFocus}
-  >
-    <form class="settings-dialog" onsubmit={submitReset}>
-      <h3 id={dialogTitleId}>Reset password for {resetTarget.username}</h3>
+  <Modal title={`Reset password for ${resetTarget.username}`} onrequestclose={() => (resetTarget = null)}>
+    <form onsubmit={submitReset}>
       <p class="hint">
         They will be forced to choose a new password on their next
         login, and every active session of theirs is logged out now.
@@ -455,7 +442,7 @@
         <button type="submit" class="btn btn-primary">Reset password</button>
       </div>
     </form>
-  </div>
+  </Modal>
 {/if}
 
 {#if pendingRole !== null}

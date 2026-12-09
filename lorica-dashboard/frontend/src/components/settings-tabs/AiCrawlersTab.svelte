@@ -21,10 +21,10 @@
     type CrawlerEditState,
   } from '../../lib/ai-crawlers';
   import ConfirmDialog from '../ConfirmDialog.svelte';
-  import { modalFocus } from '../../lib/modal-focus';
   import { showToast } from '../../lib/toast';
   import { canWrite } from '../../lib/auth';
   import Icon from '../Icon.svelte';
+  import Modal from '../Modal.svelte';
 
   /** The two global settings this section edits beside the registry. */
   interface AiCrawlerPolicyForm {
@@ -54,9 +54,6 @@
     dirty = false,
     onSave = () => {},
   }: Props = $props();
-
-  // Names the open dialog after its title (aria-labelledby).
-  const dialogTitleId = $props.id();
 
   // The choices the server publishes, so a fallback it gains is offered
   // here; before the schema loads, the stored value is the only one.
@@ -369,81 +366,77 @@
 
 <!-- Create / edit form modal -->
 {#if showForm}
-  <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
-    <div class="settings-dialog" role="document">
-      <h3 id={dialogTitleId}>{editingId !== null ? 'Edit' : 'New'} Custom Crawler</h3>
-
-      <div class="settings-form-row">
-        <label for="crawler-name">Name <span class="settings-required">*</span></label>
-        <input id="crawler-name" type="text" bind:value={edit.name} placeholder="e.g. MyCorpBot" autocomplete="off" spellcheck="false" />
-      </div>
-
-      <div class="settings-form-row">
-        <label for="crawler-ua">User-Agent pattern <span class="settings-required">*</span></label>
-        <input id="crawler-ua" type="text" bind:value={edit.user_agent_pattern} placeholder="e.g. MyCorpBot/1\.0" autocomplete="off" spellcheck="false" />
-        <span class="settings-hint">Rust <code>regex</code> syntax. Must not collide with a baseline (built-in) UA.</span>
-        {#if formError}<span class="field-error" role="alert">{formError}</span>{/if}
-      </div>
-
-      <div class="settings-form-row">
-        <label for="crawler-kind">Verification</label>
-        <select id="crawler-kind" bind:value={edit.kind}>
-          <option value="ua_only">UA only (no network check)</option>
-          <option value="rdns">rDNS (forward-confirmed reverse DNS)</option>
-          <option value="ip_ranges">IP ranges (published CIDRs)</option>
-        </select>
-        <span class="settings-hint">{verificationKindTooltip(edit.kind)}</span>
-      </div>
-
-      {#if edit.kind === 'rdns'}
-        <div class="settings-form-row">
-          <label for="crawler-suffixes">rDNS suffixes</label>
-          <textarea id="crawler-suffixes" rows="3" bind:value={edit.suffixes} placeholder="googlebot.com&#10;search.msn.com" autocomplete="off" spellcheck="false"></textarea>
-          <span class="settings-hint">One suffix per line (or comma-separated). The client PTR must end with one of these and resolve back to the same IP.</span>
-        </div>
-      {:else if edit.kind === 'ip_ranges'}
-        <div class="settings-form-row">
-          <label for="crawler-cidrs">IP ranges (CIDR)</label>
-          <textarea id="crawler-cidrs" rows="3" bind:value={edit.cidrs} placeholder="203.0.113.0/24&#10;2001:db8::/32" autocomplete="off" spellcheck="false"></textarea>
-          <span class="settings-hint">One CIDR per line (or comma-separated). Max 64 entries.</span>
-        </div>
-      {/if}
-
-      <div class="settings-form-row">
-        <label class="toggle-cell">
-          <input type="checkbox" bind:checked={edit.enabled} />
-          <span>Enabled</span>
-        </label>
-      </div>
-
-      <div class="settings-form-row test-block">
-        <label for="crawler-test-ua">Test pattern against a sample UA</label>
-        <div class="test-row">
-          <input id="crawler-test-ua" type="text" bind:value={testUa} placeholder="Paste a User-Agent string" autocomplete="off" spellcheck="false" />
-          <button type="button" class="btn btn-secondary" onclick={runTest} disabled={testLoading}>{testLoading ? 'Testing...' : 'Test'}</button>
-        </div>
-        {#if testError}<span class="field-error" role="alert">{testError}</span>{/if}
-        {#if testResult}
-          {#if testResult.matched_crawler}
-            <span class="settings-hint test-result">
-              Matched: {testResult.matched_crawler} ; Verification: {testResult.verification_kind ? verificationKindLabel(testResult.verification_kind) : 'none'}
-            </span>
-            <span class="settings-hint test-result-note">
-              Policy depends on the route; test from a route's Protection tab to see the applied policy.
-            </span>
-          {:else}
-            <!-- The server's note for no match says the same words; it is added only when it says more. -->
-            <span class="settings-hint test-result">No AI bot match{testResult.note && testResult.note !== 'No AI bot match' ? ` - ${testResult.note}` : ''}</span>
-          {/if}
-        {/if}
-      </div>
-
-      <div class="settings-dialog-actions">
-        <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
-        <button class="btn btn-primary" onclick={save} disabled={saving}>{saving ? 'Saving...' : editingId !== null ? 'Update' : 'Create'}</button>
-      </div>
+  <Modal title={`${editingId !== null ? 'Edit' : 'New'} Custom Crawler`} onrequestclose={() => (showForm = false)}>
+    <div class="settings-form-row">
+      <label for="crawler-name">Name <span class="settings-required">*</span></label>
+      <input id="crawler-name" type="text" bind:value={edit.name} placeholder="e.g. MyCorpBot" autocomplete="off" spellcheck="false" />
     </div>
-  </div>
+
+    <div class="settings-form-row">
+      <label for="crawler-ua">User-Agent pattern <span class="settings-required">*</span></label>
+      <input id="crawler-ua" type="text" bind:value={edit.user_agent_pattern} placeholder="e.g. MyCorpBot/1\.0" autocomplete="off" spellcheck="false" />
+      <span class="settings-hint">Rust <code>regex</code> syntax. Must not collide with a baseline (built-in) UA.</span>
+      {#if formError}<span class="field-error" role="alert">{formError}</span>{/if}
+    </div>
+
+    <div class="settings-form-row">
+      <label for="crawler-kind">Verification</label>
+      <select id="crawler-kind" bind:value={edit.kind}>
+        <option value="ua_only">UA only (no network check)</option>
+        <option value="rdns">rDNS (forward-confirmed reverse DNS)</option>
+        <option value="ip_ranges">IP ranges (published CIDRs)</option>
+      </select>
+      <span class="settings-hint">{verificationKindTooltip(edit.kind)}</span>
+    </div>
+
+    {#if edit.kind === 'rdns'}
+      <div class="settings-form-row">
+        <label for="crawler-suffixes">rDNS suffixes</label>
+        <textarea id="crawler-suffixes" rows="3" bind:value={edit.suffixes} placeholder="googlebot.com&#10;search.msn.com" autocomplete="off" spellcheck="false"></textarea>
+        <span class="settings-hint">One suffix per line (or comma-separated). The client PTR must end with one of these and resolve back to the same IP.</span>
+      </div>
+    {:else if edit.kind === 'ip_ranges'}
+      <div class="settings-form-row">
+        <label for="crawler-cidrs">IP ranges (CIDR)</label>
+        <textarea id="crawler-cidrs" rows="3" bind:value={edit.cidrs} placeholder="203.0.113.0/24&#10;2001:db8::/32" autocomplete="off" spellcheck="false"></textarea>
+        <span class="settings-hint">One CIDR per line (or comma-separated). Max 64 entries.</span>
+      </div>
+    {/if}
+
+    <div class="settings-form-row">
+      <label class="toggle-cell">
+        <input type="checkbox" bind:checked={edit.enabled} />
+        <span>Enabled</span>
+      </label>
+    </div>
+
+    <div class="settings-form-row test-block">
+      <label for="crawler-test-ua">Test pattern against a sample UA</label>
+      <div class="test-row">
+        <input id="crawler-test-ua" type="text" bind:value={testUa} placeholder="Paste a User-Agent string" autocomplete="off" spellcheck="false" />
+        <button type="button" class="btn btn-secondary" onclick={runTest} disabled={testLoading}>{testLoading ? 'Testing...' : 'Test'}</button>
+      </div>
+      {#if testError}<span class="field-error" role="alert">{testError}</span>{/if}
+      {#if testResult}
+        {#if testResult.matched_crawler}
+          <span class="settings-hint test-result">
+            Matched: {testResult.matched_crawler} ; Verification: {testResult.verification_kind ? verificationKindLabel(testResult.verification_kind) : 'none'}
+          </span>
+          <span class="settings-hint test-result-note">
+            Policy depends on the route; test from a route's Protection tab to see the applied policy.
+          </span>
+        {:else}
+          <!-- The server's note for no match says the same words; it is added only when it says more. -->
+          <span class="settings-hint test-result">No AI bot match{testResult.note && testResult.note !== 'No AI bot match' ? ` - ${testResult.note}` : ''}</span>
+        {/if}
+      {/if}
+    </div>
+
+    <div class="settings-dialog-actions">
+      <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
+      <button class="btn btn-primary" onclick={save} disabled={saving}>{saving ? 'Saving...' : editingId !== null ? 'Update' : 'Create'}</button>
+    </div>
+  </Modal>
 {/if}
 
 <!-- Delete confirm -->
