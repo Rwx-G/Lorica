@@ -40,6 +40,7 @@ export function sanitizeFilenameFromHeader(
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
+import { get } from 'svelte/store';
 import type {
   ClusterNodeResponse,
   ClusterStatus,
@@ -246,10 +247,14 @@ async function request<T>(
 
   // Session expired or invalid - back to the sign-in screen, which
   // says why. A wrong current password on a password change is a 400,
-  // so a typo there does not land here.
+  // so a typo there does not land here. Only a session the dashboard
+  // held can expire: the `/auth/me` probe of a first visit answers 401
+  // too, and must leave the sign-in screen as it is.
   if (res.status === 401 && path !== '/auth/login') {
     const { auth } = await import('./auth');
-    auth.set({ status: 'unauthenticated', reason: 'expired' });
+    if (get(auth).status !== 'unauthenticated') {
+      auth.set({ status: 'unauthenticated', reason: 'expired' });
+    }
     return {
       error: { code: 'unauthorized', message: 'Session expired. Please sign in again.', status: 401 },
     };

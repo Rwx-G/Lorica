@@ -43,6 +43,22 @@ describe('the shell', () => {
     expect(get(auth).status).toBe('must_change_password');
   });
 
+  it('a first visit, with no session to restore, signs in without saying a session expired', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 401,
+        statusText: 'Unauthorized',
+        json: () => Promise.resolve({ error: { code: 'unauthorized', message: 'unauthorized: no session' } }),
+      }),
+    );
+    render(App);
+    await waitFor(() => expect(screen.getByText('Sign in to your dashboard')).toBeInTheDocument());
+    expect(screen.queryByText(/session expired/i)).not.toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
   it('a refresh with a live session restores the dashboard', async () => {
     vi.spyOn(api, 'getMe').mockResolvedValue({ data: me(false) });
     render(App);

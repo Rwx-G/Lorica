@@ -15,6 +15,8 @@ Author: Rwx-G
 
 ### Fixed
 
+- **Opening the dashboard without a session no longer says the session expired.** Since 1.11.0 the sign-in screen of a first visit, or of a browser that never signed in, read "Your session expired": the check for a session to restore answers 401 when there is none, and every 401 was taken for an expiry. Only a session the dashboard held is now said to have expired.
+
 ### Removed
 
 ### Security
