@@ -47,6 +47,7 @@ Author: Rwx-G
 ### Security
 
 - **`serde_json` 1.0.157**, for RUSTSEC-2026-0650 (a crafted JSON document overflows the stack of the parser that reads it into an untyped value, bypassing its nesting limit, which kills the process), RUSTSEC-2026-0649 and RUSTSEC-2026-0659. The first needs `serde_json`'s `raw_value` feature, which `axum` turns on for the whole build. `pin-project-lite` moves from the yanked 0.2.18 to 0.2.19.
+- **A copy of the database no longer holds a working session.** The `sessions` table stored each session id exactly as the session cookie carries it, so anyone who could read `lorica.db` (a backup, a copied file) could sign in as any user who had a session open, the SuperAdmin included, until that session expired. It now stores the SHA-256 of the id, and each request hashes the cookie it carries to find its session. **Upgrading signs every user out once**: SQLite cannot hash the stored ids, so the upgrade deletes them. Schema migration 82: in a fleet, upgrade the followers first and the control plane last (`docs/cluster.md`, "Running a Mixed-Version Fleet"). Affected releases: 1.0.0 to 1.11.0.
 
 ## [1.11.0] - 2026-12-04
 

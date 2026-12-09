@@ -209,6 +209,7 @@ const MIGRATIONS: &[Migration] = &[
     (79, migrate_stream_sla),
     (80, migrate_subscribe_stream_observability_alerts),
     (81, migrate_route_compression_settings),
+    (82, migrate_sessions_keyed_by_hash),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -1959,6 +1960,17 @@ fn migrate_route_compression_settings(conn: &Connection) -> rusqlite::Result<()>
     Ok(())
 }
 
+/// Version 82: `sessions.id` holds the SHA-256 of the cookie value from
+/// now on (backlog #96). SQLite has no SHA-256 to rewrite the existing
+/// rows with, and a raw id left in place would stay a working cookie
+/// for whoever reads the file, so every session is deleted and each
+/// user signs in once more after the upgrade. The column keeps its name
+/// and type, so a binary from before this version still reads and
+/// writes the table after a downgrade.
+fn migrate_sessions_keyed_by_hash(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("DELETE FROM sessions;")
+}
+
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
 /// which the matchers no longer let cover one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3126,6 +3138,44 @@ mod migration_tests {
     /// A stream and a link written with the 12.1 columns only read back,
     /// once migration 75 has run (twice), as `Stream::new` builds them:
     /// the column defaults are the model's.
+    /// A session row written before migration 82 carries the raw cookie
+    /// value as its id, which a read of the file would turn into a
+    /// working cookie: the migration leaves none behind, and a session
+    /// saved after it is kept.
+    #[test]
+    fn migration_82_leaves_no_session_written_before_it() {
+        use crate::models::Role;
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        let now = chrono::Utc::now();
+        let later = now + chrono::Duration::minutes(30);
+        store
+            .save_session(
+                "raw-cookie-value",
+                "user-1",
+                "admin",
+                Role::SuperAdmin,
+                &now,
+                &later,
+            )
+            .expect("test setup: a pre-82 row");
+        for _ in 0..2 {
+            migrate_sessions_keyed_by_hash(&store.conn).expect("migration 82 runs");
+        }
+        assert!(store.load_all_sessions().expect("rows").is_empty());
+
+        store
+            .save_session(
+                "hashed-key",
+                "user-1",
+                "admin",
+                Role::SuperAdmin,
+                &now,
+                &later,
+            )
+            .expect("a post-82 row");
+        assert_eq!(store.load_all_sessions().expect("rows").len(), 1);
+    }
+
     #[test]
     fn a_stream_stored_before_migration_75_reads_with_the_model_defaults() {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");

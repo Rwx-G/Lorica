@@ -97,6 +97,7 @@ Internet  -->  [ Stream listeners (TCP, UDP), opened per stream ]  -->  Stream b
 |--------|-----------|--------|
 | Certificate key theft | AES-256-GCM encryption for private keys in SQLite | Implemented |
 | Database tampering | WAL mode, file permissions (0600 on key files) | Implemented |
+| Session theft from a copy of the database | Since 1.11.1 the `sessions` table stores the SHA-256 of each session id and every lookup hashes the presented cookie, so a backup or a copied `lorica.db` yields no cookie a browser could replay | Implemented |
 | Config exfiltration | Export requires auth, TOML export sanitizes keys | Implemented |
 | Log data leakage | Access logs, WAF events, stream rows and the audit trail are persisted in `access-log.db` under the data directory (the unit's `UMask=0077`), each bounded by its retention setting, and read through the management API by role; the audit trail stores payload hashes, never payloads. The log sinks send the same rows off the node by an operator's choice (`docs/security/hardening-guide.md`, "Log Export and Capture Sinks") | Implemented |
 

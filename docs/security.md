@@ -67,6 +67,12 @@ dashboard (Story 8.3):
 - Sessions carry the role at login; any role change, disable, or
   admin password reset invalidates every session of the target user
   immediately (no stale-privilege window).
+- **The database holds no usable session (since 1.11.1).** The
+  `sessions` table stores the SHA-256 of each session id, never the id
+  the cookie carries, and every lookup hashes the cookie it is given,
+  so a backup or a copy of `lorica.db` opens no session. The upgrade
+  to 1.11.1 deletes the sessions stored before it, so every user signs
+  in once more.
 - Login rejects disabled accounts with the same generic message and
   post-verification timing as a wrong password (no account
   enumeration oracle).

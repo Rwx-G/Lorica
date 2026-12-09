@@ -348,8 +348,7 @@ Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 ### Session Management
 
 - Sessions use **HTTP-only** cookies (not accessible via JavaScript)
-- Sessions are stored in-memory (cleared on restart)
-- No session persistence across restarts by design (forces re-authentication)
+- Sessions are persisted in `lorica.db` and survive a restart. Since 1.11.1 the database holds the SHA-256 of each session id, never the id the cookie carries, so a backup or a copied database file opens no session
 - Sessions end after 30 minutes without activity. Since 1.11.0 the dashboard's background polling does not count as activity (it marks those requests `X-Lorica-Background: 1`), so a tab left open signs out
 
 ## 4. WAF Configuration

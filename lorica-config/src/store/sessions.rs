@@ -3,6 +3,12 @@
 //! Covers the dashboard auth session table created in migration 019
 //! plus the indexes added later on `expires_at` and `user_id` to keep
 //! the GC tick and per-user cleanup queries off a full-table scan.
+//!
+//! The `id` column holds the key the session store derives from the
+//! cookie value (a SHA-256, `lorica_api::middleware::auth`), never the
+//! cookie value itself, so a read of this table opens no session. Every
+//! `key` parameter below is that derived key. Rows written before the
+//! hashing were deleted by migration 82.
 
 use std::str::FromStr;
 
@@ -18,7 +24,7 @@ impl ConfigStore {
     /// Save a session to the database (insert or replace).
     pub fn save_session(
         &self,
-        id: &str,
+        key: &str,
         user_id: &str,
         username: &str,
         role: Role,
@@ -29,7 +35,7 @@ impl ConfigStore {
             "INSERT OR REPLACE INTO sessions (id, user_id, username, role, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                id,
+                key,
                 user_id,
                 username,
                 role.as_str(),
@@ -40,19 +46,19 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Get a session by ID. Returns None if not found. An
+    /// Get a session by key. Returns None if not found. An
     /// unparseable `role` value is an error, not a default: the
     /// caller treats it as "no session" and the user re-logs in.
     #[allow(clippy::type_complexity)]
     pub fn get_session(
         &self,
-        id: &str,
+        key: &str,
     ) -> Result<Option<(String, String, Role, DateTime<Utc>, DateTime<Utc>)>> {
         let result = self
             .conn
             .query_row(
                 "SELECT user_id, username, role, created_at, expires_at FROM sessions WHERE id = ?1",
-                params![id],
+                params![key],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -79,30 +85,26 @@ impl ConfigStore {
     }
 
     /// Update the expires_at timestamp of a session.
-    pub fn update_session_expiry(&self, id: &str, expires_at: &DateTime<Utc>) -> Result<()> {
+    pub fn update_session_expiry(&self, key: &str, expires_at: &DateTime<Utc>) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET expires_at = ?1 WHERE id = ?2",
-            params![expires_at.to_rfc3339(), id],
+            params![expires_at.to_rfc3339(), key],
         )?;
         Ok(())
     }
 
-    /// Delete a session by ID.
-    pub fn delete_session(&self, id: &str) -> Result<()> {
+    /// Delete a session by key.
+    pub fn delete_session(&self, key: &str) -> Result<()> {
         self.conn
-            .execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+            .execute("DELETE FROM sessions WHERE id = ?1", params![key])?;
         Ok(())
     }
 
-    /// Delete all sessions for a user except the given session ID.
-    pub fn delete_sessions_for_user_except(
-        &self,
-        user_id: &str,
-        except_session_id: &str,
-    ) -> Result<()> {
+    /// Delete all sessions for a user except the one under `except_key`.
+    pub fn delete_sessions_for_user_except(&self, user_id: &str, except_key: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM sessions WHERE user_id = ?1 AND id != ?2",
-            params![user_id, except_session_id],
+            params![user_id, except_key],
         )?;
         Ok(())
     }
@@ -128,7 +130,8 @@ impl ConfigStore {
         Ok(count)
     }
 
-    /// Load all non-expired sessions from the database. Rows with an
+    /// Load all non-expired sessions from the database, each led by its
+    /// key. Rows with an
     /// unparseable `role` are skipped (the user re-logs in) rather
     /// than failing the whole startup rehydration.
     #[allow(clippy::type_complexity)]
@@ -152,14 +155,14 @@ impl ConfigStore {
 
         let mut sessions = Vec::new();
         for row in rows {
-            let (id, user_id, username, role_str, created_str, expires_str) = row?;
+            let (key, user_id, username, role_str, created_str, expires_str) = row?;
             let Ok(role) = Role::from_str(&role_str) else {
-                tracing::warn!(session_id = %id, role = %role_str, "skipping session with invalid role");
+                tracing::warn!(session_key = %key, role = %role_str, "skipping session with invalid role");
                 continue;
             };
             let created_at = parse_datetime(&created_str)?;
             let expires_at = parse_datetime(&expires_str)?;
-            sessions.push((id, user_id, username, role, created_at, expires_at));
+            sessions.push((key, user_id, username, role, created_at, expires_at));
         }
         Ok(sessions)
     }

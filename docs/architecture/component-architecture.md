@@ -69,7 +69,7 @@
 
 **Key Interfaces:**
 - Management listener (localhost:9443), serving the dashboard SPA and the `/api/v1/*` endpoints. Contract: `lorica-api/openapi.yaml`
-- Auth middleware for that plane: session-based, argon2 password hashing, sessions persisted in the `sessions` table (SQLite is the source of truth, the in-memory map is a cache rebuilt at startup) with a 30-minute sliding expiry
+- Auth middleware for that plane: session-based, argon2 password hashing, sessions persisted in the `sessions` table (SQLite is the source of truth, the in-memory map is a cache rebuilt at startup; both keyed by the SHA-256 of the session id) with a 30-minute sliding expiry
 - Automation listener (v1.8.0, opt-in via `--automation-listen`): its own socket and accept loop, a mandatory source-CIDR allowlist enforced at TCP accept before the TLS handshake, pre-authentication budgets shared with the cluster enrollment listener, scoped bearer tokens or GitLab OIDC ID tokens, a per-path scope gate, and its own audit layer. Contract: `lorica-api/openapi-automation.yaml`. The two planes share no credential: a session cookie is never read there
 - Log export sinks (`src/log_sinks/`): syslog RFC 5424 and, under the `otel` feature, OTLP logs, each fed by a bounded drop-and-count queue off the request path. Ships access logs, WAF events, audit entries and captures, per-kind toggles in `GlobalSettings`
 - TLS: the automation listener reuses the management plane's certificate material, so one node presents one identity
