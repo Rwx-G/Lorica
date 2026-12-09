@@ -329,6 +329,23 @@ pub(crate) fn upstream_forwarded_for(req: &lorica_http::RequestHeader, peer: &st
     value
 }
 
+/// The one `Cookie` field line sent upstream when the request carried
+/// several, as HTTP/2 allows (RFC 9113 section 8.2.3): every line, in
+/// order, joined with `"; "`. `None` when there is at most one line,
+/// which is forwarded as it is.
+///
+/// Joined as bytes: a cookie value may hold obs-text, and reading each
+/// line through `to_str` dropped such a line from the merge.
+pub(crate) fn merged_cookie_field(req: &lorica_http::RequestHeader) -> Option<Vec<u8>> {
+    let lines: Vec<&[u8]> = req
+        .headers
+        .get_all("cookie")
+        .iter()
+        .map(|line| line.as_bytes())
+        .collect();
+    (lines.len() > 1).then(|| lines.join(&b"; "[..]))
+}
+
 /// The scheme `X-Forwarded-Proto` names in `req`. The caller reads it
 /// under the same rule as `X-Forwarded-For`,
 /// `filters::forwarded_for_is_trusted`: only from a socket peer in

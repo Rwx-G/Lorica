@@ -1947,6 +1947,24 @@ fn a_stored_header_value_the_proxy_cannot_send_is_skipped_not_panicked_on() {
     assert!(request.headers.get("x-note").is_none());
 }
 
+#[test]
+fn a_single_cookie_line_is_left_as_it_is() {
+    assert_eq!(merged_cookie_field(&request_with("Cookie", &[])), None);
+    let req = request_with("Cookie", &[b"a=1; b=2"]);
+    assert_eq!(merged_cookie_field(&req), None);
+}
+
+/// A line outside ASCII is a valid field line and joins the merge as
+/// its bytes, in its place.
+#[test]
+fn every_cookie_line_is_merged_in_order_bytes_included() {
+    let req = request_with("Cookie", &[b"a=1", b"name=caf\xc3\xa9", b"b=\xe9", b"c=3"]);
+    assert_eq!(
+        merged_cookie_field(&req).as_deref(),
+        Some(&b"a=1; name=caf\xc3\xa9; b=\xe9; c=3"[..])
+    );
+}
+
 /// The scheme a direct connection from `peer` reports, read under the
 /// rule `resolve_client_ip` applies (`forwarded_for_trusted_from`).
 fn forwarded_proto_from(peer: &str, lines: &[&[u8]]) -> Option<&'static str> {

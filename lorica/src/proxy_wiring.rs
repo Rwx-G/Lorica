@@ -300,9 +300,9 @@ pub mod helpers;
 // (canary_e2e_test, mtls_e2e_test).
 pub(crate) use helpers::{
     cache_vary_for_request, cors_allow_origin, downstream_ssl_digest, extract_host,
-    forwarded_client, forwarded_proto, host_without_port, path_after_strip, pick_consistent_hash,
-    request_host, route_upstream_attempts, sanitize_html, upstream_forwarded_for, vary_covers,
-    ForwardedClient,
+    forwarded_client, forwarded_proto, host_without_port, merged_cookie_field, path_after_strip,
+    pick_consistent_hash, request_host, route_upstream_attempts, sanitize_html,
+    upstream_forwarded_for, vary_covers, ForwardedClient,
 };
 pub use helpers::{
     canary_bucket, evaluate_mtls, mtls_refusal_status, route_client_cert, HandshakeName,
@@ -2345,21 +2345,10 @@ impl ProxyHttp for LoricaProxy {
         }
 
         // Merge HTTP/2 split Cookie headers into a single HTTP/1.1 Cookie header.
-        // HTTP/2 allows multiple cookie headers (RFC 7540 section 8.1.2.5) but
         // HTTP/1.1 backends (especially PHP/Apache) may only read the first one.
-        {
-            let req = session.req_header();
-            let cookies: Vec<&str> = req
-                .headers
-                .get_all("cookie")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .collect();
-            if cookies.len() > 1 {
-                let merged = cookies.join("; ");
-                let _ = upstream_request.remove_header("cookie");
-                let _ = upstream_request.insert_header("Cookie", &merged);
-            }
+        if let Some(merged) = merged_cookie_field(session.req_header()) {
+            let _ = upstream_request.remove_header("cookie");
+            let _ = upstream_request.insert_header("Cookie", merged);
         }
 
         // Default proxy headers. X-Forwarded-For extends the chain with
