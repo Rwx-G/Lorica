@@ -4,7 +4,7 @@
   import { api, type LogEntry, type LogsQuery } from '../lib/api';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import NodeFilter from '../components/NodeFilter.svelte';
-  import StreamLogView from '../components/StreamLogView.svelte';
+  import StreamLogView, { STREAM_LOG_REFRESH_MS } from '../components/StreamLogView.svelte';
   import { canReadFleet, canWrite } from '../lib/auth';
   import { clusterStatus, nodeScope, type NodeScope } from '../lib/cluster';
   import { downloadFrom } from '../lib/download';
@@ -36,6 +36,9 @@
   let error = $state('');
   let loading = $state(true);
   let lastRefresh: Date | null = $state(null);
+  let streamLog: StreamLogView | undefined = $state();
+  let streamLastRefresh: Date | null = $state(null);
+  let streamEntriesSource: 'local' | 'fan-in' = $state('local');
   let showClearConfirm = $state(false);
 
   // Filters
@@ -89,6 +92,26 @@
     const now = new Date();
     exportTo = toDatetimeLocal(now);
     exportFrom = toDatetimeLocal(new Date(now.getTime() - 24 * 60 * 60 * 1000));
+  }
+
+  // The header's Refresh, Export and Clear act on whichever table is shown.
+  function refreshView() {
+    if (view === 'streams') streamLog?.refresh();
+    else void loadLogs();
+  }
+
+  function toggleExport() {
+    if (view === 'streams') {
+      streamLog?.toggleExport();
+      return;
+    }
+    if (!showExport) initExportDefaults();
+    showExport = !showExport;
+  }
+
+  function askClear() {
+    if (view === 'streams') streamLog?.askClear();
+    else showClearConfirm = true;
   }
 
   /** The status bounds of the status filter's choice, if it has any. */
@@ -341,32 +364,33 @@
         <button class="btn btn-secondary" class:active={view === 'streams'} aria-pressed={view === 'streams'} onclick={() => (view = 'streams')}>Streams</button>
       </div>
       <RefreshControl
-        lastRefresh={view === 'http' ? lastRefresh : null}
-        everyMs={POLL_INTERVAL_MS}
+        lastRefresh={view === 'http' ? lastRefresh : streamLastRefresh}
+        everyMs={view === 'http' ? POLL_INTERVAL_MS : STREAM_LOG_REFRESH_MS}
         pausable
         bind:auto={autoRefresh}
-        liveLabel={wsConnected ? 'Live (WebSocket)' : null}
-        onrefresh={view === 'http' ? () => void loadLogs() : undefined}
+        liveLabel={view === 'http' && wsConnected ? 'Live (WebSocket)' : null}
+        onrefresh={refreshView}
       />
-      {#if view === 'http'}
-        <!-- Export and Clear act on this node's own log, so they are
-             absent while the table shows followers' rows rather than
-             wired to a target other than the one displayed. -->
-        {#if entriesSource === 'local'}
-          <button
-            class="btn btn-secondary"
-            onclick={() => { if (!showExport) initExportDefaults(); showExport = !showExport; }}
-          >Export</button>
-          {#if $canWrite}
-            <button class="btn btn-danger" onclick={() => (showClearConfirm = true)}>Clear</button>
-          {/if}
+      <!-- Export and Clear act on this node's own log, so they are
+           absent while the table shows followers' rows rather than
+           wired to a target other than the one displayed. -->
+      {#if (view === 'http' ? entriesSource : streamEntriesSource) === 'local'}
+        <button class="btn btn-secondary" onclick={toggleExport}>Export</button>
+        {#if $canWrite}
+          <button class="btn btn-danger" onclick={askClear}>Clear</button>
         {/if}
       {/if}
     </div>
   </div>
 
   {#if view === 'streams'}
-    <StreamLogView initialStreamId={linkedStream} {autoRefresh} />
+    <StreamLogView
+      bind:this={streamLog}
+      bind:lastRefresh={streamLastRefresh}
+      bind:entriesSource={streamEntriesSource}
+      initialStreamId={linkedStream}
+      {autoRefresh}
+    />
   {:else}
 
   {#if showExport && entriesSource === 'local'}
