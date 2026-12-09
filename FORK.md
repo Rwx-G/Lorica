@@ -708,6 +708,29 @@ lives in.
   On an upstream sync, a hunk from `34bda86c` on is already on
   `aws-lc-rs`; a `ring` provider or digest in an older hunk becomes its
   `aws_lc_rs` counterpart, and a new `ring` dependency is not taken.
+- **`lorica-core`, the backend connector's CRL on every verifier
+  (v1.11.1).** Sites: `lorica-core/src/connectors/tls/rustls/mod.rs`
+  (`Verification`, `verifying_config`, `server_verifier`,
+  `DerivedConfigKey`, `TlsConnector::reload_crl`, `derive_config`, and
+  the body of `connect`), the `crl_file` of `ConnectorOptions` and the
+  `upstream_crl_file` of `ServerConf` it is read from. Upstream's
+  connector has no CRL. Lorica's reads `--upstream-crl-file`, reloads it
+  when its mtime changes (checked at most every 60 s, from `connect`),
+  and every verifier the connector builds carries it: its own
+  configuration, the one derived for a peer's own CA list or client
+  certificate, and the delegate of the custom verifier a peer gets with
+  the hostname check off or no SNI, where upstream builds each from the
+  roots alone. Until 1.11.1 only the connector's own configuration had
+  it, and a reload rebuilt that one without the connector's client
+  certificate. rustls refuses a certificate whose issuer no CRL in the
+  file covers (`UnknownStatusPolicy::Deny`), on every path alike. Tests:
+  `lorica-core/tests/tls_connector_verification.rs`, and the per-peer
+  CA cases in the connector's unit tests, since only the crate can build
+  a per-peer CA list (`WrappedX509::parsed`, test-only, in
+  `lorica-core/src/utils/tls/rustls.rs`); both drive the TLS backend of
+  `lorica-core/tests/utils/tls_backend.rs`. On an upstream sync, a
+  verifier or configuration an incoming hunk builds in `connect` goes
+  through `verifying_config` or `server_verifier`.
 
 ## Upstream sync record
 

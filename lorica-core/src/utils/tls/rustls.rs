@@ -158,6 +158,16 @@ where
         .1
 }
 
+// Lorica: ouroboros keeps `WrappedX509::new` private to this module, so
+// the backend connector's per-peer CA tests build their list through
+// this (FORK.md, the backend connector's CRL entry).
+#[cfg(test)]
+impl WrappedX509 {
+    pub(crate) fn parsed(raw_cert: Vec<u8>) -> Self {
+        WrappedX509::new(raw_cert, parse_x509)
+    }
+}
+
 impl Clone for CertKey {
     fn clone(&self) -> Self {
         CertKey {

@@ -25,9 +25,9 @@ use lorica_tls::http_client::{config_builder, crypto_provider};
 use lorica_tls::{
     load_ca_file_into_store, load_certs_and_key_files, load_crls_from_file,
     load_platform_certs_incl_env_into_store, CertificateDer, CertificateError,
-    ClientConfig as RusTlsClientConfig, DigitallySignedStruct, KeyLogFile, PrivateKeyDer,
-    RootCertStore, RusTlsError, ServerName, SignatureScheme, TlsConnector as RusTlsConnector,
-    UnixTime, WebPkiServerVerifier,
+    CertificateRevocationListDer, ClientConfig as RusTlsClientConfig, DigitallySignedStruct,
+    KeyLogFile, PrivateKeyDer, RootCertStore, RusTlsError, ServerName, SignatureScheme,
+    TlsConnector as RusTlsConnector, UnixTime, WebPkiServerVerifier,
 };
 
 // Uses custom certificate verification from rustls's 'danger' module.
@@ -58,14 +58,137 @@ impl Connector {
 const CRL_CHECK_INTERVAL_SECS: u64 = 60;
 
 pub struct TlsConnector {
-    config: ArcSwap<RusTlsClientConfig>,
+    /// Lorica: the current CRL generation (FORK.md, the backend
+    /// connector's CRL entry).
+    verification: ArcSwap<Verification>,
     ca_certs: Arc<RootCertStore>,
+    /// Lorica: the connector's own client certificate and key, which the
+    /// configuration a CRL reload rebuilds must keep.
+    client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     crl_file: Option<String>,
     debug_ssl_keylog: bool,
     /// Last known mtime of the CRL file, used for hot-reload detection.
     crl_mtime: std::sync::Mutex<Option<std::time::SystemTime>>,
     /// Last time we checked the CRL file for changes.
     last_crl_check: std::sync::Mutex<std::time::Instant>,
+}
+
+/// Lorica: one CRL generation. The CRLs and the connector's configuration
+/// built on them, swapped as one by a reload, so a connection never pairs
+/// the CRLs of one generation with the configuration of another.
+struct Verification {
+    crls: Vec<CertificateRevocationListDer<'static>>,
+    config: Arc<RusTlsClientConfig>,
+}
+
+impl Verification {
+    fn new(
+        ca_certs: &Arc<RootCertStore>,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+        client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+        debug_ssl_keylog: bool,
+    ) -> Result<Self> {
+        let mut config = verifying_config(ca_certs, &crls, client_auth)?;
+        if debug_ssl_keylog {
+            config.key_log = Arc::new(KeyLogFile::new());
+        }
+        Ok(Verification {
+            crls,
+            config: Arc::new(config),
+        })
+    }
+}
+
+/// Lorica: everything a configuration derived for a peer depends on.
+struct DerivedConfigKey {
+    peer_cas: Option<Vec<CertificateDer<'static>>>,
+    client_cert: Option<(Vec<CertificateDer<'static>>, Vec<u8>)>,
+    alpn: Option<Vec<Vec<u8>>>,
+    has_sni: bool,
+    verify_cert: bool,
+    verify_hostname: bool,
+}
+
+impl DerivedConfigKey {
+    /// The key of the configuration a connection to `peer` derives, or
+    /// `None` when it uses the connector's own.
+    fn of<P: Peer>(peer: &P, alpn_override: Option<&ALPN>) -> Result<Option<Self>> {
+        let peer_cas = match peer.get_ca() {
+            Some(ca_list) if ca_list.is_empty() => {
+                return Error::e_explain(InvalidCert, "per-peer CA list is empty")
+            }
+            Some(ca_list) => Some(ca_list.iter().map(CertificateDer::from).collect()),
+            None => None,
+        };
+        let client_cert = peer.get_client_cert_key().map(|key_arc| {
+            let chain = std::iter::once(key_arc.leaf())
+                .chain(key_arc.intermediates())
+                .map(CertificateDer::from)
+                .collect();
+            (chain, key_arc.key().clone())
+        });
+        let alpn = alpn_override
+            .or(peer.get_alpn())
+            .map(ALPN::to_wire_protocols);
+        // The test-only `rustls_no_verify` patch derives a configuration
+        // for any peer with a check off, as upstream's does.
+        let checks_off_in_test = cfg!(test) && (!peer.verify_cert() || !peer.verify_hostname());
+        if peer_cas.is_none() && client_cert.is_none() && alpn.is_none() && !checks_off_in_test {
+            return Ok(None);
+        }
+        Ok(Some(DerivedConfigKey {
+            peer_cas,
+            client_cert,
+            alpn,
+            has_sni: !peer.sni().is_empty(),
+            verify_cert: peer.verify_cert(),
+            verify_hostname: peer.verify_hostname(),
+        }))
+    }
+
+    /// Whether the configuration checks the certificate against the SNI.
+    fn checks_hostname(&self) -> bool {
+        self.has_sni && self.verify_cert && self.verify_hostname
+    }
+}
+
+/// Lorica: a configuration that verifies the server against `roots` and
+/// `crls`. Every verifying configuration of the connector starts here, so
+/// none leaves the CRL out; upstream builds the per-peer ones from the
+/// roots alone.
+fn verifying_config(
+    roots: &Arc<RootCertStore>,
+    crls: &[CertificateRevocationListDer<'static>],
+    client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+) -> Result<RusTlsClientConfig> {
+    // Without a CRL, the roots as upstream passes them: rustls' verifier
+    // builder refuses an empty root store, and a platform store with no
+    // certificate in it has always built a connector.
+    let builder = if crls.is_empty() {
+        config_builder().with_root_certificates(Arc::clone(roots))
+    } else {
+        config_builder().with_webpki_verifier(server_verifier(roots, crls)?)
+    };
+    match client_auth {
+        Some((certs, key)) => builder.with_client_auth_cert(certs, key).or_err(
+            InvalidCert,
+            "Failed to configure the client certificate and key",
+        ),
+        None => Ok(builder.with_no_client_auth()),
+    }
+}
+
+/// Lorica: the WebPKI verifier of `roots` and `crls`, for
+/// [`verifying_config`] and as the delegate of a
+/// [`CustomServerCertVerifier`].
+fn server_verifier(
+    roots: &Arc<RootCertStore>,
+    crls: &[CertificateRevocationListDer<'static>],
+) -> Result<Arc<WebPkiServerVerifier>> {
+    WebPkiServerVerifier::builder_with_provider(Arc::clone(roots), crypto_provider())
+        .with_crls(crls.iter().cloned())
+        .build()
+        .or_err(InvalidCert, "Failed to build WebPkiServerVerifier")
 }
 
 impl TlsConnector {
@@ -101,51 +224,34 @@ impl TlsConnector {
         };
 
         // Build TLS client config, optionally with CRL-based revocation checking
-        let ca_certs_arc = Arc::new(ca_certs.clone());
-        let builder = if let Some(crl_path) = options.as_ref().and_then(|o| o.crl_file.as_ref()) {
-            let crls = lorica_tls::load_crls_from_file(crl_path)?;
-            debug!("loaded {} CRL(s) from {}", crls.len(), crl_path);
-            let verifier =
-                WebPkiServerVerifier::builder_with_provider(ca_certs_arc, crypto_provider())
-                    .with_crls(crls)
-                    .build()
-                    .or_err(InvalidCert, "Failed to build server verifier with CRLs")?;
-            config_builder().with_webpki_verifier(verifier)
-        } else {
-            config_builder().with_root_certificates(ca_certs.clone())
-        };
-
-        let mut config = match certs_key {
-            Some((certs, key)) => {
-                match builder.with_client_auth_cert(certs.clone(), key.clone_key()) {
-                    Ok(config) => config,
-                    Err(err) => {
-                        // TODO: is there a viable alternative to the panic?
-                        // falling back to no client auth... does not seem to be reasonable.
-                        panic!("Failed to configure client auth cert/key. Error: {}", err);
-                    }
-                }
-            }
-            None => builder.with_no_client_auth(),
-        };
-
-        // Enable SSLKEYLOGFILE support for debugging TLS traffic
-        if let Some(options) = options.as_ref() {
-            if options.debug_ssl_keylog {
-                config.key_log = Arc::new(KeyLogFile::new());
-            }
-        }
-
         let crl_file = options.as_ref().and_then(|o| o.crl_file.clone());
+        let crls = match crl_file.as_ref() {
+            Some(crl_path) => {
+                let crls = load_crls_from_file(crl_path)?;
+                debug!("loaded {} CRL(s) from {}", crls.len(), crl_path);
+                crls
+            }
+            None => Vec::new(),
+        };
+        // Enable SSLKEYLOGFILE support for debugging TLS traffic
         let debug_ssl_keylog = options.as_ref().is_some_and(|o| o.debug_ssl_keylog);
+        let ca_certs = Arc::new(ca_certs);
+        let client_auth = certs_key
+            .as_ref()
+            .map(|(certs, key)| (certs.clone(), key.clone_key()));
+        // A client certificate the configuration refuses fails the build,
+        // where upstream panics.
+        let verification = Verification::new(&ca_certs, crls, certs_key, debug_ssl_keylog)?;
+
         let crl_mtime = crl_file
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()));
 
         Ok(Connector {
             ctx: Arc::new(TlsConnector {
-                config: ArcSwap::new(Arc::new(config)),
-                ca_certs: Arc::new(ca_certs),
+                verification: ArcSwap::new(Arc::new(verification)),
+                ca_certs,
+                client_auth,
                 crl_file,
                 debug_ssl_keylog,
                 crl_mtime: std::sync::Mutex::new(crl_mtime),
@@ -158,6 +264,10 @@ impl TlsConnector {
 impl TlsConnector {
     /// Reload the CRL from disk and rebuild the TLS client config.
     /// New connections will use the updated CRL; existing connections are unaffected.
+    ///
+    /// Lorica: the rebuilt configuration keeps the connector's client
+    /// certificate, and the configurations derived for peers and the
+    /// sessions they stored are dropped with the old CRLs.
     pub fn reload_crl(&self) -> Result<()> {
         let Some(ref crl_path) = self.crl_file else {
             return Ok(()); // No CRL configured, nothing to reload
@@ -166,23 +276,13 @@ impl TlsConnector {
         let crls = load_crls_from_file(crl_path)?;
         debug!("reloaded {} CRL(s) from {}", crls.len(), crl_path);
 
-        let verifier = WebPkiServerVerifier::builder_with_provider(
-            Arc::clone(&self.ca_certs),
-            crypto_provider(),
-        )
-        .with_crls(crls)
-        .build()
-        .or_err(InvalidCert, "Failed to rebuild server verifier with CRLs")?;
-
-        let mut new_config = config_builder()
-            .with_webpki_verifier(verifier)
-            .with_no_client_auth();
-
-        if self.debug_ssl_keylog {
-            new_config.key_log = Arc::new(KeyLogFile::new());
-        }
-
-        self.config.store(Arc::new(new_config));
+        let client_auth = self
+            .client_auth
+            .as_ref()
+            .map(|(certs, key)| (certs.clone(), key.clone_key()));
+        let verification =
+            Verification::new(&self.ca_certs, crls, client_auth, self.debug_ssl_keylog)?;
+        self.verification.store(Arc::new(verification));
 
         // Update stored mtime
         if let Ok(meta) = std::fs::metadata(crl_path) {
@@ -233,6 +333,94 @@ impl TlsConnector {
             log::warn!("CRL reload failed: {e}");
         }
     }
+
+    /// Lorica: the configuration for a connection, the connector's own or
+    /// one derived for `key` from the current CRL generation.
+    fn client_config(&self, key: Option<DerivedConfigKey>) -> Result<Arc<RusTlsClientConfig>> {
+        let verification = self.verification.load_full();
+        match key {
+            None => Ok(Arc::clone(&verification.config)),
+            Some(key) => Ok(Arc::new(self.derive_config(&verification, &key)?)),
+        }
+    }
+
+    /// Upstream's per-connection derivation: the peer's CA list and
+    /// client certificate, its ALPN, and a custom verifier when a check is
+    /// off. Every verifier carries the CRLs.
+    fn derive_config(
+        &self,
+        verification: &Verification,
+        key: &DerivedConfigKey,
+    ) -> Result<RusTlsClientConfig> {
+        let base = &verification.config;
+        let peer_ca_store = match key.peer_cas.as_ref() {
+            Some(cas) => {
+                let mut ca_store = RootCertStore::empty();
+                for ca_cert in cas {
+                    ca_store.add(ca_cert.clone()).or_err(
+                        InvalidCert,
+                        "Failed to add per-peer CA certificate to root store",
+                    )?;
+                }
+                Some(Arc::new(ca_store))
+            }
+            None => None,
+        };
+        // Determine effective CA store for this connection
+        let effective_ca_store = peer_ca_store.as_ref().unwrap_or(&self.ca_certs);
+
+        let mut config = match (key.client_cert.as_ref(), peer_ca_store.as_ref()) {
+            (Some((certs, key_der)), _) => {
+                debug!("setting client cert and key");
+                let private_key: PrivateKeyDer = key_der.clone().try_into().or_err(
+                    InvalidCert,
+                    "Failed to convert private key to PrivateKeyDer",
+                )?;
+                verifying_config(
+                    effective_ca_store,
+                    &verification.crls,
+                    Some((certs.clone(), private_key)),
+                )?
+            }
+            (None, Some(_)) => verifying_config(effective_ca_store, &verification.crls, None)?,
+            (None, None) => RusTlsClientConfig::clone(base),
+        };
+        // Preserve keylog setting from original config
+        config.key_log = Arc::clone(&base.key_log);
+
+        if let Some(alpn_protocols) = key.alpn.as_ref() {
+            config.alpn_protocols = alpn_protocols.clone();
+        }
+
+        let verification_mode = if !key.has_sni {
+            config.enable_sni = false;
+            // No SNI: skip hostname check but still validate certificate chain
+            // (CA signature, expiration, revocation). A MITM with a self-signed
+            // cert is rejected; only certs from trusted CAs are accepted.
+            debug!("empty SNI: hostname verification disabled, chain validation active");
+            Some(VerificationMode::SkipHostname)
+        } else if !key.verify_cert {
+            Some(VerificationMode::SkipAll)
+        } else if !key.verify_hostname {
+            Some(VerificationMode::SkipHostname)
+        } else {
+            None
+        };
+        if let Some(mode) = verification_mode {
+            let delegate = server_verifier(effective_ca_store, &verification.crls)?;
+            let custom_verifier = Arc::new(CustomServerCertVerifier::new(delegate, mode));
+            config.dangerous().set_certificate_verifier(custom_verifier);
+        }
+
+        // Patch config for dangerous verifier if needed, but only in test builds.
+        #[cfg(test)]
+        if !key.verify_cert || !key.verify_hostname {
+            use crate::connectors::http::rustls_no_verify::apply_no_verify;
+            apply_no_verify(&mut config);
+        }
+
+        Ok(config)
+    }
 }
 
 pub async fn connect<T, P>(
@@ -248,151 +436,25 @@ where
     // Check if CRL file changed on disk (rate-limited to every 60s)
     tls_ctx.maybe_reload_crl();
 
-    let config = tls_ctx.config.load();
-
-    // Build per-peer CA store if provided
-    let peer_ca_store: Option<Arc<RootCertStore>> = if let Some(ca_list) = peer.get_ca() {
-        if ca_list.is_empty() {
-            return Error::e_explain(InvalidCert, "per-peer CA list is empty");
-        }
-        let mut ca_store = RootCertStore::empty();
-        for ca_cert in &**ca_list {
-            let cert_der = CertificateDer::from(ca_cert);
-            ca_store.add(cert_der).or_err(
-                InvalidCert,
-                "Failed to add per-peer CA certificate to root store",
-            )?;
-        }
-
-        Some(Arc::new(ca_store))
-    } else {
-        None
-    };
-
-    // Determine effective CA store for this connection
-    let effective_ca_store = peer_ca_store.as_ref().unwrap_or(&tls_ctx.ca_certs);
-
-    let key_pair = peer.get_client_cert_key();
-    let mut updated_config_opt: Option<RusTlsClientConfig> = match key_pair {
-        None => None,
-        Some(key_arc) => {
-            debug!("setting client cert and key");
-
-            let mut cert_chain = vec![];
-            debug!("adding leaf certificate to mTLS cert chain");
-            cert_chain.push(key_arc.leaf());
-
-            debug!("adding intermediate certificates to mTLS cert chain");
-            key_arc
-                .intermediates()
-                .to_owned()
-                .iter()
-                .copied()
-                .for_each(|i| cert_chain.push(i));
-
-            let certs: Vec<CertificateDer> = cert_chain.into_iter().map(|c| c.into()).collect();
-            let private_key: PrivateKeyDer =
-                key_arc.key().as_slice().to_owned().try_into().or_err(
-                    InvalidCert,
-                    "Failed to convert private key to PrivateKeyDer",
-                )?;
-
-            let builder = config_builder().with_root_certificates(Arc::clone(effective_ca_store));
-            debug!("added root ca certificates");
-
-            let mut updated_config = builder.with_client_auth_cert(certs, private_key).or_err(
-                InvalidCert,
-                "Failed to use peer cert/key to update Rustls config",
-            )?;
-            // Preserve keylog setting from original config
-            updated_config.key_log = Arc::clone(&config.key_log);
-            Some(updated_config)
-        }
-    };
-
-    // Ensure config is updated if per-peer CA is set but no client cert
-    if peer_ca_store.is_some() && updated_config_opt.is_none() {
-        let mut updated_config = config_builder()
-            .with_root_certificates(Arc::clone(effective_ca_store))
-            .with_no_client_auth();
-
-        updated_config.key_log = Arc::clone(&config.key_log);
-        updated_config_opt = Some(updated_config);
-    }
-
-    if let Some(alpn) = alpn_override.as_ref().or(peer.get_alpn()) {
-        let alpn_protocols = alpn.to_wire_protocols();
-        if let Some(updated_config) = updated_config_opt.as_mut() {
-            updated_config.alpn_protocols = alpn_protocols;
-        } else {
-            let mut updated_config = RusTlsClientConfig::clone(&config);
-            updated_config.alpn_protocols = alpn_protocols;
-            updated_config_opt = Some(updated_config);
-        }
-    }
+    // Lorica: the connector derives the configuration, with its CRLs
+    // (FORK.md).
+    let derived_key = DerivedConfigKey::of(peer, alpn_override.as_ref())?;
 
     let mut domain = peer.sni().to_string();
-
-    if let Some(updated_config) = updated_config_opt.as_mut() {
-        let verification_mode = if peer.sni().is_empty() {
-            updated_config.enable_sni = false;
-            // No SNI: skip hostname check but still validate certificate chain
-            // (CA signature, expiration, revocation). A MITM with a self-signed
-            // cert is rejected; only certs from trusted CAs are accepted.
-            debug!("empty SNI: hostname verification disabled, chain validation active");
-            Some(VerificationMode::SkipHostname)
-        } else if !peer.verify_cert() {
-            Some(VerificationMode::SkipAll)
-        } else if !peer.verify_hostname() {
-            Some(VerificationMode::SkipHostname)
-        } else {
-            // if sni had underscores in leftmost label replace and add
-            if let Some(sni_s) = replace_leftmost_underscore(peer.sni()) {
-                domain = sni_s;
-            }
-            None
-            // to use the custom verifier for the full verify:
-            // Some(VerificationMode::Full)
-        };
-
-        // Builds the custom_verifier when verification_mode is set.
-        if let Some(mode) = verification_mode {
-            let delegate = WebPkiServerVerifier::builder_with_provider(
-                Arc::clone(effective_ca_store),
-                crypto_provider(),
-            )
-            .build()
-            .or_err(InvalidCert, "Failed to build WebPkiServerVerifier")?;
-
-            let custom_verifier = Arc::new(CustomServerCertVerifier::new(delegate, mode));
-
-            updated_config
-                .dangerous()
-                .set_certificate_verifier(custom_verifier);
+    if derived_key
+        .as_ref()
+        .is_some_and(DerivedConfigKey::checks_hostname)
+    {
+        // if sni had underscores in leftmost label replace and add
+        if let Some(sni_s) = replace_leftmost_underscore(peer.sni()) {
+            domain = sni_s;
         }
     }
 
     // TODO: curve setup from peer
     // - second key share from peer, currently only used in boringssl with PQ features
 
-    // Patch config for dangerous verifier if needed, but only in test builds.
-    #[cfg(test)]
-    if !peer.verify_cert() || !peer.verify_hostname() {
-        use crate::connectors::http::rustls_no_verify::apply_no_verify;
-        if let Some(cfg) = updated_config_opt.as_mut() {
-            apply_no_verify(cfg);
-        } else {
-            let mut tmp = RusTlsClientConfig::clone(&config);
-            apply_no_verify(&mut tmp);
-            updated_config_opt = Some(tmp);
-        }
-    }
-
-    let tls_conn = if let Some(cfg) = updated_config_opt {
-        RusTlsConnector::from(Arc::new(cfg))
-    } else {
-        RusTlsConnector::from(Arc::clone(&config))
-    };
+    let tls_conn = RusTlsConnector::from(tls_ctx.client_config(derived_key)?);
 
     let connect_future = handshake(&tls_conn, &domain, stream);
 
@@ -497,5 +559,83 @@ impl RusTlsServerCertVerifier for CustomServerCertVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.delegate.supported_verify_schemes()
+    }
+}
+
+// Lorica: the per-peer CA cases of tests/tls_connector_verification.rs,
+// here because nothing outside the crate can build a per-peer CA list.
+// Both checks stay on, so the test-only `rustls_no_verify` patch above
+// does not apply.
+#[cfg(test)]
+#[path = "../../../../tests/utils/tls_backend.rs"]
+mod tls_backend;
+
+#[cfg(test)]
+mod tests {
+    use super::tls_backend::{read_the_byte, Authority, Backend, Files, Outcome, BACKEND_NAME};
+    use crate::connectors::{ConnectorOptions, TransportConnector};
+    use crate::upstreams::peer::HttpPeer;
+    use crate::utils::tls::WrappedX509;
+    use rustls::HandshakeKind;
+    use std::sync::Arc;
+
+    fn connector(ca_file: Option<String>, crl_file: Option<String>) -> TransportConnector {
+        let mut options = ConnectorOptions::new(0);
+        options.ca_file = ca_file;
+        options.crl_file = crl_file;
+        TransportConnector::new(Some(options))
+    }
+
+    fn peer_trusting(backend: &Backend, cas: &[&Authority]) -> HttpPeer {
+        let mut peer = HttpPeer::new(backend.addr, true, BACKEND_NAME.to_string())
+            .expect("test setup: a peer");
+        let list: Vec<WrappedX509> = cas
+            .iter()
+            .map(|ca| WrappedX509::parsed(ca.der.to_vec()))
+            .collect();
+        peer.options.ca = Some(Arc::from(list));
+        peer
+    }
+
+    async fn exchange(
+        backend: &mut Backend,
+        connector: &TransportConnector,
+        peer: &HttpPeer,
+    ) -> Outcome {
+        let client = match connector.new_stream(peer).await {
+            Ok(mut stream) => read_the_byte(&mut stream).await,
+            Err(e) => Err(e.to_string()),
+        };
+        let seen = backend.outcome().await;
+        client.and(seen)
+    }
+
+    /// The CRL applies to a peer that brings its own CA list. Upstream
+    /// builds that path's configuration from the roots alone.
+    #[tokio::test]
+    async fn a_revoked_backend_is_refused_with_a_per_peer_ca() {
+        let ca = Authority::new("Test CA");
+        let unrelated = Authority::new("Unrelated CA");
+        let files = Files::new("revoked-per-peer-ca");
+        let connector = connector(
+            Some(files.write("ca.pem", &unrelated.pem)),
+            Some(files.write("crl.pem", &ca.crl(&[7]))),
+        );
+
+        let mut revoked = Backend::start(&ca.leaf(7), None).await;
+        let peer = peer_trusting(&revoked, &[&ca]);
+        let outcome = exchange(&mut revoked, &connector, &peer).await;
+        assert!(
+            outcome.is_err(),
+            "a revoked certificate is refused under a per-peer CA: {outcome:?}"
+        );
+
+        let mut valid = Backend::start(&ca.leaf(8), None).await;
+        let peer = peer_trusting(&valid, &[&ca]);
+        assert_eq!(
+            exchange(&mut valid, &connector, &peer).await,
+            Ok(HandshakeKind::Full),
+            "a certificate the CRL does not list passes under its per-peer CA"
+        );
     }
 }

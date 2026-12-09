@@ -92,6 +92,9 @@ rustls = { version = "0.23", default-features = false, features = [
     "std",
     "tls12",
 ] }
+# Lorica: the CA, certificates and CRLs of tests/tls_connector_verification.rs,
+# on the workspace's rcgen (already in the tree through lorica-tls).
+rcgen = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # The Unix-socket client of tests/test_basic.rs. hyper-util is named only
@@ -118,6 +121,13 @@ required-features = ["integration-tests"]
 [[test]]
 name = "proxy_protocol"
 required-features = ["connection_filter"]
+
+# Lorica: what the backend connector verifies and resumes, over real
+# sockets: the CRL on every verifying path, and one configuration per
+# distinct set of verification settings.
+[[test]]
+name = "tls_connector_verification"
+required-features = ["rustls"]
 
 [features]
 default = []
