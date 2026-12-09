@@ -458,15 +458,22 @@ impl SessionStore {
 
 /// The value of the session cookie ([`SESSION_COOKIE_NAME`]) among
 /// `headers`, if the request carries one.
+///
+/// Every `Cookie` field is read, since an HTTP/2 client may send each
+/// cookie in a field of its own, and each pair is read from its bytes:
+/// a cookie holding bytes outside visible ASCII, which another host of
+/// the site can set on the parent domain, is skipped on its own rather
+/// than hiding the whole line.
 pub fn session_cookie_value(headers: &http::HeaderMap) -> Option<String> {
-    let cookie_header = headers.get(http::header::COOKIE)?.to_str().ok()?;
-    cookie_header.split(';').find_map(|cookie| {
-        cookie
-            .trim()
-            .strip_prefix(SESSION_COOKIE_NAME)
-            .and_then(|rest| rest.strip_prefix('='))
-            .map(str::to_string)
-    })
+    let name = SESSION_COOKIE_NAME.as_bytes();
+    headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .flat_map(|field| field.as_bytes().split(|&byte| byte == b';'))
+        .find_map(|pair| {
+            let value = pair.trim_ascii().strip_prefix(name)?.strip_prefix(b"=")?;
+            std::str::from_utf8(value).ok().map(str::to_string)
+        })
 }
 
 /// Build a Set-Cookie header value for the session.
@@ -477,6 +484,15 @@ pub fn session_cookie(session_id: &str) -> String {
 /// Build a Set-Cookie header to clear the session.
 pub fn clear_session_cookie() -> String {
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")
+}
+
+/// A Set-Cookie header that expires `lorica_session`, the cookie 1.11.0
+/// and earlier set on `Path=/api`. A browser that still holds it sends it
+/// on every API call beside [`SESSION_COOKIE_NAME`] until it is expired,
+/// which login and logout do. A cookie is expired only by one with the
+/// same name, path and (absent) domain.
+pub fn clear_pre_1_11_1_session_cookie() -> &'static str {
+    "lorica_session=; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=0"
 }
 
 /// The header a client sets on a request no user action caused: a
@@ -1164,6 +1180,37 @@ mod tests {
         assert!(session_cookie_value(&cookie_headers("lorica_session=old")).is_none());
         assert!(
             session_cookie_value(&cookie_headers(&format!("{SESSION_COOKIE_NAME}x=val"))).is_none()
+        );
+    }
+
+    #[test]
+    fn the_session_cookie_is_found_in_any_cookie_field_whatever_its_neighbours() {
+        let session = format!("{SESSION_COOKIE_NAME}=test-sid-123");
+        // An HTTP/2 client may send each cookie in a field of its own.
+        let mut split = http::HeaderMap::new();
+        for field in ["other=val", "lorica_session=old", session.as_str()] {
+            split.append(
+                http::header::COOKIE,
+                http::HeaderValue::from_str(field).expect("header"),
+            );
+        }
+        assert_eq!(
+            session_cookie_value(&split).as_deref(),
+            Some("test-sid-123")
+        );
+
+        // A cookie holding bytes outside visible ASCII, set by a sibling
+        // host on the parent domain, does not hide the session's.
+        let mut tossed = http::HeaderMap::new();
+        let mut line = b"junk=caf\xc3\xa9; ".to_vec();
+        line.extend_from_slice(session.as_bytes());
+        tossed.insert(
+            http::header::COOKIE,
+            http::HeaderValue::from_bytes(&line).expect("header"),
+        );
+        assert_eq!(
+            session_cookie_value(&tossed).as_deref(),
+            Some("test-sid-123")
         );
     }
 

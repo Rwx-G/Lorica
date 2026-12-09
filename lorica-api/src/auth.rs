@@ -6,7 +6,7 @@
 
 use axum::extract::Extension;
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{AppendHeaders, IntoResponse};
 use axum::Json;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
 use crate::middleware::auth::{
-    clear_session_cookie, session_cookie, session_cookie_value, Session, SessionStore,
+    clear_pre_1_11_1_session_cookie, clear_session_cookie, session_cookie, session_cookie_value,
+    Session, SessionStore,
 };
 use crate::middleware::rate_limit::RateLimiter;
 use crate::server::AppState;
@@ -236,7 +237,13 @@ pub async fn login(
 
     Ok((
         StatusCode::OK,
-        [(http::header::SET_COOKIE, session_cookie(&session_id))],
+        AppendHeaders([
+            (http::header::SET_COOKIE, session_cookie(&session_id)),
+            (
+                http::header::SET_COOKIE,
+                clear_pre_1_11_1_session_cookie().to_string(),
+            ),
+        ]),
         json_data(response),
     ))
 }
@@ -276,7 +283,13 @@ pub async fn logout(
 
     (
         StatusCode::OK,
-        [(http::header::SET_COOKIE, clear_session_cookie())],
+        AppendHeaders([
+            (http::header::SET_COOKIE, clear_session_cookie()),
+            (
+                http::header::SET_COOKIE,
+                clear_pre_1_11_1_session_cookie().to_string(),
+            ),
+        ]),
         json_data(serde_json::json!({"message": "logged out"})),
     )
 }

@@ -38,7 +38,9 @@ answers with the session cookie `__Host-lorica_session`, set
 browser refuse the cookie unless it is `Secure`, has `Path=/` and no
 `Domain`, so no other host of the site can set or overwrite it; the
 management listener speaks TLS only, which the `Secure` attribute needs.
-Before 1.11.1 the cookie was `lorica_session` with `Path=/api`. Login is
+Before 1.11.1 the cookie was `lorica_session` with `Path=/api`; login and
+logout also answer with a `Set-Cookie` that expires it, so a browser that
+still holds it stops sending it. Login is
 limited to 5 attempts per minute per client address; past that it answers `429` with
 `Retry-After`.
 

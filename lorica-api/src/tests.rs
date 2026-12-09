@@ -2316,6 +2316,60 @@ async fn test_json_error_format() {
     assert!(json["error"]["message"].is_string());
 }
 
+/// Whether `response` expires the cookie 1.11.0 and earlier set,
+/// `lorica_session` on `Path=/api`: a browser that still holds it keeps
+/// sending it beside the session cookie until something expires it.
+fn expires_the_pre_1_11_1_cookie(response: &http::Response<Body>) -> bool {
+    response
+        .headers()
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|cookie| {
+            let mut parts = cookie.split(';').map(str::trim);
+            parts.next() == Some("lorica_session=") && {
+                let attributes: Vec<&str> = parts.collect();
+                attributes.contains(&"Path=/api") && attributes.contains(&"Max-Age=0")
+            }
+        })
+}
+
+#[tokio::test]
+async fn test_login_and_logout_expire_the_pre_1_11_1_cookie() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let password = {
+        let store = state.store.lock().await;
+        bootstrap_admin(&store)
+    };
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"username": "admin", "password": password}).to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(expires_the_pre_1_11_1_cookie(&response));
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        extract_session_cookie(&response).expect("the session cookie still comes first")
+    );
+
+    let router = app(state, session_store, rate_limiter);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/logout")
+        .header("Cookie", &cookie)
+        .body(Body::empty())
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(expires_the_pre_1_11_1_cookie(&response));
+}
+
 // ---- Logout test ----
 
 #[tokio::test]
