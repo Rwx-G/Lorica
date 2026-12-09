@@ -69,7 +69,7 @@ fi
 # --- Wait for Lorica ---
 echo "[2/6] Waiting for Lorica API..."
 for i in $(seq 1 60); do
-    if docker compose exec -T lorica curl -sf http://127.0.0.1:9443/ >/dev/null 2>&1; then
+    if docker compose exec -T lorica curl -skf https://127.0.0.1:9443/ >/dev/null 2>&1; then
         echo "  Lorica ready."
         break
     fi
@@ -96,38 +96,40 @@ echo "  Admin password extracted"
 
 # Setup route inside the lorica container (all-in-one to avoid session issues)
 docker compose exec -T -e ADMIN_PW="$ADMIN_PW" -e WAF_ENABLED="$WAF_ENABLED" -e CACHE_ENABLED="$CACHE_ENABLED" lorica bash -c '
-    API="http://127.0.0.1:9443"
+    # The management port speaks TLS only, behind the self-signed
+    # certificate the node generates, hence -k as in the e2e suites.
+    API="https://127.0.0.1:9443"
     extract_id() { sed -n "s/.*\"id\":\"\([^\"]*\)\".*/\1/p" | head -1; }
     PW="$ADMIN_PW"
 
     # Login
-    curl -sf -c /tmp/sess -H "Content-Type: application/json" \
+    curl -skf -c /tmp/sess -H "Content-Type: application/json" \
         -d "{\"username\":\"admin\",\"password\":\"$PW\"}" \
         $API/api/v1/auth/login >/dev/null
 
     # Change password (required on first login)
-    curl -sf -b /tmp/sess -X PUT -H "Content-Type: application/json" \
+    curl -skf -b /tmp/sess -X PUT -H "Content-Type: application/json" \
         -d "{\"current_password\":\"$PW\",\"new_password\":\"benchpass1!\"}" \
         $API/api/v1/auth/password >/dev/null 2>&1 || true
 
     # Re-login
-    curl -sf -c /tmp/sess -H "Content-Type: application/json" \
+    curl -skf -c /tmp/sess -H "Content-Type: application/json" \
         -d "{\"username\":\"admin\",\"password\":\"benchpass1!\"}" \
         $API/api/v1/auth/login >/dev/null 2>&1 || true
 
     # Create backends
-    B1_ID=$(curl -sf -b /tmp/sess -X POST -H "Content-Type: application/json" \
+    B1_ID=$(curl -skf -b /tmp/sess -X POST -H "Content-Type: application/json" \
         -d "{\"address\":\"backend1:80\",\"health_check_enabled\":false}" \
         $API/api/v1/backends | extract_id)
 
-    B2_ID=$(curl -sf -b /tmp/sess -X POST -H "Content-Type: application/json" \
+    B2_ID=$(curl -skf -b /tmp/sess -X POST -H "Content-Type: application/json" \
         -d "{\"address\":\"backend2:80\",\"health_check_enabled\":false}" \
         $API/api/v1/backends | extract_id)
 
     echo "  Backends: $B1_ID $B2_ID"
 
     # Create route
-    curl -sf -b /tmp/sess -X POST -H "Content-Type: application/json" \
+    curl -skf -b /tmp/sess -X POST -H "Content-Type: application/json" \
         -d "{\"hostname\":\"bench.local\",\"path_prefix\":\"/\",\"backend_ids\":[\"$B1_ID\",\"$B2_ID\"],\"enabled\":true,\"waf_enabled\":$WAF_ENABLED,\"cache_enabled\":$CACHE_ENABLED}" \
         $API/api/v1/routes >/dev/null
 
