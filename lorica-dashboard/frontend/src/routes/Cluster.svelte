@@ -885,8 +885,8 @@
 
 {#if revoking}
   <ConfirmDialog
-    title="Revoke {revoking.name}?"
-    message="Its certificate goes on the revocation list and its session is dropped immediately. The node keeps serving the configuration it already has until it is stopped, and it cannot rejoin without a new token."
+    title="Revoke Node"
+    message="{revoking.name}'s certificate goes on the revocation list and its session is dropped immediately. The node keeps serving the configuration it already has until it is stopped, and it cannot rejoin without a new token."
     confirmLabel="Revoke"
     onconfirm={() => void confirmRevoke()}
     oncancel={() => (revoking = null)}
@@ -897,7 +897,7 @@
   <div class="overlay" role="dialog" aria-modal="true">
     <div class="modal" role="document">
       {#if !minted}
-        <h2>Add a node</h2>
+        <h2>Add Node</h2>
         <p class="text-muted">
           The token names the node it may enrol. That name is what route
           selectors resolve against, so it decides which certificate keys the
@@ -1066,7 +1066,7 @@
 
 {#if confirmLeave}
   <ConfirmDialog
-    title="Leave the fleet?"
+    title="Leave Fleet"
     message="This node stops receiving configuration and certificate keys from the control plane and keeps only what it already has. Its fleet identity is wiped, so rejoining needs a new join token."
     confirmLabel="Leave"
     onconfirm={() => void leaveFleet()}

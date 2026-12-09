@@ -820,7 +820,7 @@
 
     {#if deletingCustomRule}
       <ConfirmDialog
-        title="Delete Custom Rule"
+        title="Delete Custom WAF Rule"
         message="Delete rule #{deletingCustomRule.id} '{deletingCustomRule.description}'?"
         confirmLabel="Delete"
         onconfirm={handleDeleteCustomRule}
@@ -831,7 +831,7 @@
     {#if showCustomForm}
       <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showCustomForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showCustomForm = false; }}>
         <div class="modal">
-          <h2>Add Custom WAF Rule</h2>
+          <h2>New Custom WAF Rule</h2>
           {#if crError}
             <div class="form-error">{crError}</div>
           {/if}
@@ -870,7 +870,7 @@
           <div class="form-actions">
             <button class="btn btn-cancel" onclick={() => (showCustomForm = false)}>Cancel</button>
             <button class="btn btn-primary" onclick={handleCreateCustomRule} disabled={crSubmitting}>
-              {crSubmitting ? 'Creating...' : 'Create Rule'}
+              {crSubmitting ? 'Creating...' : 'Create'}
             </button>
           </div>
         </div>
@@ -1040,7 +1040,7 @@
 
     {#if fleetBanConfirm}
       <ConfirmDialog
-        title="Ban across the fleet"
+        title="Ban IP Across the Fleet"
         message="Ban {fleetBanIp.trim()} on every active node for {fleetBanMinutes} minute(s)? A node that does not answer now does not receive the ban later, and each node lifts it on its own."
         confirmLabel="Ban"
         onconfirm={handleFleetBan}

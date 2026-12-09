@@ -84,7 +84,7 @@ describe('AdcsAuthorityTab roles', () => {
     await rendered();
     expect(screen.getByLabelText(/^CES endpoint/)).toBeEnabled();
     expect(screen.getByLabelText(/^Service account password/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Save AD CS authority' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Delete authority' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Test connection' })).toBeInTheDocument();
   });
@@ -99,7 +99,7 @@ describe('AdcsAuthorityTab roles', () => {
     expect(endpoint).toBeDisabled();
     expect(endpoint.value).toBe(authority().endpoint);
     expect(screen.queryByLabelText(/^Service account password/)).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Save AD CS authority' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Delete authority' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Test connection' })).toBeInTheDocument();
   });
@@ -118,7 +118,7 @@ describe('AdcsAuthorityTab roles', () => {
     expect(document.body).not.toHaveTextContent('CORP-CA_CES_Kerberos');
     expect(document.body).not.toHaveTextContent('svc-lorica');
     expect(screen.queryByRole('button', { name: 'Test connection' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Save AD CS authority' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
   });
 
   it('tells a reader with no authority that none is configured', async () => {
@@ -137,7 +137,7 @@ describe('AdcsAuthorityTab on a follower', () => {
       'managed on the control plane',
     );
     expect(screen.queryByLabelText(/^CES endpoint/)).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Save AD CS authority' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Test connection' })).not.toBeInTheDocument();
   });
 
@@ -151,7 +151,7 @@ describe('AdcsAuthorityTab on a follower', () => {
     served();
     await rendered();
     expect(screen.getByTestId('adcs-follower-notice')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Save AD CS authority' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Test connection' })).not.toBeInTheDocument();
   });
 });
@@ -175,7 +175,7 @@ describe('AdcsAuthorityTab password', () => {
     served();
     const put = vi.spyOn(api, 'putAdcsAuthority').mockResolvedValue({ data: authority() });
     await rendered();
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(put).toHaveBeenCalled());
     expect(put.mock.calls[0][0]).not.toHaveProperty('password');
   });
@@ -192,7 +192,7 @@ describe('AdcsAuthorityTab password', () => {
       'password must be entered again',
     );
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(screen.getByTestId('adcs-form-error')).toHaveTextContent('password must be entered again');
     expect(put).not.toHaveBeenCalled();
   });
@@ -207,7 +207,7 @@ describe('AdcsAuthorityTab password', () => {
     await fireEvent.input(screen.getByLabelText(/^Service account password/), {
       target: { value: 'placeholder-password' },
     });
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(put).toHaveBeenCalled());
     expect(put.mock.calls[0][0]).toMatchObject({
       principal: 'svc-other',
@@ -226,7 +226,7 @@ describe('AdcsAuthorityTab issuing CA', () => {
     if (typed !== undefined) {
       await fireEvent.input(screen.getByLabelText('Issuing CA certificate (PEM)'), { target: { value: typed } });
     }
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(put).toHaveBeenCalled());
     return put.mock.calls[0][0] as unknown as Record<string, unknown>;
   }
@@ -256,7 +256,7 @@ describe('AdcsAuthorityTab refusals', () => {
       error: { code: 'unprocessable_entity', message, status: 422 },
     });
     await rendered();
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(screen.getByTestId('adcs-form-error')).toHaveTextContent(message));
   });
 
@@ -279,7 +279,7 @@ describe('AdcsAuthorityTab refusals', () => {
       error: { code: 'adcs_busy', message, status: 409 },
     });
     await rendered();
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(screen.getByTestId('adcs-form-error')).toHaveTextContent(message));
   });
 
@@ -294,7 +294,7 @@ describe('AdcsAuthorityTab refusals', () => {
       },
     });
     await rendered();
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() =>
       expect(screen.getByTestId('adcs-form-error')).toHaveTextContent(
         `(failing step: ${ADCS_FAILURE_STEP_LABELS.krb5_conf})`,
@@ -481,7 +481,7 @@ describe('AdcsAuthorityTab endpoint trust bundle', () => {
       target: { value: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----' },
     });
     expect(screen.getByTestId('adcs-identity-warning')).toHaveTextContent('endpoint CA bundle');
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(screen.getByTestId('adcs-form-error')).toHaveTextContent('password must be entered again');
     expect(put).not.toHaveBeenCalled();
   });
@@ -506,7 +506,7 @@ describe('AdcsAuthorityTab allowed templates (D17)', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Remove template LoricaWebServerEcdsa' }));
     await fireEvent.input(screen.getByLabelText('Template to allow'), { target: { value: 'LoricaInternal' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Allow template' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(put).toHaveBeenCalled());
     expect(put.mock.calls[0][0].allowed_templates).toEqual(['LoricaInternal']);
     expect(put.mock.calls[0][0].default_template).toBe('LoricaWebServer');
@@ -539,7 +539,7 @@ describe('AdcsAuthorityTab subject defaults', () => {
     expect((screen.getByLabelText('Organization (O)') as HTMLInputElement).value).toBe('Example Corp');
     expect(screen.getByLabelText('Country (C)')).toHaveAttribute('maxlength', '2');
     await fireEvent.input(screen.getByLabelText('Locality (L)'), { target: { value: 'Paris' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Save AD CS authority' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(put).toHaveBeenCalled());
     expect(put.mock.calls[0][0].subject).toEqual({
       country: 'FR',

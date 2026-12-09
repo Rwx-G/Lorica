@@ -371,7 +371,7 @@
 {#if showForm}
   <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3 id={dialogTitleId}>{editingId !== null ? 'Edit' : 'Add'} Custom Crawler</h3>
+      <h3 id={dialogTitleId}>{editingId !== null ? 'Edit' : 'New'} Custom Crawler</h3>
 
       <div class="settings-form-row">
         <label for="crawler-name">Name <span class="settings-required">*</span></label>
@@ -440,7 +440,7 @@
 
       <div class="settings-dialog-actions">
         <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
-        <button class="btn btn-primary" onclick={save} disabled={saving}>{saving ? 'Saving...' : 'Save'}</button>
+        <button class="btn btn-primary" onclick={save} disabled={saving}>{saving ? 'Saving...' : editingId !== null ? 'Update' : 'Create'}</button>
       </div>
     </div>
   </div>

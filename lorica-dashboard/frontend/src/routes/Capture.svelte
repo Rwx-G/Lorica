@@ -198,7 +198,7 @@
 
   {#if deleting}
     <ConfirmDialog
-      title="Delete capture rule"
+      title="Delete Capture Rule"
       message="Delete capture rule {deleting.name}? Records already written are not touched."
       confirmLabel="Delete"
       onconfirm={handleDelete}

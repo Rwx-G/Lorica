@@ -76,7 +76,7 @@ describe('SecurityPresetsTab preset form', () => {
     render(SecurityPresetsTab, { props: props() });
     const dialog = await openCreate('my preset!', 'X-Frame-Options=DENY');
     expect(within(dialog).getByRole('alert')).toHaveTextContent('may only contain');
-    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Create' })).toBeDisabled();
     expect(update).not.toHaveBeenCalled();
   });
 
@@ -99,7 +99,7 @@ describe('SecurityPresetsTab preset form', () => {
     const onSaved = vi.fn();
     render(SecurityPresetsTab, { props: props({ onSaved }) });
     const dialog = await openCreate('web', 'X-Content-Type-Options=nosniff');
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }));
 
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(answer));
     expect(update.mock.calls[0][0]).toEqual({ custom_security_presets: answer.custom_security_presets });
@@ -124,7 +124,7 @@ describe('SecurityPresetsTab dialog semantics', () => {
   it('names the dialog after its title and moves focus into it', async () => {
     render(SecurityPresetsTab, { props: props() });
     await fireEvent.click(screen.getByRole('button', { name: '+ New Preset' }));
-    const dialog = screen.getByRole('dialog', { name: 'Add Security Header Preset' });
+    const dialog = screen.getByRole('dialog', { name: 'New Security Header Preset' });
     expect(within(dialog).getByLabelText(/^Preset name/)).toHaveFocus();
   });
 });

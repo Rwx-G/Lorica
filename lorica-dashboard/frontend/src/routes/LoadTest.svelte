@@ -620,7 +620,7 @@
 
   {#if deletingConfig}
     <ConfirmDialog
-      title="Delete Test Config"
+      title="Delete Load Test"
       message="Delete '{deletingConfig.name}'? All associated results will be lost."
       confirmLabel="Delete"
       onconfirm={handleDelete}

@@ -526,7 +526,7 @@
 
 {#if showUnsavedConfirm}
   <ConfirmDialog
-    title="Discard unsaved changes?"
+    title="Discard Unsaved Changes"
     message="You have unsaved edits in this drawer. Closing now will lose them."
     confirmLabel="Discard"
     confirmStyle="danger"

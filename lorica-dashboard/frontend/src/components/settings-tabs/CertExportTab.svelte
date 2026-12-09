@@ -592,7 +592,7 @@
 
 {#if deletingOrphan}
   <ConfirmDialog
-    title="Delete orphan directory"
+    title="Delete Orphan Directory"
     message={`Permanently delete ${deletingOrphan.name}/ from the export directory? The four PEM files (including privkey.pem) will be removed. Any consumer still reading from this path will start failing.`}
     onconfirm={confirmDeleteOrphan}
     oncancel={() => (deletingOrphan = null)}

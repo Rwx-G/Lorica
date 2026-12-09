@@ -235,7 +235,7 @@
 {#if showDnsProviderForm}
   <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showDnsProviderForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showDnsProviderForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3 id={dialogTitleId}>{dnsProviderEditing ? 'Edit' : 'Add'} DNS Provider</h3>
+      <h3 id={dialogTitleId}>{dnsProviderEditing ? 'Edit' : 'New'} DNS Provider</h3>
 
       <div class="settings-form-row">
         <label for="dp-name">Name <span class="settings-required">*</span></label>

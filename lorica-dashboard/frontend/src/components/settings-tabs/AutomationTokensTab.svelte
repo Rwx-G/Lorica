@@ -360,7 +360,7 @@
     {@attach modalFocus}
   >
     <div class="settings-dialog" role="document">
-      <h3 id={dialogTitleId}>Create Automation Token</h3>
+      <h3 id={dialogTitleId}>New Automation Token</h3>
 
       <div class="settings-form-row">
         <label for="automation-token-name">Name <span class="settings-required">*</span></label>

@@ -631,7 +631,7 @@
                 </button>
               {/if}
               <button class="btn btn-primary" onclick={save} disabled={saving}>
-                {saving ? 'Saving...' : 'Save AD CS authority'}
+                {saving ? 'Saving...' : 'Save'}
               </button>
             </div>
           {/if}
@@ -714,7 +714,7 @@
 
 {#if confirmingDelete}
   <ConfirmDialog
-    title="Delete AD CS authority"
+    title="Delete AD CS Authority"
     message="Delete the AD CS authority and its stored password? This is refused while any certificate still references it."
     confirmLabel="Delete"
     onconfirm={confirmDelete}

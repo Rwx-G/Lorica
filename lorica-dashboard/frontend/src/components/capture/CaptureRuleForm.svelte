@@ -74,7 +74,7 @@
   onkeydown={(e) => { if (e.key === 'Escape') oncancel(); }}
 >
   <div class="modal modal-wide" role="document">
-    <h2>{editing ? 'Edit capture rule' : 'New capture rule'}</h2>
+    <h2>{editing ? 'Edit Capture Rule' : 'New Capture Rule'}</h2>
     <p class="hint">
       A capture rule records real request and response bodies on one route. It stops on its own at
       its total, its rate throttles it, and its clock disables it; every one of the three is required.
@@ -253,7 +253,7 @@
     <div class="form-actions">
       <button class="btn btn-cancel" onclick={oncancel}>Cancel</button>
       <button class="btn btn-primary" onclick={handleSubmit} disabled={submitting}>
-        {submitting ? 'Saving...' : editing ? 'Update' : 'Arm rule'}
+        {submitting ? 'Saving...' : editing ? 'Update' : 'Create'}
       </button>
     </div>
   </div>

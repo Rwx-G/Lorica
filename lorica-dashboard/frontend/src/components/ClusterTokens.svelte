@@ -122,8 +122,8 @@
 
 {#if withdrawing}
   <ConfirmDialog
-    title="Withdraw this token?"
-    message="A node holding it can no longer join with it. The enrollment window closes once no live token is left."
+    title="Withdraw Join Token"
+    message="A node holding {withdrawing.public_id} can no longer join with it. The enrollment window closes once no live token is left."
     confirmLabel="Withdraw"
     onconfirm={() => void confirmWithdraw()}
     oncancel={() => (withdrawing = null)}

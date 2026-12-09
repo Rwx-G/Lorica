@@ -32,7 +32,7 @@ async function submitNewUser(password: string): Promise<void> {
   await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
   await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'jdoe' } });
   await fireEvent.input(screen.getByLabelText('Initial password'), { target: { value: password } });
-  await fireEvent.submit(screen.getByRole('button', { name: 'Create user' }).closest('form') as HTMLFormElement);
+  await fireEvent.submit(screen.getByRole('button', { name: 'Create' }).closest('form') as HTMLFormElement);
 }
 
 beforeEach(() => {

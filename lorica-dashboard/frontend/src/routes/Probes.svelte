@@ -272,7 +272,7 @@
   {#if showForm}
     <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
       <div class="modal">
-        <h2>{editingProbe ? 'Edit Probe' : 'Add Probe'}</h2>
+        <h2>{editingProbe ? 'Edit Probe' : 'New Probe'}</h2>
 
         {#if formError}
           <div class="form-error">{formError}</div>

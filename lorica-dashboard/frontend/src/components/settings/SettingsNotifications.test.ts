@@ -54,7 +54,7 @@ describe('SettingsNotifications AD CS alert types', () => {
     expect(issuance).toBeChecked();
 
     await fireEvent.click(authority);
-    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     expect(update.mock.calls[0][1].alert_types).toEqual([
@@ -71,7 +71,7 @@ describe('SettingsNotifications AD CS alert types', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
 
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
     const saved = create.mock.calls[0][0].alert_types;
@@ -88,7 +88,7 @@ describe('SettingsNotifications AD CS alert types', () => {
     await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     expect(screen.getByRole('checkbox', { name: 'AD CS authority failed' })).not.toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Certificate issuance failed' })).not.toBeChecked();
-    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     expect(update.mock.calls[0][1].alert_types).toEqual(['backend_down']);
@@ -108,7 +108,7 @@ describe('SettingsNotifications keeps every subscription on edit', () => {
     expect(screen.getByRole('checkbox', { name: 'Cluster drift' })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Cluster node left' })).toBeChecked();
     await fireEvent.click(screen.getByRole('checkbox', { name: 'WAF alert' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     const saved = update.mock.calls[0][1].alert_types;
@@ -124,7 +124,7 @@ describe('SettingsNotifications keeps every subscription on edit', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     await fireEvent.click(screen.getByRole('checkbox', { name: 'Cluster configuration refused' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     expect(update.mock.calls[0][1].alert_types).toEqual([]);
@@ -164,7 +164,7 @@ describe('SettingsNotifications outcomes', () => {
     });
     render(SettingsNotifications, { props: props([channel([])]) });
     await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
 
     expect(await screen.findByText('url must be https')).toBeInTheDocument();
     expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('url must be https'))).toBe(true);

@@ -323,7 +323,7 @@
 
         {#if creating}
           <form class="create-form" onsubmit={submitCreate}>
-            <h3>New user</h3>
+            <h3>New User</h3>
             <div class="settings-form-row">
               <label for="new-user-name">Username</label>
               <input
@@ -367,7 +367,7 @@
                 Cancel
               </button>
               <button type="submit" class="btn btn-primary" disabled={submitting}>
-                {submitting ? 'Creating...' : 'Create user'}
+                {submitting ? 'Creating...' : 'Create'}
               </button>
             </div>
           </form>
@@ -460,7 +460,7 @@
 
 {#if pendingRole !== null}
   <ConfirmDialog
-    title={`Change the role of ${pendingRole.user.username}?`}
+    title="Change User Role"
     message={`${pendingRole.user.username} becomes ${roleLabels[pendingRole.role]} (was ${roleLabels[pendingRole.user.role]}). The change applies to their next request.`}
     confirmLabel="Change role"
     confirmStyle="primary"
@@ -471,9 +471,9 @@
 
 {#if deleteTarget !== null}
   <ConfirmDialog
-    title={`Delete user ${deleteTarget.username}?`}
-    message="The account is removed permanently and every active session of this user is logged out. This cannot be undone."
-    confirmLabel="Delete user"
+    title="Delete User"
+    message={`${deleteTarget.username} is removed permanently and every active session of this user is logged out. This cannot be undone.`}
+    confirmLabel="Delete"
     onconfirm={confirmDelete}
     oncancel={() => (deleteTarget = null)}
   />

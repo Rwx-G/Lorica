@@ -552,7 +552,7 @@
 
 {#if revertConfirm}
   <ConfirmDialog
-    title="Revert to manual"
+    title="Revert to Manual"
     message={revertMessage(revertConfirm)}
     confirmLabel="Revert to manual"
     confirmStyle="warning"
@@ -563,7 +563,7 @@
 
 {#if pendingDownload}
   <ConfirmDialog
-    title="Download private key"
+    title="Download Private Key"
     message={pendingDownload.part === 'bundle'
       ? `The bundle for ${pendingDownload.cert.domain} includes the private key in plain text. Store the downloaded file in a secure location (encrypted volume or password manager). The download is also audit-logged server-side.`
       : `The private key for ${pendingDownload.cert.domain} is about to leave Lorica in plain text. Store the downloaded file in a secure location (encrypted volume or password manager). The download is also audit-logged server-side.`}

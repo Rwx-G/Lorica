@@ -292,7 +292,7 @@
 {#if showNotifForm}
   <div class="settings-overlay" onclick={(e) => { if (e.target === e.currentTarget) showNotifForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showNotifForm = false; }} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} tabindex="-1" {@attach modalFocus}>
     <div class="settings-dialog" role="document">
-      <h3 id={dialogTitleId}>{notifEditing ? 'Edit' : 'Add'} Notification Channel</h3>
+      <h3 id={dialogTitleId}>{notifEditing ? 'Edit' : 'New'} Notification Channel</h3>
       <div class="settings-form-row">
         <label for="notif-channel">Channel</label>
         <select id="notif-channel" bind:value={notifChannel}>
@@ -392,7 +392,7 @@
       <div class="settings-dialog-actions">
         <button class="btn btn-cancel" onclick={() => showNotifForm = false}>Cancel</button>
         <button class="btn btn-primary" onclick={saveNotification} disabled={notifSaving}>
-          {notifSaving ? 'Saving...' : 'Save'}
+          {notifSaving ? 'Saving...' : notifEditing ? 'Update' : 'Create'}
         </button>
       </div>
     </div>

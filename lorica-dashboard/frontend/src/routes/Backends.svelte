@@ -744,7 +744,7 @@
   {#if showForm}
     <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
       <div class="modal">
-        <h2>{editingBackend ? 'Edit Backend' : 'Add Backend'}</h2>
+        <h2>{editingBackend ? 'Edit Backend' : 'New Backend'}</h2>
 
         {#if formError}
           <div class="form-error">{formError}</div>
