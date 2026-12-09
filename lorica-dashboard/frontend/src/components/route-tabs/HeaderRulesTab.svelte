@@ -175,25 +175,25 @@
           {#if errs.name}<span class="field-error" role="alert">Header name: {errs.name}</span>{/if}
           {#if errs.value}<span class="field-error" role="alert">Regex value: {errs.value}</span>{/if}
           <div class="rule-header-right">
-            <button class="btn-icon" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}>
+            <button class="btn-icon btn-icon-sm" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}>
               <Icon name="chevron-up" size={14} />
             </button>
-            <button class="btn-icon" title="Move down" aria-label="Move down" disabled={index === form.header_rules.length - 1} onclick={() => moveDown(index)}>
+            <button class="btn-icon btn-icon-sm" title="Move down" aria-label="Move down" disabled={index === form.header_rules.length - 1} onclick={() => moveDown(index)}>
               <Icon name="chevron-down" size={14} />
             </button>
-            <button class="btn-icon btn-expand" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}>
+            <button class="btn-icon btn-icon-sm" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}>
               <Icon name={expandedIndex === index ? 'minus' : 'plus'} size={14} strokeWidth={2.5} />
             </button>
             {#if pendingRemoveIndex === index}
               <button
-                class="btn-icon btn-delete btn-delete-confirm"
+                class="btn-icon btn-icon-sm btn-delete-confirm"
                 title="Click again within 3 s to remove"
                 aria-label="Confirm remove"
                 onclick={() => requestRemove(index)}
               >Confirm?</button>
             {:else}
               <button
-                class="btn-icon btn-delete"
+                class="btn-icon btn-icon-sm btn-icon-danger"
                 title="Remove"
                 aria-label="Remove"
                 onclick={() => requestRemove(index)}
@@ -350,25 +350,6 @@
     gap: 0.25rem;
   }
 
-  .btn-icon {
-    padding: 0.25rem;
-    border: none;
-    background: transparent;
-    color: var(--color-text-muted);
-    cursor: pointer;
-    border-radius: 0.25rem;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .btn-icon:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--color-text);
-  }
-
-  .btn-icon:disabled { opacity: 0.3; cursor: not-allowed; }
-  .btn-icon.btn-delete:hover { color: var(--color-danger); }
   .btn-delete-confirm {
     width: auto;
     padding: 0 0.5rem;

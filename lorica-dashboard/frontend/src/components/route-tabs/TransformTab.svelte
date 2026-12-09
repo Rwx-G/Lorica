@@ -21,6 +21,7 @@
     validateCorsOriginList,
     validateRoutePath,
   } from '../../lib/validators';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     form: RouteFormState;
@@ -366,18 +367,20 @@
                 </label>
                 <button
                   type="button"
-                  class="btn btn-move"
+                  class="btn-icon btn-icon-sm"
+                  title="Move up"
                   aria-label={`Prefer ${ENCODING_LABELS[spec.token] ?? spec.token} more`}
                   disabled={!listed || position === 0}
                   onclick={() => { form.compression_encodings = moveCompressionEncoding(form.compression_encodings, spec.token, -1); }}
-                >&uarr;</button>
+                ><Icon name="chevron-up" size={14} /></button>
                 <button
                   type="button"
-                  class="btn btn-move"
+                  class="btn-icon btn-icon-sm"
+                  title="Move down"
                   aria-label={`Prefer ${ENCODING_LABELS[spec.token] ?? spec.token} less`}
                   disabled={!listed || position === form.compression_encodings.length - 1}
                   onclick={() => { form.compression_encodings = moveCompressionEncoding(form.compression_encodings, spec.token, 1); }}
-                >&darr;</button>
+                ><Icon name="chevron-down" size={14} /></button>
               </li>
             {/each}
           </ol>
@@ -747,13 +750,4 @@
   .form-group .compression-level input[type="number"] { width: 4.5rem; }
 
   .compression-level .hint { margin-top: 0; }
-
-  .btn-move {
-    padding: 0.125rem 0.5rem;
-    border: 1px solid var(--color-border);
-    background: var(--color-bg-input);
-    color: var(--color-text);
-  }
-
-  .btn-move:disabled { opacity: 0.4; cursor: default; }
 </style>

@@ -218,5 +218,4 @@
 <style>
   .capture-page { max-width: none; }
   .rule-name { font-weight: 600; color: var(--color-text-heading); }
-  .btn-sm { padding: 0.25rem 0.5rem; font-size: var(--text-sm); }
 </style>

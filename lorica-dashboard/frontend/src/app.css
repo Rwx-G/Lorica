@@ -269,6 +269,13 @@ input, select, textarea {
   background: var(--color-red-fill-hover);
 }
 
+/* A button inside a row or a panel, beside other content rather than
+   at the foot of a form. Composes with any variant above. */
+.btn-sm {
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+}
+
 .btn-primary:disabled,
 .btn-warning:disabled,
 .btn-danger-solid:disabled {
@@ -477,6 +484,13 @@ td.col-actions {
 .btn-icon:focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: 1px;
+}
+
+/* The compact size, for the controls of an item inside a form (move a
+   rule up, expand it, remove it) rather than a table row's actions. */
+.btn-icon-sm {
+  width: 1.75rem;
+  height: 1.75rem;
 }
 
 .btn-icon-danger:hover {

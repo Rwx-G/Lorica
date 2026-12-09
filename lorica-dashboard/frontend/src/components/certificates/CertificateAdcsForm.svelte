@@ -317,10 +317,4 @@
     margin: 0;
     word-break: break-all;
   }
-  .btn {
-    padding: 0.5rem 1rem;
-    border-radius: 0.375rem;
-    font-weight: 500;
-    font-size: 0.875rem;
-  }
 </style>

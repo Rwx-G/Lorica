@@ -253,7 +253,7 @@
           <label for="acme-manual-txt-name-copy">TXT Record Name</label>
           <div class="copyable-field">
             <code class="copyable-value">{manualTxtName}</code>
-            <button id="acme-manual-txt-name-copy" class="btn btn-small" onclick={() => copyToClipboard(manualTxtName, 'name')}>
+            <button id="acme-manual-txt-name-copy" class="btn btn-secondary btn-sm" onclick={() => copyToClipboard(manualTxtName, 'name')}>
               {manualCopied === 'name' ? 'Copied' : 'Copy'}
             </button>
           </div>
@@ -263,7 +263,7 @@
           <label for="acme-manual-txt-value-copy">TXT Record Value</label>
           <div class="copyable-field">
             <code class="copyable-value">{manualTxtValue}</code>
-            <button id="acme-manual-txt-value-copy" class="btn btn-small" onclick={() => copyToClipboard(manualTxtValue, 'value')}>
+            <button id="acme-manual-txt-value-copy" class="btn btn-secondary btn-sm" onclick={() => copyToClipboard(manualTxtValue, 'value')}>
               {manualCopied === 'value' ? 'Copied' : 'Copy'}
             </button>
           </div>
@@ -278,7 +278,7 @@
               <label for="acme-manual-rec-name-copy-{i}">TXT Record Name</label>
               <div class="copyable-field">
                 <code class="copyable-value">{rec.name}</code>
-                <button id="acme-manual-rec-name-copy-{i}" class="btn btn-small" onclick={() => copyToClipboard(rec.name, `name-${i}`)}>
+                <button id="acme-manual-rec-name-copy-{i}" class="btn btn-secondary btn-sm" onclick={() => copyToClipboard(rec.name, `name-${i}`)}>
                   {manualCopied === `name-${i}` ? 'Copied' : 'Copy'}
                 </button>
               </div>
@@ -287,7 +287,7 @@
               <label for="acme-manual-rec-value-copy-{i}">TXT Record Value</label>
               <div class="copyable-field">
                 <code class="copyable-value">{rec.value}</code>
-                <button id="acme-manual-rec-value-copy-{i}" class="btn btn-small" onclick={() => copyToClipboard(rec.value, `value-${i}`)}>
+                <button id="acme-manual-rec-value-copy-{i}" class="btn btn-secondary btn-sm" onclick={() => copyToClipboard(rec.value, `value-${i}`)}>
                   {manualCopied === `value-${i}` ? 'Copied' : 'Copy'}
                 </button>
               </div>
@@ -302,7 +302,7 @@
         <label for="acme-manual-dns-server">Check propagation (optional DNS server)</label>
         <div class="copyable-field">
           <input id="acme-manual-dns-server" type="text" bind:value={manualDnsServer} placeholder="System resolver, or e.g. ns1.example.net" />
-          <button class="btn btn-small" onclick={handleManualDnsCheck} disabled={manualChecking}>
+          <button class="btn btn-secondary btn-sm" onclick={handleManualDnsCheck} disabled={manualChecking}>
             {manualChecking ? 'Checking...' : 'Check propagation'}
           </button>
         </div>

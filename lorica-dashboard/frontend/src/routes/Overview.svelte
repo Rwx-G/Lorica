@@ -373,7 +373,7 @@
                     <p class="step-detail">{step.detail}</p>
                   </div>
                 </div>
-                <button class="btn btn-small" onclick={() => navigate(step.route)}>Go</button>
+                <button class="btn btn-primary btn-sm" onclick={() => navigate(step.route)}>Go</button>
               </div>
             </li>
           {/each}
@@ -876,20 +876,8 @@
     line-height: 1.5;
   }
 
-  .step-row .btn-small {
+  .step-row .btn {
     flex-shrink: 0;
-    padding: 0.25rem 0.75rem;
-    font-size: var(--text-sm);
-    border-radius: var(--radius-md);
-    background: var(--color-primary);
-    color: white;
-    border: none;
-    cursor: pointer;
-    font-weight: 500;
-  }
-
-  .step-row .btn-small:hover {
-    background: var(--color-primary-hover);
   }
 
   .dismiss-label {

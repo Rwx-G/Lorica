@@ -436,7 +436,7 @@
           matter and stays on `canWrite` below.
         -->
         {#if $canWriteRole && !progress.aborted}
-          <button class="btn btn-danger-small" onclick={handleAbort}>Abort</button>
+          <button class="btn btn-danger btn-sm" onclick={handleAbort}>Abort</button>
         {/if}
       </div>
       <div class="live-stats">
@@ -506,7 +506,7 @@
               <td class="col-actions">
                 <div class="row-actions">
                   {#if $canWriteRole}
-                    <button class="btn btn-small btn-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run this test'}>
+                    <button class="btn btn-secondary btn-sm btn-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run this test'}>
                       Run
                     </button>
                   {/if}
@@ -732,8 +732,6 @@
   .live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--color-green); animation: pulse 1.5s infinite; }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
   .live-title { font-weight: 600; flex: 1; }
-  .btn-danger-small { padding: var(--space-1) var(--space-3); border-radius: var(--radius-md); font-size: var(--text-base); font-weight: 500; border: none; background: var(--color-red); color: white; cursor: pointer; transition: background-color var(--transition-fast); }
-  .btn-danger-small:hover { filter: brightness(0.9); }
   .live-stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: var(--space-4); }
   .live-stat { text-align: center; }
   .live-label { display: block; font-size: var(--text-xs); text-transform: uppercase; letter-spacing: 0.05em; color: var(--color-text-muted); margin-bottom: var(--space-1); }
@@ -742,7 +740,6 @@
 
   /* Config table extras */
   tr.selected td { background: var(--color-primary-subtle); }
-  .btn-small { padding: var(--space-1) 0.625rem; border-radius: var(--radius-md); font-size: var(--text-base); font-weight: 500; border: 1px solid var(--color-border); background: transparent; color: var(--color-text); cursor: pointer; transition: background-color var(--transition-fast); }
   .btn-run { border-color: var(--color-green); color: var(--color-green); }
   .btn-run:hover { background: var(--color-green-subtle); }
   .btn-run:disabled { opacity: 0.4; cursor: not-allowed; }

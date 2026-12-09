@@ -453,7 +453,6 @@
   /* A disabled stream's power button reads off at a glance, as a route
      in maintenance shows its wrench. */
   .btn-icon-power.off { color: var(--color-orange); }
-  .btn-icon:disabled { opacity: 0.4; cursor: not-allowed; }
   .sortable { cursor: pointer; user-select: none; white-space: nowrap; }
   .sortable:hover { color: var(--color-text-heading); }
   .name { font-weight: 600; color: var(--color-text-heading); }
@@ -476,5 +475,4 @@
   .enabled-indicator { color: var(--color-text-muted); }
   .enabled-indicator.on { color: var(--color-green); }
   tr.row-disabled td { opacity: 0.7; }
-  .btn-sm { padding: var(--space-1) var(--space-2); font-size: var(--text-sm); text-decoration: none; }
 </style>

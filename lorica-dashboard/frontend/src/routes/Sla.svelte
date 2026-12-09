@@ -294,12 +294,12 @@
                    this node's store, never on a picked follower's. -->
               {#if !nodeParam}
                 {#if $canWrite}
-                  <button class="btn btn-small" onclick={openConfigModal}>Configure</button>
+                  <button class="btn btn-secondary btn-sm" onclick={openConfigModal}>Configure</button>
                 {/if}
-                <button class="btn btn-small" onclick={() => handleExport('csv')}>Export CSV</button>
-                <button class="btn btn-small" onclick={() => handleExport('json')}>Export JSON</button>
+                <button class="btn btn-secondary btn-sm" onclick={() => handleExport('csv')}>Export CSV</button>
+                <button class="btn btn-secondary btn-sm" onclick={() => handleExport('json')}>Export JSON</button>
                 {#if $canWrite}
-                  <button class="btn btn-small btn-danger" onclick={() => (showClearModal = true)}>Clear SLA</button>
+                  <button class="btn btn-danger btn-sm" onclick={() => (showClearModal = true)}>Clear SLA</button>
                 {/if}
               {/if}
             </div>
@@ -495,6 +495,4 @@
 
   .config-info { display: flex; gap: var(--space-6); padding: var(--space-3) var(--space-4); background: var(--color-bg-card); border: 1px solid var(--color-border); border-radius: var(--radius-lg); font-size: var(--text-base); color: var(--color-text-muted); margin-bottom: var(--space-6); }
 
-  .btn-small { padding: var(--space-1) var(--space-3); border-radius: var(--radius-md); font-size: var(--text-base); font-weight: 500; border: 1px solid var(--color-border); background: transparent; color: var(--color-text); cursor: pointer; transition: background-color var(--transition-fast); }
-  .btn-small:hover { background: var(--color-bg-hover); }
 </style>

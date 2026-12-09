@@ -129,13 +129,13 @@
             <span class="summary">{ruleSummary(rule)}</span>
           </div>
           <div class="rule-header-right">
-            <button class="btn-icon" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}><Icon name="chevron-up" size={14} /></button>
-            <button class="btn-icon" title="Move down" aria-label="Move down" disabled={index === form.response_rewrite_rules.length - 1} onclick={() => moveDown(index)}><Icon name="chevron-down" size={14} /></button>
-            <button class="btn-icon btn-expand" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}><Icon name={expandedIndex === index ? 'minus' : 'plus'} size={14} strokeWidth={2.5} /></button>
+            <button class="btn-icon btn-icon-sm" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}><Icon name="chevron-up" size={14} /></button>
+            <button class="btn-icon btn-icon-sm" title="Move down" aria-label="Move down" disabled={index === form.response_rewrite_rules.length - 1} onclick={() => moveDown(index)}><Icon name="chevron-down" size={14} /></button>
+            <button class="btn-icon btn-icon-sm" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}><Icon name={expandedIndex === index ? 'minus' : 'plus'} size={14} strokeWidth={2.5} /></button>
             {#if pendingRemoveIndex === index}
-              <button class="btn-icon btn-delete btn-delete-confirm" title="Click again within 3 s to remove" aria-label="Confirm remove" onclick={() => requestRemove(index)}>Confirm?</button>
+              <button class="btn-icon btn-icon-sm btn-delete-confirm" title="Click again within 3 s to remove" aria-label="Confirm remove" onclick={() => requestRemove(index)}>Confirm?</button>
             {:else}
-              <button class="btn-icon btn-delete" title="Remove" aria-label="Remove" onclick={() => requestRemove(index)}><Icon name="x" size={14} /></button>
+              <button class="btn-icon btn-icon-sm btn-icon-danger" title="Remove" aria-label="Remove" onclick={() => requestRemove(index)}><Icon name="x" size={14} /></button>
             {/if}
           </div>
         </div>
@@ -187,10 +187,6 @@
   .override-pill { padding: 0.125rem 0.375rem; border-radius: 9999px; background: rgba(59, 130, 246, 0.15); color: var(--color-primary); font-size: 0.6875rem; font-weight: 500; font-family: ui-monospace, monospace; white-space: nowrap; }
 
   .rule-header-right { display: flex; gap: 0.25rem; }
-  .btn-icon { padding: 0.25rem; border: none; background: transparent; color: var(--color-text-muted); cursor: pointer; border-radius: 0.25rem; display: flex; align-items: center; justify-content: center; }
-  .btn-icon:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); color: var(--color-text); }
-  .btn-icon:disabled { opacity: 0.3; cursor: not-allowed; }
-  .btn-icon.btn-delete:hover { color: var(--color-danger); }
   .btn-delete-confirm { width: auto; padding: 0 0.5rem; font-size: 0.6875rem; font-weight: 600; color: white; background: var(--color-danger, #dc2626); border-radius: 0.25rem; animation: pulse-arm 1s ease-in-out infinite; }
   @keyframes pulse-arm { 0%, 100% { opacity: 1; } 50% { opacity: 0.7; } }
 

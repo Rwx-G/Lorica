@@ -215,7 +215,6 @@
   .recent h2 { font-size: 1.125rem; margin: 0; }
   .ring-unavailable { border: 1px solid var(--color-orange); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); background: var(--color-bg-card); }
   .ring-unavailable p { margin: var(--space-2) 0 0; color: var(--color-text-muted); }
-  .btn-sm { padding: 0.25rem 0.5rem; font-size: var(--text-sm); }
   .detail-row td { background: var(--color-bg-hover); }
   .detail { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-4); }
   .detail h4 { margin: 0 0 var(--space-2); }

@@ -174,8 +174,4 @@
     padding: var(--space-3) var(--space-4);
     margin-bottom: var(--space-3);
   }
-  .btn-sm {
-    padding: var(--space-1) var(--space-2);
-    font-size: var(--text-sm);
-  }
 </style>

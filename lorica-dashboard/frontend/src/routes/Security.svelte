@@ -1587,11 +1587,6 @@
     margin-bottom: var(--space-4);
   }
 
-  .btn-sm {
-    padding: 0.25rem 0.625rem;
-    font-size: 0.75rem;
-  }
-
   /* Audit log */
   .audit-section {
     padding-top: var(--space-4);

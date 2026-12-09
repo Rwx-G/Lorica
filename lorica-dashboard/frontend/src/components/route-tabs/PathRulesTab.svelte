@@ -189,24 +189,24 @@
             {#if rule.return_status}<span class="override-pill">return {rule.return_status}</span>{/if}
           </div>
           <div class="rule-header-right">
-            <button class="btn-icon" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}>
+            <button class="btn-icon btn-icon-sm" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}>
               <Icon name="chevron-up" size={14} />
             </button>
-            <button class="btn-icon" title="Move down" aria-label="Move down" disabled={index === form.path_rules.length - 1} onclick={() => moveDown(index)}>
+            <button class="btn-icon btn-icon-sm" title="Move down" aria-label="Move down" disabled={index === form.path_rules.length - 1} onclick={() => moveDown(index)}>
               <Icon name="chevron-down" size={14} />
             </button>
-            <button class="btn-icon btn-expand" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}>
+            <button class="btn-icon btn-icon-sm" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}>
               <Icon name={expandedIndex === index ? 'minus' : 'plus'} size={14} strokeWidth={2.5} />
             </button>
             {#if pendingRemoveIndex === index}
               <button
-                class="btn-icon btn-delete btn-delete-confirm"
+                class="btn-icon btn-icon-sm btn-delete-confirm"
                 title="Click again within 3 s to remove"
                 aria-label="Confirm remove"
                 onclick={() => requestRemove(index)}
               >Confirm?</button>
             {:else}
-              <button class="btn-icon btn-delete" title="Remove" aria-label="Remove" onclick={() => requestRemove(index)}>
+              <button class="btn-icon btn-icon-sm btn-icon-danger" title="Remove" aria-label="Remove" onclick={() => requestRemove(index)}>
                 <Icon name="x" size={14} />
               </button>
             {/if}
@@ -458,33 +458,6 @@
     flex-shrink: 0;
   }
 
-  .btn-icon {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 1.75rem;
-    height: 1.75rem;
-    border: none;
-    border-radius: 0.25rem;
-    background: none;
-    color: var(--color-text-muted);
-    cursor: pointer;
-    transition: background-color 0.15s, color 0.15s;
-  }
-
-  .btn-icon:hover:not(:disabled) {
-    background: var(--color-bg-hover);
-    color: var(--color-text);
-  }
-
-  .btn-icon:disabled {
-    opacity: 0.3;
-    cursor: not-allowed;
-  }
-
-  .btn-delete:hover:not(:disabled) {
-    color: var(--color-red);
-  }
   .btn-delete-confirm {
     width: auto;
     padding: 0 0.5rem;
