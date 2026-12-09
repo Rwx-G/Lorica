@@ -43,7 +43,10 @@ attempts per minute per client address; past that it answers `429` with
 the user made. Every authenticated request slides that window, except one
 sent with `X-Lorica-Background: 1`, which is checked and does not renew it:
 the dashboard sets it on its polls, so a tab left open lets its session
-expire. `POST /api/v1/auth/logout` ends it at once.
+expire. Whatever its activity, a session ends 12 hours after its login
+(since 1.11.1): a renewal never moves its expiry past that point, so
+`session_expires_at` never reads later than it.
+`POST /api/v1/auth/logout` ends it at once.
 
 **First login and password resets.** On first run, and after an admin resets
 a password, the account must change its password before anything else.

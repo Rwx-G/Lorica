@@ -6977,6 +6977,8 @@ components:
         sent with `X-Lorica-Background: 1`, which is checked and does not
         renew it: the dashboard sets it on the requests no click or key
         press caused (its polls), so a tab left open lets its session expire.
+        Whatever its activity, a session ends 12 hours after its login: a
+        renewal never moves its expiry past that point.
 
   parameters:
     LogRoute:

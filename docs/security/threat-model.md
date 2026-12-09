@@ -89,6 +89,7 @@ Internet  -->  [ Stream listeners (TCP, UDP), opened per stream ]  -->  Stream b
 | CSRF | Same-origin cookie policy, JSON-only API | Implemented |
 | Weak passwords | 14-character minimum + complexity classes by default (`password_min_length`, `password_require_complexity`), forced change on first login and after an admin reset. Since 1.11.0 the server enforces the change: until it is made, every call but the change itself, `/auth/me` and logout answers `403 password_change_required`; before, only the dashboard's screen stood in the way and a page reload walked past it | Implemented |
 | A session kept alive by an unattended tab | Since 1.11.0 a request the dashboard makes more than 10 s after the last user input is marked `X-Lorica-Background: 1` and does not renew the session, so the 30-minute idle timeout runs | Implemented |
+| A stolen or forgotten session kept alive by use | Since 1.11.1 every session ends 12 hours after its login whatever its activity, the break-glass SuperAdmin's included; a renewal never moves its expiry past that point | Implemented |
 | API abuse | All mutations require authenticated session | Implemented |
 
 ### T4: Data at Rest

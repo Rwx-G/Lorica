@@ -17,6 +17,12 @@ use crate::error::ApiError;
 
 const SESSION_COOKIE_NAME: &str = "lorica_session";
 const SESSION_TIMEOUT_MINUTES: i64 = 30;
+/// The longest a session lives after its login, however active it is.
+/// Without it a session in use, the break-glass SuperAdmin's included,
+/// never ended: every request it made slid the idle expiry forward.
+/// A constant like the idle timeout beside it, sized so a working day
+/// fits in one session and the next day starts with a fresh login.
+pub const SESSION_ABSOLUTE_LIFETIME_HOURS: i64 = 12;
 
 /// Authenticated session injected into request extensions by [`require_auth`].
 #[derive(Debug, Clone)]
@@ -31,7 +37,8 @@ pub struct Session {
     pub role: Role,
     /// Creation timestamp (first login).
     pub created_at: DateTime<Utc>,
-    /// Expiry timestamp ; requests past this point are rejected 401.
+    /// Idle expiry; requests past this point are rejected 401. A
+    /// renewal never moves it past [`Session::absolute_expires_at`].
     pub expires_at: DateTime<Utc>,
     /// Whether the account must change its password before anything
     /// else (first run, or an admin reset). Read from the account, not
@@ -40,6 +47,25 @@ pub struct Session {
     /// authorize layer admits only the password change and `me`
     /// ([`super::authorize::password_change_admits`]).
     pub must_change_password: bool,
+}
+
+impl Session {
+    /// When the session ends whatever its activity: its login plus
+    /// [`SESSION_ABSOLUTE_LIFETIME_HOURS`]. Derived from `created_at`,
+    /// which is stored, so a restart or a database fallback cannot
+    /// lose it.
+    pub fn absolute_expires_at(&self) -> DateTime<Utc> {
+        self.created_at + Duration::hours(SESSION_ABSOLUTE_LIFETIME_HOURS)
+    }
+
+    /// Whether the session still admits a request at `now`: before
+    /// both its idle expiry and its absolute one. Checked as well as
+    /// capped at renewal, so a row whose idle expiry reaches past the
+    /// cap (a copy edited by hand, a cap shortened by an upgrade) is
+    /// refused all the same.
+    fn is_live(&self, now: DateTime<Utc>) -> bool {
+        now < self.expires_at && now < self.absolute_expires_at()
+    }
 }
 
 /// The key a session is stored under, in SQLite and in the cache: the
@@ -124,21 +150,22 @@ impl SessionStore {
                 });
             match store.load_all_sessions() {
                 Ok(rows) => {
-                    for (id, user_id, username, role, created_at, expires_at) in rows {
+                    let now = Utc::now();
+                    for (key, user_id, username, role, created_at, expires_at) in rows {
                         let must_change_password = must_change
                             .as_ref()
                             .is_none_or(|ids| ids.contains(&user_id));
-                        cache.insert(
-                            id,
-                            Session {
-                                user_id,
-                                username,
-                                role,
-                                created_at,
-                                expires_at,
-                                must_change_password,
-                            },
-                        );
+                        let session = Session {
+                            user_id,
+                            username,
+                            role,
+                            created_at,
+                            expires_at,
+                            must_change_password,
+                        };
+                        if session.is_live(now) {
+                            cache.insert(key, session);
+                        }
                     }
                     if !cache.is_empty() {
                         tracing::info!(count = cache.len(), "restored sessions from database");
@@ -230,7 +257,7 @@ impl SessionStore {
         {
             let mut sessions = self.sessions.lock().await;
             if let Some(session) = sessions.get(&key) {
-                if session.expires_at > Utc::now() {
+                if session.is_live(Utc::now()) {
                     return Some(session.clone());
                 }
                 // Expired - remove from cache and DB
@@ -251,21 +278,22 @@ impl SessionStore {
         let session = crate::db::db_blocking(&self.db, move |store| {
             Ok::<_, ApiError>(match store.get_session(&stored_key) {
                 Ok(Some((user_id, username, role, created_at, expires_at))) => {
-                    if expires_at > Utc::now() {
-                        // Fails closed like the startup load.
-                        let must_change_password = store
-                            .get_user(&user_id)
-                            .ok()
-                            .flatten()
-                            .is_none_or(|u| u.must_change_password);
-                        Some(Session {
-                            user_id,
-                            username,
-                            role,
-                            created_at,
-                            expires_at,
-                            must_change_password,
-                        })
+                    // Fails closed like the startup load.
+                    let must_change_password = store
+                        .get_user(&user_id)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|u| u.must_change_password);
+                    let session = Session {
+                        user_id,
+                        username,
+                        role,
+                        created_at,
+                        expires_at,
+                        must_change_password,
+                    };
+                    if session.is_live(Utc::now()) {
+                        Some(session)
                     } else {
                         let _ = store.delete_session(&stored_key);
                         None
@@ -294,12 +322,13 @@ impl SessionStore {
     }
 
     /// Renew the expiry of the session behind the cookie value
-    /// `session_id` (sliding window).
+    /// `session_id` (sliding window), never past its absolute expiry.
     pub async fn renew(&self, session_id: &str) {
         let key = storage_key(session_id);
-        let new_expiry = Utc::now() + Duration::minutes(SESSION_TIMEOUT_MINUTES);
+        let idle_expiry = Utc::now() + Duration::minutes(SESSION_TIMEOUT_MINUTES);
         let mut sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get_mut(&key) {
+            let new_expiry = idle_expiry.min(session.absolute_expires_at());
             session.expires_at = new_expiry;
 
             let db = self.db.clone();
@@ -367,7 +396,7 @@ impl SessionStore {
         let now = Utc::now();
         let mut sessions = self.sessions.lock().await;
         let before = sessions.len();
-        sessions.retain(|_, s| s.expires_at > now);
+        sessions.retain(|_, s| s.is_live(now));
         let purged = before - sessions.len();
 
         if purged > 0 {
@@ -675,6 +704,105 @@ mod tests {
         assert_eq!(replayed.status(), http::StatusCode::UNAUTHORIZED);
         let genuine = router.oneshot(call(&sid)).await.expect("answer");
         assert_eq!(genuine.status(), http::StatusCode::OK);
+    }
+
+    /// `store`'s session behind `sid`, made to have logged in `age` ago
+    /// and to have its idle expiry still 20 minutes ahead.
+    async fn backdate(store: &SessionStore, sid: &str, age: Duration) {
+        let now = Utc::now();
+        let mut sessions = store.sessions.lock().await;
+        let session = sessions.get_mut(&storage_key(sid)).expect("live");
+        session.created_at = now - age;
+        session.expires_at = now + Duration::minutes(20);
+    }
+
+    #[tokio::test]
+    async fn an_active_session_past_its_absolute_lifetime_is_refused() {
+        let store = test_store().await;
+        let lifetime = Duration::hours(SESSION_ABSOLUTE_LIFETIME_HOURS);
+        let sid = store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+
+        backdate(&store, &sid, lifetime - Duration::minutes(1)).await;
+        assert!(store.get(&sid).await.is_some(), "still inside the cap");
+
+        backdate(&store, &sid, lifetime + Duration::minutes(1)).await;
+        let router = axum::Router::new()
+            .route("/api/v1/routes", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(require_auth));
+        let mut req = Request::builder()
+            .uri("/api/v1/routes")
+            .header(http::header::COOKIE, format!("{SESSION_COOKIE_NAME}={sid}"))
+            .body(axum::body::Body::empty())
+            .expect("request");
+        req.extensions_mut().insert(store.clone());
+        use tower::ServiceExt;
+        let resp = router.oneshot(req).await.expect("answer");
+        assert_eq!(resp.status(), http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_stored_session_past_its_absolute_lifetime_is_refused_after_a_restart() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let now = Utc::now();
+        let logged_in =
+            now - Duration::hours(SESSION_ABSOLUTE_LIFETIME_HOURS) - Duration::minutes(1);
+        let idle_expiry = now + Duration::minutes(20);
+        let save = |cookie: &str| {
+            let db = db.clone();
+            let key = storage_key(cookie);
+            async move {
+                db.lock()
+                    .await
+                    .save_session(
+                        &key,
+                        "user-1",
+                        "admin",
+                        Role::SuperAdmin,
+                        &logged_in,
+                        &idle_expiry,
+                    )
+                    .expect("test setup");
+            }
+        };
+
+        // Restored at startup.
+        save("restored").await;
+        let store = SessionStore::new(db.clone()).await;
+        assert!(
+            store.sessions.lock().await.is_empty(),
+            "restored past its cap"
+        );
+        assert!(store.get("restored").await.is_none());
+
+        // Read through the database fallback, the cache never holding it.
+        save("fallback").await;
+        assert!(store.get("fallback").await.is_none());
+        assert!(store.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_renewal_never_moves_the_expiry_past_the_absolute_lifetime() {
+        let store = test_store().await;
+        let sid = store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+        let lifetime = Duration::hours(SESSION_ABSOLUTE_LIFETIME_HOURS);
+        backdate(&store, &sid, lifetime - Duration::minutes(5)).await;
+        store.renew(&sid).await;
+        let session = store.get(&sid).await.expect("still inside the cap");
+        assert_eq!(session.expires_at, session.absolute_expires_at());
+
+        // A fresh session renews the full idle window, well inside it.
+        let fresh = store
+            .create("user-2".into(), "other".into(), Role::Viewer)
+            .await;
+        store.renew(&fresh).await;
+        let session = store.get(&fresh).await.expect("live");
+        assert!(session.expires_at < session.absolute_expires_at());
     }
 
     #[tokio::test]

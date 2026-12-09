@@ -90,6 +90,11 @@ dashboard (Story 8.3):
   request the dashboard makes more than 10 s after the operator's last
   click or key press carries `X-Lorica-Background: 1` and leaves the
   30-minute idle timeout running, so an unattended tab signs out.
+- **Every session ends 12 hours after its login (since 1.11.1)**,
+  however active it is, the break-glass SuperAdmin's included. Before,
+  a session in use slid its idle expiry forever. The lifetime is a
+  constant (`SESSION_ABSOLUTE_LIFETIME_HOURS` in
+  `lorica-api/src/middleware/auth.rs`), as the idle timeout is.
 - Password policy on set/change: minimum 14 characters plus
   upper/lower/digit/symbol classes by default; Argon2id (19 MiB, t=2)
   for storage. A SuperAdmin tunes it with `password_min_length` and
