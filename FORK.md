@@ -662,27 +662,36 @@ lives in.
   `encode`, and keep `response_header_filter` choosing the compressor by
   it.
 - **`lorica-tls`, `lorica-core` and `lorica-lb`, the `aws-lc-rs` crypto
-  provider where upstream pins `ring` (v1.11.1).** Sites: the `rustls`
-  and `tokio-rustls` entries of `lorica-tls/Cargo.toml`, which name
-  `aws_lc_rs` and rustls' `prefer-post-quantum`, and the `rustls`
-  dev-dependency of `lorica-lb/Cargo.toml`; `lorica-tls`'s `aws-lc-rs`
-  dependency in place of `ring`, for `hash_certificate` in
-  `lorica-tls/src/lib.rs` and the OCSP request's digests in
-  `lorica-tls/src/ocsp.rs`; and every test that installs or names a
-  provider, in `lorica-tls/src/lib.rs`,
-  `lorica-core/src/connectors/`,
+  provider, switched by Lorica beside upstream's own switch (v1.11.1).**
+  Upstream moved `pingora-rustls` from `ring` to `aws-lc-rs` in
+  `34bda86c`, the end of the 1.11.1 sync range; Lorica made its own
+  switch in the same release and did not take that commit (sync record
+  below). The two agree on the provider, on the `aws_lc_rs` feature of
+  `rustls` and `tokio-rustls`, and on the `aws-lc-rs` SHA-256 in
+  `hash_certificate` (`lorica-tls/src/lib.rs`). What stays Lorica's
+  own: rustls' `prefer-post-quantum` on the `lorica-tls` entry, which
+  upstream's `default-features = false` leaves out, so the hybrid
+  X25519MLKEM768 is offered first rather than only supported; the
+  `aws-lc-rs` dependency taken from the workspace entry rather than
+  upstream's own version and feature pin; and the sites upstream's diff
+  does not cover because upstream does not carry them or names no
+  provider there: the OCSP request's digests in `lorica-tls/src/ocsp.rs`
+  (fork-only), the `rustls` dev-dependency of `lorica-lb/Cargo.toml`,
+  and every test that installs or names the provider, in
+  `lorica-tls/src/lib.rs`, `lorica-core/src/connectors/`,
   `lorica-core/src/listeners/mod.rs`, `lorica-core/tests/` and
-  `lorica-lb/src/`. The provider path is the marker:
-  `grep -rn aws_lc_rs lorica-core lorica-lb lorica-tls` lists them, and
-  none carries a `Lorica:` comment. Upstream's `ring` provider is
-  deprecated from rustls 0.23.48 for lacking post-quantum key exchange,
-  and `aws-lc-rs` was already in the binary through `jsonwebtoken` and
-  `rcgen`, so the fork runs on the one stack the rest of the workspace
-  uses (audit M-6) and its listeners negotiate the hybrid X25519MLKEM768
-  with a client that offers it (`lorica/tests/tls_key_exchange_test.rs`).
-  On an upstream sync, a `ring` provider or a `ring` digest in an
-  incoming hunk becomes its `aws_lc_rs` counterpart, and a new `ring`
-  dependency is not taken.
+  `lorica-lb/src/` (upstream's diff changes one test, in the test module
+  of its `protocols/tls/rustls/server.rs`, which the fork's copy does
+  not carry). The manifest entries
+  carry a `Lorica:` comment (`lorica-tls/Cargo.toml`,
+  `lorica-lb/Cargo.toml`); the source sites carry none, and
+  `grep -rn aws_lc_rs lorica-core lorica-lb lorica-tls` lists them. The
+  fork runs on the one stack the rest of the workspace uses (audit M-6)
+  and its listeners negotiate X25519MLKEM768 with a client that offers
+  it (`lorica/tests/tls_key_exchange_test.rs`). On an upstream sync, a
+  hunk from `34bda86c` on is already on `aws-lc-rs`; a `ring` provider
+  or digest in an older hunk becomes its `aws_lc_rs` counterpart, and a
+  new `ring` dependency is not taken.
 
 ## Upstream sync record
 
