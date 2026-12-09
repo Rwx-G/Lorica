@@ -534,3 +534,40 @@ describe('Backends page: edits, drains and bounds (1.11.0 end-to-end audit)', ()
     expect(dialog.textContent).toContain('could not all be listed');
   });
 });
+
+describe('Backends group filter', () => {
+  const names = () =>
+    screen.getAllByRole('row').slice(1).flatMap((row) => {
+      const name = row.querySelector('td');
+      return name ? [name.textContent?.trim() ?? ''] : [];
+    });
+
+  it('offers the groups the backends hold and keeps only the one picked', async () => {
+    vi.mocked(api.listBackends).mockResolvedValue({
+      data: {
+        backends: [
+          backend({ id: 'b-1', name: 'web-01', group_name: 'web' }),
+          backend({ id: 'b-2', name: 'db-01', group_name: 'db' }),
+          backend({ id: 'b-3', name: 'spare-01' }),
+        ],
+      },
+    });
+    render(Backends);
+    await screen.findByText('spare-01');
+    const filter = screen.getByRole('combobox', { name: 'Filter by group' });
+    expect([...(filter as HTMLSelectElement).options].map((o) => o.textContent)).toEqual(['All groups', 'Ungrouped', 'db', 'web']);
+
+    await fireEvent.change(filter, { target: { value: 'web' } });
+    expect(names().some((n) => n.includes('web-01'))).toBe(true);
+    expect(names().some((n) => n.includes('db-01') || n.includes('spare-01'))).toBe(false);
+    await fireEvent.change(filter, { target: { value: '_none' } });
+    expect(names().some((n) => n.includes('spare-01'))).toBe(true);
+    expect(names().some((n) => n.includes('web-01') || n.includes('db-01'))).toBe(false);
+  });
+
+  it('is absent while no backend has a group', async () => {
+    render(Backends);
+    await screen.findByText('web-01');
+    expect(screen.queryByRole('combobox', { name: 'Filter by group' })).toBeNull();
+  });
+});

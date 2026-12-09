@@ -99,3 +99,21 @@ describe('Probes page', () => {
   });
 });
 
+describe('Probes search', () => {
+  it('matches the route, the method and the path, ignoring case', async () => {
+    vi.spyOn(api, 'listProbes').mockResolvedValue({
+      data: [probe({ id: 'p-health', path: '/healthz' }), probe({ id: 'p-ready', path: '/ready', method: 'HEAD' })],
+    });
+    render(Probes);
+    await screen.findByText('/healthz');
+    const search = screen.getByRole('textbox', { name: 'Search probes' });
+    const paths = () => screen.getAllByRole('row').slice(1).map((row) => row.querySelector('.mono')?.textContent);
+
+    await fireEvent.input(search, { target: { value: 'READY' } });
+    expect(paths()).toEqual(['/ready']);
+    await fireEvent.input(search, { target: { value: 'head' } });
+    expect(paths()).toEqual(['/ready']);
+    await fireEvent.input(search, { target: { value: 'shop.example' } });
+    expect(paths()).toEqual(['/healthz', '/ready']);
+  });
+});

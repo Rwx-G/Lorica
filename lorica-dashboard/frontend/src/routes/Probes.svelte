@@ -25,6 +25,7 @@
 
   let probes: ProbeConfigResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
+  let searchQuery = $state('');
   let error = $state('');
   let loading = $state(true);
 
@@ -66,6 +67,14 @@
     const r = routes.find((rt) => rt.id === routeId);
     return r ? `${r.hostname}${r.path_prefix}` : routeId;
   }
+
+  const filteredProbes = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return probes;
+    return probes.filter((p) =>
+      [getRouteLabel(p.route_id), p.method, p.path].some((field) => field.toLowerCase().includes(q)),
+    );
+  });
 
   function openCreateForm() {
     editingProbe = null;
@@ -205,6 +214,9 @@
       {/if}
     </div>
   {:else}
+    <div class="filter-bar">
+      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by route, method or path..." aria-label="Search probes" />
+    </div>
     <div class="table-wrapper">
       <table>
         <thead>
@@ -220,7 +232,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each probes as p (p.id)}
+          {#each filteredProbes as p (p.id)}
             <tr>
               <td class="route-label">{getRouteLabel(p.route_id)}</td>
               <td><span class="method-badge">{p.method}</span></td>

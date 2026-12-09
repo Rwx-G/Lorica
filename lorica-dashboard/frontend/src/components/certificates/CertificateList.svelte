@@ -12,6 +12,7 @@
   import { downloadPartRefusal } from '../../lib/adcs-issuance';
   import { CERTIFICATE_SOURCE_LABELS } from '../../lib/adcs.generated';
   import Icon from '../Icon.svelte';
+  import SortHeader, { type SortDirection } from '../SortHeader.svelte';
 
   interface Props {
     certificates: CertificateResponse[];
@@ -55,6 +56,32 @@
     onDelete,
     onDownload,
   }: Props = $props();
+
+  // The list sorts itself: the page hands it the certificates its
+  // search kept, in the order the API gave them.
+  let sortColumn = $state('');
+  let sortDirection: SortDirection = $state('asc');
+  const SORT_KEYS: Record<string, (cert: CertificateResponse) => string> = {
+    domain: (cert) => cert.domain.toLowerCase(),
+    issuer: (cert) => cert.issuer.toLowerCase(),
+    expires: (cert) => cert.not_after,
+  };
+
+  function toggleSort(column: string) {
+    if (sortColumn === column) {
+      sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
+    } else {
+      sortColumn = column;
+      sortDirection = 'asc';
+    }
+  }
+
+  const sortedCertificates = $derived.by(() => {
+    const key = SORT_KEYS[sortColumn];
+    if (!key) return certificates;
+    const sign = sortDirection === 'asc' ? 1 : -1;
+    return [...certificates].sort((a, b) => sign * key(a).localeCompare(key(b)));
+  });
 
   // `openMenuId` tracks which row's download menu is expanded. Only
   // one open at a time so the actions column does not grow a mile
@@ -101,9 +128,9 @@
   <table>
     <thead>
       <tr>
-        <th>Domain</th>
-        <th>Issuer</th>
-        <th>Expires</th>
+        <SortHeader column="domain" label="Domain" {sortColumn} {sortDirection} onsort={toggleSort} />
+        <SortHeader column="issuer" label="Issuer" {sortColumn} {sortDirection} onsort={toggleSort} />
+        <SortHeader column="expires" label="Expires" {sortColumn} {sortDirection} onsort={toggleSort} />
         <th>Days Left</th>
         <th>Status</th>
         <th>Routes</th>
@@ -111,7 +138,7 @@
       </tr>
     </thead>
     <tbody>
-      {#each certificates as cert (cert.id)}
+      {#each sortedCertificates as cert (cert.id)}
         <tr>
           <td class="domain">
             <button class="link-btn" onclick={() => onView(cert)}>{cert.domain}</button>

@@ -15,6 +15,7 @@
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
+  import SortHeader from '../components/SortHeader.svelte';
 
   let routes: RouteResponse[] = $state([]);
   let backends: BackendResponse[] = $state([]);
@@ -296,23 +297,13 @@
       <table>
         <thead>
           <tr>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('route')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('route'); }}>
-              Route {sortColumn === 'route' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('path')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('path'); }}>
-              Path {sortColumn === 'path' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('backends')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('backends'); }}>
-              Backends {sortColumn === 'backends' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
+            <SortHeader column="route" label="Route" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="path" label="Path" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="backends" label="Backends" {sortColumn} {sortDirection} onsort={toggleSort} />
             <th>TLS</th>
             <th>WAF</th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('health')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('health'); }}>
-              Health {sortColumn === 'health' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('enabled')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('enabled'); }}>
-              Enabled {sortColumn === 'enabled' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
+            <SortHeader column="health" label="Health" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="enabled" label="Enabled" {sortColumn} {sortDirection} onsort={toggleSort} />
             <th class="col-actions">Actions</th>
           </tr>
         </thead>
@@ -447,8 +438,6 @@
 <style>
   .routes-page { max-width: none; }
 
-  .sortable { cursor: pointer; user-select: none; }
-  .sortable:hover { color: var(--color-text-heading); }
 
   .hostname {
     font-weight: 600;

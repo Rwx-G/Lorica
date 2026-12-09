@@ -561,3 +561,26 @@ describe('Certificates search', () => {
     expect(await search('  ')).toEqual(['www.example.com', 'api.example.org', 'app.corp.example.org']);
   });
 });
+
+describe('Certificates sort', () => {
+  const early = testCertificate('zeta.example.com', [], { issuer: 'CN=Alpha CA', not_after: '2027-01-01T00:00:00Z' });
+  const late = testCertificate('alpha.example.com', [], { issuer: 'CN=Beta CA', not_after: '2028-01-01T00:00:00Z' });
+
+  function domains(): string[] {
+    return screen.getAllByRole('row').slice(1).map((row) => within(row).getAllByRole('button')[0].textContent ?? '');
+  }
+
+  it('sorts by domain, issuer and expiry, and reverses on a second click', async () => {
+    await rendered([early, late]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Domain' }));
+    expect(domains()).toEqual(['alpha.example.com', 'zeta.example.com']);
+    expect(screen.getByRole('columnheader', { name: /Domain/ })).toHaveAttribute('aria-sort', 'ascending');
+    await fireEvent.click(screen.getByRole('button', { name: /Domain/ }));
+    expect(domains()).toEqual(['zeta.example.com', 'alpha.example.com']);
+    expect(screen.getByRole('columnheader', { name: /Domain/ })).toHaveAttribute('aria-sort', 'descending');
+    await fireEvent.click(screen.getByRole('button', { name: 'Issuer' }));
+    expect(domains()).toEqual(['zeta.example.com', 'alpha.example.com']);
+    await fireEvent.click(screen.getByRole('button', { name: 'Expires' }));
+    expect(domains()).toEqual(['zeta.example.com', 'alpha.example.com']);
+  });
+});

@@ -28,6 +28,7 @@
   } from '../lib/streams';
   import { showToast } from '../lib/toast';
   import Icon from '../components/Icon.svelte';
+  import SortHeader from '../components/SortHeader.svelte';
 
   /** As on the System page: the live counters move every 5 s. */
   const REFRESH_MS = 5000;
@@ -203,11 +204,6 @@
     }
   }
 
-  function sortMark(col: string): string {
-    if (sortColumn !== col) return '';
-    return sortDirection === 'asc' ? '↑' : '↓';
-  }
-
   const availableGroups: string[] = $derived.by(() => {
     const seen: Record<string, true> = {};
     for (const s of streams) if (s.group_name) seen[s.group_name] = true;
@@ -310,13 +306,7 @@
         <thead>
           <tr>
             {#each COLUMNS as col (col.key)}
-              <th
-                class="sortable"
-                tabindex="0"
-                role="button"
-                onclick={() => toggleSort(col.key)}
-                onkeydown={(e) => { if (e.key === 'Enter') toggleSort(col.key); }}
-              >{col.label} {sortMark(col.key)}</th>
+              <SortHeader column={col.key} label={col.label} {sortColumn} {sortDirection} onsort={toggleSort} />
             {/each}
             <th class="col-actions">Actions</th>
           </tr>
@@ -450,8 +440,6 @@
 <style>
   .streams-page { max-width: none; }
   .fleet-note { margin: 0 0 var(--space-4); font-size: var(--text-sm); }
-  .sortable { cursor: pointer; user-select: none; white-space: nowrap; }
-  .sortable:hover { color: var(--color-text-heading); }
   .name { font-weight: 600; color: var(--color-text-heading); }
   .badges { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); font-weight: 400; }
   .badges .badge { cursor: help; font-size: var(--text-xs); }

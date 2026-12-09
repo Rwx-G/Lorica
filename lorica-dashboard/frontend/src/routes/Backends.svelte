@@ -37,6 +37,7 @@
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
+  import SortHeader from '../components/SortHeader.svelte';
 
   let backends: BackendResponse[] = $state([]);
   // The routes and streams each backend serves (Story 12.10 D-j), joined
@@ -99,6 +100,7 @@
 
   // Search and sort state
   let searchQuery = $state('');
+  let groupFilter = $state('');
   let sortColumn = $state('');
   let sortDirection: 'asc' | 'desc' = $state('asc');
 
@@ -121,6 +123,11 @@
         b.address.toLowerCase().includes(q)
       );
     }
+    if (groupFilter === '_none') {
+      result = result.filter((b) => !b.group_name);
+    } else if (groupFilter !== '') {
+      result = result.filter((b) => b.group_name === groupFilter);
+    }
     if (sortColumn) {
       result = [...result].sort((a, b) => {
         let va: string | number = '';
@@ -138,6 +145,10 @@
     }
     return result;
   });
+
+  const availableGroups: string[] = $derived(
+    [...new Set(backends.map((b) => b.group_name).filter((g) => g !== ''))].sort(),
+  );
 
   function validateAddress(value: string): string {
     const check = validateBackendAddress(value);
@@ -580,23 +591,24 @@
   {:else}
     <div class="filter-bar">
       <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by name, group, or address..." aria-label="Search backends" />
+      {#if availableGroups.length > 0}
+        <select class="group-filter" bind:value={groupFilter} aria-label="Filter by group">
+          <option value="">All groups</option>
+          <option value="_none">Ungrouped</option>
+          {#each availableGroups as g (g)}
+            <option value={g}>{g}</option>
+          {/each}
+        </select>
+      {/if}
     </div>
     <div class="table-wrapper">
       <table>
         <thead>
           <tr bind:this={headerRow}>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('name')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('name'); }}>
-              Name {sortColumn === 'name' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('group')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('group'); }}>
-              Group {sortColumn === 'group' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('address')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('address'); }}>
-              Address {sortColumn === 'address' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('health')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('health'); }}>
-              Health {sortColumn === 'health' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
+            <SortHeader column="name" label="Name" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="group" label="Group" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="address" label="Address" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="health" label="Health" {sortColumn} {sortDirection} onsort={toggleSort} />
             <th>Weight</th>
             <th>Health Check</th>
             <th>TLS</th>
@@ -919,8 +931,6 @@
   .badge-lifecycle { display: inline-block; margin-left: var(--space-1); padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-orange-subtle); color: var(--color-orange-text); }
   .badge-on { display: inline-block; padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-green-subtle); color: var(--color-green-text); }
   .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-  .sortable { cursor: pointer; user-select: none; }
-  .sortable:hover { color: var(--color-text-heading); }
   .checkbox-row { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-6); margin-top: var(--space-2); margin-bottom: var(--space-4); }
   .checkbox-row .checkbox-item { white-space: nowrap; }
   /* A managed row keeps its action buttons visible but inert, so the

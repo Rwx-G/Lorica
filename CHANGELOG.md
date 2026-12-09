@@ -12,6 +12,8 @@ Author: Rwx-G
 ### Added
 
 - **The Certificates page has a search**, as the Backends, Routes and Streams pages do: by domain, SAN name or IP, issuer or source.
+- **The Probes page has a search** (route, method or path), **the Backends page a group filter** as the Routes and Streams pages have, and **the certificate list sorts** by domain, issuer or expiry, as the Backends, Routes and Streams lists do.
+- **A sortable column says how it is sorted to a screen reader.** Its header stays a column header, announcing ascending or descending, and the button inside it sorts; the header itself used to be the button, so the column lost its name for every cell under it.
 
 ### Changed
 
