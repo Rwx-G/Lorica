@@ -639,17 +639,24 @@ fn validate_path_rewrite_pattern(pattern: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
-/// Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`). Returns
-/// the name verbatim on success; caller is expected to pass the
-/// already-trimmed string. Rejects empty names so the UI does not
-/// silently ignore blank entries and rejects any character outside
-/// the RFC 7230 token alphabet (letters, digits, and
+/// Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`), exactly
+/// as it will be stored and sent: nothing is trimmed first, since the
+/// proxy parses the stored name and skips one it cannot. Rejects empty
+/// names so the UI does not silently ignore blank entries, whitespace
+/// around a name with a message saying so, and any other character
+/// outside the RFC 7230 token alphabet (letters, digits, and
 /// `!#$%&'*+-.^_`|~`). Length capped at 256 which is well above any
 /// real-world field name.
 fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiError> {
     if name.is_empty() {
         return Err(ApiError::BadRequest(format!(
             "{field_label}: header name must not be empty"
+        )));
+    }
+    if name.trim() != name {
+        return Err(ApiError::BadRequest(format!(
+            "{field_label}: header name {name:?} has whitespace around it, \
+             which an HTTP header name cannot carry"
         )));
     }
     if name.len() > 256 {
@@ -721,9 +728,8 @@ pub(crate) fn validate_http_headers_map(
     field_label: &str,
 ) -> Result<(), ApiError> {
     for (name, value) in map {
-        let trimmed = name.trim();
-        validate_http_header_name(trimmed, field_label)?;
-        validate_http_header_value(value, &format!("{field_label}[{trimmed}]"))?;
+        validate_http_header_name(name, field_label)?;
+        validate_http_header_value(value, &format!("{field_label}[{name}]"))?;
     }
     Ok(())
 }
@@ -732,8 +738,7 @@ pub(crate) fn validate_http_headers_map(
 /// `response_headers_remove`, `cache_vary_headers`).
 fn validate_http_header_name_list(names: &[String], field_label: &str) -> Result<(), ApiError> {
     for name in names {
-        let trimmed = name.trim();
-        validate_http_header_name(trimmed, field_label)?;
+        validate_http_header_name(name, field_label)?;
     }
     Ok(())
 }
@@ -2301,6 +2306,34 @@ mod http_header_validation_tests {
                     "the refusal calls {byte:#04x} a control character"
                 );
             }
+        }
+    }
+
+    /// A header name is refused exactly when the proxy could not parse
+    /// it as stored, every ASCII character tried in the middle of a name,
+    /// and whitespace around one, which used to be trimmed for the check
+    /// and then stored, and sent, as typed.
+    #[test]
+    fn header_name_refuses_exactly_what_the_proxy_cannot_send() {
+        let mut names: Vec<String> = (0u8..=0x7F)
+            .map(|byte| format!("X{}Y", char::from(byte)))
+            .collect();
+        names.extend([" X-Note", "X-Note ", "\tX-Note", "X-Note\t"].map(String::from));
+        for name in names {
+            let sendable = http::HeaderName::from_bytes(name.as_bytes()).is_ok();
+            let mut map = HashMap::new();
+            map.insert(name.clone(), "v".to_string());
+            assert_eq!(
+                validate_http_headers_map(&map, "response_headers").is_ok(),
+                sendable,
+                "{name:?} in a map"
+            );
+            assert_eq!(
+                validate_http_header_name_list(std::slice::from_ref(&name), "proxy_headers_remove")
+                    .is_ok(),
+                sendable,
+                "{name:?} in a list"
+            );
         }
     }
 

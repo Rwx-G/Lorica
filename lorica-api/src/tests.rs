@@ -5584,6 +5584,99 @@ async fn test_import_refuses_a_header_the_proxy_cannot_send_naming_it() {
     }
 }
 
+/// A header name with whitespace around it used to be checked trimmed
+/// and stored as typed, so the proxy never sent it, or never removed
+/// it. Every write that stores a header name now refuses it, naming the
+/// field.
+#[tokio::test]
+async fn test_a_header_name_with_surrounding_whitespace_is_refused_on_every_write() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let call = |method: &'static str, uri: String, body: serde_json::Value| {
+        let (state, session_store, rate_limiter, cookie) = (
+            state.clone(),
+            session_store.clone(),
+            rate_limiter.clone(),
+            cookie.clone(),
+        );
+        async move {
+            let response = send(
+                &state,
+                &session_store,
+                &rate_limiter,
+                method,
+                &uri,
+                &cookie,
+                Some(body),
+            )
+            .await;
+            let status = response.status();
+            (status, body_json(response).await)
+        }
+    };
+
+    let (status, created) = call(
+        "POST",
+        "/api/v1/routes".into(),
+        serde_json::json!({ "hostname": "app.example.com" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["data"]["id"]
+        .as_str()
+        .expect("route id")
+        .to_string();
+
+    let padded = [
+        (
+            serde_json::json!({ "response_headers": { " Content-Security-Policy": "default-src 'self'" } }),
+            "response_headers",
+        ),
+        (
+            serde_json::json!({ "proxy_headers": { "X-Note ": "a" } }),
+            "proxy_headers",
+        ),
+        (
+            serde_json::json!({ "response_headers_remove": [" Server"] }),
+            "response_headers_remove",
+        ),
+        (
+            serde_json::json!({ "path_rules": [
+                { "path": "/a", "response_headers": { " X-Frame-Options": "DENY" } }
+            ] }),
+            "path_rules[0].response_headers",
+        ),
+    ];
+    for (fields, named) in padded {
+        let mut create = fields.clone();
+        create["hostname"] = serde_json::json!("other.example.com");
+        for (method, uri, body) in [
+            ("POST", "/api/v1/routes".to_string(), create),
+            ("PUT", format!("/api/v1/routes/{id}"), fields),
+        ] {
+            let (status, answer) = call(method, uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {named}");
+            let message = answer["error"]["message"].as_str().expect("message");
+            assert!(message.contains(named), "{method} {named}: {message}");
+        }
+    }
+
+    let (status, answer) = call(
+        "PUT",
+        "/api/v1/settings".into(),
+        serde_json::json!({ "custom_security_presets": [
+            { "name": "house", "headers": { " X-Frame-Options": "DENY" } }
+        ] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = answer["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("custom_security_presets[house]"),
+        "{message}"
+    );
+}
+
 // ---- Settings Validation Error Tests ----
 
 #[tokio::test]

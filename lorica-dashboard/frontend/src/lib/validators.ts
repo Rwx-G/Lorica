@@ -126,12 +126,15 @@ export function validateIso3166Alpha2(input: string): string | null {
 }
 
 /**
- * Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`). Mirrors
- * the server-side `validate_http_header_name` in lorica-api.
+ * Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`), exactly
+ * as it will be sent: the text fields trim each entry before it is
+ * stored, so a name reaching here with whitespace around it would be
+ * stored with it, and the API refuses that. Mirrors the server-side
+ * `validate_http_header_name` in lorica-api.
  */
-export function validateHttpHeaderName(input: string): string | null {
-  const s = input.trim();
+export function validateHttpHeaderName(s: string): string | null {
   if (s.length === 0) return 'header name must not be empty';
+  if (s.trim() !== s) return 'header name has whitespace around it, which an HTTP header name cannot carry';
   if (s.length > 256) return 'header name must be <= 256 characters';
   // RFC 7230 token: letters, digits, and !#$%&'*+-.^_`|~
   if (!/^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/.test(s)) {

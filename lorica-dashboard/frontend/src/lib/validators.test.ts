@@ -8,6 +8,8 @@ import {
   validateExtraSd,
   validateHeadersMapText,
   validateHostPort,
+  validateHttpHeaderName,
+  validateHttpHeaderNameList,
   validateHttpHeaderValue,
   validateOctalMode,
   validatePosixId,
@@ -35,6 +37,20 @@ describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
     expect(validateHeadersMapText('X-Good=ok\nX-Note=a\u0001b')).toBe(
       'line 2: header value contains the control character 0x01, which an HTTP header cannot carry',
     );
+  });
+});
+
+describe('validateHttpHeaderName checks the name as it is stored', () => {
+  it('refuses whitespace around a name, which the API refuses too', () => {
+    for (const name of [' X-Note', 'X-Note ', '\tX-Note']) {
+      expect(validateHttpHeaderName(name), JSON.stringify(name)).not.toBeNull();
+    }
+    expect(validateHttpHeaderName('X-Note')).toBeNull();
+  });
+
+  it('accepts what the text fields store, which they trim before sending', () => {
+    expect(validateHeadersMapText('  X-Note = a  ')).toBeNull();
+    expect(validateHttpHeaderNameList(' Server , X-Powered-By ')).toBeNull();
   });
 });
 
