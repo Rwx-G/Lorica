@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../../lib/api';
   import { showToast } from '../../lib/toast';
+  import Modal from '../Modal.svelte';
 
   interface Props {
     warningDays: number;
@@ -22,10 +23,6 @@
   let thresholdCritical = $state(criticalDays);
   let saveError = $state('');
   let saving = $state(false);
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
-  }
 
   async function save() {
     if (thresholdCritical >= thresholdWarning) {
@@ -51,35 +48,31 @@
   }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" tabindex="-1">
-  <div class="modal" role="document">
-    <h2>Expiration Thresholds</h2>
-
-    <div class="form-group">
-      <label for="thresh-warn">Warning threshold (days)</label>
-      <input id="thresh-warn" type="number" min="1" bind:value={thresholdWarning} />
-      <span class="field-hint">Certificates expiring within this many days show orange.</span>
-    </div>
-
-    <div class="form-group">
-      <label for="thresh-crit">Critical threshold (days)</label>
-      <input id="thresh-crit" type="number" min="1" bind:value={thresholdCritical} />
-      <span class="field-hint">Certificates expiring within this many days show red.</span>
-    </div>
-
-    {#if thresholdCritical >= thresholdWarning}
-      <div class="form-error">Critical threshold must be less than warning threshold.</div>
-    {/if}
-    {#if saveError}
-      <div class="form-error" role="alert">{saveError}</div>
-    {/if}
-
-    <div class="form-actions">
-      <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
-      <button class="btn btn-primary" disabled={saving || thresholdCritical >= thresholdWarning} onclick={save}>{saving ? 'Saving...' : 'Save'}</button>
-    </div>
+<Modal title="Expiration Thresholds" onrequestclose={onClose}>
+  <div class="form-group">
+    <label for="thresh-warn">Warning threshold (days)</label>
+    <input id="thresh-warn" type="number" min="1" bind:value={thresholdWarning} />
+    <span class="field-hint">Certificates expiring within this many days show orange.</span>
   </div>
-</div>
+
+  <div class="form-group">
+    <label for="thresh-crit">Critical threshold (days)</label>
+    <input id="thresh-crit" type="number" min="1" bind:value={thresholdCritical} />
+    <span class="field-hint">Certificates expiring within this many days show red.</span>
+  </div>
+
+  {#if thresholdCritical >= thresholdWarning}
+    <div class="form-error">Critical threshold must be less than warning threshold.</div>
+  {/if}
+  {#if saveError}
+    <div class="form-error" role="alert">{saveError}</div>
+  {/if}
+
+  <div class="form-actions">
+    <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
+    <button class="btn btn-primary" disabled={saving || thresholdCritical >= thresholdWarning} onclick={save}>{saving ? 'Saving...' : 'Save'}</button>
+  </div>
+</Modal>
 
 <style>
   .form-error {
@@ -132,36 +125,5 @@
     justify-content: flex-end;
     gap: 0.75rem;
     margin-top: 1.5rem;
-  }
-
-  .btn {
-    padding: 0.5rem 1rem;
-    border-radius: 0.375rem;
-    font-weight: 500;
-    border: none;
-    font-size: 0.875rem;
-  }
-
-  .btn-primary {
-    background: var(--color-primary);
-    color: white;
-  }
-
-  .btn-primary:hover {
-    background: var(--color-primary-hover);
-  }
-
-  .btn-primary:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  .btn-cancel {
-    background: var(--color-bg-input);
-    color: var(--color-text);
-  }
-
-  .btn-cancel:hover {
-    background: var(--color-bg-hover);
   }
 </style>

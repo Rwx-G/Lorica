@@ -73,11 +73,11 @@ describe('Settings save', () => {
     render(Settings);
 
     // Add a preset: the presets section writes its own list.
-    await fireEvent.click(await screen.findByRole('button', { name: 'Add Preset' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Preset' }));
     const dialog = screen.getByRole('dialog');
     await fireEvent.input(within(dialog).getByLabelText(/^Preset name/), { target: { value: 'api-strict' } });
     await fireEvent.input(within(dialog).getByLabelText(/^Headers/), { target: { value: 'X-Frame-Options=DENY' } });
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }));
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
 
     // Then a log level change, saved from its own section.

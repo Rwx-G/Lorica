@@ -22,9 +22,9 @@
   import { ADCS_KEY_TYPE_LABELS, ADCS_SUBJECT_FIELD_LABELS } from '../../lib/adcs.generated';
   import { canWriteRole } from '../../lib/auth';
   import { nodeRole } from '../../lib/cluster';
-  import { modalFocus } from '../../lib/modal-focus';
   import AdcsIssueConfirm from './AdcsIssueConfirm.svelte';
   import AdcsOutcomeMessage from './AdcsOutcomeMessage.svelte';
+  import Modal from '../Modal.svelte';
 
   interface Props {
     onClose: () => void;
@@ -114,145 +114,132 @@
   }
 </script>
 
-<div
-  class="overlay"
-  role="dialog"
-  aria-modal="true"
-  aria-labelledby="adcs-form-title"
-  tabindex="-1"
-  onclick={(e) => { if (e.target === e.currentTarget) onClose(); }}
-  onkeydown={(e) => { if (e.key === 'Escape' && !pendingRequest) onClose(); }}
-  {@attach modalFocus}
->
-  <div class="modal" role="document">
-    <h2 id="adcs-form-title">AD CS Certificate</h2>
-
-    {#if loading}
-      <p class="hint">Loading the AD CS authority...</p>
-    {:else if loadError}
-      <div class="form-error" role="alert">{loadError}</div>
-      <div class="form-actions">
-        <button class="btn btn-cancel" onclick={onClose}>Close</button>
-      </div>
-    {:else if blocker}
-      <p class="notice" role="status" data-testid="adcs-issue-unavailable">{blocker}</p>
-      <div class="form-actions">
-        <button class="btn btn-cancel" onclick={onClose}>Close</button>
-      </div>
-    {:else if outcome?.kind === 'issued'}
-      <div class="success-banner" role="status" data-testid="adcs-issue-outcome">
-        Certificate issued and stored.
-      </div>
-      <dl class="issued">
-        <dt>Subject as issued</dt>
-        <dd data-testid="adcs-issued-subject">{outcome.certificate.subject || 'not readable from the returned certificate'}</dd>
-      </dl>
-      <p class="hint">
-        This is the subject of the certificate the authority returned. Its
-        template may have rewritten the subject that was requested.
-      </p>
-      <div class="form-actions">
-        <button class="btn btn-cancel" onclick={onClose}>Close</button>
-        <button
-          class="btn btn-primary"
-          onclick={() => { if (outcome?.kind === 'issued') onView(outcome.certificate); }}
-        >
-          View certificate
-        </button>
-      </div>
-    {:else}
-      {#if outcome}
-        <AdcsOutcomeMessage {outcome} testId="adcs-issue-outcome" />
-      {/if}
-      {#if formError}
-        <div class="form-error" role="alert">{formError}</div>
-      {/if}
-
-      <div class="form-group">
-        <label for="adcs-issue-sans">DNS names <span class="required">*</span></label>
-        <textarea
-          id="adcs-issue-sans"
-          rows="3"
-          bind:value={sansText}
-          placeholder="app.corp.example.org&#10;www.app.corp.example.org"
-          autocomplete="off"
-          spellcheck="false"
-        ></textarea>
-        <span class="hint">
-          One per line. The first is the subject's common name. Allowed under:
-          {authority?.allowed_suffixes.join(', ')}.
-        </span>
-        {#if hints.wildcards.length > 0}
-          <span class="name-hint" role="status" data-testid="adcs-hint-wildcard">
-            Wildcards are refused: {hints.wildcards.join(', ')}.
-          </span>
-        {/if}
-        {#if hints.ipLiterals.length > 0}
-          <span class="name-hint" role="status" data-testid="adcs-hint-ip">
-            IP addresses are refused, AD CS issuance requests DNS names only:
-            {hints.ipLiterals.join(', ')}. Upload a certificate that carries an address as an IP address SAN.
-          </span>
-        {/if}
-        {#if hints.outsideSuffixes.length > 0}
-          <span class="name-hint" role="status" data-testid="adcs-hint-suffix">
-            Outside the allowed DNS suffixes, so the API will refuse:
-            {hints.outsideSuffixes.join(', ')}.
-          </span>
-        {/if}
-      </div>
-
-      <details class="overrides">
-        <summary>Template, key type and subject</summary>
-        <div class="form-group">
-          <label for="adcs-issue-template">Template</label>
-          <select id="adcs-issue-template" bind:value={template}>
-            {#each templates as name (name)}
-              <option value={name}>{name}{name === authority?.default_template ? ' (default)' : ''}</option>
-            {/each}
-          </select>
-          <span class="hint">
-            The templates a SuperAdmin allowed on the authority, under Settings.
-            Any other is refused before the authority is contacted.
-          </span>
-        </div>
-        <div class="form-group">
-          <label for="adcs-issue-key-type">Key type</label>
-          <select id="adcs-issue-key-type" bind:value={keyType}>
-            {#each ADCS_KEY_TYPES as type (type)}
-              <option value={type}>{ADCS_KEY_TYPE_LABELS[type]}</option>
-            {/each}
-          </select>
-        </div>
-        <div class="form-row">
-          {#each ADCS_SUBJECT_FIELDS as field (field)}
-            <div class="form-group">
-              <label for="adcs-issue-subject-{field}">{ADCS_SUBJECT_FIELD_LABELS[field]}</label>
-              <input id="adcs-issue-subject-{field}" type="text" bind:value={subject[field]} autocomplete="off" />
-            </div>
-          {/each}
-        </div>
-        <span class="hint">A field left empty takes the authority's default.</span>
-      </details>
-
-      <div class="form-group">
-        <label class="checkbox-item">
-          <input type="checkbox" bind:checked={autoRenew} />
-          Auto-renew
-        </label>
-      </div>
-
-      <p class="note" data-testid="adcs-unbound-note">
-        A certificate issued here is not bound to any route. Lorica only renews
-        certificates a route uses, so it is renewed once a route uses it.
-      </p>
-
-      <div class="form-actions">
-        <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
-        <button class="btn btn-primary" onclick={review}>Review request</button>
-      </div>
+<Modal title="New AD CS Certificate" closeOnEscape={!pendingRequest} onrequestclose={onClose}>
+  {#if loading}
+    <p class="loading">Loading the AD CS authority...</p>
+  {:else if loadError}
+    <div class="form-error" role="alert">{loadError}</div>
+    <div class="form-actions">
+      <button class="btn btn-cancel" onclick={onClose}>Close</button>
+    </div>
+  {:else if blocker}
+    <p class="notice" role="status" data-testid="adcs-issue-unavailable">{blocker}</p>
+    <div class="form-actions">
+      <button class="btn btn-cancel" onclick={onClose}>Close</button>
+    </div>
+  {:else if outcome?.kind === 'issued'}
+    <div class="success-banner" role="status" data-testid="adcs-issue-outcome">
+      Certificate issued and stored.
+    </div>
+    <dl class="issued">
+      <dt>Subject as issued</dt>
+      <dd data-testid="adcs-issued-subject">{outcome.certificate.subject || 'not readable from the returned certificate'}</dd>
+    </dl>
+    <p class="hint">
+      This is the subject of the certificate the authority returned. Its
+      template may have rewritten the subject that was requested.
+    </p>
+    <div class="form-actions">
+      <button class="btn btn-cancel" onclick={onClose}>Close</button>
+      <button
+        class="btn btn-primary"
+        onclick={() => { if (outcome?.kind === 'issued') onView(outcome.certificate); }}
+      >
+        View certificate
+      </button>
+    </div>
+  {:else}
+    {#if outcome}
+      <AdcsOutcomeMessage {outcome} testId="adcs-issue-outcome" />
     {/if}
-  </div>
-</div>
+    {#if formError}
+      <div class="form-error" role="alert">{formError}</div>
+    {/if}
+
+    <div class="form-group">
+      <label for="adcs-issue-sans">DNS names <span class="required">*</span></label>
+      <textarea
+        id="adcs-issue-sans"
+        rows="3"
+        bind:value={sansText}
+        placeholder="app.corp.example.org&#10;www.app.corp.example.org"
+        autocomplete="off"
+        spellcheck="false"
+      ></textarea>
+      <span class="hint">
+        One per line. The first is the subject's common name. Allowed under:
+        {authority?.allowed_suffixes.join(', ')}.
+      </span>
+      {#if hints.wildcards.length > 0}
+        <span class="name-hint" role="status" data-testid="adcs-hint-wildcard">
+          Wildcards are refused: {hints.wildcards.join(', ')}.
+        </span>
+      {/if}
+      {#if hints.ipLiterals.length > 0}
+        <span class="name-hint" role="status" data-testid="adcs-hint-ip">
+          IP addresses are refused, AD CS issuance requests DNS names only:
+          {hints.ipLiterals.join(', ')}. Upload a certificate that carries an address as an IP address SAN.
+        </span>
+      {/if}
+      {#if hints.outsideSuffixes.length > 0}
+        <span class="name-hint" role="status" data-testid="adcs-hint-suffix">
+          Outside the allowed DNS suffixes, so the API will refuse:
+          {hints.outsideSuffixes.join(', ')}.
+        </span>
+      {/if}
+    </div>
+
+    <details class="overrides">
+      <summary>Template, key type and subject</summary>
+      <div class="form-group">
+        <label for="adcs-issue-template">Template</label>
+        <select id="adcs-issue-template" bind:value={template}>
+          {#each templates as name (name)}
+            <option value={name}>{name}{name === authority?.default_template ? ' (default)' : ''}</option>
+          {/each}
+        </select>
+        <span class="hint">
+          The templates a SuperAdmin allowed on the authority, under Settings.
+          Any other is refused before the authority is contacted.
+        </span>
+      </div>
+      <div class="form-group">
+        <label for="adcs-issue-key-type">Key type</label>
+        <select id="adcs-issue-key-type" bind:value={keyType}>
+          {#each ADCS_KEY_TYPES as type (type)}
+            <option value={type}>{ADCS_KEY_TYPE_LABELS[type]}</option>
+          {/each}
+        </select>
+      </div>
+      <div class="form-row">
+        {#each ADCS_SUBJECT_FIELDS as field (field)}
+          <div class="form-group">
+            <label for="adcs-issue-subject-{field}">{ADCS_SUBJECT_FIELD_LABELS[field]}</label>
+            <input id="adcs-issue-subject-{field}" type="text" bind:value={subject[field]} autocomplete="off" />
+          </div>
+        {/each}
+      </div>
+      <span class="hint">A field left empty takes the authority's default.</span>
+    </details>
+
+    <div class="form-group">
+      <label class="checkbox-item">
+        <input type="checkbox" bind:checked={autoRenew} />
+        Auto-renew
+      </label>
+    </div>
+
+    <p class="note" data-testid="adcs-unbound-note">
+      A certificate issued here is not bound to any route. Lorica only renews
+      certificates a route uses, so it is renewed once a route uses it.
+    </p>
+
+    <div class="form-actions">
+      <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
+      <button class="btn btn-primary" onclick={review}>Review request</button>
+    </div>
+  {/if}
+</Modal>
 
 {#if pendingRequest && authority}
   <AdcsIssueConfirm
@@ -316,11 +303,5 @@
   .issued dd {
     margin: 0;
     word-break: break-all;
-  }
-  .btn {
-    padding: 0.5rem 1rem;
-    border-radius: 0.375rem;
-    font-weight: 500;
-    font-size: 0.875rem;
   }
 </style>

@@ -1930,6 +1930,41 @@ fn the_upstream_forwarded_for_keeps_every_line_then_the_peer() {
     );
 }
 
+#[test]
+fn a_stored_header_value_the_proxy_cannot_send_is_skipped_not_panicked_on() {
+    // A route or preset saved before the API refused every control
+    // character may still hold one. The proxy inserts configured values
+    // as bytes and ignores the refusal, so the header is left out.
+    let mut response = lorica_http::ResponseHeader::build(200, None).unwrap();
+    assert!(response
+        .insert_header("X-Note", "a\u{1}b".as_bytes())
+        .is_err());
+    assert!(response.headers.get("x-note").is_none());
+    let mut request = lorica_http::RequestHeader::build("GET", b"/", None).unwrap();
+    assert!(request
+        .insert_header("X-Note", "a\u{7f}".as_bytes())
+        .is_err());
+    assert!(request.headers.get("x-note").is_none());
+}
+
+#[test]
+fn a_single_cookie_line_is_left_as_it_is() {
+    assert_eq!(merged_cookie_field(&request_with("Cookie", &[])), None);
+    let req = request_with("Cookie", &[b"a=1; b=2"]);
+    assert_eq!(merged_cookie_field(&req), None);
+}
+
+/// A line outside ASCII is a valid field line and joins the merge as
+/// its bytes, in its place.
+#[test]
+fn every_cookie_line_is_merged_in_order_bytes_included() {
+    let req = request_with("Cookie", &[b"a=1", b"name=caf\xc3\xa9", b"b=\xe9", b"c=3"]);
+    assert_eq!(
+        merged_cookie_field(&req).as_deref(),
+        Some(&b"a=1; name=caf\xc3\xa9; b=\xe9; c=3"[..])
+    );
+}
+
 /// The scheme a direct connection from `peer` reports, read under the
 /// rule `resolve_client_ip` applies (`forwarded_for_trusted_from`).
 fn forwarded_proto_from(peer: &str, lines: &[&[u8]]) -> Option<&'static str> {
@@ -2987,7 +3022,7 @@ fn init_mtls_crypto() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -3002,7 +3037,7 @@ fn mtls_test_ca(cn: &str) -> MtlsTestCa {
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, cn);
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pem = params.self_signed(&key).unwrap().pem();
     MtlsTestCa {
         pem,
@@ -3056,7 +3091,7 @@ fn client_digest_full(
             *second,
         );
     }
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let der = params.signed_by(&key, &ca.issuer).unwrap().der().to_vec();
     let (peer_organizations, serial) =
         lorica_core::utils::tls::get_organizations_serial_bytes(&der).unwrap();
@@ -3541,6 +3576,192 @@ async fn test_run_forward_auth_timeout_is_fail_closed() {
 }
 
 #[tokio::test]
+async fn a_request_target_outside_ascii_reaches_the_auth_service_as_its_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (head_tx, head_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = head_tx.send(head);
+    });
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec![],
+        verdict_cache_ttl_ms: 0,
+    };
+    let req = fauth_req("GET", "/café?q=é", &[("host", "app.example.com")]);
+
+    let outcome = run_forward_auth(&cfg, &req, None, "http").await;
+
+    assert!(
+        matches!(outcome, ForwardAuthOutcome::Allow { .. }),
+        "expected Allow, got {outcome:?}"
+    );
+    let head = head_rx.await.expect("the auth service saw the request");
+    let expected: &[u8] = "\r\nx-forwarded-uri: /café?q=é\r\n".as_bytes();
+    assert!(
+        head.to_ascii_lowercase()
+            .windows(expected.len())
+            .any(|w| w == expected.to_ascii_lowercase()),
+        "head was {:?}",
+        String::from_utf8_lossy(&head)
+    );
+}
+
+/// An auth service that answers every sub-request with `reply`, and
+/// the number of sub-requests it has seen.
+async fn spawn_canned_auth_service(
+    reply: &'static [u8],
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicU32>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let calls_seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            calls_seen.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(reply).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, calls)
+}
+
+#[tokio::test]
+async fn an_auth_reply_header_outside_ascii_is_kept_as_its_bytes() {
+    // One value in UTF-8, one holding a lone obs-text byte: both are
+    // valid header values, and `to_str` refuses both.
+    let (addr, _) = spawn_canned_auth_service(
+        b"HTTP/1.1 200 OK\r\n\
+          Remote-Name: \xc3\x9cn\xc3\xafcode User\r\n\
+          Remote-Groups: caf\xe9\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec!["Remote-Name".into(), "Remote-Groups".into()],
+        verdict_cache_ttl_ms: 0,
+    };
+    let req = fauth_req("GET", "/", &[("host", "app.example.com")]);
+
+    let outcome = run_forward_auth(&cfg, &req, None, "http").await;
+
+    match outcome {
+        ForwardAuthOutcome::Allow { response_headers } => assert_eq!(
+            *response_headers,
+            [
+                (
+                    "Remote-Name".to_string(),
+                    "Ünïcode User".as_bytes().to_vec()
+                ),
+                ("Remote-Groups".to_string(), b"caf\xe9".to_vec()),
+            ]
+        ),
+        other => panic!("expected Allow, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_denying_reply_header_outside_ascii_reaches_the_client_as_its_bytes() {
+    let (addr, _) = spawn_canned_auth_service(
+        b"HTTP/1.1 302 Found\r\n\
+          Location: https://auth.example.com/login?rd=/caf\xc3\xa9\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec![],
+        verdict_cache_ttl_ms: 0,
+    };
+    let req = fauth_req("GET", "/", &[("host", "app.example.com")]);
+
+    let outcome = run_forward_auth(&cfg, &req, None, "http").await;
+
+    match outcome {
+        ForwardAuthOutcome::Deny {
+            status, headers, ..
+        } => {
+            assert_eq!(status, 302);
+            let location = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .map(|(_, value)| value.as_slice());
+            assert_eq!(
+                location,
+                Some("https://auth.example.com/login?rd=/café".as_bytes())
+            );
+        }
+        other => panic!("expected Deny, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_no_store_directive_beside_a_byte_outside_ascii_still_bars_the_cache() {
+    use std::sync::atomic::Ordering;
+
+    let (addr, calls) = spawn_canned_auth_service(
+        b"HTTP/1.1 200 OK\r\n\
+          Cache-Control: no-store, x-note=\"caf\xc3\xa9\"\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec![],
+        verdict_cache_ttl_ms: 30_000,
+    };
+    let req = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=abc")]);
+
+    for _ in 0..2 {
+        let outcome = run_forward_auth_keyed(
+            &cfg,
+            &req,
+            None,
+            "http",
+            "no-store-outside-ascii-route",
+            &VerdictCacheEngine::Local,
+        )
+        .await;
+        assert!(matches!(outcome, ForwardAuthOutcome::Allow { .. }));
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "a verdict the auth service marked no-store must not be served from the cache"
+    );
+}
+
+#[tokio::test]
 async fn test_run_forward_auth_unreachable_is_fail_closed() {
     // Bind a port, immediately drop the listener -> next connect
     // gets refused. Must fail closed, NOT bypass auth.
@@ -3560,41 +3781,99 @@ async fn test_run_forward_auth_unreachable_is_fail_closed() {
 
 // ---- Forward auth verdict cache ----
 
+/// The verdict identity of `req`, from the headers its sub-request
+/// would carry.
+fn identity_of(req: &lorica_http::RequestHeader) -> Option<String> {
+    verdict_identity(&build_forward_auth_headers(
+        req,
+        Some("192.0.2.10"),
+        "https",
+    ))
+}
+
 #[test]
 fn test_verdict_cache_key_without_cookie_is_none() {
     // No cookie = no session identity = we must refuse to cache
     // (otherwise an anonymous request could leak an earlier user's
     // Allow verdict to another anonymous request).
-    let req = fauth_req("GET", "/", &[("host", "x")]);
-    assert!(verdict_cache_key("route-a", &req).is_none());
+    let req = fauth_req("GET", "/", &[("host", "x"), ("authorization", "Bearer t")]);
+    assert!(identity_of(&req).is_none());
 }
 
 #[test]
 fn test_verdict_cache_key_varies_by_route() {
-    // Same cookie on two different routes must produce different
+    // Same request on two different routes must produce different
     // cache keys so a verdict allowed on route A cannot be served
     // on route B (different mTLS / forward-auth policy).
     let req = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=abc")]);
-    let k1 = verdict_cache_key("route-a", &req).unwrap();
-    let k2 = verdict_cache_key("route-b", &req).unwrap();
-    assert_ne!(k1, k2);
+    let identity = identity_of(&req).unwrap();
+    assert_ne!(
+        verdict_cache_key("route-a", &identity),
+        verdict_cache_key("route-b", &identity)
+    );
 }
 
 #[test]
 fn test_verdict_cache_key_varies_by_cookie() {
     let req_a = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=aaa")]);
     let req_b = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=bbb")]);
-    let k1 = verdict_cache_key("route-a", &req_a).unwrap();
-    let k2 = verdict_cache_key("route-a", &req_b).unwrap();
-    assert_ne!(k1, k2);
+    assert_ne!(identity_of(&req_a), identity_of(&req_b));
 }
 
 #[test]
 fn test_verdict_cache_key_stable_for_same_inputs() {
     let req = fauth_req("GET", "/", &[("host", "x"), ("cookie", "session=abc")]);
-    let k1 = verdict_cache_key("route-a", &req).unwrap();
-    let k2 = verdict_cache_key("route-a", &req).unwrap();
-    assert_eq!(k1, k2);
+    assert_eq!(identity_of(&req), identity_of(&req));
+}
+
+#[test]
+fn a_verdict_identity_changes_with_every_header_the_auth_service_is_sent() {
+    // Derived from the sub-request's own list, so a header added to it
+    // later is covered without this test naming it.
+    let req = fauth_req(
+        "POST",
+        "/admin?id=7",
+        &[
+            ("host", "app.example.com"),
+            ("cookie", "session=abc"),
+            ("authorization", "Bearer tok"),
+            ("user-agent", "curl/8"),
+        ],
+    );
+    let sent = build_forward_auth_headers(&req, Some("192.0.2.10"), "https");
+    let identity = verdict_identity(&sent).unwrap();
+    for (i, (name, _)) in sent.iter().enumerate() {
+        let mut changed = sent.clone();
+        changed[i].1.push('x');
+        assert_ne!(
+            verdict_identity(&changed).as_deref(),
+            Some(identity.as_str()),
+            "a different {name} must not share the verdict"
+        );
+        if name.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        let mut without = sent.clone();
+        without.remove(i);
+        assert_ne!(
+            verdict_identity(&without).as_deref(),
+            Some(identity.as_str()),
+            "a request without {name} must not share the verdict"
+        );
+    }
+}
+
+#[test]
+fn a_verdict_identity_cannot_be_forged_by_moving_a_boundary() {
+    let a = vec![
+        ("Cookie".to_string(), "ab".to_string()),
+        ("X".to_string(), "c".to_string()),
+    ];
+    let b = vec![
+        ("Cookie".to_string(), "a".to_string()),
+        ("bX".to_string(), "c".to_string()),
+    ];
+    assert_ne!(verdict_identity(&a), verdict_identity(&b));
 }
 
 #[tokio::test]
@@ -3728,16 +4007,118 @@ fn test_verdict_cache_key_concatenates_with_nul_separator() {
     // Regression: earlier versions used a 64-bit DefaultHasher as
     // the cache key, leaving a small birthday-collision window
     // where user B could receive user A's cached Allow headers.
-    // We now use a literal NUL-separated concat so two different
-    // (route_id, cookie) inputs produce strictly different keys
-    // regardless of hashing behaviour.
-    let req1 = fauth_req("GET", "/", &[("cookie", "abc")]);
-    let req2 = fauth_req("GET", "/", &[("cookie", "abc")]);
-    let k1 = verdict_cache_key("a", &req1).unwrap();
-    let k2 = verdict_cache_key("a", &req2).unwrap();
-    assert_eq!(k1, k2);
-    assert!(k1.contains('\0'), "key must carry the NUL boundary");
-    assert!(k1.starts_with("a\0"), "key must prefix with route_id");
+    // The identity is a full SHA-256, behind the route id and a NUL
+    // no route id can fake.
+    let req = fauth_req("GET", "/", &[("cookie", "abc")]);
+    let identity = identity_of(&req).unwrap();
+    assert_eq!(identity.len(), 64);
+    assert!(identity.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(verdict_cache_key("a", &identity), format!("a\0{identity}"));
+}
+
+/// Two requests through a route whose allow answers are cached, and
+/// how many sub-requests the auth service saw for them.
+async fn sub_requests_for(
+    first: &lorica_http::RequestHeader,
+    second: &lorica_http::RequestHeader,
+) -> u32 {
+    use std::sync::atomic::Ordering;
+
+    let (addr, calls) = spawn_canned_auth_service(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let cfg = lorica_config::models::ForwardAuthConfig {
+        address: format!("http://{addr}/verify"),
+        timeout_ms: 2_000,
+        response_headers: vec![],
+        verdict_cache_ttl_ms: 30_000,
+    };
+    // A route id of its own per call, as the cache is process-wide.
+    let route_id = format!("identity-route-{addr}");
+    for req in [first, second] {
+        let outcome = run_forward_auth_keyed(
+            &cfg,
+            req,
+            Some("192.0.2.10"),
+            "https",
+            &route_id,
+            &VerdictCacheEngine::Local,
+        )
+        .await;
+        assert!(matches!(outcome, ForwardAuthOutcome::Allow { .. }));
+    }
+    calls.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_cached_allow_is_not_reused_for_another_path_method_or_host() {
+    let base = fauth_req(
+        "GET",
+        "/public",
+        &[("host", "app.example.com"), ("cookie", "session=abc")],
+    );
+    let other_path = fauth_req(
+        "GET",
+        "/admin",
+        &[("host", "app.example.com"), ("cookie", "session=abc")],
+    );
+    let other_query = fauth_req(
+        "GET",
+        "/public?as=admin",
+        &[("host", "app.example.com"), ("cookie", "session=abc")],
+    );
+    let other_method = fauth_req(
+        "DELETE",
+        "/public",
+        &[("host", "app.example.com"), ("cookie", "session=abc")],
+    );
+    let other_host = fauth_req(
+        "GET",
+        "/public",
+        &[("host", "admin.example.com"), ("cookie", "session=abc")],
+    );
+    for (what, second) in [
+        ("path", &other_path),
+        ("query", &other_query),
+        ("method", &other_method),
+        ("host", &other_host),
+    ] {
+        assert_eq!(
+            sub_requests_for(&base, second).await,
+            2,
+            "another {what} must be asked about, not served from the cache"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cached_allow_earned_with_a_token_is_not_reused_without_it() {
+    let with_token = fauth_req(
+        "GET",
+        "/",
+        &[
+            ("host", "app.example.com"),
+            ("cookie", "lang=en"),
+            ("authorization", "Bearer tok"),
+        ],
+    );
+    let without = fauth_req(
+        "GET",
+        "/",
+        &[("host", "app.example.com"), ("cookie", "lang=en")],
+    );
+    let other_token = fauth_req(
+        "GET",
+        "/",
+        &[
+            ("host", "app.example.com"),
+            ("cookie", "lang=en"),
+            ("authorization", "Bearer other"),
+        ],
+    );
+    assert_eq!(sub_requests_for(&with_token, &without).await, 2);
+    assert_eq!(sub_requests_for(&with_token, &other_token).await, 2);
 }
 
 // NOTE: a unit test exercising the bounded-FIFO insertion path

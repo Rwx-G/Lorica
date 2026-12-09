@@ -46,7 +46,7 @@ systemctl start lorica
 
 # Back on the control plane: approve it, from the Cluster page or the API.
 # Nothing flows before activation.
-curl -sk -b "lorica_session=$TOKEN" -X POST https://127.0.0.1:9443/api/v1/cluster/nodes/<node-id>/activate
+curl -sk -b "__Host-lorica_session=$TOKEN" -X POST https://127.0.0.1:9443/api/v1/cluster/nodes/<node-id>/activate
 ```
 
 `$TOKEN` is a management session, obtained as [api.md](api.md#a-first-backend-and-route)

@@ -77,7 +77,7 @@ done
 [ -n "$ADMIN_PW" ] || { fail "no admin password"; exit 1; }
 
 session_from() {
-    grep -i 'Set-Cookie:' "$1" | grep -o 'lorica_session=[^;]*' | head -1
+    grep -i 'Set-Cookie:' "$1" | grep -o '__Host-lorica_session=[^;]*' | head -1
 }
 
 LOGIN_HEADERS="$WORK/login.headers"

@@ -9,6 +9,7 @@
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import CaptureRuleForm from '../components/capture/CaptureRuleForm.svelte';
   import RecentCaptures from '../components/capture/RecentCaptures.svelte';
+  import Icon from '../components/Icon.svelte';
 
   /**
    * The counters are flushed to the store every five seconds; poll at
@@ -110,7 +111,7 @@
   <div class="page-header">
     <h1>Capture</h1>
     {#if $isSuperAdmin}
-      <button class="btn btn-primary" onclick={openCreate} disabled={routes.length === 0}>New rule</button>
+      <button class="btn btn-primary" onclick={openCreate} disabled={routes.length === 0}>+ New Rule</button>
     {/if}
   </div>
   <p class="hint">
@@ -149,7 +150,7 @@
             <th>Remaining</th>
             <th>Expires</th>
             <th>Status</th>
-            <th></th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -164,20 +165,22 @@
               <td>{remainingBudget(rule)} / {rule.limits.max_captures}</td>
               <td title={new Date(rule.expires_at).toLocaleString()}>{formatTimeUntil(new Date(rule.expires_at), now)}</td>
               <td><span class="badge {status.cls}">{status.label}</span></td>
-              <td class="actions">
-                {#if $canWrite && rule.enabled}
-                  <button class="btn btn-secondary btn-sm" onclick={() => disable(rule)} aria-label="Disable {rule.name}">
-                    Disable
-                  </button>
-                {/if}
-                {#if $isSuperAdmin}
-                  <button class="btn btn-secondary btn-sm" onclick={() => openEdit(rule)} aria-label="Edit {rule.name}">
-                    Edit
-                  </button>
-                  <button class="btn btn-danger btn-sm" onclick={() => (deleting = rule)} aria-label="Delete {rule.name}">
-                    Delete
-                  </button>
-                {/if}
+              <td class="col-actions">
+                <div class="row-actions">
+                  {#if $canWrite && rule.enabled}
+                    <button class="btn-icon btn-icon-power" title="Disable" onclick={() => disable(rule)} aria-label="Disable {rule.name}">
+                      <Icon name="power" />
+                    </button>
+                  {/if}
+                  {#if $isSuperAdmin}
+                    <button class="btn-icon" title="Edit" onclick={() => openEdit(rule)} aria-label="Edit {rule.name}">
+                      <Icon name="edit" />
+                    </button>
+                    <button class="btn-icon btn-icon-danger" title="Delete" onclick={() => (deleting = rule)} aria-label="Delete {rule.name}">
+                      <Icon name="trash" />
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
           {/each}
@@ -195,7 +198,7 @@
 
   {#if deleting}
     <ConfirmDialog
-      title="Delete capture rule"
+      title="Delete Capture Rule"
       message="Delete capture rule {deleting.name}? Records already written are not touched."
       confirmLabel="Delete"
       onconfirm={handleDelete}
@@ -216,5 +219,4 @@
 <style>
   .capture-page { max-width: none; }
   .rule-name { font-weight: 600; color: var(--color-text-heading); }
-  .btn-sm { padding: 0.25rem 0.5rem; font-size: var(--text-sm); }
 </style>

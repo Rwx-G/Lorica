@@ -76,7 +76,7 @@ struct TestPki {
 fn init_crypto() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -89,7 +89,7 @@ fn build_ca(cn: &str) -> (rcgen::Certificate, rcgen::Issuer<'static, KeyPair>, S
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, cn);
     params.distinguished_name = dn;
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let pem = cert.pem();
     let issuer = rcgen::Issuer::new(params, key);
@@ -109,7 +109,7 @@ fn sign_cert(
         dn.push(DnType::OrganizationName, o);
     }
     params.distinguished_name = dn;
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.signed_by(&key, issuer).unwrap();
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
@@ -161,7 +161,11 @@ fn server_config(pki: &TestPki, routes: &[Route]) -> Arc<RusTlsServerConfig> {
     let verifier = lorica::mtls::build_from_routes(routes)
         .expect("verifier should build when a route has mtls");
 
-    let builder = RusTlsServerConfig::builder().with_client_cert_verifier(verifier);
+    let builder =
+        RusTlsServerConfig::builder_with_provider(lorica_tls::http_client::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_client_cert_verifier(verifier);
     Arc::new(
         builder
             .with_single_cert(

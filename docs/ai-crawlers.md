@@ -214,15 +214,15 @@ vendor publishes :
 
 ```
 # Is request X classified as an AI bot ?
-curl -sk -b "lorica_session=$TOKEN" \
+curl -sk -b "__Host-lorica_session=$TOKEN" \
   'https://127.0.0.1:9443/api/v1/ai-crawlers/test?ua=GPTBot/1.0&route_id=<route-uuid>'
 
 # What does the auto-served /robots.txt look like for route Y ?
-curl -sk -b "lorica_session=$TOKEN" \
+curl -sk -b "__Host-lorica_session=$TOKEN" \
   'https://127.0.0.1:9443/api/v1/ai-crawlers/robots-preview?route_id=<route-uuid>'
 
 # How many AI-bot hits in the last 5 minutes (per-route, per-action) ?
-curl -sk -b "lorica_session=$TOKEN" \
+curl -sk -b "__Host-lorica_session=$TOKEN" \
   'https://127.0.0.1:9443/api/v1/ai-crawlers/stats?route_id=<route-uuid>&window=5m'
 ```
 

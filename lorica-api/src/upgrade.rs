@@ -390,7 +390,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 /// the 64-char lower-case hex form.
 pub fn verify_staged_digest(path: &Path, expected_sha256_hex: &str) -> Result<(), UpgradeError> {
     let bytes: Vec<u8> = std::fs::read(path).map_err(|e| UpgradeError::Io(e.to_string()))?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
     let actual: String = encode_hex(digest.as_ref());
     if actual == expected_sha256_hex {
         Ok(())
@@ -583,7 +583,7 @@ pub async fn upgrade_binary(
         )));
     }
 
-    let digest = ring::digest::digest(&ring::digest::SHA256, binary.as_ref());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, binary.as_ref());
     let sha256: String = encode_hex(digest.as_ref());
     let size: u64 = binary.len() as u64;
 
@@ -723,7 +723,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("test tempdir");
         let payload = b"a staged lorica binary";
         let staged = stage_binary(dir.path(), payload).expect("staging must succeed");
-        let digest = ring::digest::digest(&ring::digest::SHA256, payload);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload);
         let good = encode_hex(digest.as_ref());
         assert!(verify_staged_digest(&staged, &good).is_ok());
         // A different expected digest (as if the file was swapped) fails.

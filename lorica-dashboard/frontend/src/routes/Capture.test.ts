@@ -52,7 +52,7 @@ describe('Capture page role gating', () => {
     expect(await screen.findByRole('button', { name: 'Disable checkout 5xx' })).toBeInTheDocument();
     // The rules are loaded by now, so the absence of Edit is a gate
     // and not a race.
-    expect(screen.queryByRole('button', { name: 'New rule' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '+ New Rule' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Edit checkout 5xx' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Delete checkout 5xx' })).toBeNull();
   });
@@ -62,7 +62,7 @@ describe('Capture page role gating', () => {
     render(Capture);
     // The header renders before the rules load; wait on a row control.
     expect(await screen.findByRole('button', { name: 'Edit checkout 5xx' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'New rule' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '+ New Rule' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Delete checkout 5xx' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Disable checkout 5xx' })).toBeInTheDocument();
   });

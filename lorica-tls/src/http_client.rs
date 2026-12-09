@@ -21,7 +21,7 @@
 //! itself, reqwest 0.13 verifies through `rustls-platform-verifier` on the
 //! process-wide default crypto provider, and panics in `Client::build`
 //! when no default is installed. A preconfigured client does neither: the
-//! provider is `ring`, named here rather than read from the process, the
+//! provider is `aws-lc-rs`, named here rather than read from the process, the
 //! roots are the ones listed below, and the protocol versions are rustls'
 //! safe defaults. The workspace `clippy.toml` refuses reqwest's own
 //! constructors and `rustls::ClientConfig::builder` everywhere but here.
@@ -58,10 +58,10 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 const HTTP_1_1: &[u8] = b"http/1.1";
 const H2: &[u8] = b"h2";
 
-/// The crypto provider of every outbound HTTP client: `ring`, the one
-/// stack the workspace links (audit M-6).
+/// The crypto provider of every outbound HTTP client: `aws-lc-rs`, the
+/// one stack the workspace links (audit M-6).
 pub fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A `reqwest` client builder that verifies with `tls`: where every
@@ -235,10 +235,10 @@ pub fn config_builder() -> ConfigBuilder<ClientConfig, rustls::WantsVerifier> {
 fn builder() -> ConfigBuilder<ClientConfig, rustls::WantsVerifier> {
     ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
-        // The ring provider ships suites and key exchange groups for both
-        // TLS 1.2 and 1.3, so the only error this can return is
-        // unreachable; `the_provider_is_ring` builds it on every run.
-        .expect("the ring provider supports rustls' default protocol versions")
+        // The aws-lc-rs provider ships suites and key exchange groups for
+        // both TLS 1.2 and 1.3, so the only error this can return is
+        // unreachable; `the_provider_is_aws_lc_rs` builds it on every run.
+        .expect("the aws-lc-rs provider supports rustls' default protocol versions")
 }
 
 fn finish(builder: ConfigBuilder<ClientConfig, WantsClientCert>) -> ClientConfig {
@@ -307,7 +307,8 @@ mod tests {
     /// tells two servers apart, so one is never taken for the issuer of
     /// the other.
     fn server_named(subject: &str) -> Server {
-        let key: KeyPair = KeyPair::generate().expect("test setup: key");
+        let key: KeyPair =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let mut params: CertificateParams =
             CertificateParams::new(vec![SERVER_NAME.into()]).expect("test setup: params");
         params.distinguished_name.push(DnType::CommonName, subject);
@@ -385,22 +386,73 @@ mod tests {
     }
 
     #[test]
-    fn the_provider_is_ring() {
-        let ring: CryptoProvider = rustls::crypto::ring::default_provider();
+    fn the_provider_is_aws_lc_rs() {
+        let aws_lc_rs: CryptoProvider = rustls::crypto::aws_lc_rs::default_provider();
         let suites = |provider: &CryptoProvider| -> Vec<rustls::CipherSuite> {
             provider.cipher_suites.iter().map(|s| s.suite()).collect()
+        };
+        let groups = |provider: &CryptoProvider| -> Vec<rustls::NamedGroup> {
+            provider.kx_groups.iter().map(|g| g.name()).collect()
         };
         let syslog_like: ClientConfig = config_builder()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
         for config in [public().expect("public roots"), unverified(), syslog_like] {
-            assert_eq!(suites(config.crypto_provider()), suites(&ring));
-            assert_eq!(
-                config.crypto_provider().kx_groups.len(),
-                ring.kx_groups.len()
-            );
+            assert_eq!(suites(config.crypto_provider()), suites(&aws_lc_rs));
+            assert_eq!(groups(config.crypto_provider()), groups(&aws_lc_rs));
         }
-        assert_eq!(suites(&crypto_provider()), suites(&ring));
+        assert_eq!(suites(&crypto_provider()), suites(&aws_lc_rs));
+    }
+
+    /// rustls' `prefer-post-quantum` feature, which `Cargo.toml` turns
+    /// on, is what puts the hybrid group first: without it the group is
+    /// offered last and a rustls peer settles on X25519.
+    #[test]
+    fn an_outbound_client_negotiates_the_post_quantum_hybrid_group() {
+        assert_eq!(
+            crypto_provider().kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "the hybrid group leads the provider's defaults"
+        );
+        let server: Server = server();
+        let mut client = ClientConnection::new(
+            Arc::new(
+                config_builder()
+                    .with_root_certificates(only(&server.certificate))
+                    .with_no_client_auth(),
+            ),
+            ServerName::try_from(SERVER_NAME).expect("test setup: name"),
+        )
+        .expect("test setup: client");
+        let mut server = ServerConnection::new(Arc::clone(&server.config)).expect("test setup");
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut wire: Vec<u8> = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).expect("in memory");
+            }
+            let mut flight: &[u8] = &wire;
+            while !flight.is_empty() {
+                server.read_tls(&mut flight).expect("in memory");
+            }
+            server
+                .process_new_packets()
+                .expect("server side of the handshake");
+            let mut wire: Vec<u8> = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).expect("in memory");
+            }
+            let mut flight: &[u8] = &wire;
+            while !flight.is_empty() {
+                client.read_tls(&mut flight).expect("in memory");
+            }
+            client
+                .process_new_packets()
+                .expect("client side of the handshake");
+        }
+        assert_eq!(
+            client.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 
     fn native(

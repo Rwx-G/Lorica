@@ -50,7 +50,7 @@ login_as() {
         -H "Content-Type: application/json" \
         -d "{\"username\":\"$username\",\"password\":\"$password\"}")
     if [ "$http" = "200" ]; then
-        grep -i 'Set-Cookie:' "$headers" | grep -o 'lorica_session=[^;]*' | head -1
+        grep -i 'Set-Cookie:' "$headers" | grep -o '__Host-lorica_session=[^;]*' | head -1
     fi
     rm -f "$headers"
 }
@@ -72,7 +72,7 @@ curl -s -o "$LOGIN_BODY" -D "$LOGIN_HEADERS" \
     "$API/api/v1/auth/login" -X POST \
     -H "Content-Type: application/json" \
     -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PW}\"}" >/dev/null
-SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o 'lorica_session=[^;]*' | head -1)
+SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o '__Host-lorica_session=[^;]*' | head -1)
 [ -n "$SESSION" ] || { fail "no session cookie"; exit 1; }
 MUST_CHANGE=$(jq -r '.data.must_change_password // false' "$LOGIN_BODY")
 if [ "$MUST_CHANGE" = "true" ]; then

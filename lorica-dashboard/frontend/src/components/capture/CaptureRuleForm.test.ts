@@ -29,7 +29,7 @@ describe('CaptureRuleForm refusals', () => {
     const create = vi.spyOn(api, 'createCaptureRule');
     renderForm([]);
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'checkout 5xx' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Arm rule' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(screen.getByRole('alert').textContent).toMatch(/route/i);
     expect(create).not.toHaveBeenCalled();
   });
@@ -40,7 +40,7 @@ describe('CaptureRuleForm refusals', () => {
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'everything' } });
     // 5xx is on by default; turning it off leaves no condition.
     await fireEvent.click(checkbox('Status 5xx'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Arm rule' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(screen.getByRole('alert').textContent).toMatch(/acknowledge/i);
     expect(create).not.toHaveBeenCalled();
   });
@@ -55,7 +55,7 @@ describe('CaptureRuleForm refusals', () => {
     const always = checkbox('Record every request on this route, unconditionally');
     expect(always.disabled).toBe(false);
     await fireEvent.click(always);
-    await fireEvent.click(screen.getByRole('button', { name: 'Arm rule' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     await waitFor(() => expect(onsaved).toHaveBeenCalled());
     expect(create).toHaveBeenCalledTimes(1);
     const body = create.mock.calls[0][0];

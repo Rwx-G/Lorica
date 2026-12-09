@@ -5,6 +5,7 @@
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
   import { canWrite } from '../../lib/auth';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     expanded: boolean;
@@ -80,7 +81,7 @@
         <div class="settings-form-error">{loadError}</div>
       {/if}
       {#if loading}
-        <p class="settings-hint">Loading...</p>
+        <p class="loading">Loading protection records...</p>
       {/if}
 
       <div class="settings-table-wrap">
@@ -92,7 +93,7 @@
               <th>Recorded controls</th>
               <th>Released by</th>
               <th>Released</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -119,15 +120,19 @@
                 </td>
                 <td>{record.deleted_by}</td>
                 <td class="text-muted">{when(record.deleted_at)}</td>
-                <td class="settings-actions-cell">
-                  {#if $canWrite}
-                    <button
-                      class="settings-btn-action settings-btn-delete"
-                      onclick={() => (clearing = record)}
-                    >
-                      Clear
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $canWrite}
+                      <button
+                        class="btn-icon btn-icon-danger"
+                        title="Clear"
+                        aria-label="Clear the record of {record.hostname}"
+                        onclick={() => (clearing = record)}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}

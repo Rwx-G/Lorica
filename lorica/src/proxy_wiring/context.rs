@@ -110,9 +110,8 @@ pub struct RequestCtx {
     ///
     /// `false` means the body is never buffered, never counted
     /// against `waf_body_scan_max`, and never handed to
-    /// `evaluate_body` - which would have returned `Pass` on it
-    /// anyway. The route's `max_request_body_bytes` is then the only
-    /// ceiling that applies.
+    /// `evaluate_body`. The route's `max_request_body_bytes` is then
+    /// the only ceiling that applies.
     ///
     /// It is also cleared mid-body when the node-wide scan budget
     /// refuses the next chunk, which is how the fail-open path stops
@@ -154,7 +153,9 @@ pub struct RequestCtx {
     pub sticky_backend_id: Option<String>,
     /// Headers harvested from a successful forward-auth response, to be
     /// injected into the upstream request (e.g. Remote-User).
-    pub forward_auth_inject: Vec<(String, String)>,
+    /// Values are bytes: an auth service may send obs-text, such as a
+    /// UTF-8 display name.
+    pub forward_auth_inject: super::forward_auth::InjectedHeaders,
     /// Headers to inject upstream when an AI-bot crawler's
     /// verification confirms (Story 8.2 AC #11). Drained by the
     /// upstream-injection loop alongside `forward_auth_inject`,

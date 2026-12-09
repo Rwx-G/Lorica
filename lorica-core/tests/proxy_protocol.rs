@@ -722,7 +722,7 @@ mod tls {
 
     #[tokio::test]
     async fn tls_completes_after_a_v2_header_and_the_no_sni_path_reads_the_carried_destination() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = env!("CARGO_MANIFEST_DIR");
         let cert = std::fs::read_to_string(format!("{dir}/tests/keys/server.crt")).unwrap();
         let key = std::fs::read_to_string(format!("{dir}/tests/keys/key.pem")).unwrap();

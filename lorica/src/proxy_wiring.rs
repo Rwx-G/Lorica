@@ -61,8 +61,8 @@ const CACHE_SIZE_LIMIT: usize = 128 * 1024 * 1024; // 128 MiB
 /// Applies only to bodies the engine can parse, that is those whose
 /// declared `Content-Type` passes `lorica_waf::body_is_inspectable`.
 /// A body outside that set is never buffered and never measured
-/// against the cap: `evaluate_body` passes on anything that is not
-/// UTF-8, so the buffer would be wasted and the oversize rejection
+/// against the cap: `evaluate_body` scans text, so the buffer would be
+/// spent on a scan with nothing to find and the oversize rejection
 /// below would be a false positive with no rule behind it.
 ///
 /// When a route has the WAF on, the body IS inspectable, and it
@@ -279,6 +279,7 @@ pub mod forward_auth;
 #[cfg(test)]
 pub(crate) use forward_auth::{
     build_forward_auth_headers, run_forward_auth, verdict_cache_key, verdict_cache_reset_for_test,
+    verdict_identity,
 };
 pub(crate) use forward_auth::{run_forward_auth_keyed, ForwardAuthOutcome};
 
@@ -300,9 +301,9 @@ pub mod helpers;
 // (canary_e2e_test, mtls_e2e_test).
 pub(crate) use helpers::{
     cache_vary_for_request, cors_allow_origin, downstream_ssl_digest, extract_host,
-    forwarded_client, forwarded_proto, host_without_port, path_after_strip, pick_consistent_hash,
-    request_host, route_upstream_attempts, sanitize_html, upstream_forwarded_for, vary_covers,
-    ForwardedClient,
+    forwarded_client, forwarded_proto, host_without_port, merged_cookie_field, path_after_strip,
+    pick_consistent_hash, request_host, route_upstream_attempts, sanitize_html,
+    upstream_forwarded_for, vary_covers, ForwardedClient,
 };
 pub use helpers::{
     canary_bucket, evaluate_mtls, mtls_refusal_status, route_client_cert, HandshakeName,
@@ -912,7 +913,7 @@ impl ProxyHttp for LoricaProxy {
             waf_body_truncated: false,
             waf_body_hold: WafBodyHold::Streaming,
             sticky_backend_id: None,
-            forward_auth_inject: Vec::new(),
+            forward_auth_inject: Arc::default(),
             ai_bot_inject: Vec::new(),
             mirror_pending: None,
             mirror_body_state: None,
@@ -2345,21 +2346,10 @@ impl ProxyHttp for LoricaProxy {
         }
 
         // Merge HTTP/2 split Cookie headers into a single HTTP/1.1 Cookie header.
-        // HTTP/2 allows multiple cookie headers (RFC 7540 section 8.1.2.5) but
         // HTTP/1.1 backends (especially PHP/Apache) may only read the first one.
-        {
-            let req = session.req_header();
-            let cookies: Vec<&str> = req
-                .headers
-                .get_all("cookie")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .collect();
-            if cookies.len() > 1 {
-                let merged = cookies.join("; ");
-                let _ = upstream_request.remove_header("cookie");
-                let _ = upstream_request.insert_header("Cookie", &merged);
-            }
+        if let Some(merged) = merged_cookie_field(session.req_header()) {
+            let _ = upstream_request.remove_header("cookie");
+            let _ = upstream_request.insert_header("Cookie", merged);
         }
 
         // Default proxy headers. X-Forwarded-For extends the chain with
@@ -2403,8 +2393,29 @@ impl ProxyHttp for LoricaProxy {
             .collect();
         let remove_headers: Vec<String> = route.proxy_headers_remove.clone();
 
+        // A header the route copies from the auth service's answer is
+        // the auth service's to set, never the client's: drop every
+        // client-sent copy before anything is injected. An answer that
+        // leaves one out (a bypass policy, a user with no groups) used
+        // to let the client's `Remote-User: admin` through as is. Done
+        // on every request of the route, whether the verdict came from
+        // the auth service, the local cache or the supervisor's, and
+        // ahead of the route's own `proxy_headers`, which stay the
+        // operator's to set.
+        if let Some(ref forward_auth) = route.forward_auth {
+            for name in &forward_auth.response_headers {
+                let name = name.trim();
+                if !name.is_empty() {
+                    upstream_request.remove_header(name);
+                }
+            }
+        }
+
+        // As bytes: the API accepts UTF-8 in a configured value, and
+        // `http`'s string conversions refuse anything outside visible
+        // ASCII since 1.6, which would drop the header here.
         for (name, value) in custom_headers {
-            let _ = upstream_request.insert_header(name, value);
+            let _ = upstream_request.insert_header(name, value.as_bytes());
         }
         for name in remove_headers {
             upstream_request.remove_header(&name);
@@ -2415,8 +2426,10 @@ impl ProxyHttp for LoricaProxy {
         // static proxy_headers with the same name (an operator would be
         // surprised if their basic `X-User: static` overrode the
         // authenticated user's identity).
-        for (name, value) in &ctx.forward_auth_inject {
-            let _ = upstream_request.insert_header(name.clone(), value);
+        // As bytes, which `from_bytes` checks again on the way in: a
+        // value it refuses is skipped rather than failing the request.
+        for (name, value) in ctx.forward_auth_inject.iter() {
+            let _ = upstream_request.insert_header(name.clone(), value.as_slice());
         }
 
         // Story 8.2 AC #11 trust-laundering defense. Strip any
@@ -2430,8 +2443,10 @@ impl ProxyHttp for LoricaProxy {
         // bot's value also replaces rather than augments any client value.
         upstream_request.remove_header("X-Lorica-Verified-Bot");
         upstream_request.remove_header("X-Lorica-Bot-Verification");
+        // As bytes: a custom crawler's name may hold UTF-8, which
+        // `http`'s string conversions refuse since 1.6.
         for (name, value) in &ctx.ai_bot_inject {
-            let _ = upstream_request.insert_header(name.clone(), value);
+            let _ = upstream_request.insert_header(name.clone(), value.as_bytes());
         }
 
         Ok(())
@@ -2617,8 +2632,11 @@ impl ProxyHttp for LoricaProxy {
         for name in headers_to_remove {
             upstream_response.remove_header(&name);
         }
+        // As bytes: a route's response headers and a custom security
+        // preset may hold UTF-8, which `http`'s string conversions
+        // refuse since 1.6.
         for (name, value) in headers_to_set {
-            let _ = upstream_response.insert_header(name, value);
+            let _ = upstream_response.insert_header(name, value.as_bytes());
         }
         // Added to the upstream's own `Vary`, never in place of it.
         if vary_on_origin

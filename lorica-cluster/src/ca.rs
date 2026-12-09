@@ -28,13 +28,13 @@
 //! control-plane certificate is `serverAuth`-ONLY, so a stolen node
 //! certificate cannot impersonate the control plane and vice versa.
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use chrono::{DateTime, Datelike, Utc};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason,
     RevokedCertParams, SanType, SerialNumber, SubjectPublicKeyInfo,
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use rustls_pki_types::CertificateRevocationListDer;
 use x509_parser::prelude::FromDer;
 use x509_parser::public_key::PublicKey;
@@ -104,7 +104,8 @@ pub struct RevokedEntry {
 /// private key never leaves the node (Story 9.3 AC #3).
 pub fn generate_node_keypair() -> Result<(Vec<u8>, String), CaError> {
     use rcgen::PublicKeyData;
-    let key_pair: KeyPair = KeyPair::generate().map_err(|e| CaError::Generate(e.to_string()))?;
+    let key_pair: KeyPair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| CaError::Generate(e.to_string()))?;
     Ok((key_pair.subject_public_key_info(), key_pair.serialize_pem()))
 }
 
@@ -227,8 +228,8 @@ impl ClusterCa {
         params.distinguished_name = dn;
         set_validity(&mut params, CA_VALIDITY_DAYS);
 
-        let key_pair: KeyPair =
-            KeyPair::generate().map_err(|e| CaError::Generate(e.to_string()))?;
+        let key_pair: KeyPair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| CaError::Generate(e.to_string()))?;
         let cert = params
             .self_signed(&key_pair)
             .map_err(|e| CaError::Generate(e.to_string()))?;
@@ -270,8 +271,8 @@ impl ClusterCa {
     /// `serverAuth` ONLY, SAN = `host` (DNS or IP), valid
     /// [`LEAF_VALIDITY_DAYS`]. Returns `(cert_pem, key_pem)`.
     pub fn issue_server_leaf(&self, host: &str) -> Result<(String, String), CaError> {
-        let leaf_key: KeyPair =
-            KeyPair::generate().map_err(|e| CaError::Generate(e.to_string()))?;
+        let leaf_key: KeyPair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| CaError::Generate(e.to_string()))?;
         let cert_pem = self.issue_leaf(
             host,
             ExtendedKeyUsagePurpose::ServerAuth,
@@ -329,7 +330,7 @@ impl ClusterCa {
         let cert = params
             .signed_by(&public_key, &issuer)
             .map_err(|e| CaError::Generate(e.to_string()))?;
-        let digest = ring::digest::digest(&ring::digest::SHA256, cert.der().as_ref());
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.der().as_ref());
         Ok(IssuedLeaf {
             cert_pem: cert.pem(),
             serial_hex: hex_upper(&serial),
@@ -447,6 +448,32 @@ fn set_validity(params: &mut CertificateParams, validity_days: i64) {
 mod tests {
     use super::*;
 
+    /// Every key the cluster CA generates is P-256 whatever rcgen's
+    /// default is: 0.14.12 moved `KeyPair::generate` to P-384 in a patch
+    /// release, which the allowlist refuses, so no node could enroll.
+    #[test]
+    fn every_generated_cluster_key_is_p256() {
+        let p256 = &rcgen::PKCS_ECDSA_P256_SHA256;
+        let (spki, node_key) = generate_node_keypair().expect("node keypair");
+        check_public_key_allowlist(&spki).expect("a node key is on the allowlist");
+        assert_eq!(
+            KeyPair::from_pem(&node_key).expect("node key").algorithm(),
+            p256
+        );
+        let ca = ClusterCa::generate("Lorica Cluster CA").expect("generate");
+        assert_eq!(
+            KeyPair::from_pem(&ca.key_pem())
+                .expect("CA key")
+                .algorithm(),
+            p256
+        );
+        let (_leaf, leaf_key) = ca.issue_server_leaf("node-a").expect("server leaf");
+        assert_eq!(
+            KeyPair::from_pem(&leaf_key).expect("leaf key").algorithm(),
+            p256
+        );
+    }
+
     #[test]
     fn generate_produces_pem_pair() {
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("generate");
@@ -531,8 +558,9 @@ mod tests {
             Err(CaError::PublicKey(_))
         ));
         // 2048 significant bits with e = 65537 pass the allowlist
-        // (ring cannot generate RSA keys, so the SPKI is hand-built;
-        // whether the key is usable is rcgen's concern at issuance).
+        // (the SPKI is hand-built so each case gets an exact modulus
+        // length; whether the key is usable is rcgen's concern at
+        // issuance).
         check_public_key_allowlist(&rsa_spki(&modulus, &[0x01, 0x00, 0x01]))
             .expect("RSA-2048 accepted");
         assert!(matches!(
@@ -553,7 +581,7 @@ mod tests {
         // the private key handed alongside it, so a successful config
         // build proves the reissued leaf carries the persisted key's
         // SPKI.
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         crate::tls::operational_server_config(ca.cert_pem(), &reissued, &key_pem)
             .expect("reissued leaf must pair with the persisted key");
         assert!(matches!(
@@ -566,7 +594,7 @@ mod tests {
     fn bare_public_keys_are_issued_only_from_the_allowlist() {
         use rcgen::PublicKeyData;
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("generate");
-        let p256 = KeyPair::generate().expect("p256");
+        let p256 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256");
         let issued = ca
             .issue_node_leaf_for_public_key("node-1", &p256.subject_public_key_info())
             .expect("P-256 accepted");

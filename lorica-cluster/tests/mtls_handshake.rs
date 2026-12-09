@@ -37,8 +37,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const CP_HOST: &str = "cp.cluster.internal";
 
-fn install_ring() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+fn install_crypto_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 struct Pki {
@@ -120,7 +120,7 @@ async fn connect_client(
 
 #[tokio::test]
 async fn full_mtls_session_handshake_round_trips() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let server_config =
         operational_server_config(p.ca.cert_pem(), &p.server_cert, &p.server_key).expect("cfg");
@@ -162,7 +162,7 @@ async fn full_mtls_session_handshake_round_trips() {
 
 #[tokio::test]
 async fn client_without_certificate_fails_the_tls_handshake() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let server_config =
         operational_server_config(p.ca.cert_pem(), &p.server_cert, &p.server_key).expect("cfg");
@@ -184,13 +184,13 @@ async fn client_without_certificate_fails_the_tls_handshake() {
     for cert in CertificateDer::pem_slice_iter(p.ca.cert_pem().as_bytes()) {
         roots.add(cert.expect("ca der")).expect("root add");
     }
-    // On the ring provider by name (the workspace `clippy.toml` refuses
+    // On the aws-lc-rs provider by name (the workspace `clippy.toml` refuses
     // `ClientConfig::builder`, which reads it from the process).
     let no_cert_cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("ring supports the default protocol versions")
+    .expect("aws-lc-rs supports the default protocol versions")
     .with_root_certificates(roots)
     .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(no_cert_cfg));
@@ -214,7 +214,7 @@ async fn client_without_certificate_fails_the_tls_handshake() {
 
 #[tokio::test]
 async fn client_leaf_cannot_serve_and_server_leaf_cannot_dial() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
 
     // A clientAuth-only leaf on the SERVER side: the dialer's webpki
@@ -269,7 +269,7 @@ async fn client_leaf_cannot_serve_and_server_leaf_cannot_dial() {
 
 #[tokio::test]
 async fn schema_and_version_refusals_reach_the_dialer_distinctly() {
-    install_ring();
+    install_crypto_provider();
     let p = pki();
     let server_config =
         operational_server_config(p.ca.cert_pem(), &p.server_cert, &p.server_key).expect("cfg");

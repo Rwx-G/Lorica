@@ -17,6 +17,8 @@
   import Card from '../components/Card.svelte';
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import { visibleInterval } from '../lib/visible-interval';
+  import RefreshControl from '../components/RefreshControl.svelte';
+  import Icon from '../components/Icon.svelte';
 
   let status: StatusResponse | null = $state(null);
   let system: SystemResponse | null = $state(null);
@@ -312,6 +314,7 @@
   });
 
   const refreshedEvery = `every ${REFRESH_MS / 1000}s`;
+
 </script>
 
 <script lang="ts" module>
@@ -324,14 +327,11 @@
 </script>
 
 <div class="overview">
-  <div class="overview-header">
+  <div class="page-header">
     <h1>Overview</h1>
-    {#if lastRefresh}
-      <span class="refresh-indicator" title="Auto-refresh {refreshedEvery}">
-        <span class="refresh-dot"></span>
-        Last update: {lastRefresh.toLocaleTimeString()}
-      </span>
-    {/if}
+    <div class="header-actions">
+      <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void fetchAll()} />
+    </div>
   </div>
 
   <ThisNodeNote />
@@ -339,7 +339,7 @@
   {#if error}
     <div class="error-banner">{error}</div>
   {:else if loading}
-    <p class="loading">Loading dashboard...</p>
+    <p class="loading">Loading the overview...</p>
   {:else}
     {#if failedList.length > 0}
       <div class="error-banner">
@@ -356,7 +356,7 @@
             <h2>Welcome to Lorica</h2>
             <p class="helper-subtitle">A reverse proxy sits between your users and your application servers. It handles TLS, load balancing, caching, rate limiting, and security - so your apps don't have to. Follow these steps to get started:</p>
           </div>
-          <button class="btn-close" onclick={dismissHelper} title="Dismiss" aria-label="Dismiss guide">&times;</button>
+          <button class="btn-icon" onclick={dismissHelper} title="Dismiss" aria-label="Dismiss guide"><Icon name="x" size={18} /></button>
         </div>
         <ol class="setup-steps">
           {#each setupSteps as step (step.key)}
@@ -373,7 +373,7 @@
                     <p class="step-detail">{step.detail}</p>
                   </div>
                 </div>
-                <button class="btn btn-small" onclick={() => navigate(step.route)}>Go</button>
+                <button class="btn btn-primary btn-sm" onclick={() => navigate(step.route)}>Go</button>
               </div>
             </li>
           {/each}
@@ -621,38 +621,6 @@
     max-width: none;
   }
 
-  .overview-header {
-    display: flex;
-    align-items: baseline;
-    gap: var(--space-4);
-    margin-bottom: var(--space-2);
-  }
-
-  .overview-header h1 {
-    margin: 0;
-  }
-
-  .refresh-indicator {
-    font-size: var(--text-xs);
-    color: var(--color-text-muted);
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-  }
-
-  .refresh-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--color-green);
-    animation: pulse 2s ease-in-out infinite;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
-  }
-
   .section-group {
     margin-top: var(--space-5);
   }
@@ -771,24 +739,8 @@
     line-height: 1.5;
   }
 
-  .helper-banner .btn-close {
+  .helper-banner .btn-icon {
     flex-shrink: 0;
-    width: 2rem;
-    height: 2rem;
-    border: none;
-    border-radius: var(--radius-md);
-    background: none;
-    color: var(--color-text-muted);
-    font-size: 1.25rem;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .helper-banner .btn-close:hover {
-    background: var(--color-bg-hover);
-    color: var(--color-text);
   }
 
   .setup-steps {
@@ -876,20 +828,8 @@
     line-height: 1.5;
   }
 
-  .step-row .btn-small {
+  .step-row .btn {
     flex-shrink: 0;
-    padding: 0.25rem 0.75rem;
-    font-size: var(--text-sm);
-    border-radius: var(--radius-md);
-    background: var(--color-primary);
-    color: white;
-    border: none;
-    cursor: pointer;
-    font-weight: 500;
-  }
-
-  .step-row .btn-small:hover {
-    background: var(--color-primary-hover);
   }
 
   .dismiss-label {

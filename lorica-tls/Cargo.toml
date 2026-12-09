@@ -18,15 +18,20 @@ path = "src/lib.rs"
 log = "0.4.21"
 lorica-error = { version = "0.1.0", path = "../lorica-error"}
 arc-swap = "1"
-ring = "0.17.12"
-# Pin to `ring` only ; without `default-features = false` rustls
-# 0.23 pulls `aws-lc-rs` as default which would carry a parallel
-# crypto stack alongside `ring` in the binary (~2-3 MiB extra +
-# the `aws-lc-sys` C build chain : cmake, cc). Audit M-6 closure :
-# every other crate in the workspace already pins `ring` (see
-# `lorica/Cargo.toml`, `lorica-api/Cargo.toml::instant-acme`), so
-# the only remaining stack-duplication source was here.
-rustls = { version = "0.23.12", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+# Lorica: `aws-lc-rs` for the certificate hash, where upstream uses `ring`
+# (FORK.md); the workspace entry says why.
+aws-lc-rs = { workspace = true }
+# Lorica: the `aws-lc-rs` provider, where upstream pins `ring` (FORK.md).
+# One crypto stack in the binary (audit M-6): `aws-lc-rs` is needed
+# anyway, by `jsonwebtoken` (whose only other backend pulls `rsa` and its
+# open Marvin advisory, RUSTSEC-2023-0071) and by rcgen's RSA key
+# generation for AD CS, and rustls deprecated its `ring` provider in
+# 0.23.48 for lacking post-quantum key exchange. `prefer-post-quantum`
+# is one of rustls' default features, kept here: it puts the hybrid
+# X25519MLKEM768 first in the provider's default groups, so an outbound
+# client offers it first too. Every other rustls entry in the workspace
+# names the same provider; features unify onto this one rustls node.
+rustls = { version = "0.23.12", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "logging", "std", "tls12"] }
 # 0.8 since v1.10.2: 0.7 was the last thing in the tree pulling
 # `rustls-pemfile` (RUSTSEC-2025-0134, unmaintained). 0.8 returns the
 # certificates it could load beside the errors it met instead of failing
@@ -42,8 +47,8 @@ webpki-roots = "1"
 # actively-maintained replacement). The crate stayed in the tree
 # through `rustls-native-certs` 0.7 until the 0.8 bump above.
 rustls-pki-types = { version = "1.7.0", features = ["alloc", "std"] }
-# Same `ring`-only pin as the rustls dep above (audit M-6).
-tokio-rustls = { version = "0.26.0", default-features = false, features = ["ring"] }
+# Same `aws-lc-rs` provider as the rustls dep above.
+tokio-rustls = { version = "0.26.0", default-features = false, features = ["aws_lc_rs"] }
 # no_debug = "3.1.0" inlined into src/no_debug.rs in v1.3.0
 # (audit SC-L-3). The upstream single-file wrapper was flagged
 # unmaintained since 2022; inlining removes the supply-chain
@@ -67,4 +72,4 @@ blocking = ["reqwest/blocking"]
 [dev-dependencies]
 # Certificates for the in-memory handshakes of the `http_client` tests,
 # at the version `lorica-api` uses.
-rcgen = "0.14"
+rcgen = { workspace = true }

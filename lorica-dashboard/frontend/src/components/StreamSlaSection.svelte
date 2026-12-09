@@ -9,8 +9,8 @@
     type UpdateStreamSlaConfigRequest,
   } from '../lib/api';
   import { canWrite } from '../lib/auth';
-  import { modalFocus } from '../lib/modal-focus';
   import { visibleInterval } from '../lib/visible-interval';
+  import Modal from './Modal.svelte';
 
   interface Props {
     /** The stream a link opened the page on, `''` for none. */
@@ -381,65 +381,41 @@
   {/if}
 
   {#if showConfig}
-    <div
-      class="overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="stream-sla-config-title"
-      tabindex="-1"
-      {@attach modalFocus}
-      onclick={(e) => { if (e.target === e.currentTarget) showConfig = false; }}
-      onkeydown={(e) => { if (e.key === 'Escape') showConfig = false; }}
-    >
-      <div class="modal">
-        <h2 id="stream-sla-config-title">Stream SLA target</h2>
-        <div class="form-group">
-          <label for="stream-sla-target">Target availability (%)</label>
-          <input id="stream-sla-target" type="number" step="any" bind:value={cfgTarget} />
-        </div>
-        {#if measuresConnect}
-          <div class="form-group">
-            <label for="stream-sla-latency">Max connect latency (ms)</label>
-            <input id="stream-sla-latency" type="number" bind:value={cfgLatency} />
-            <span class="hint">A connection that connects slower than this counts as a failure.</span>
-          </div>
-        {/if}
-        {#if cfgError}
-          <p class="field-error" role="alert">{cfgError}</p>
-        {/if}
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => (showConfig = false)}>Cancel</button>
-          <button class="btn btn-primary" onclick={() => void saveConfig()} disabled={cfgSaving}>
-            {cfgSaving ? 'Saving...' : 'Save'}
-          </button>
-        </div>
+    <Modal title="Stream SLA target" onrequestclose={() => (showConfig = false)}>
+      <div class="form-group">
+        <label for="stream-sla-target">Target availability (%)</label>
+        <input id="stream-sla-target" type="number" step="any" bind:value={cfgTarget} />
       </div>
-    </div>
+      {#if measuresConnect}
+        <div class="form-group">
+          <label for="stream-sla-latency">Max connect latency (ms)</label>
+          <input id="stream-sla-latency" type="number" bind:value={cfgLatency} />
+          <span class="hint">A connection that connects slower than this counts as a failure.</span>
+        </div>
+      {/if}
+      {#if cfgError}
+        <p class="field-error" role="alert">{cfgError}</p>
+      {/if}
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => (showConfig = false)}>Cancel</button>
+        <button class="btn btn-primary" onclick={() => void saveConfig()} disabled={cfgSaving}>
+          {cfgSaving ? 'Saving...' : 'Save'}
+        </button>
+      </div>
+    </Modal>
   {/if}
 
   {#if showClear}
-    <div
-      class="overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="stream-sla-clear-title"
-      tabindex="-1"
-      {@attach modalFocus}
-      onclick={(e) => { if (e.target === e.currentTarget) showClear = false; }}
-      onkeydown={(e) => { if (e.key === 'Escape') showClear = false; }}
-    >
-      <div class="modal">
-        <h2 id="stream-sla-clear-title">Clear Stream SLA Data</h2>
-        <p>This will permanently delete the SLA history of <strong>{nameOf(selectedId)}</strong> on this node.</p>
-        <p class="text-muted">This action cannot be undone.</p>
-        <div class="form-actions">
-          <button class="btn btn-cancel" data-autofocus onclick={() => (showClear = false)}>Cancel</button>
-          <button class="btn btn-danger" onclick={() => void clearData()} disabled={clearing}>
-            {clearing ? 'Clearing...' : 'Clear all data'}
-          </button>
-        </div>
+    <Modal title="Clear Stream SLA Data" onrequestclose={() => (showClear = false)}>
+      <p>This will permanently delete the SLA history of <strong>{nameOf(selectedId)}</strong> on this node.</p>
+      <p class="text-muted">This action cannot be undone.</p>
+      <div class="form-actions">
+        <button class="btn btn-cancel" data-autofocus onclick={() => (showClear = false)}>Cancel</button>
+        <button class="btn btn-danger" onclick={() => void clearData()} disabled={clearing}>
+          {clearing ? 'Clearing...' : 'Clear all data'}
+        </button>
       </div>
-    </div>
+    </Modal>
   {/if}
 </section>
 

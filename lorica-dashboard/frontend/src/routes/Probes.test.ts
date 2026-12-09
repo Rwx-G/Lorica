@@ -63,7 +63,7 @@ describe('Probes page', () => {
   it('offers exactly the methods the server accepts', async () => {
     vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
     render(Probes);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Add Probe' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Probe' }));
     const options = Array.from((screen.getByLabelText('Method') as HTMLSelectElement).options).map((o) => o.value);
     expect(options).toEqual([...PROBE_METHODS]);
   });
@@ -72,7 +72,7 @@ describe('Probes page', () => {
     vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
     const create = vi.spyOn(api, 'createProbe');
     render(Probes);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Add Probe' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Probe' }));
     await fireEvent.input(screen.getByLabelText('Interval (s)'), { target: { value: String(PROBE_INTERVAL_S_MIN - 1) } });
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).not.toHaveBeenCalled();
@@ -83,7 +83,7 @@ describe('Probes page', () => {
     vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [probe()] });
     vi.spyOn(api, 'deleteProbe').mockResolvedValue({ error: { code: 'not_found', message: 'probe probe-1' } });
     render(Probes);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete the probe of shop.example.com/ /healthz' }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(toastMessages()).toContain('Probe not deleted: probe probe-1'));
     expect(toastMessages()).not.toContain('Probe deleted');
@@ -93,9 +93,27 @@ describe('Probes page', () => {
     vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [probe()] });
     vi.spyOn(api, 'probeHistory').mockResolvedValue({ error: { code: 'internal', message: 'store locked' } });
     render(Probes);
-    await fireEvent.click(await screen.findByRole('button', { name: 'History' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'History of the probe of shop.example.com/ /healthz' }));
     expect(await screen.findByText('History not loaded: store locked')).toBeInTheDocument();
     expect(screen.queryByText('No execution history yet.')).toBeNull();
   });
 });
 
+describe('Probes search', () => {
+  it('matches the route, the method and the path, ignoring case', async () => {
+    vi.spyOn(api, 'listProbes').mockResolvedValue({
+      data: [probe({ id: 'p-health', path: '/healthz' }), probe({ id: 'p-ready', path: '/ready', method: 'HEAD' })],
+    });
+    render(Probes);
+    await screen.findByText('/healthz');
+    const search = screen.getByRole('textbox', { name: 'Search probes' });
+    const paths = () => screen.getAllByRole('row').slice(1).map((row) => row.querySelector('.mono')?.textContent);
+
+    await fireEvent.input(search, { target: { value: 'READY' } });
+    expect(paths()).toEqual(['/ready']);
+    await fireEvent.input(search, { target: { value: 'head' } });
+    expect(paths()).toEqual(['/ready']);
+    await fireEvent.input(search, { target: { value: 'shop.example' } });
+    expect(paths()).toEqual(['/healthz', '/ready']);
+  });
+});

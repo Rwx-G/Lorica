@@ -18,7 +18,7 @@
 //! classification.
 //!
 //! The config starts from the outbound policy's
-//! `http_client::config_builder()` (the `ring` provider, rustls' safe
+//! `http_client::config_builder()` (the `aws-lc-rs` provider, rustls' safe
 //! default versions), never from the finished HTTP configs, whose
 //! `http/1.1` ALPN a backend with its own list would refuse. Verification
 //! is on by default against the public roots, built once per process, or

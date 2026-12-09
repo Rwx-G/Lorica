@@ -639,17 +639,24 @@ fn validate_path_rewrite_pattern(pattern: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
-/// Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`). Returns
-/// the name verbatim on success; caller is expected to pass the
-/// already-trimmed string. Rejects empty names so the UI does not
-/// silently ignore blank entries and rejects any character outside
-/// the RFC 7230 token alphabet (letters, digits, and
+/// Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`), exactly
+/// as it will be stored and sent: nothing is trimmed first, since the
+/// proxy parses the stored name and skips one it cannot. Rejects empty
+/// names so the UI does not silently ignore blank entries, whitespace
+/// around a name with a message saying so, and any other character
+/// outside the RFC 7230 token alphabet (letters, digits, and
 /// `!#$%&'*+-.^_`|~`). Length capped at 256 which is well above any
 /// real-world field name.
 fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiError> {
     if name.is_empty() {
         return Err(ApiError::BadRequest(format!(
             "{field_label}: header name must not be empty"
+        )));
+    }
+    if name.trim() != name {
+        return Err(ApiError::BadRequest(format!(
+            "{field_label}: header name {name:?} has whitespace around it, \
+             which an HTTP header name cannot carry"
         )));
     }
     if name.len() > 256 {
@@ -686,52 +693,52 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
     Ok(())
 }
 
-/// Validate an HTTP field-value. The proxy forwards the bytes mostly
-/// verbatim so a rogue CR / LF in a header value would enable
-/// response-splitting attacks. NUL is rejected alongside for the same
-/// reason. Printable ASCII, horizontal tab, and any byte >= 0x80 (for
-/// UTF-8 header values like Content-Disposition filenames) are
-/// accepted. Length capped at 4096.
+/// Validate an HTTP field-value: refused exactly when
+/// [`http::HeaderValue::from_bytes`] refuses its bytes, which is what
+/// the proxy inserts them through. A value saved past a looser check
+/// was skipped by the proxy without a word; asking the same function
+/// keeps the two from drifting. CR and LF are among what it refuses,
+/// which keeps response splitting out; UTF-8 is accepted and sent as
+/// its bytes. Length capped at 4096 bytes of UTF-8.
 fn validate_http_header_value(value: &str, field_label: &str) -> Result<(), ApiError> {
     if value.len() > 4096 {
         return Err(ApiError::BadRequest(format!(
-            "{field_label}: header value must be <= 4096 characters"
+            "{field_label}: header value must be <= 4096 bytes of UTF-8"
         )));
     }
-    for b in value.bytes() {
-        if b == b'\r' || b == b'\n' || b == 0 {
-            return Err(ApiError::BadRequest(format!(
-                "{field_label}: header value contains CR, LF, or NUL (response splitting)"
-            )));
-        }
+    if http::HeaderValue::from_bytes(value.as_bytes()).is_ok() {
+        return Ok(());
     }
-    Ok(())
+    let refused = value
+        .chars()
+        .find(|c| http::HeaderValue::from_bytes(c.encode_utf8(&mut [0; 4]).as_bytes()).is_err());
+    let shown = refused.map_or_else(String::new, |c| format!(" {c:?}"));
+    Err(ApiError::BadRequest(format!(
+        "{field_label}: header value contains the control character{shown}, \
+         which an HTTP header cannot carry"
+    )))
 }
 
 /// Validate a `HashMap<String, String>` of HTTP headers - names and
 /// values both. Used for route-level `proxy_headers` and
-/// `response_headers` as well as per-path-rule overrides.
-pub(super) fn validate_http_headers_map(
+/// `response_headers` as well as per-path-rule overrides and custom
+/// security header presets.
+pub(crate) fn validate_http_headers_map(
     map: &std::collections::HashMap<String, String>,
     field_label: &str,
 ) -> Result<(), ApiError> {
     for (name, value) in map {
-        let trimmed = name.trim();
-        validate_http_header_name(trimmed, field_label)?;
-        validate_http_header_value(value, &format!("{field_label}[{trimmed}]"))?;
+        validate_http_header_name(name, field_label)?;
+        validate_http_header_value(value, &format!("{field_label}[{name}]"))?;
     }
     Ok(())
 }
 
 /// Validate a list of header names (e.g. `proxy_headers_remove`,
 /// `response_headers_remove`, `cache_vary_headers`).
-pub(super) fn validate_http_header_name_list(
-    names: &[String],
-    field_label: &str,
-) -> Result<(), ApiError> {
+fn validate_http_header_name_list(names: &[String], field_label: &str) -> Result<(), ApiError> {
     for name in names {
-        let trimmed = name.trim();
-        validate_http_header_name(trimmed, field_label)?;
+        validate_http_header_name(name, field_label)?;
     }
     Ok(())
 }
@@ -2279,10 +2286,87 @@ mod http_header_validation_tests {
         assert!(validate_http_header_value("foo\r\nX-Admin: yes", "h").is_err());
     }
 
+    /// The validator refuses a value exactly when the proxy could not
+    /// insert it, every ASCII character tried in the middle of a value.
+    /// Bytes from 0x80 up only reach a value inside UTF-8, which the
+    /// accepting test above covers.
+    #[test]
+    fn header_value_refuses_exactly_what_the_proxy_cannot_send() {
+        for byte in 0u8..=0x7F {
+            let value = format!("a{}b", char::from(byte));
+            let sendable = http::HeaderValue::from_bytes(value.as_bytes()).is_ok();
+            assert_eq!(
+                validate_http_header_value(&value, "h").is_ok(),
+                sendable,
+                "byte {byte:#04x}"
+            );
+            if !sendable {
+                assert!(
+                    byte.is_ascii_control(),
+                    "the refusal calls {byte:#04x} a control character"
+                );
+            }
+        }
+    }
+
+    /// A header name is refused exactly when the proxy could not parse
+    /// it as stored, every ASCII character tried in the middle of a name,
+    /// and whitespace around one, which used to be trimmed for the check
+    /// and then stored, and sent, as typed.
+    #[test]
+    fn header_name_refuses_exactly_what_the_proxy_cannot_send() {
+        let mut names: Vec<String> = (0u8..=0x7F)
+            .map(|byte| format!("X{}Y", char::from(byte)))
+            .collect();
+        names.extend([" X-Note", "X-Note ", "\tX-Note", "X-Note\t"].map(String::from));
+        for name in names {
+            let sendable = http::HeaderName::from_bytes(name.as_bytes()).is_ok();
+            let mut map = HashMap::new();
+            map.insert(name.clone(), "v".to_string());
+            assert_eq!(
+                validate_http_headers_map(&map, "response_headers").is_ok(),
+                sendable,
+                "{name:?} in a map"
+            );
+            assert_eq!(
+                validate_http_header_name_list(std::slice::from_ref(&name), "proxy_headers_remove")
+                    .is_ok(),
+                sendable,
+                "{name:?} in a list"
+            );
+        }
+    }
+
+    #[test]
+    fn a_control_character_other_than_cr_lf_nul_is_refused_naming_the_header() {
+        for value in ["a\u{1}b", "\u{1b}[31mred", "tab\tthen\u{7f}"] {
+            let mut map = HashMap::new();
+            map.insert("X-Note".to_string(), value.to_string());
+            let err = validate_http_headers_map(&map, "response_headers").expect_err(value);
+            assert!(
+                matches!(err, ApiError::BadRequest(ref m) if m.contains("response_headers[X-Note]")),
+                "{err:?}"
+            );
+        }
+    }
+
     #[test]
     fn header_value_rejects_too_long() {
         let long = "a".repeat(5000);
         assert!(validate_http_header_value(&long, "h").is_err());
+    }
+
+    /// The cap counts bytes of UTF-8, and says so: the dashboard counts
+    /// the same bytes (`validators.ts`), not the UTF-16 units of a
+    /// JavaScript string's length.
+    #[test]
+    fn header_value_cap_counts_bytes_of_utf8() {
+        assert!(validate_http_header_value(&"é".repeat(2048), "h").is_ok());
+        let err = validate_http_header_value(&"é".repeat(2049), "h").expect_err("over the cap");
+        assert!(
+            matches!(err, ApiError::BadRequest(ref m) if m.ends_with("<= 4096 bytes of UTF-8")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -3352,6 +3436,40 @@ async fn validate_security_headers_preset(state: &AppState, name: &str) -> Resul
     )))
 }
 
+/// Refuse a route whose header fields the proxy could not send or strip:
+/// such a header would be saved, then skipped on every request or
+/// response without a word. The one list of a route's header fields,
+/// checked on the route as it is about to be stored by create, update
+/// and the config import alike. The error names the field and the
+/// header, after `label_prefix` (empty for a request about one route;
+/// the import names the route).
+pub(crate) fn validate_route_headers(
+    route: &lorica_config::models::Route,
+    label_prefix: &str,
+) -> Result<(), ApiError> {
+    let label = |field: &str| format!("{label_prefix}{field}");
+    validate_http_headers_map(&route.proxy_headers, &label("proxy_headers"))?;
+    validate_http_headers_map(&route.response_headers, &label("response_headers"))?;
+    validate_http_header_name_list(&route.proxy_headers_remove, &label("proxy_headers_remove"))?;
+    validate_http_header_name_list(
+        &route.response_headers_remove,
+        &label("response_headers_remove"),
+    )?;
+    validate_http_header_name_list(&route.cache_vary_headers, &label("cache_vary_headers"))?;
+    for (i, rule) in route.path_rules.iter().enumerate() {
+        if let Some(ref h) = rule.response_headers {
+            validate_http_headers_map(h, &label(&format!("path_rules[{i}].response_headers")))?;
+        }
+        if let Some(ref h) = rule.response_headers_remove {
+            validate_http_header_name_list(
+                h,
+                &label(&format!("path_rules[{i}].response_headers_remove")),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a route whose Basic auth names a user but holds no password
 /// hash. The proxy enforces Basic auth only with both, so such a row
 /// would show as protected while it lets every request through.
@@ -3981,21 +4099,6 @@ pub(crate) async fn create_route_as(
         .parse::<lorica_config::models::WafMode>()
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    if let Some(ref h) = body.proxy_headers {
-        validate_http_headers_map(h, "proxy_headers")?;
-    }
-    if let Some(ref h) = body.response_headers {
-        validate_http_headers_map(h, "response_headers")?;
-    }
-    if let Some(ref h) = body.proxy_headers_remove {
-        validate_http_header_name_list(h, "proxy_headers_remove")?;
-    }
-    if let Some(ref h) = body.response_headers_remove {
-        validate_http_header_name_list(h, "response_headers_remove")?;
-    }
-    if let Some(ref h) = body.cache_vary_headers {
-        validate_http_header_name_list(h, "cache_vary_headers")?;
-    }
     if let Some(ref origins) = body.cors_allowed_origins {
         for o in origins {
             validate_cors_origin(o.trim(), "cors_allowed_origins")?;
@@ -4238,6 +4341,7 @@ pub(crate) async fn create_route_as(
         updated_at: now,
     };
 
+    validate_route_headers(&route, "")?;
     route
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;
@@ -4685,11 +4789,9 @@ fn apply_route_patch(
         }
     }
     if let Some(proxy_headers) = body.proxy_headers {
-        validate_http_headers_map(&proxy_headers, "proxy_headers")?;
         route.proxy_headers = proxy_headers;
     }
     if let Some(response_headers) = body.response_headers {
-        validate_http_headers_map(&response_headers, "response_headers")?;
         route.response_headers = response_headers;
     }
     if let Some(security_headers) = body.security_headers {
@@ -4734,11 +4836,9 @@ fn apply_route_patch(
         route.access_log_enabled = access_log_enabled;
     }
     if let Some(proxy_headers_remove) = body.proxy_headers_remove {
-        validate_http_header_name_list(&proxy_headers_remove, "proxy_headers_remove")?;
         route.proxy_headers_remove = proxy_headers_remove;
     }
     if let Some(response_headers_remove) = body.response_headers_remove {
-        validate_http_header_name_list(&response_headers_remove, "response_headers_remove")?;
         route.response_headers_remove = response_headers_remove;
     }
     if let Some(max_request_body_bytes) = body.max_request_body_bytes {
@@ -4899,13 +4999,11 @@ fn apply_route_patch(
         // Normalise on write: trim whitespace, drop empties. Downstream
         // variance logic lowercases on the hot path so no need to do it
         // here - keeps the dashboard showing exactly what the operator typed.
-        let normalised: Vec<String> = headers
+        route.cache_vary_headers = headers
             .iter()
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty())
             .collect();
-        validate_http_header_name_list(&normalised, "cache_vary_headers")?;
-        route.cache_vary_headers = normalised;
     }
     if let Some(ref rules) = body.header_rules {
         route.header_rules = rules
@@ -5018,6 +5116,7 @@ fn apply_route_patch(
     if let Some(b) = body.case_insensitive_paths {
         route.case_insensitive_paths = b;
     }
+    validate_route_headers(&route, "")?;
     route
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;

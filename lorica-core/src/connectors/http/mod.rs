@@ -171,7 +171,7 @@ mod tests {
     use crate::upstreams::peer::HttpPeer;
 
     fn init_crypto() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
     use crate::upstreams::peer::PeerOptions;
     use async_trait::async_trait;

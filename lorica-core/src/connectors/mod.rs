@@ -482,11 +482,12 @@ mod tests {
     use super::*;
     use crate::upstreams::peer::BasicPeer;
 
-    // Ensure the rustls CryptoProvider is installed before any TLS test runs.
-    // When multiple workspace crates enable both `ring` and `aws-lc-rs`,
-    // rustls cannot auto-detect the provider. This explicit call avoids that.
+    // Upstream's connector reads the process-wide rustls provider, so its
+    // tests install one first. The fork's connector names its provider
+    // (FORK.md, the aws-lc-rs entry); the install is kept so these tests
+    // stay line for line with upstream's on a sync.
     fn init_crypto() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     // 192.0.2.1 is effectively a black hole

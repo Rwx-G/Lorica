@@ -107,7 +107,7 @@ describe('Backends page: the typed health check (Story 12.1 AC #3)', () => {
   async function openCreateForm(): Promise<void> {
     render(Backends);
     await screen.findByText('web-01');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:8080' } });
   }
 
@@ -133,7 +133,7 @@ describe('Backends page: the typed health check (Story 12.1 AC #3)', () => {
     // What reaches the server is the JSON body, where an undefined field is absent.
     expect(JSON.parse(JSON.stringify(create.mock.calls[0][0]))).not.toHaveProperty('health_check_interval_s');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.21:8080' } });
     await fireEvent.input(screen.getByLabelText('Health Check Interval (s)'), { target: { value: '15' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
@@ -220,7 +220,7 @@ describe('Backends page: templates and send/expect checks (Story 12.7)', () => {
   async function openCreateFormOfKind(kind: string): Promise<void> {
     render(Backends);
     await screen.findByText('web-01');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:6379' } });
     await fireEvent.change(screen.getByLabelText('Health Check Type'), { target: { value: kind } });
   }
@@ -387,16 +387,60 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...pg, bind: null }, { ...dns, bind: null }] } });
   });
 
-  it('counts the routes and streams each backend serves, and lists them', async () => {
+  it('counts the routes and streams each backend serves, and lists them in a row of their own', async () => {
     render(Backends);
-    const summary = await screen.findByLabelText('Used by web-01: 1 route, 2 streams');
-    const list = summary.closest('details') as HTMLElement;
-    expect(within(list).getByRole('link', { name: 'app.example.com' })).toHaveAttribute('href', '#/routes');
-    expect(within(list).getByRole('link', { name: 'pg' })).toHaveAttribute('href', '#/streams');
-    expect(list.textContent).toContain('stream, backup, UDP');
-    const managed = screen.getByText('pr-42-app').closest('tr') as HTMLElement;
-    expect(within(managed).queryByRole('group')).toBeNull();
-    expect(managed.querySelector('details')).toBeNull();
+    const toggle = await screen.findByRole('button', { name: 'Used by web-01: 1 route, 2 streams' });
+    const panel = document.getElementById(toggle.getAttribute('aria-controls') ?? '') as HTMLElement;
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(panel.inert).toBe(true);
+    expect(panel.closest('tr')).not.toBe(toggle.closest('tr'));
+
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(panel.inert).toBe(false);
+    expect(within(panel).getByRole('link', { name: 'app.example.com' })).toHaveAttribute('href', '#/routes');
+    expect(within(panel).getByRole('link', { name: 'pg' })).toHaveAttribute('href', '#/streams');
+    expect(panel.textContent).toContain('backup, UDP');
+
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(panel.inert).toBe(true);
+
+    const managed = screen.getByText('pr-42-app').closest('tbody') as HTMLElement;
+    expect(within(managed).queryByRole('button', { name: /^Used by/ })).toBeNull();
+    expect(within(managed).queryByTestId('usage-panel')).toBeNull();
+  });
+
+  it('opens the usage under the "Used by" column, to the end of the table', async () => {
+    render(Backends);
+    const toggle = await screen.findByRole('button', { name: /^Used by web-01/ });
+    const cell = document.getElementById(toggle.getAttribute('aria-controls') ?? '')?.closest('td') as HTMLTableCellElement;
+    const headers = [...document.querySelectorAll('thead th')];
+    const spanBefore = [...(cell.parentElement as HTMLTableRowElement).cells]
+      .slice(0, cell.cellIndex)
+      .reduce((sum, c) => sum + c.colSpan, 0);
+    expect(spanBefore).toBe(headers.findIndex((th) => th.textContent?.trim() === 'Used by'));
+    expect(spanBefore + cell.colSpan).toBe(headers.length);
+  });
+
+  it('leaves out a kind of user the backend has none of', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [] } });
+    const { unmount } = render(Backends);
+    const routesOnly = await screen.findByRole('button', { name: 'Used by web-01: 1 route' });
+    await fireEvent.click(routesOnly);
+    const routesPanel = document.getElementById(routesOnly.getAttribute('aria-controls') ?? '') as HTMLElement;
+    expect(within(routesPanel).getByText('Routes')).toBeInTheDocument();
+    expect(within(routesPanel).queryByText('Streams')).toBeNull();
+    unmount();
+
+    vi.mocked(api.listRoutes).mockResolvedValue({ data: { routes: [] } });
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...pg, bind: null }] } });
+    render(Backends);
+    const streamsOnly = await screen.findByRole('button', { name: 'Used by web-01: 1 stream' });
+    await fireEvent.click(streamsOnly);
+    const streamsPanel = document.getElementById(streamsOnly.getAttribute('aria-controls') ?? '') as HTMLElement;
+    expect(within(streamsPanel).getByText('Streams')).toBeInTheDocument();
+    expect(within(streamsPanel).queryByText('Routes')).toBeNull();
   });
 
   it('names the streams that lose the backend in the delete confirmation, and their drain', async () => {
@@ -421,7 +465,7 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
     render(Backends);
     await screen.findByText('web-01');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '192.0.2.10' } });
     const toggle = screen.getByLabelText('Health check enabled') as HTMLInputElement;
     expect(toggle).toBeDisabled();
@@ -430,7 +474,7 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     expect(create).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[0][0]).toMatchObject({ address: '192.0.2.10', health_check_enabled: false });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '192.0.2.10:8080' } });
     expect(screen.getByLabelText('Health check enabled')).toBeEnabled();
   });
@@ -439,7 +483,7 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
     render(Backends);
     await screen.findByText('web-01');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Backend' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '[192.0.2.10]' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).not.toHaveBeenCalled();
@@ -488,5 +532,63 @@ describe('Backends page: edits, drains and bounds (1.11.0 end-to-end audit)', ()
     const dialog = screen.getByRole('dialog');
     expect(dialog.textContent).not.toContain('No route or stream uses it');
     expect(dialog.textContent).toContain('could not all be listed');
+  });
+});
+
+describe('Backends group filter', () => {
+  const names = () =>
+    screen.getAllByRole('row').slice(1).flatMap((row) => {
+      const name = row.querySelector('td');
+      return name ? [name.textContent?.trim() ?? ''] : [];
+    });
+
+  it('offers the groups the backends hold and keeps only the one picked', async () => {
+    vi.mocked(api.listBackends).mockResolvedValue({
+      data: {
+        backends: [
+          backend({ id: 'b-1', name: 'web-01', group_name: 'web' }),
+          backend({ id: 'b-2', name: 'db-01', group_name: 'db' }),
+          backend({ id: 'b-3', name: 'spare-01' }),
+        ],
+      },
+    });
+    render(Backends);
+    await screen.findByText('spare-01');
+    const filter = screen.getByRole('combobox', { name: 'Filter by group' });
+    expect([...(filter as HTMLSelectElement).options].map((o) => o.textContent)).toEqual(['All groups', 'Ungrouped', 'db', 'web']);
+
+    await fireEvent.change(filter, { target: { value: 'web' } });
+    expect(names().some((n) => n.includes('web-01'))).toBe(true);
+    expect(names().some((n) => n.includes('db-01') || n.includes('spare-01'))).toBe(false);
+    await fireEvent.change(filter, { target: { value: '_none' } });
+    expect(names().some((n) => n.includes('spare-01'))).toBe(true);
+    expect(names().some((n) => n.includes('web-01') || n.includes('db-01'))).toBe(false);
+  });
+
+  it('is absent while no backend has a group', async () => {
+    render(Backends);
+    await screen.findByText('web-01');
+    expect(screen.queryByRole('combobox', { name: 'Filter by group' })).toBeNull();
+  });
+});
+
+describe('Backends page sort', () => {
+  it('orders by name regardless of case, and reverses on a second click', async () => {
+    vi.mocked(api.listBackends).mockResolvedValue({
+      data: {
+        backends: [
+          backend({ id: 'b-1', name: 'beta', address: '10.0.0.21:80' }),
+          backend({ id: 'b-2', name: 'Alpha', address: '10.0.0.22:80' }),
+          backend({ id: 'b-3', name: 'gamma', address: '10.0.0.23:80' }),
+        ],
+      },
+    });
+    render(Backends);
+    await screen.findByText('gamma');
+    const order = () => screen.getAllByRole('button', { name: /^Edit / }).map((b) => b.getAttribute('aria-label'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Name' }));
+    expect(order()).toEqual(['Edit Alpha', 'Edit beta', 'Edit gamma']);
+    await fireEvent.click(screen.getByRole('button', { name: /^Name/ }));
+    expect(order()).toEqual(['Edit gamma', 'Edit beta', 'Edit Alpha']);
   });
 });

@@ -28,10 +28,10 @@ use crate::cli::{
 };
 
 fn main() {
-    // Explicitly set ring as the default TLS crypto provider. Ignore the
+    // Explicitly set aws-lc-rs as the default TLS crypto provider. Ignore the
     // error if a provider was already installed (e.g. by a linked library),
     // since that is also valid.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = Cli::parse();
 

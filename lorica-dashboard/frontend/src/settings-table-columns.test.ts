@@ -29,7 +29,8 @@ function settingsTables(): { file: string; classes: string[]; columns: number }[
     for (const match of source.matchAll(/<table class="([^"]*)"([\s\S]*?)<\/thead>/g)) {
       const classes = match[1].split(/\s+/);
       if (!classes.includes('settings-table')) continue;
-      const columns = match[2].match(/<th[\s>]/g)?.length ?? 0;
+      // A sortable column is a SortHeader, which draws its own <th>.
+      const columns = match[2].match(/<th[\s>]|<SortHeader\b/g)?.length ?? 0;
       tables.push({ file, classes, columns });
     }
   }
@@ -42,7 +43,7 @@ describe('settings tables', () => {
     expect(settingsTables().length).toBeGreaterThan(0);
   });
 
-  it('opt out of the four-column fixed layout when they have more columns', () => {
+  it('opt out of the fixed layout when they have more columns than it sizes', () => {
     const squeezed = settingsTables()
       .filter((t) => t.columns > FIXED_LAYOUT_COLUMNS && !t.classes.includes('settings-table-wide'))
       .map((t) => `${t.file} (${t.columns} columns)`);

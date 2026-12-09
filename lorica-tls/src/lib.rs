@@ -275,7 +275,7 @@ pub fn load_crls_from_file<P: AsRef<Path>>(
 }
 
 pub fn hash_certificate(cert: &CertificateDer) -> Vec<u8> {
-    let hash = ring::digest::digest(&ring::digest::SHA256, cert.as_ref());
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.as_ref());
     hash.as_ref().to_vec()
 }
 
@@ -392,7 +392,6 @@ MBFHMbCjYvz3MFZd10rdBXJn0gnJEnA/UeCub7A=\n\
     fn test_crl_verifier_construction() {
         // Verify that WebPkiServerVerifier can be built with CRLs.
         // Requires platform CA certificates (skipped in minimal containers).
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
             "test_lorica_crl_verifier_{}.pem",
@@ -412,9 +411,12 @@ MBFHMbCjYvz3MFZd10rdBXJn0gnJEnA/UeCub7A=\n\
             return;
         }
 
-        let result = WebPkiServerVerifier::builder(std::sync::Arc::new(root_store))
-            .with_crls(crls)
-            .build();
+        let result = WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(root_store),
+            crate::http_client::crypto_provider(),
+        )
+        .with_crls(crls)
+        .build();
 
         assert!(result.is_ok());
         std::fs::remove_file(&path).ok();

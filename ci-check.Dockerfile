@@ -33,7 +33,7 @@ COPY . .
 # the binary check of Build binaries.
 #
 # Not run: Semgrep, cargo audit, the frontend audit, the lorica-mcp
-# dependency check, the seccomp regression probes (they need
+# dependency check, the check that the binaries build no ring, the seccomp regression probes (they need
 # systemd-run), coverage, the Docker
 # e2e suite, the packages and their install and upgrade jobs (they need a
 # host booted with systemd; dist/tests holds the scripts), the tag
@@ -47,8 +47,8 @@ COPY . .
 # ===== JOB 1: LINT =====
 RUN echo "===== LINT: Build, check and lint the frontend =====" \
     && cd lorica-dashboard/frontend \
-    && npm install -g pnpm@10 \
-    && pnpm install --frozen-lockfile \
+    && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack enable pnpm \
+    && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm install --frozen-lockfile \
     && pnpm run build \
     && pnpm run check \
     && pnpm run lint

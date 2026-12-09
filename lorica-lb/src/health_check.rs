@@ -429,7 +429,7 @@ mod test {
     use http::Extensions;
 
     fn init_crypto() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     #[tokio::test]
@@ -584,5 +584,20 @@ mod test {
             assert!(1 == unhealthy_count.load(Ordering::Relaxed));
             assert!(!backends.ready(&good_backend));
         }
+    }
+
+    #[test]
+    fn test_health_counter_restarts_after_flip() {
+        let health = Health::default();
+
+        assert!(!health.observe_health(false, 2));
+        assert!(health.observe_health(false, 2));
+        assert!(!health.ready());
+
+        // Coming back takes the full threshold again
+        assert!(!health.observe_health(true, 2));
+        assert!(!health.ready());
+        assert!(health.observe_health(true, 2));
+        assert!(health.ready());
     }
 }

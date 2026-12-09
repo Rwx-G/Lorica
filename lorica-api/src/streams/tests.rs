@@ -3056,7 +3056,8 @@ fn the_published_defaults_are_the_models() {
 fn certificate_pems(names: &[&str]) -> (String, String) {
     let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
     let params = rcgen::CertificateParams::new(names).expect("test setup: names");
-    let key = rcgen::KeyPair::generate().expect("test setup: key");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
     let certificate = params.self_signed(&key).expect("test setup: certificate");
     (certificate.pem(), key.serialize_pem())
 }
@@ -3074,7 +3075,8 @@ fn ca_params(name: &str) -> rcgen::CertificateParams {
 /// One self-signed CA, as PEM: a client CA bundle that trusts only
 /// itself.
 fn single_ca_pem() -> String {
-    let key = rcgen::KeyPair::generate().expect("test setup: key");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
     ca_params("Stream Client CA")
         .self_signed(&key)
         .expect("test setup: CA")
@@ -3084,13 +3086,15 @@ fn single_ca_pem() -> String {
 /// A root and the CA it issued, as one PEM bundle: the shape the 1.10.3
 /// check warns about.
 fn root_and_issuing_ca_pem() -> String {
-    let root_key = rcgen::KeyPair::generate().expect("test setup: key");
+    let root_key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
     let root_params = ca_params("Stream Test Root");
     let root = root_params
         .self_signed(&root_key)
         .expect("test setup: root");
     let root_issuer = rcgen::Issuer::new(root_params, root_key);
-    let issuing_key = rcgen::KeyPair::generate().expect("test setup: key");
+    let issuing_key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
     let issuing = ca_params("Stream Test Issuing")
         .signed_by(&issuing_key, &root_issuer)
         .expect("test setup: issuing CA");

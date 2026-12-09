@@ -1,7 +1,9 @@
 use std::path::Path;
 
-use ring::aead::{self, Aad, BoundKey, Nonce, NonceSequence, OpeningKey, SealingKey, UnboundKey};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{
+    self, Aad, BoundKey, Nonce, NonceSequence, OpeningKey, SealingKey, UnboundKey,
+};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use crate::error::{ConfigError, Result};
 
@@ -126,11 +128,11 @@ impl SingleNonce {
 }
 
 impl NonceSequence for SingleNonce {
-    fn advance(&mut self) -> std::result::Result<Nonce, ring::error::Unspecified> {
+    fn advance(&mut self) -> std::result::Result<Nonce, aws_lc_rs::error::Unspecified> {
         self.nonce
             .take()
             .map(Nonce::assume_unique_for_key)
-            .ok_or(ring::error::Unspecified)
+            .ok_or(aws_lc_rs::error::Unspecified)
     }
 }
 

@@ -13,7 +13,8 @@
   import { showToast } from '../../lib/toast';
   import { formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
-  import { modalFocus } from '../../lib/modal-focus';
+  import Icon from '../Icon.svelte';
+  import Modal from '../Modal.svelte';
 
   /** The policy the server applies where a password is set. */
   interface PasswordPolicy {
@@ -56,9 +57,6 @@
     dirty = false,
     onSave = () => {},
   }: Props = $props();
-
-  // Names the open dialog after its title (aria-labelledby).
-  const dialogTitleId = $props.id();
 
   // The server's ceiling is a fixed 128 bytes (`password_policy.rs`);
   // the floor is the schema's, with a UI fallback before it loads.
@@ -250,7 +248,7 @@
       {#if loadError}
         <div class="settings-form-error">{loadError}</div>
       {:else if !loaded}
-        <p class="hint">Loading...</p>
+        <p class="loading">Loading users...</p>
       {:else}
         <div class="settings-table-wrap users-table-wrap">
           <table class="settings-table settings-table-wide">
@@ -260,7 +258,7 @@
                 <th>Role</th>
                 <th>Last login</th>
                 <th>Status</th>
-                <th>Actions</th>
+                <th class="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -293,18 +291,26 @@
                       {user.disabled ? 'Disabled' : 'Active'}
                     </span>
                   </td>
-                  <td class="actions-cell">
-                    <button class="settings-btn-action settings-btn-edit" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
-                      Reset password
-                    </button>
-                    <button class="settings-btn-action settings-btn-edit" onclick={() => toggleDisabled(user)}>
-                      {user.disabled ? 'Enable' : 'Disable'}
-                    </button>
-                    {#if user.username !== ownUsername}
-                      <button class="settings-btn-action settings-btn-delete" onclick={() => (deleteTarget = user)}>
-                        Delete
+                  <td class="col-actions">
+                    <div class="row-actions">
+                      <button class="btn-icon" title="Reset password" aria-label="Reset the password of {user.username}" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
+                        <Icon name="key" />
                       </button>
-                    {/if}
+                      <button
+                        class="btn-icon btn-icon-power"
+                        class:off={user.disabled}
+                        title={user.disabled ? 'Enable' : 'Disable'}
+                        aria-label="{user.disabled ? 'Enable' : 'Disable'} {user.username}"
+                        onclick={() => toggleDisabled(user)}
+                      >
+                        <Icon name="power" />
+                      </button>
+                      {#if user.username !== ownUsername}
+                        <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {user.username}" onclick={() => (deleteTarget = user)}>
+                          <Icon name="trash" />
+                        </button>
+                      {/if}
+                    </div>
                   </td>
                 </tr>
               {/each}
@@ -314,7 +320,7 @@
 
         {#if creating}
           <form class="create-form" onsubmit={submitCreate}>
-            <h3>New user</h3>
+            <h3>New User</h3>
             <div class="settings-form-row">
               <label for="new-user-name">Username</label>
               <input
@@ -358,12 +364,12 @@
                 Cancel
               </button>
               <button type="submit" class="btn btn-primary" disabled={submitting}>
-                {submitting ? 'Creating...' : 'Create user'}
+                {submitting ? 'Creating...' : 'Create'}
               </button>
             </div>
           </form>
         {:else}
-          <button class="btn btn-primary" onclick={() => (creating = true)}>Add user</button>
+          <button class="btn btn-primary" onclick={() => (creating = true)}>+ New User</button>
         {/if}
       {/if}
 
@@ -410,18 +416,8 @@
 </section>
 
 {#if resetTarget !== null}
-  <div
-    class="settings-overlay"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby={dialogTitleId}
-    tabindex="-1"
-    onclick={(e) => { if (e.target === e.currentTarget) resetTarget = null; }}
-    onkeydown={(e) => { if (e.key === 'Escape') resetTarget = null; }}
-    {@attach modalFocus}
-  >
-    <form class="settings-dialog" onsubmit={submitReset}>
-      <h3 id={dialogTitleId}>Reset password for {resetTarget.username}</h3>
+  <Modal title={`Reset password for ${resetTarget.username}`} onrequestclose={() => (resetTarget = null)}>
+    <form onsubmit={submitReset}>
       <p class="hint">
         They will be forced to choose a new password on their next
         login, and every active session of theirs is logged out now.
@@ -446,12 +442,12 @@
         <button type="submit" class="btn btn-primary">Reset password</button>
       </div>
     </form>
-  </div>
+  </Modal>
 {/if}
 
 {#if pendingRole !== null}
   <ConfirmDialog
-    title={`Change the role of ${pendingRole.user.username}?`}
+    title="Change User Role"
     message={`${pendingRole.user.username} becomes ${roleLabels[pendingRole.role]} (was ${roleLabels[pendingRole.user.role]}). The change applies to their next request.`}
     confirmLabel="Change role"
     confirmStyle="primary"
@@ -462,9 +458,9 @@
 
 {#if deleteTarget !== null}
   <ConfirmDialog
-    title={`Delete user ${deleteTarget.username}?`}
-    message="The account is removed permanently and every active session of this user is logged out. This cannot be undone."
-    confirmLabel="Delete user"
+    title="Delete User"
+    message={`${deleteTarget.username} is removed permanently and every active session of this user is logged out. This cannot be undone.`}
+    confirmLabel="Delete"
     onconfirm={confirmDelete}
     oncancel={() => (deleteTarget = null)}
   />
@@ -482,14 +478,6 @@
   .you-badge {
     margin-left: 0.375rem;
     font-size: var(--text-xs);
-  }
-
-  .actions-cell {
-    white-space: nowrap;
-  }
-
-  .actions-cell .settings-btn-action {
-    margin-right: 0.375rem;
   }
 
   .create-form {

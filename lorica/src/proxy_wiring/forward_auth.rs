@@ -20,11 +20,18 @@
 //!   - `build_forward_auth_headers`
 //!   - `ForwardAuthOutcome` (pub(crate) outcome enum)
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
 
 use super::VerdictCacheEngine;
+
+/// The headers an allow copies from the auth service's answer onto the
+/// upstream request, as names and the bytes the service sent. Shared,
+/// not copied: a cached verdict hands the same list to every request it
+/// answers.
+pub(crate) type InjectedHeaders = Arc<[(String, Vec<u8>)]>;
 
 /// Built once per process, at startup ([`prepare_client`]) rather than
 /// on the first protected request. A platform trust store that does not
@@ -55,7 +62,8 @@ pub(crate) fn prepare_client() {
 }
 
 /// Per-route verdict cache for forward-auth. ONLY caches `Allow`
-/// outcomes keyed on the downstream session cookie. `Deny` and
+/// outcomes, keyed on what the sub-request sent ([`verdict_identity`]),
+/// and only for a request carrying a session cookie. `Deny` and
 /// `FailClosed` are never cached - re-evaluating them is cheap and
 /// lets session revocation take effect immediately.
 ///
@@ -89,7 +97,7 @@ static FORWARD_AUTH_VERDICT_ORDER: Lazy<parking_lot::Mutex<std::collections::Vec
 struct CachedVerdict {
     /// The injected headers that should be added to the upstream
     /// request. Matches `ForwardAuthOutcome::Allow.response_headers`.
-    response_headers: Vec<(String, String)>,
+    response_headers: InjectedHeaders,
     /// Monotonic-time expiry; entry is treated as miss when
     /// `Instant::now() >= expires_at`.
     expires_at: std::time::Instant,
@@ -136,58 +144,78 @@ fn verdict_cache_insert(key: String, value: CachedVerdict) {
     }
 }
 
-/// Build the verdict-cache lookup key.
+/// What a cached verdict answers: the hex SHA-256 of every header the
+/// sub-request sends the auth service, `headers_out` as
+/// [`build_forward_auth_headers`] built it.
 ///
-/// The key is the literal concatenation `"{route_id}\0{cookie}"`
-/// (with a NUL separator so no legitimate route id or cookie value
-/// can fake the boundary). We deliberately avoid a truncated hash
-/// here: a 64-bit hash has a 2^32 birthday collision cost which is
-/// feasible on a busy multi-tenant deployment, and a collision
-/// would mean user B receives the injected `response_headers` from
-/// user A's cached Allow verdict. DashMap's internal sharding uses
-/// its own hash for bucket selection, but lookup still performs
-/// full `String` equality - so two different raw keys can never
-/// match the same entry.
+/// The auth service decides on what it is sent and on nothing else, so
+/// a verdict is reused only for a request whose sub-request would be
+/// the same, header for header. Keying on the `Cookie` alone reused an allow earned on one path for every other path of
+/// the route, and one earned with a bearer token for a request that
+/// carried none. Deriving the identity from the list the sub-request
+/// is built from, rather than naming its headers here, keeps the two
+/// from drifting apart when that list changes.
 ///
-/// Cost: keys are roughly `len(route_id) + 1 + len(cookie)` bytes;
-/// for a 16384-entry cap that caps at a few MiB of cookie text in
-/// the cache - trivial on any host that can run a reverse proxy.
-/// The same memory would be present in `response_headers` stored in
-/// the value anyway, since those typically include user identity
-/// fields like `Remote-User`.
-pub(crate) fn verdict_cache_key(
-    route_id: &str,
-    req: &lorica_http::RequestHeader,
-) -> Option<String> {
-    // We key on Cookie because Authelia / Authentik / Keycloak all
-    // use session cookies for identification. If the request has no
-    // Cookie header we refuse to cache - without a session identity
-    // we could collide unrelated users and leak one user's Allow
-    // verdict to another.
-    let cookie = req.headers.get("cookie").and_then(|v| v.to_str().ok())?;
-    if cookie.is_empty() {
+/// `None` when the request carries no `Cookie`: without a session the
+/// request is never cached, so an anonymous request can never be served
+/// another one's verdict and identity headers.
+///
+/// Each name and value enters the digest behind its length, so no two
+/// different lists hash alike by moving a boundary. The digest is the
+/// full SHA-256, not a truncated hash: a collision would hand one
+/// user's cached identity headers to another, and 2^128 work is out of
+/// reach where 2^32 is not. It also keeps a cache entry at a fixed size
+/// whatever the size of the cookies and tokens it stands for.
+pub(crate) fn verdict_identity(headers_out: &[(String, String)]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    if !headers_out
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("cookie") && !value.is_empty())
+    {
         return None;
     }
-    let mut key = String::with_capacity(route_id.len() + 1 + cookie.len());
+    let mut hasher = Sha256::new();
+    for (name, value) in headers_out {
+        hasher.update((name.len() as u64).to_be_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    }
+    let mut identity = String::with_capacity(64);
+    for byte in hasher.finalize().iter() {
+        // Writing to a String cannot fail.
+        let _ = write!(identity, "{byte:02x}");
+    }
+    Some(identity)
+}
+
+/// The local verdict-cache key of `identity` on `route_id`:
+/// `"{route_id}\0{identity}"`, the layout the supervisor's cache uses
+/// for the same pair, so the route partitions both caches alike.
+pub(crate) fn verdict_cache_key(route_id: &str, identity: &str) -> String {
+    let mut key = String::with_capacity(route_id.len() + 1 + identity.len());
     key.push_str(route_id);
     key.push('\0');
-    key.push_str(cookie);
-    Some(key)
+    key.push_str(identity);
+    key
 }
 
 #[derive(Debug)]
 pub(crate) enum ForwardAuthOutcome {
     /// Request is authorised. `response_headers` lists headers harvested
     /// from the auth response that the caller should inject into the
-    /// upstream request (owner-configured whitelist).
-    Allow {
-        response_headers: Vec<(String, String)>,
-    },
+    /// upstream request (owner-configured whitelist). Values are the
+    /// bytes the auth service sent: one may hold obs-text, such as a
+    /// UTF-8 display name in `Remote-Name`, which a `to_str` read drops.
+    Allow { response_headers: InjectedHeaders },
     /// The auth service rejected the request. Status + headers + body
-    /// are forwarded verbatim to the downstream client.
+    /// are forwarded verbatim to the downstream client, values as bytes
+    /// for the same reason.
     Deny {
         status: u16,
-        headers: Vec<(String, String)>,
+        headers: Vec<(String, Vec<u8>)>,
         body: Vec<u8>,
     },
     /// The auth service is unreachable, timed out, or returned an
@@ -299,25 +327,22 @@ pub(crate) async fn run_forward_auth_keyed(
     route_id: &str,
     cache_engine: &VerdictCacheEngine,
 ) -> ForwardAuthOutcome {
+    let headers_out = build_forward_auth_headers(req, client_ip, scheme);
+
     // Verdict cache lookup. Only applies when:
     //   - cache is enabled for this route (ttl > 0),
     //   - we have a route_id to partition on, and
     //   - the request carries a Cookie (session identity).
     // Any of those missing = skip cache path entirely.
     let cache_enabled = cfg.verdict_cache_ttl_ms > 0 && !route_id.is_empty();
-    let cache_key = if cache_enabled {
-        verdict_cache_key(route_id, req)
+    let identity = if cache_enabled {
+        verdict_identity(&headers_out)
     } else {
         None
     };
-    let cookie_value = if cache_enabled {
-        req.headers
-            .get("cookie")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-    } else {
-        None
-    };
+    let cache_key = identity
+        .as_deref()
+        .map(|identity| verdict_cache_key(route_id, identity));
 
     if cache_enabled {
         match cache_engine {
@@ -345,11 +370,14 @@ pub(crate) async fn run_forward_auth_keyed(
                 }
             }
             VerdictCacheEngine::Rpc { endpoint, timeout } => {
-                if let Some(ref cookie) = cookie_value {
+                if let Some(ref identity) = identity {
+                    // The supervisor keys on `(route_id, cookie)` without
+                    // reading either, so the field carries the request's
+                    // whole verdict identity rather than its raw cookie.
                     let payload = lorica_command::command::Payload::VerdictLookup(
                         lorica_command::VerdictLookup {
                             route_id: route_id.to_string(),
-                            cookie: cookie.clone(),
+                            cookie: identity.clone(),
                         },
                     );
                     match endpoint
@@ -399,8 +427,6 @@ pub(crate) async fn run_forward_auth_keyed(
         }
     }
 
-    let headers_out = build_forward_auth_headers(req, client_ip, scheme);
-
     let client: &reqwest::Client = match &*FORWARD_AUTH_CLIENT {
         Ok(client) => client,
         Err(reason) => {
@@ -412,8 +438,11 @@ pub(crate) async fn run_forward_auth_keyed(
     let mut builder = client
         .get(&cfg.address)
         .timeout(Duration::from_millis(cfg.timeout_ms as u64));
+    // As bytes: `X-Forwarded-Uri` carries the request target, which may
+    // hold UTF-8, and `http` refuses that in a value built from a string
+    // since 1.6, which failed the sub-request and so the request.
     for (name, value) in &headers_out {
-        builder = builder.header(name, value);
+        builder = builder.header(name, value.as_bytes());
     }
 
     let resp = match builder.send().await {
@@ -433,28 +462,29 @@ pub(crate) async fn run_forward_auth_keyed(
         // Honor `Cache-Control: no-store` / `no-cache` from the auth
         // service: if Authelia explicitly asks us not to cache this
         // verdict, we don't, even when the route opted in.
+        // Read lossily rather than through `to_str`: a directive list
+        // holding one byte outside visible ASCII would otherwise read as
+        // no header at all, and so as cacheable.
         let cacheable = resp
             .headers()
             .get("cache-control")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| {
-                let lower = s.to_ascii_lowercase();
+            .map(|v| {
+                let lower = String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase();
                 !lower.contains("no-store") && !lower.contains("no-cache")
             })
             .unwrap_or(true);
-        let mut inject = Vec::new();
-        let resp_headers = resp.headers().clone();
-        for name in &cfg.response_headers {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(v) = resp_headers.get(trimmed) {
-                if let Ok(s) = v.to_str() {
-                    inject.push((trimmed.to_string(), s.to_string()));
-                }
-            }
-        }
+        let resp_headers = resp.headers();
+        let inject: InjectedHeaders = cfg
+            .response_headers
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| {
+                resp_headers
+                    .get(name)
+                    .map(|v| (name.to_string(), v.as_bytes().to_vec()))
+            })
+            .collect();
         if cache_enabled && cacheable {
             match cache_engine {
                 VerdictCacheEngine::Local => {
@@ -464,14 +494,14 @@ pub(crate) async fn run_forward_auth_keyed(
                         verdict_cache_insert(
                             key,
                             CachedVerdict {
-                                response_headers: inject.clone(),
+                                response_headers: Arc::clone(&inject),
                                 expires_at,
                             },
                         );
                     }
                 }
                 VerdictCacheEngine::Rpc { endpoint, timeout } => {
-                    if let Some(cookie) = cookie_value.clone() {
+                    if let Some(cookie) = identity.clone() {
                         let headers = inject
                             .iter()
                             .map(|(n, v)| lorica_command::ForwardAuthHeader {
@@ -523,7 +553,7 @@ pub(crate) async fn run_forward_auth_keyed(
     // traffic, and we must propagate that response body+headers so the
     // client is sent to the login page.
     if matches!(status, 300..=399) || matches!(status, 401 | 403) {
-        let mut fwd_headers: Vec<(String, String)> = Vec::new();
+        let mut fwd_headers: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, value) in resp.headers().iter() {
             // Skip hop-by-hop headers and Content-Length (re-computed
             // from body below).
@@ -541,9 +571,7 @@ pub(crate) async fn run_forward_auth_keyed(
             ) {
                 continue;
             }
-            if let Ok(v) = value.to_str() {
-                fwd_headers.push((n.to_string(), v.to_string()));
-            }
+            fwd_headers.push((n.to_string(), value.as_bytes().to_vec()));
         }
         let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
         return ForwardAuthOutcome::Deny {

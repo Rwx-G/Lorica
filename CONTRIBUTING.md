@@ -48,15 +48,17 @@ cd lorica-dashboard/frontend && pnpm install --frozen-lockfile && pnpm run check
 cd tests-e2e-docker && ./run.sh --build
 ```
 
-At 1.11.0 the two product-crate steps run 5030 Rust tests and the
-forked-crate step 940; the rustls build runs 605 more, most of them the
+At 1.11.1 the two product-crate steps run 5077 Rust tests and the
+forked-crate step 961; the rustls build runs 617 more, most of them the
 default-feature tests of `lorica-core` and `lorica-lb` again with TLS on,
-so they are left out of the forked figure. The frontend suite is 1436
-Vitest cases across 94 files.
+so they are left out of the forked figure. The frontend suite is 1569
+Vitest cases across 106 files.
 
-The `lorica` binary crate carries 35 end-to-end binaries under
+The `lorica` binary crate carries 38 end-to-end binaries under
 `lorica/tests/` that drive a real Pingora `Server` against mock backends
-(mTLS, the certificate for a client dialing an IP, response rewriting, mirroring, forward auth, stale-while-revalidate,
+(mTLS, the certificate for a client dialing an IP, the post-quantum key
+exchange of the TLS listeners, header values and redirect targets outside
+ASCII, response rewriting, mirroring, forward auth, stale-while-revalidate,
 the connection pre-filter, canary and header routing, config reload, rate
 limits and their cross-worker sync, the circuit breaker, the downstream
 idle timeout, the timeouts of an upgraded tunnel, the RPC plane, PROXY
@@ -153,8 +155,9 @@ target fails the Test and Coverage jobs even when clippy is clean:
 
 For the dashboard, run `pnpm install --frozen-lockfile`, `pnpm audit --prod`,
 `pnpm run check`, `pnpm run lint` and `pnpm exec vitest run` in
-`lorica-dashboard/frontend`, as CI does: `pnpm-lock.yaml` carries the
-security overrides, `package-lock.json` does not. The Docker e2e suite
+`lorica-dashboard/frontend`, as CI does: `pnpm-lock.yaml` is the only
+lock file and carries the security overrides; an `npm install` would
+resolve without them. The Docker e2e suite
 (`tests-e2e-docker/run.sh --build`) is the release gate.
 
 - New code has corresponding tests

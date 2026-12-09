@@ -868,7 +868,8 @@ fn an_issued_row_carries_the_leaf_metadata() {
     let mut params = rcgen::CertificateParams::new(vec!["shop.example.com".to_string()])
         .expect("test setup: params");
     params.not_after = rcgen::date_time_ymd(2031, 1, 2);
-    let key = rcgen::KeyPair::generate().expect("test setup: key");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
     let pem = params.self_signed(&key).expect("test setup: cert").pem();
 
     let row = super::issued_certificate(

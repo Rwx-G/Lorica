@@ -2865,7 +2865,7 @@ fn a_client_ca_pem() -> String {
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Test CA");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key = rcgen::KeyPair::generate().expect("test setup");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup");
     params.self_signed(&key).expect("test setup").pem()
 }
 

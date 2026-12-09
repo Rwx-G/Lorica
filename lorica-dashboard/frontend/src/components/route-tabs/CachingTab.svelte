@@ -208,7 +208,7 @@
 
 {#if showPurgeConfirm}
   <ConfirmDialog
-    title="Purge the response cache?"
+    title="Purge Response Cache"
     message="This empties the whole response cache, every route's entries included. The next requests on every cached route go to their backends."
     confirmLabel="Purge"
     confirmStyle="danger"

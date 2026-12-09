@@ -2196,7 +2196,7 @@ mod mtls_drift_tests {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, cn);
-        let key = rcgen::KeyPair::generate().expect("test setup");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup");
         params.self_signed(&key).expect("test setup").pem()
     }
 

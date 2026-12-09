@@ -25,6 +25,7 @@
 //! written, stop the filter pipeline" (the `request_filter`
 //! convention in `lorica_proxy::ProxyHttp`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ use lorica_http::ResponseHeader;
 use lorica_proxy::Session;
 use tracing::{debug, info, warn};
 
+use super::filters::ascii_location;
 use crate::bot::{
     route_id_bytes, BotEngine, Pending, PendingEntry, BOT_CAPTCHA_PATH_PREFIX, BOT_SOLVE_PATH,
     VERDICT_COOKIE_NAME,
@@ -177,7 +179,7 @@ pub async fn handle_solve(
     );
 
     let mut header = ResponseHeader::build(302, None)?;
-    header.insert_header("Location", entry.return_url.clone())?;
+    header.insert_header("Location", &*ascii_location(&entry.return_url))?;
     header.insert_header("Set-Cookie", set_cookie)?;
     header.insert_header("Cache-Control", "no-store")?;
     header.insert_header("Content-Length", "0")?;
@@ -219,10 +221,34 @@ pub async fn handle_captcha_image(
     Ok(true)
 }
 
+/// Where a solved challenge sends the client back to, as a path on the
+/// host it came to.
+///
+/// `path_and_query` is the challenged request's target, which the
+/// client chose. A target such as `//evil.example/login` or
+/// `/\evil.example/login` is a path to the request parser, and so it
+/// selects the route, but a browser reads the same text in a `Location`
+/// or a meta refresh as a scheme-relative URL to `evil.example`: the
+/// trusted host would have bounced its visitor to any site. The leading
+/// run of `/` and `\` is therefore collapsed to one `/`, after which
+/// nothing can be read as an authority. A target that does not start
+/// with a path at all (`*`, or an absolute URI) returns to `/`.
+pub(crate) fn same_origin_return_path(path_and_query: &str) -> Cow<'_, str> {
+    if !path_and_query.starts_with(['/', '\\']) {
+        return Cow::Borrowed("/");
+    }
+    let rest = path_and_query.trim_start_matches(['/', '\\']);
+    if rest.len() + 1 == path_and_query.len() && path_and_query.starts_with('/') {
+        return Cow::Borrowed(path_and_query);
+    }
+    Cow::Owned(format!("/{rest}"))
+}
+
 /// Render + stash the appropriate challenge page for `cfg.mode`,
 /// then write the HTML response. The `return_url` is what the
-/// client will end up at after a successful solve; typically the
-/// original request URI including query string.
+/// client will end up at after a successful solve: the original
+/// request URI including query string, made a same-origin path by
+/// [`same_origin_return_path`] before it is stored or rendered.
 ///
 /// `content_type_prefers_html` is true when the client advertised
 /// `text/html` in `Accept`. When false, the response becomes a
@@ -240,6 +266,7 @@ pub async fn serve_challenge(
     now: i64,
     stash_caps: (u32, u32),
 ) -> lorica_core::Result<bool> {
+    let return_url = &*same_origin_return_path(return_url);
     let (stash_max_entries, stash_per_prefix_max) = stash_caps;
     let mode = match cfg.mode {
         BotProtectionMode::Cookie => Mode::Cookie,
@@ -714,5 +741,35 @@ mod tests {
         assert!(s.contains("HttpOnly"));
         assert!(s.contains("SameSite=Lax"));
         assert!(s.contains("Path=/"));
+    }
+
+    #[test]
+    fn a_return_path_never_names_another_host() {
+        for (target, expected) in [
+            ("//evil.example/login", "/evil.example/login"),
+            ("/\\evil.example/login", "/evil.example/login"),
+            ("\\\\evil.example", "/evil.example"),
+            ("/\\/\\//evil.example?next=1", "/evil.example?next=1"),
+            ("//", "/"),
+            ("*", "/"),
+            ("https://evil.example/", "/"),
+        ] {
+            assert_eq!(same_origin_return_path(target), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_return_path_is_kept_as_it_is() {
+        for target in [
+            "/",
+            "/shop/cart?item=1&next=//x",
+            "/%2F/evil.example",
+            "/a//b",
+        ] {
+            assert!(
+                matches!(same_origin_return_path(target), Cow::Borrowed(kept) if kept == target),
+                "{target}"
+            );
+        }
     }
 }

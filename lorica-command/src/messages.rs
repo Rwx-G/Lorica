@@ -812,8 +812,11 @@ pub struct VerdictPush {
 pub struct ForwardAuthHeader {
     #[prost(string, tag = "1")]
     pub name: String,
-    #[prost(string, tag = "2")]
-    pub value: String,
+    /// The value's bytes as the auth service sent them. Not a string: a
+    /// header value may hold obs-text (RFC 9110 section 5.5), such as a
+    /// UTF-8 display name.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
 }
 
 /// Worker -> supervisor: ask whether a request should be admitted.

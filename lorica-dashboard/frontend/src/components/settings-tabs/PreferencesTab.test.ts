@@ -59,7 +59,7 @@ describe('PreferencesTab outcomes', () => {
     vi.spyOn(api, 'deletePreference').mockResolvedValue({ error: { code: 'internal', message: 'store busy' } });
     const p = props([preference()]);
     render(PreferencesTab, { props: p });
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(errorToast('store busy')).toBe(true));
@@ -70,7 +70,7 @@ describe('PreferencesTab outcomes', () => {
     vi.spyOn(api, 'deletePreference').mockResolvedValue({ data: { message: 'deleted' } });
     const p = props([preference()]);
     render(PreferencesTab, { props: p });
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(p.onReload).toHaveBeenCalledOnce());

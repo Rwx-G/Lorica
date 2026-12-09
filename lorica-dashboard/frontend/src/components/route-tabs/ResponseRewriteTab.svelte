@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { RouteFormState, ResponseRewriteRuleFormState } from '../../lib/route-form';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     form: RouteFormState;
@@ -77,7 +78,7 @@
 
 <div class="tab-content">
   <div class="top-bar">
-    <button class="btn btn-add" onclick={addRule}>+ Add rewrite rule</button>
+    <button class="btn btn-secondary" onclick={addRule}>+ Add rewrite rule</button>
     {#if isImported('response_rewrite')}<span class="imported-badge">imported</span>{/if}
   </div>
 
@@ -128,17 +129,13 @@
             <span class="summary">{ruleSummary(rule)}</span>
           </div>
           <div class="rule-header-right">
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            <button class="btn-icon" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}>{@html upIcon}</button>
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            <button class="btn-icon" title="Move down" aria-label="Move down" disabled={index === form.response_rewrite_rules.length - 1} onclick={() => moveDown(index)}>{@html downIcon}</button>
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            <button class="btn-icon btn-expand" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}>{@html expandedIndex === index ? collapseIcon : expandIcon}</button>
+            <button class="btn-icon btn-icon-sm" title="Move up" aria-label="Move up" disabled={index === 0} onclick={() => moveUp(index)}><Icon name="chevron-up" size={14} /></button>
+            <button class="btn-icon btn-icon-sm" title="Move down" aria-label="Move down" disabled={index === form.response_rewrite_rules.length - 1} onclick={() => moveDown(index)}><Icon name="chevron-down" size={14} /></button>
+            <button class="btn-icon btn-icon-sm" title={expandedIndex === index ? 'Collapse' : 'Expand'} aria-label={expandedIndex === index ? 'Collapse' : 'Expand'} onclick={() => toggleExpand(index)}><Icon name={expandedIndex === index ? 'minus' : 'plus'} size={14} strokeWidth={2.5} /></button>
             {#if pendingRemoveIndex === index}
-              <button class="btn-icon btn-delete btn-delete-confirm" title="Click again within 3 s to remove" aria-label="Confirm remove" onclick={() => requestRemove(index)}>Confirm?</button>
+              <button class="btn btn-sm btn-danger-solid btn-armed" title="Click again within 3 s to remove" aria-label="Confirm remove" onclick={() => requestRemove(index)}>Confirm?</button>
             {:else}
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              <button class="btn-icon btn-delete" title="Remove" aria-label="Remove" onclick={() => requestRemove(index)}>{@html deleteIcon}</button>
+              <button class="btn-icon btn-icon-sm btn-icon-danger" title="Remove" aria-label="Remove" onclick={() => requestRemove(index)}><Icon name="x" size={14} /></button>
             {/if}
           </div>
         </div>
@@ -173,20 +170,10 @@
   {/if}
 </div>
 
-<script lang="ts" module>
-  const upIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>';
-  const downIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
-  const deleteIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-  const expandIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-  const collapseIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-</script>
-
 <style>
   .tab-content { display: flex; flex-direction: column; gap: 0; }
   .top-bar { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
   .intro { font-size: 0.8125rem; color: var(--color-text-muted); margin-bottom: 1rem; line-height: 1.4; }
-  .btn-add { padding: 0.375rem 0.75rem; border: 1px solid var(--color-primary); border-radius: 0.375rem; background: transparent; color: var(--color-primary); font-size: 0.8125rem; font-weight: 500; cursor: pointer; transition: background-color 0.15s; }
-  .btn-add:hover { background: rgba(59, 130, 246, 0.1); }
   .empty-state { padding: 1.5rem; text-align: center; color: var(--color-text-muted); font-size: 0.8125rem; background: var(--color-bg-input); border: 1px dashed var(--color-border); border-radius: 0.375rem; }
 
   .global-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-bottom: 1rem; padding: 0.75rem; background: var(--color-bg-input); border-radius: 0.375rem; }
@@ -198,12 +185,6 @@
   .override-pill { padding: 0.125rem 0.375rem; border-radius: 9999px; background: rgba(59, 130, 246, 0.15); color: var(--color-primary); font-size: 0.6875rem; font-weight: 500; font-family: ui-monospace, monospace; white-space: nowrap; }
 
   .rule-header-right { display: flex; gap: 0.25rem; }
-  .btn-icon { padding: 0.25rem; border: none; background: transparent; color: var(--color-text-muted); cursor: pointer; border-radius: 0.25rem; display: flex; align-items: center; justify-content: center; }
-  .btn-icon:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); color: var(--color-text); }
-  .btn-icon:disabled { opacity: 0.3; cursor: not-allowed; }
-  .btn-icon.btn-delete:hover { color: var(--color-danger); }
-  .btn-delete-confirm { width: auto; padding: 0 0.5rem; font-size: 0.6875rem; font-weight: 600; color: white; background: var(--color-danger, #dc2626); border-radius: 0.25rem; animation: pulse-arm 1s ease-in-out infinite; }
-  @keyframes pulse-arm { 0%, 100% { opacity: 1; } 50% { opacity: 0.7; } }
 
   .rule-body { padding: 0.75rem; border-top: 1px solid var(--color-border); display: flex; flex-direction: column; gap: 0.75rem; }
 

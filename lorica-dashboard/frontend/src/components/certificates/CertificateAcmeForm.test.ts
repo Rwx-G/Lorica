@@ -8,13 +8,13 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderForm() {
+function renderForm(onClose: () => void = vi.fn()) {
   return render(CertificateAcmeForm, {
-    props: { dnsProviders: [], onClose: vi.fn(), onReload: vi.fn().mockResolvedValue(undefined) },
+    props: { dnsProviders: [], onClose, onReload: vi.fn().mockResolvedValue(undefined) },
   });
 }
 
-async function startManualFlow(): Promise<void> {
+async function startManualFlow(onClose: () => void = vi.fn()): Promise<void> {
   vi.spyOn(api, 'provisionAcmeDnsManual').mockResolvedValue({
     data: {
       status: 'pending_dns',
@@ -25,7 +25,7 @@ async function startManualFlow(): Promise<void> {
       message: 'create it',
     },
   });
-  renderForm();
+  renderForm(onClose);
   await fireEvent.input(screen.getByLabelText(/Domain\(s\)/), { target: { value: 'shop.example.com' } });
   await fireEvent.click(screen.getByLabelText('DNS-01 Manual (any provider)'));
   await fireEvent.click(screen.getByRole('button', { name: 'Get TXT Record' }));
@@ -110,5 +110,42 @@ describe('CertificateAcmeForm inline Alibaba Cloud DNS credentials', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Provision Certificate' }));
     expect(screen.getByText(/AccessKey Secret are required/)).toBeInTheDocument();
     expect(provision).not.toHaveBeenCalled();
+  });
+});
+
+describe('CertificateAcmeForm leaving a pending manual DNS-01 challenge', () => {
+  const abandonDialog = () => screen.queryByRole('dialog', { name: 'Abandon ACME Challenge' });
+
+  it('asks before Back abandons it, and stays on the challenge when told no', async () => {
+    await startManualFlow();
+    await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    expect(abandonDialog()).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(abandonDialog()).toBeNull();
+    expect(screen.getByText(/Step 2 of 2/)).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Abandon' }));
+    expect(screen.queryByText(/Step 2 of 2/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Get TXT Record' })).toBeInTheDocument();
+  });
+
+  it('asks before Escape closes the form over it', async () => {
+    const onClose = vi.fn();
+    await startManualFlow(onClose);
+    await fireEvent.keyDown(screen.getByRole('dialog', { name: /Let's Encrypt/ }), { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Abandon' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes on Escape at once while no challenge is pending', async () => {
+    const onClose = vi.fn();
+    renderForm(onClose);
+    await fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(abandonDialog()).toBeNull();
   });
 });

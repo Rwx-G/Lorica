@@ -24,6 +24,8 @@
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { showToast } from '../lib/toast';
   import { canWrite, canWriteRole } from '../lib/auth';
+  import Icon from '../components/Icon.svelte';
+  import Modal from '../components/Modal.svelte';
 
   let configs: LoadTestConfigResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
@@ -410,9 +412,9 @@
 
 <div class="loadtest-page">
   <div class="page-header">
-    <h1>Load Testing</h1>
+    <h1>Load Test</h1>
     {#if $canWrite}
-      <button class="btn btn-primary" onclick={openCreateForm}>New Test Config</button>
+      <button class="btn btn-primary" onclick={openCreateForm}>+ New Test Config</button>
     {/if}
   </div>
 
@@ -435,7 +437,7 @@
           matter and stays on `canWrite` below.
         -->
         {#if $canWriteRole && !progress.aborted}
-          <button class="btn btn-danger-small" onclick={handleAbort}>Abort</button>
+          <button class="btn btn-danger btn-sm" onclick={handleAbort}>Abort</button>
         {/if}
       </div>
       <div class="live-stats">
@@ -488,7 +490,7 @@
             <th>RPS</th>
             <th>Duration</th>
             <th>Schedule</th>
-            <th></th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -502,26 +504,25 @@
               <td>{c.requests_per_second}</td>
               <td>{c.duration_s}s</td>
               <td class="mono small">{c.schedule_cron ? `${c.schedule_cron} (UTC)` : 'Manual'}</td>
-              <td class="actions">
-                {#if $canWriteRole}
-                  <button class="btn btn-small btn-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run this test'}>
-                    Run
-                  </button>
-                {/if}
-                {#if $canWrite}
-                  <button class="btn-icon" onclick={() => openEditForm(c)} title="Edit" aria-label="Edit">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html editIcon}
-                  </button>
-                  <button class="btn-icon" onclick={() => handleClone(c.id, c.name)} title="Clone" aria-label="Clone">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html cloneIcon}
-                  </button>
-                  <button class="btn-icon btn-icon-danger" onclick={() => (deletingConfig = c)} title="Delete" aria-label="Delete">
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html trashIcon}
-                  </button>
-                {/if}
+              <td class="col-actions">
+                <div class="row-actions">
+                  {#if $canWriteRole}
+                    <button class="btn-icon btn-icon-run" onclick={() => handleStart(c.id)} disabled={!!progress?.active} title={progress?.active ? 'Another test is already running' : 'Run'} aria-label="Run {c.name}">
+                      <Icon name="play" />
+                    </button>
+                  {/if}
+                  {#if $canWrite}
+                    <button class="btn-icon" onclick={() => openEditForm(c)} title="Edit" aria-label="Edit {c.name}">
+                      <Icon name="edit" />
+                    </button>
+                    <button class="btn-icon" onclick={() => handleClone(c.id, c.name)} title="Clone" aria-label="Clone {c.name}">
+                      <Icon name="copy" />
+                    </button>
+                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingConfig = c)} title="Delete" aria-label="Delete {c.name}">
+                      <Icon name="trash" />
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
           {/each}
@@ -620,7 +621,7 @@
 
   {#if deletingConfig}
     <ConfirmDialog
-      title="Delete Test Config"
+      title="Delete Load Test"
       message="Delete '{deletingConfig.name}'? All associated results will be lost."
       confirmLabel="Delete"
       onconfirm={handleDelete}
@@ -639,95 +640,86 @@
   {/if}
 
   {#if showForm}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) { showForm = false; editingConfig = null; } }} onkeydown={(e) => { if (e.key === 'Escape') { showForm = false; editingConfig = null; } }}>
-      <div class="modal">
-        <h2>{editingConfig ? 'Edit Load Test' : 'New Load Test'}</h2>
-        {#if formError}
-          <div class="form-error">{formError}</div>
+    <Modal title={editingConfig ? 'Edit Load Test' : 'New Load Test'} onrequestclose={() => { showForm = false; editingConfig = null; }}>
+      {#if formError}
+        <div class="form-error">{formError}</div>
+      {/if}
+
+      <div class="form-group">
+        <label for="loadtest-name">Name <span class="required">*</span></label>
+        <input id="loadtest-name" type="text" bind:value={formName} placeholder="Weekly backend stress test" />
+      </div>
+
+      <div class="form-group">
+        <label for="loadtest-route">Route <span class="required">*</span></label>
+        <select id="loadtest-route" bind:value={formRouteId}>
+          <option value="">Select a route...</option>
+          {#each routes as route (route.id)}
+            <option value={route.id}>{route.hostname}{route.path_prefix !== '/' ? route.path_prefix : ''}</option>
+          {/each}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="loadtest-path">Path</label>
+        <input id="loadtest-path" type="text" bind:value={formPathSuffix} placeholder="/" />
+        <span class="hint">Path under the route's prefix, e.g. /health.</span>
+        {#if formTarget}
+          <span class="hint" data-testid="loadtest-target">Target: <code>{formTarget}</code></span>
         {/if}
+      </div>
 
+      <div class="form-row">
         <div class="form-group">
-          <label for="loadtest-name">Name <span class="required">*</span></label>
-          <input id="loadtest-name" type="text" bind:value={formName} placeholder="Weekly backend stress test" />
-        </div>
-
-        <div class="form-group">
-          <label for="loadtest-route">Route <span class="required">*</span></label>
-          <select id="loadtest-route" bind:value={formRouteId}>
-            <option value="">Select a route...</option>
-            {#each routes as route (route.id)}
-              <option value={route.id}>{route.hostname}{route.path_prefix !== '/' ? route.path_prefix : ''}</option>
+          <label for="loadtest-method">Method</label>
+          <select id="loadtest-method" bind:value={formMethod}>
+            {#each LOAD_TEST_METHODS as m (m)}
+              <option value={m}>{m}</option>
             {/each}
           </select>
         </div>
         <div class="form-group">
-          <label for="loadtest-path">Path</label>
-          <input id="loadtest-path" type="text" bind:value={formPathSuffix} placeholder="/" />
-          <span class="hint">Path under the route's prefix, e.g. /health.</span>
-          {#if formTarget}
-            <span class="hint" data-testid="loadtest-target">Target: <code>{formTarget}</code></span>
-          {/if}
-        </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="loadtest-method">Method</label>
-            <select id="loadtest-method" bind:value={formMethod}>
-              {#each LOAD_TEST_METHODS as m (m)}
-                <option value={m}>{m}</option>
-              {/each}
-            </select>
-          </div>
-          <div class="form-group">
-            <label for="loadtest-duration">Duration (s)</label>
-            <input id="loadtest-duration" type="number" bind:value={formDuration} min={LOAD_TEST_DURATION_S_MIN} max={LOAD_TEST_DURATION_S_MAX} />
-          </div>
-        </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="loadtest-concurrency">Concurrency</label>
-            <input id="loadtest-concurrency" type="number" bind:value={formConcurrency} min={LOAD_TEST_CONCURRENCY_MIN} max={LOAD_TEST_CONCURRENCY_MAX} />
-            <span class="hint">Number of simultaneous connections to the target.</span>
-          </div>
-          <div class="form-group">
-            <label for="loadtest-rps">Requests/sec</label>
-            <input id="loadtest-rps" type="number" bind:value={formRps} min={LOAD_TEST_RPS_MIN} max={LOAD_TEST_RPS_MAX} />
-            <span class="hint">Target throughput. Total requests = RPS x Duration.</span>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label for="loadtest-error-threshold">Error Abort Threshold (%)</label>
-          <input id="loadtest-error-threshold" type="number" bind:value={formErrorThreshold} min={LOAD_TEST_ERROR_THRESHOLD_PCT_MIN} max={LOAD_TEST_ERROR_THRESHOLD_PCT_MAX} step="0.5" />
-        </div>
-
-        <div class="form-group">
-          <label for="loadtest-cron">Schedule (cron in UTC, optional)</label>
-          <input id="loadtest-cron" type="text" bind:value={formCron} placeholder="0 3 * * 1 (Mon 03:00 UTC)" />
-          <span class="hint">
-            5 fields, min hour dom month dow, evaluated in UTC. A field takes *, a number, a list (0,30),
-            a range (1-5) or a step (*/15). A run beyond the safe limits (Settings) is skipped, since
-            nobody is there to confirm it. Empty for manual runs only.
-          </span>
-        </div>
-
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => { showForm = false; editingConfig = null; }}>Cancel</button>
-          <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
-            {formSubmitting ? 'Saving...' : editingConfig ? 'Update' : 'Create'}
-          </button>
+          <label for="loadtest-duration">Duration (s)</label>
+          <input id="loadtest-duration" type="number" bind:value={formDuration} min={LOAD_TEST_DURATION_S_MIN} max={LOAD_TEST_DURATION_S_MAX} />
         </div>
       </div>
-    </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="loadtest-concurrency">Concurrency</label>
+          <input id="loadtest-concurrency" type="number" bind:value={formConcurrency} min={LOAD_TEST_CONCURRENCY_MIN} max={LOAD_TEST_CONCURRENCY_MAX} />
+          <span class="hint">Number of simultaneous connections to the target.</span>
+        </div>
+        <div class="form-group">
+          <label for="loadtest-rps">Requests/sec</label>
+          <input id="loadtest-rps" type="number" bind:value={formRps} min={LOAD_TEST_RPS_MIN} max={LOAD_TEST_RPS_MAX} />
+          <span class="hint">Target throughput. Total requests = RPS x Duration.</span>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="loadtest-error-threshold">Error Abort Threshold (%)</label>
+        <input id="loadtest-error-threshold" type="number" bind:value={formErrorThreshold} min={LOAD_TEST_ERROR_THRESHOLD_PCT_MIN} max={LOAD_TEST_ERROR_THRESHOLD_PCT_MAX} step="0.5" />
+      </div>
+
+      <div class="form-group">
+        <label for="loadtest-cron">Schedule (cron in UTC, optional)</label>
+        <input id="loadtest-cron" type="text" bind:value={formCron} placeholder="0 3 * * 1 (Mon 03:00 UTC)" />
+        <span class="hint">
+          5 fields, min hour dom month dow, evaluated in UTC. A field takes *, a number, a list (0,30),
+          a range (1-5) or a step (*/15). A run beyond the safe limits (Settings) is skipped, since
+          nobody is there to confirm it. Empty for manual runs only.
+        </span>
+      </div>
+
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => { showForm = false; editingConfig = null; }}>Cancel</button>
+        <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
+          {formSubmitting ? 'Saving...' : editingConfig ? 'Update' : 'Create'}
+        </button>
+      </div>
+    </Modal>
   {/if}
 </div>
-
-<script lang="ts" module>
-  const editIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
-  const cloneIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-</script>
 
 <style>
   .loadtest-page { max-width: none; }
@@ -738,8 +730,6 @@
   .live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--color-green); animation: pulse 1.5s infinite; }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
   .live-title { font-weight: 600; flex: 1; }
-  .btn-danger-small { padding: var(--space-1) var(--space-3); border-radius: var(--radius-md); font-size: var(--text-base); font-weight: 500; border: none; background: var(--color-red); color: white; cursor: pointer; transition: background-color var(--transition-fast); }
-  .btn-danger-small:hover { filter: brightness(0.9); }
   .live-stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: var(--space-4); }
   .live-stat { text-align: center; }
   .live-label { display: block; font-size: var(--text-xs); text-transform: uppercase; letter-spacing: 0.05em; color: var(--color-text-muted); margin-bottom: var(--space-1); }
@@ -748,10 +738,6 @@
 
   /* Config table extras */
   tr.selected td { background: var(--color-primary-subtle); }
-  .btn-small { padding: var(--space-1) 0.625rem; border-radius: var(--radius-md); font-size: var(--text-base); font-weight: 500; border: 1px solid var(--color-border); background: transparent; color: var(--color-text); cursor: pointer; transition: background-color var(--transition-fast); }
-  .btn-run { border-color: var(--color-green); color: var(--color-green); }
-  .btn-run:hover { background: var(--color-green-subtle); }
-  .btn-run:disabled { opacity: 0.4; cursor: not-allowed; }
 
   /* Comparison card */
   .results-section { margin-top: var(--space-8); }

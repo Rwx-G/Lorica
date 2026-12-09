@@ -10,6 +10,11 @@
  * per-chip validation inside `ChipListInput` (#8).
  */
 
+import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+
+const HEADER_VALUE_REFUSED = new Set(HEADER_VALUE_REFUSED_BYTES);
+const UTF8 = new TextEncoder();
+
 /**
  * Validate a CIDR block or bare IPv4/IPv6 address. Accepts:
  *   192.168.1.0/24, 10.0.0.1, 2001:db8::/32, ::1
@@ -121,12 +126,15 @@ export function validateIso3166Alpha2(input: string): string | null {
 }
 
 /**
- * Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`). Mirrors
- * the server-side `validate_http_header_name` in lorica-api.
+ * Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`), exactly
+ * as it will be sent: the text fields trim each entry before it is
+ * stored, so a name reaching here with whitespace around it would be
+ * stored with it, and the API refuses that. Mirrors the server-side
+ * `validate_http_header_name` in lorica-api.
  */
-export function validateHttpHeaderName(input: string): string | null {
-  const s = input.trim();
+export function validateHttpHeaderName(s: string): string | null {
   if (s.length === 0) return 'header name must not be empty';
+  if (s.trim() !== s) return 'header name has whitespace around it, which an HTTP header name cannot carry';
   if (s.length > 256) return 'header name must be <= 256 characters';
   // RFC 7230 token: letters, digits, and !#$%&'*+-.^_`|~
   if (!/^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/.test(s)) {
@@ -136,13 +144,21 @@ export function validateHttpHeaderName(input: string): string | null {
 }
 
 /**
- * Validate an HTTP field-value. Rejects CR, LF, and NUL (response
- * splitting) plus any value longer than 4096 chars. Mirrors
- * `validate_http_header_value` in lorica-api.
+ * Validate an HTTP field-value: refused when one of its UTF-8 bytes is
+ * one `http::HeaderValue::from_bytes` refuses, read from the vector set
+ * the API's own check is pinned to, plus any value longer than 4096
+ * bytes of UTF-8, counted as the API counts them (a JavaScript string's
+ * length counts UTF-16 units). Mirrors `validate_http_header_value` in
+ * lorica-api.
  */
 export function validateHttpHeaderValue(input: string): string | null {
-  if (input.length > 4096) return 'header value must be <= 4096 characters';
-  if (/[\r\n\0]/.test(input)) return 'header value contains CR, LF, or NUL (response splitting)';
+  const bytes = UTF8.encode(input);
+  if (bytes.length > 4096) return 'header value must be <= 4096 bytes of UTF-8';
+  const refused = bytes.find((byte) => HEADER_VALUE_REFUSED.has(byte));
+  if (refused !== undefined) {
+    const code = refused.toString(16).toUpperCase().padStart(2, '0');
+    return `header value contains the control character 0x${code}, which an HTTP header cannot carry`;
+  }
   return null;
 }
 

@@ -398,7 +398,7 @@ describe('Security page, failures are said, never shown as success (G1)', () => 
     });
     render(Security);
     (screen.getByText('Custom Rules') as HTMLElement).click();
-    await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Delete rule / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(lastToast()?.type).toBe('error'));
@@ -449,7 +449,7 @@ describe('Security page, categories come from the server (G6)', () => {
     );
 
     (screen.getByText('Custom Rules') as HTMLElement).click();
-    await fireEvent.click(await screen.findByRole('button', { name: '+ Add Rule' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Rule' }));
     const category = screen.getByLabelText('Category') as HTMLSelectElement;
     expect(Array.from(category.options).map((o) => o.value)).toEqual(['sql_injection', 'SSRF', 'XXE']);
     expect(Array.from(category.options).map((o) => o.textContent)).toContain('XXE');
@@ -504,7 +504,7 @@ describe('Security page, bans (L3, G5 and the fleet view)', () => {
     vi.mocked(api.listBans).mockResolvedValue({ data: { bans: [localBan], total: 1 } } as never);
     render(Security);
     (screen.getByText('Bans') as HTMLElement).click();
-    expect(await screen.findByRole('button', { name: 'Unban' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /^Unban / })).toBeInTheDocument();
   });
 
   it('unbans after a confirmation and reads the bans again', async () => {
@@ -512,7 +512,7 @@ describe('Security page, bans (L3, G5 and the fleet view)', () => {
     const unban = vi.spyOn(api, 'deleteBan').mockResolvedValue({ data: { unbanned: true, ip: localBan.ip } });
     render(Security);
     (screen.getByText('Bans') as HTMLElement).click();
-    await fireEvent.click(await screen.findByRole('button', { name: 'Unban' }));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Unban / }));
     const reads = vi.mocked(api.listBans).mock.calls.length;
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Unban' }));
 

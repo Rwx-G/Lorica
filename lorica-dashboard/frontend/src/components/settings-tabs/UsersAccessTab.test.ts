@@ -29,10 +29,10 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
 }
 
 async function submitNewUser(password: string): Promise<void> {
-  await fireEvent.click(await screen.findByRole('button', { name: 'Add user' }));
+  await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
   await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'jdoe' } });
   await fireEvent.input(screen.getByLabelText('Initial password'), { target: { value: password } });
-  await fireEvent.submit(screen.getByRole('button', { name: 'Create user' }).closest('form') as HTMLFormElement);
+  await fireEvent.submit(screen.getByRole('button', { name: 'Create' }).closest('form') as HTMLFormElement);
 }
 
 beforeEach(() => {
@@ -138,7 +138,7 @@ describe('UsersAccessTab role changes', () => {
 describe('UsersAccessTab reset password dialog', () => {
   it('is a dialog named after its title, focused, and closed by Escape', async () => {
     render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: false } }) });
-    const resets = await screen.findAllByRole('button', { name: 'Reset password' });
+    const resets = await screen.findAllByRole('button', { name: /^Reset the password of / });
     await fireEvent.click(resets[1]);
 
     const dialog = screen.getByRole('dialog', { name: 'Reset password for jdoe' });

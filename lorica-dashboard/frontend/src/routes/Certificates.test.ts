@@ -12,6 +12,7 @@ import {
 } from '../lib/api';
 import { ADCS_KEY_NOT_EXPORTABLE_HINT, ADCS_RATE_LIMITED, ADCS_RENEWAL_STILL_FINISHING } from '../lib/adcs-issuance';
 import { ADCS_NO_ISSUING_CA_HINT } from '../lib/adcs-adoption';
+import { CERTIFICATE_SOURCE_LABELS } from '../lib/adcs.generated';
 import { testAuthority, testAuthorityState, testCandidate, testCertificate } from '../test-adcs-fixtures';
 import { get } from 'svelte/store';
 import { toasts } from '../lib/toast';
@@ -39,7 +40,13 @@ async function rendered(certificates: CertificateResponse[] = [adcsCert]): Promi
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-const renewButton = () => screen.queryByRole('button', { name: 'Renew certificate from AD CS' });
+/** Open the New Certificate menu and pick a choice by its label. */
+async function choose(label: string): Promise<void> {
+  await fireEvent.click(screen.getByRole('button', { name: /New Certificate/ }));
+  await fireEvent.click(screen.getByRole('menuitem', { name: new RegExp(`^${label}`) }));
+}
+
+const renewButton = () => screen.queryByRole('button', { name: /^Renew .+ from AD CS$/ });
 
 async function confirmRenewal(): Promise<void> {
   const button = renewButton();
@@ -291,13 +298,13 @@ describe('Certificates AD CS adoption banner', () => {
   });
 });
 
-const revertButton = () => screen.queryByRole('button', { name: 'Revert to manual' });
+const revertButton = () => screen.queryByRole('button', { name: `Revert ${adcsCert.domain} to manual` });
 
 describe('Certificates AD CS "Revert to manual"', () => {
   it('is offered on AD CS certificates only', async () => {
     served();
     await rendered([adcsCert, manualCert]);
-    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Revert to manual' })).toHaveLength(1));
+    await waitFor(() => expect(screen.getAllByRole('button', { name: /^Revert .+ to manual$/ })).toHaveLength(1));
   });
 
   it('stays offered while the authority is in the failed state', async () => {
@@ -349,7 +356,7 @@ describe('Certificates AD CS "Revert to manual"', () => {
 
 describe('Certificates download of an AD CS certificate (D16)', () => {
   async function openMenu(): Promise<HTMLElement> {
-    await fireEvent.click(screen.getByRole('button', { name: 'Download certificate' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Download / }));
     return screen.getByRole('menu');
   }
 
@@ -398,14 +405,14 @@ describe('Certificates delete dialog', () => {
   it('says that deleting an AD CS certificate does not revoke it', async () => {
     served();
     await rendered();
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     expect(screen.getByRole('dialog')).toHaveTextContent('does not revoke it');
   });
 
   it('says nothing about revocation for a manual certificate', async () => {
     served();
     await rendered([manualCert]);
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     expect(screen.getByRole('dialog')).not.toHaveTextContent('revoke');
   });
 });
@@ -443,7 +450,7 @@ describe('Certificates, what uses a certificate (L4)', () => {
     });
     await rendered([manualCert]);
     await waitFor(() => expect(screen.getByTestId('cert-usage')).toHaveTextContent('1 stream'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     expect(screen.getByRole('dialog')).toHaveTextContent('stream pg');
     expect(screen.getByRole('dialog')).not.toHaveTextContent('No route or stream');
   });
@@ -454,15 +461,15 @@ describe('Certificates on a read-only follower (M3)', () => {
     clusterStatus.set({ role: 'follower', break_glass_until: null } as ClusterStatus);
     served(testAuthorityState({ follower: true }));
     await rendered([manualCert]);
-    expect(screen.getByRole('button', { name: 'Download certificate' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Download / })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Edit / })).not.toBeInTheDocument();
   });
 
   it('offers no download to a Viewer, whom the server refuses', async () => {
     as('viewer');
     served();
     await rendered([manualCert]);
-    expect(screen.queryByRole('button', { name: 'Download certificate' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Download / })).not.toBeInTheDocument();
   });
 });
 
@@ -516,7 +523,7 @@ describe('Certificates ACME renewal badge and manual DNS-01 renewal (M2, L5)', (
       acme_method: 'dns01-manual',
     });
     await rendered([manual]);
-    await fireEvent.click(screen.getByRole('button', { name: 'Renew certificate via manual DNS-01' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Renew manual.example.com via manual DNS-01' }));
     expect(renew).not.toHaveBeenCalled();
     expect(screen.getByText('Renew manual.example.com (manual DNS-01)')).toBeInTheDocument();
     expect(screen.getByLabelText(/Domain\(s\)/)).toHaveValue('manual.example.com, www.manual.example.com');
@@ -533,8 +540,143 @@ describe('Certificates self-signed preference (L7)', () => {
     localStorage.setItem('lorica_self_signed_pref', 'never');
     served();
     await rendered([manualCert]);
-    await fireEvent.click(screen.getByRole('button', { name: 'Self-signed' }));
+    await choose('Self-signed');
     expect(screen.getByRole('button', { name: 'Never generate' })).toBeInTheDocument();
   });
 });
 
+
+describe('Certificates search', () => {
+  const web = testCertificate('www.example.com', ['shop.example.com']);
+  const api01 = testCertificate('api.example.org', [], { san_ips: ['192.0.2.10'], issuer: 'CN=Other Root' });
+  const adcs = testCertificate('app.corp.example.org', [], { source: 'adcs', adcs_authority_id: 'adcs-1' });
+
+  async function search(query: string): Promise<string[]> {
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Search certificates' }), { target: { value: query } });
+    const rows = screen.getAllByRole('row').slice(1);
+    return rows.map((row) => within(row).getAllByRole('button')[0].textContent ?? '');
+  }
+
+  it('matches the domain, a SAN name or IP, the issuer and the source, ignoring case', async () => {
+    await rendered([web, api01, adcs]);
+    expect(await search('WWW.EXAMPLE')).toEqual(['www.example.com']);
+    expect(await search('shop.example')).toEqual(['www.example.com']);
+    expect(await search('192.0.2.10')).toEqual(['api.example.org']);
+    expect(await search('other root')).toEqual(['api.example.org']);
+    expect(await search(CERTIFICATE_SOURCE_LABELS.adcs.toLowerCase())).toEqual(['app.corp.example.org']);
+    expect(await search('  ')).toEqual(['www.example.com', 'api.example.org', 'app.corp.example.org']);
+  });
+});
+
+describe('Certificates sort', () => {
+  const early = testCertificate('zeta.example.com', [], { issuer: 'CN=Alpha CA', not_after: '2027-01-01T00:00:00Z' });
+  const late = testCertificate('alpha.example.com', [], { issuer: 'CN=Beta CA', not_after: '2028-01-01T00:00:00Z' });
+
+  function domains(): string[] {
+    return screen.getAllByRole('row').slice(1).map((row) => within(row).getAllByRole('button')[0].textContent ?? '');
+  }
+
+  it('sorts by domain, issuer and expiry, and reverses on a second click', async () => {
+    await rendered([early, late]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Domain' }));
+    expect(domains()).toEqual(['alpha.example.com', 'zeta.example.com']);
+    expect(screen.getByRole('columnheader', { name: /Domain/ })).toHaveAttribute('aria-sort', 'ascending');
+    await fireEvent.click(screen.getByRole('button', { name: /Domain/ }));
+    expect(domains()).toEqual(['zeta.example.com', 'alpha.example.com']);
+    expect(screen.getByRole('columnheader', { name: /Domain/ })).toHaveAttribute('aria-sort', 'descending');
+    await fireEvent.click(screen.getByRole('button', { name: 'Issuer' }));
+    expect(domains()).toEqual(['zeta.example.com', 'alpha.example.com']);
+    await fireEvent.click(screen.getByRole('button', { name: 'Expires' }));
+    expect(domains()).toEqual(['zeta.example.com', 'alpha.example.com']);
+  });
+});
+
+describe('Certificates New Certificate menu', () => {
+  const menuChoices = () => screen.getAllByRole('menuitem').map((item) => item.querySelector('.new-cert-label')?.textContent?.trim());
+
+  it("offers Let's Encrypt first and recommended, then AD CS, self-signed and upload", async () => {
+    served();
+    await rendered([manualCert]);
+    await fireEvent.click(screen.getByRole('button', { name: /New Certificate/ }));
+    expect(menuChoices()).toEqual(["Let's Encrypt (ACME) Recommended", 'AD CS', 'Self-signed', 'Upload PEM']);
+    expect(screen.getAllByRole('menuitem')[0]).toHaveClass('recommended');
+    expect(screen.getAllByRole('menuitem')[0]).toHaveFocus();
+    // A rule parts the issuing authorities from what the operator makes or brings.
+    const menu = screen.getByRole('menu');
+    const separator = within(menu).getByRole('separator');
+    expect(separator.previousElementSibling).toHaveAccessibleName(/^AD CS/);
+    expect(separator.nextElementSibling).toHaveAccessibleName(/^Self-signed/);
+  });
+
+  it('opens the form each choice names', async () => {
+    served();
+    await rendered([manualCert]);
+    await choose("Let's Encrypt");
+    expect(screen.getByRole('heading', { name: "New Let's Encrypt Certificate" })).toBeInTheDocument();
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('opens the AD CS form when an authority is ready', async () => {
+    served();
+    await rendered([manualCert]);
+    await choose('AD CS');
+    expect(await screen.findByRole('heading', { name: 'New AD CS Certificate' })).toBeInTheDocument();
+  });
+
+  it('greys AD CS out with the reason while no authority is configured, and opens nothing', async () => {
+    served(testAuthorityState({ authority: null }));
+    await rendered([manualCert]);
+    await fireEvent.click(screen.getByRole('button', { name: /New Certificate/ }));
+    const adcs = screen.getByRole('menuitem', { name: /^AD CS/ });
+    expect(adcs).toHaveAttribute('aria-disabled', 'true');
+    expect(adcs).toHaveAccessibleDescription(/No AD CS authority is configured/);
+
+    await fireEvent.click(adcs);
+    expect(screen.queryByRole('heading', { name: 'New AD CS Certificate' })).toBeNull();
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+  });
+
+  it('greys AD CS out on a follower, where the authority lives on the control plane', async () => {
+    served(testAuthorityState({ follower: true }));
+    await rendered([manualCert]);
+    await fireEvent.click(screen.getByRole('button', { name: /New Certificate/ }));
+    expect(screen.getByRole('menuitem', { name: /^AD CS/ })).toHaveAccessibleDescription(/runs on the control plane/);
+  });
+
+  it('moves with the arrows and closes on Escape, back on its button', async () => {
+    served();
+    await rendered([manualCert]);
+    const toggle = screen.getByRole('button', { name: /New Certificate/ });
+    await fireEvent.click(toggle);
+    const items = screen.getAllByRole('menuitem');
+    await fireEvent.keyDown(items[0], { key: 'ArrowUp' });
+    expect(items[3]).toHaveFocus();
+    await fireEvent.keyDown(items[3], { key: 'ArrowDown' });
+    expect(items[0]).toHaveFocus();
+    await fireEvent.keyDown(items[0], { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(toggle).toHaveFocus();
+  });
+
+  it('closes on a click outside', async () => {
+    served();
+    await rendered([manualCert]);
+    await fireEvent.click(screen.getByRole('button', { name: /New Certificate/ }));
+    await fireEvent.click(document.body);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('is what an empty list offers too', async () => {
+    served();
+    vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
+    render(Certificates);
+    await fireEvent.click(await screen.findByRole('button', { name: /Create your first certificate/ }));
+    expect(screen.getAllByRole('menuitem')).toHaveLength(4);
+  });
+
+  it('is not offered to a Viewer', async () => {
+    as('viewer');
+    await rendered([manualCert]);
+    expect(screen.queryByRole('button', { name: /New Certificate/ })).toBeNull();
+  });
+});

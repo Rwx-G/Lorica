@@ -102,10 +102,14 @@ fn session_cookie(response: &http::Response<Body>) -> String {
         .expect("test setup: login sets a cookie");
     let value = raw
         .split(';')
-        .filter_map(|part| part.trim().strip_prefix("lorica_session="))
+        .filter_map(|part| {
+            part.trim()
+                .strip_prefix(crate::middleware::auth::SESSION_COOKIE_NAME)
+                .and_then(|rest| rest.strip_prefix('='))
+        })
         .find(|value| !value.is_empty())
         .expect("test setup: cookie carries a session id");
-    format!("lorica_session={value}")
+    format!("{}={value}", crate::middleware::auth::SESSION_COOKIE_NAME)
 }
 
 async fn login(
@@ -391,7 +395,8 @@ fn test_ca_pem() -> String {
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Lorica Issuer Test CA");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key = rcgen::KeyPair::generate().expect("test setup: CA key");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: CA key");
     params
         .self_signed(&key)
         .expect("test setup: CA self-signs")

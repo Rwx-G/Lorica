@@ -36,7 +36,7 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
 }
 
 async function openCreate(name: string, headers: string): Promise<HTMLElement> {
-  await fireEvent.click(screen.getByRole('button', { name: 'Add Preset' }));
+  await fireEvent.click(screen.getByRole('button', { name: '+ New Preset' }));
   const dialog = screen.getByRole('dialog');
   await fireEvent.input(within(dialog).getByLabelText(/^Preset name/), { target: { value: name } });
   await fireEvent.input(within(dialog).getByLabelText(/^Headers/), { target: { value: headers } });
@@ -76,7 +76,7 @@ describe('SecurityPresetsTab preset form', () => {
     render(SecurityPresetsTab, { props: props() });
     const dialog = await openCreate('my preset!', 'X-Frame-Options=DENY');
     expect(within(dialog).getByRole('alert')).toHaveTextContent('may only contain');
-    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Create' })).toBeDisabled();
     expect(update).not.toHaveBeenCalled();
   });
 
@@ -99,7 +99,7 @@ describe('SecurityPresetsTab preset form', () => {
     const onSaved = vi.fn();
     render(SecurityPresetsTab, { props: props({ onSaved }) });
     const dialog = await openCreate('web', 'X-Content-Type-Options=nosniff');
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }));
 
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(answer));
     expect(update.mock.calls[0][0]).toEqual({ custom_security_presets: answer.custom_security_presets });
@@ -110,7 +110,7 @@ describe('SecurityPresetsTab delete', () => {
   it('reports a refused delete instead of dropping it', async () => {
     vi.spyOn(api, 'updateSettings').mockResolvedValue({ error: { code: 'forbidden', message: 'not allowed here' } });
     render(SecurityPresetsTab, { props: props() });
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() =>
@@ -123,8 +123,8 @@ describe('SecurityPresetsTab delete', () => {
 describe('SecurityPresetsTab dialog semantics', () => {
   it('names the dialog after its title and moves focus into it', async () => {
     render(SecurityPresetsTab, { props: props() });
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Preset' }));
-    const dialog = screen.getByRole('dialog', { name: 'Add Security Header Preset' });
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Preset' }));
+    const dialog = screen.getByRole('dialog', { name: 'New Security Header Preset' });
     expect(within(dialog).getByLabelText(/^Preset name/)).toHaveFocus();
   });
 });

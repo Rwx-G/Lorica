@@ -8,7 +8,7 @@ use tower::ServiceExt;
 
 use crate::auth::{ensure_admin_user, hash_password, verify_password};
 use crate::logs::LogBuffer;
-use crate::middleware::auth::SessionStore;
+use crate::middleware::auth::{SessionStore, SESSION_COOKIE_NAME};
 use crate::middleware::rate_limit::RateLimiter;
 use crate::server::{build_router, AppState, Mode};
 use crate::system::SystemCache;
@@ -89,7 +89,10 @@ fn extract_session_cookie(response: &http::Response<Body>) -> Option<String> {
         .ok()?;
     for part in cookie.split(';') {
         let part = part.trim();
-        if let Some(value) = part.strip_prefix("lorica_session=") {
+        if let Some(value) = part
+            .strip_prefix(SESSION_COOKIE_NAME)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
             if !value.is_empty() {
                 return Some(value.to_string());
             }
@@ -149,7 +152,7 @@ pub(crate) async fn setup_admin_and_login(
     assert_eq!(response.status(), StatusCode::OK);
 
     let session_id = extract_session_cookie(&response).expect("test setup");
-    format!("lorica_session={session_id}")
+    format!("{SESSION_COOKIE_NAME}={session_id}")
 }
 
 // ---- Auth Tests ----
@@ -276,7 +279,7 @@ async fn test_change_password() {
         .expect("test setup");
     let response = router2.oneshot(req).await.expect("test setup");
     let cookie2 = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -338,7 +341,7 @@ async fn test_change_password_rotates_session_cookie() {
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     let cookie_a_value = extract_session_cookie(&response).expect("test setup");
-    let cookie_a = format!("lorica_session={cookie_a_value}");
+    let cookie_a = format!("{SESSION_COOKIE_NAME}={cookie_a_value}");
 
     // Change password - the response carries a fresh Set-Cookie
     // whose session id differs from cookie_A.
@@ -360,7 +363,7 @@ async fn test_change_password_rotates_session_cookie() {
     assert_eq!(response.status(), StatusCode::OK);
     let cookie_b_value = extract_session_cookie(&response)
         .expect("password change response must carry a Set-Cookie for the new session");
-    let cookie_b = format!("lorica_session={cookie_b_value}");
+    let cookie_b = format!("{SESSION_COOKIE_NAME}={cookie_b_value}");
     assert_ne!(
         cookie_a_value, cookie_b_value,
         "new session id must differ from old"
@@ -548,7 +551,7 @@ async fn test_a_first_run_session_may_only_change_its_password() {
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -625,7 +628,7 @@ async fn test_a_first_run_session_may_only_change_its_password() {
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::OK);
     let rotated = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("a fresh session")
     );
     let resp = send(
@@ -694,7 +697,7 @@ async fn test_change_password_missing_complexity_returns_400() {
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     let cookie = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -757,7 +760,7 @@ pub(crate) async fn create_user_and_login(
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::OK);
     format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     )
 }
@@ -1042,7 +1045,7 @@ async fn test_users_crud_super_admin_flow() {
         let response = router.oneshot(req).await.expect("test setup");
         assert_eq!(response.status(), StatusCode::OK);
         format!(
-            "lorica_session={}",
+            "{SESSION_COOKIE_NAME}={}",
             extract_session_cookie(&response).expect("test setup")
         )
     };
@@ -2313,6 +2316,60 @@ async fn test_json_error_format() {
     assert!(json["error"]["message"].is_string());
 }
 
+/// Whether `response` expires the cookie 1.11.0 and earlier set,
+/// `lorica_session` on `Path=/api`: a browser that still holds it keeps
+/// sending it beside the session cookie until something expires it.
+fn expires_the_pre_1_11_1_cookie(response: &http::Response<Body>) -> bool {
+    response
+        .headers()
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|cookie| {
+            let mut parts = cookie.split(';').map(str::trim);
+            parts.next() == Some("lorica_session=") && {
+                let attributes: Vec<&str> = parts.collect();
+                attributes.contains(&"Path=/api") && attributes.contains(&"Max-Age=0")
+            }
+        })
+}
+
+#[tokio::test]
+async fn test_login_and_logout_expire_the_pre_1_11_1_cookie() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let password = {
+        let store = state.store.lock().await;
+        bootstrap_admin(&store)
+    };
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"username": "admin", "password": password}).to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(expires_the_pre_1_11_1_cookie(&response));
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        extract_session_cookie(&response).expect("the session cookie still comes first")
+    );
+
+    let router = app(state, session_store, rate_limiter);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/logout")
+        .header("Cookie", &cookie)
+        .body(Body::empty())
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(expires_the_pre_1_11_1_cookie(&response));
+}
+
 // ---- Logout test ----
 
 #[tokio::test]
@@ -2693,6 +2750,17 @@ async fn test_generate_self_signed_certificate() {
             .len(),
         1
     );
+
+    // The key is P-256 whatever rcgen's default is: 0.14.12 moved
+    // `KeyPair::generate` to P-384 in a patch release.
+    let stored = state
+        .store
+        .lock()
+        .await
+        .list_certificates()
+        .expect("test setup");
+    let key = rcgen::KeyPair::from_pem(&stored[0].key_pem).expect("stored key parses");
+    assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
 
     // Verify detail contains valid PEM
     let cert_id = json["data"]["certificates"][0]["id"]
@@ -5163,7 +5231,7 @@ async fn test_change_password_too_short_returns_400() {
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     let cookie = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -5219,7 +5287,7 @@ async fn test_change_password_wrong_current_returns_400_and_keeps_the_session() 
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     let cookie = format!(
-        "lorica_session={}",
+        "{SESSION_COOKIE_NAME}={}",
         extract_session_cookie(&response).expect("test setup")
     );
 
@@ -5412,6 +5480,201 @@ updated_at = "2026-01-01T00:00:00Z"
 
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// An import file with one route, `route_extra` appended to its table,
+/// and one custom security preset whose headers are `preset_header`.
+fn import_toml_with_headers(route_extra: &str, preset_header: &str) -> String {
+    format!(
+        r#"version = 1
+
+[global_settings]
+management_port = 9443
+log_level = "info"
+default_health_check_interval_s = 10
+
+[[global_settings.custom_security_presets]]
+name = "p1"
+
+[global_settings.custom_security_presets.headers]
+{preset_header}
+
+[[routes]]
+id = "r1"
+hostname = "app.example.com"
+path_prefix = "/"
+load_balancing = "round_robin"
+waf_enabled = false
+waf_mode = "detection"
+enabled = true
+created_at = "2026-01-01T00:00:00Z"
+updated_at = "2026-01-01T00:00:00Z"
+{route_extra}
+"#
+    )
+}
+
+/// `toml_content` posted to `uri` by an admin of a node of its own: the
+/// import endpoints share a rate budget a few requests exhaust.
+async fn post_import_on_a_fresh_node(uri: &str, toml_content: &str) -> axum::response::Response {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .body(Body::from(
+            serde_json::json!({ "toml_content": toml_content }).to_string(),
+        ))
+        .expect("test setup");
+    app(state, session_store, rate_limiter)
+        .oneshot(req)
+        .await
+        .expect("test setup")
+}
+
+/// The import writes routes and presets past the handlers that check
+/// their headers, so it runs the same checks: a header the proxy cannot
+/// send is refused, naming where it is, by the import and its preview.
+#[tokio::test]
+async fn test_import_refuses_a_header_the_proxy_cannot_send_naming_it() {
+    let refused = [
+        (
+            import_toml_with_headers(
+                "\n[routes.proxy_headers]\nX-Note = \"a\\u0001b\"",
+                "X-Frame-Options = \"DENY\"",
+            ),
+            "route app.example.com (r1) proxy_headers[X-Note]",
+        ),
+        (
+            import_toml_with_headers(
+                "\n[[routes.path_rules]]\npath = \"/a\"\n\n\
+                 [routes.path_rules.response_headers]\nX-Note = \"a\\u007fb\"",
+                "X-Frame-Options = \"DENY\"",
+            ),
+            "route app.example.com (r1) path_rules[0].response_headers[X-Note]",
+        ),
+        (
+            import_toml_with_headers("", "X-Note = \"a\\u001bb\""),
+            "custom_security_presets[p1][X-Note]",
+        ),
+    ];
+    for uri in ["/api/v1/config/import/preview", "/api/v1/config/import"] {
+        for (toml_content, named) in &refused {
+            let response = post_import_on_a_fresh_node(uri, toml_content).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri} {named}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("test setup");
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("test setup");
+            let message = json["error"]["message"].as_str().expect("test setup");
+            assert!(message.contains(named), "{uri}: {message}");
+        }
+    }
+    // The same file with sendable values, UTF-8 included, imports: the
+    // refusals above are about the headers and nothing else.
+    let accepted = import_toml_with_headers(
+        "\n[routes.proxy_headers]\nX-Note = \"caf\u{e9}\"",
+        "X-Note = \"caf\u{e9}\"",
+    );
+    for uri in ["/api/v1/config/import/preview", "/api/v1/config/import"] {
+        let response = post_import_on_a_fresh_node(uri, &accepted).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+}
+
+/// A header name with whitespace around it used to be checked trimmed
+/// and stored as typed, so the proxy never sent it, or never removed
+/// it. Every write that stores a header name now refuses it, naming the
+/// field.
+#[tokio::test]
+async fn test_a_header_name_with_surrounding_whitespace_is_refused_on_every_write() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let call = |method: &'static str, uri: String, body: serde_json::Value| {
+        let (state, session_store, rate_limiter, cookie) = (
+            state.clone(),
+            session_store.clone(),
+            rate_limiter.clone(),
+            cookie.clone(),
+        );
+        async move {
+            let response = send(
+                &state,
+                &session_store,
+                &rate_limiter,
+                method,
+                &uri,
+                &cookie,
+                Some(body),
+            )
+            .await;
+            let status = response.status();
+            (status, body_json(response).await)
+        }
+    };
+
+    let (status, created) = call(
+        "POST",
+        "/api/v1/routes".into(),
+        serde_json::json!({ "hostname": "app.example.com" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["data"]["id"]
+        .as_str()
+        .expect("route id")
+        .to_string();
+
+    let padded = [
+        (
+            serde_json::json!({ "response_headers": { " Content-Security-Policy": "default-src 'self'" } }),
+            "response_headers",
+        ),
+        (
+            serde_json::json!({ "proxy_headers": { "X-Note ": "a" } }),
+            "proxy_headers",
+        ),
+        (
+            serde_json::json!({ "response_headers_remove": [" Server"] }),
+            "response_headers_remove",
+        ),
+        (
+            serde_json::json!({ "path_rules": [
+                { "path": "/a", "response_headers": { " X-Frame-Options": "DENY" } }
+            ] }),
+            "path_rules[0].response_headers",
+        ),
+    ];
+    for (fields, named) in padded {
+        let mut create = fields.clone();
+        create["hostname"] = serde_json::json!("other.example.com");
+        for (method, uri, body) in [
+            ("POST", "/api/v1/routes".to_string(), create),
+            ("PUT", format!("/api/v1/routes/{id}"), fields),
+        ] {
+            let (status, answer) = call(method, uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {named}");
+            let message = answer["error"]["message"].as_str().expect("message");
+            assert!(message.contains(named), "{method} {named}: {message}");
+        }
+    }
+
+    let (status, answer) = call(
+        "PUT",
+        "/api/v1/settings".into(),
+        serde_json::json!({ "custom_security_presets": [
+            { "name": "house", "headers": { " X-Frame-Options": "DENY" } }
+        ] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = answer["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("custom_security_presets[house]"),
+        "{message}"
+    );
 }
 
 // ---- Settings Validation Error Tests ----
@@ -8092,7 +8355,7 @@ pub(crate) fn test_control_plane() -> (
     std::sync::Arc<crate::cluster::ControlPlaneRuntime>,
     tokio::sync::watch::Receiver<u32>,
 ) {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let ca = lorica_cluster::ClusterCa::generate("Test Cluster CA").expect("test setup");
     let (leaf_cert, leaf_key) = ca.issue_server_leaf("cp.internal").expect("test setup");
     let config = lorica_cluster::operational_server_config(ca.cert_pem(), &leaf_cert, &leaf_key)
@@ -8908,6 +9171,66 @@ async fn test_api_v1_metrics_is_the_metrics_document_behind_the_session() {
         text.contains("# HELP lorica_") || text.contains("lorica_"),
         "expected a Prometheus exposition, got: {text}"
     );
+}
+
+/// A browser sends the session cookie to `/metrics` on its own since
+/// it moved to `Path=/`; the gate there admits it only as the rest of
+/// the API does, so a session that still owes its password change
+/// reads no metrics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_metrics_refuses_a_session_that_owes_its_password_change() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let password = {
+        let store = state.store.lock().await;
+        ensure_admin_user(&store)
+            .expect("test setup")
+            .expect("test setup")
+    };
+    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"username": "admin", "password": password}).to_string(),
+        ))
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let owing = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        extract_session_cookie(&response).expect("test setup")
+    );
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/metrics",
+        &owing,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let usable = session_store
+        .create(
+            "user-2".into(),
+            "viewer".into(),
+            lorica_config::models::Role::Viewer,
+        )
+        .await;
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "GET",
+        "/metrics",
+        &format!("{SESSION_COOKIE_NAME}={usable}"),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------

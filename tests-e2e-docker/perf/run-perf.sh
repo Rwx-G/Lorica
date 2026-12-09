@@ -277,7 +277,13 @@ def login():
     status, text, headers = send("POST", "/api/v1/auth/login", json.dumps({"username": "admin", "password": pw}))
     if status != 200:
         sys.exit(f"perf api: login on {node} refused (HTTP {status}): {text}")
-    cookie = next(c.split(";", 1)[0] for c in headers.get_all("Set-Cookie") or [] if c.startswith("lorica_session="))
+    # The baseline is a released Lorica: up to 1.11.0 its session cookie
+    # is lorica_session, from 1.11.1 __Host-lorica_session, sent beside
+    # an empty lorica_session that expires the old one. The live session
+    # is the one with a value, under either name.
+    cookie = next(pair for pair in (c.split(";", 1)[0] for c in headers.get_all("Set-Cookie") or [])
+                  if pair.split("=", 1)[0] in ("__Host-lorica_session", "lorica_session")
+                  and pair.split("=", 1)[1])
     with open(jar, "w") as f:
         f.write(cookie)
     if json.loads(text)["data"].get("must_change_password"):

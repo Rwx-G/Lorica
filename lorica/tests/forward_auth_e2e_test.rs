@@ -36,7 +36,7 @@ mod common;
 use common::reserve_port;
 
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,14 +81,17 @@ async fn spawn_mock_upstream() -> SocketAddr {
                     }
                 }
                 let req = String::from_utf8_lossy(&buf);
-                let mut remote_user = "";
-                for line in req.lines() {
-                    if let Some(rest) = line.strip_prefix("Remote-User: ") {
-                        remote_user = rest.trim();
-                    } else if let Some(rest) = line.strip_prefix("remote-user: ") {
-                        remote_user = rest.trim();
-                    }
-                }
+                // Every `Remote-User` line, comma-joined, so a client's
+                // copy left beside the auth service's shows.
+                let remote_user = req
+                    .lines()
+                    .filter_map(|line| {
+                        line.strip_prefix("Remote-User: ")
+                            .or_else(|| line.strip_prefix("remote-user: "))
+                    })
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(",");
                 let body = format!("upstream-saw:{remote_user}");
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\n\
@@ -114,6 +117,12 @@ async fn spawn_mock_upstream() -> SocketAddr {
 //   - deny:     403 with body "forbidden body"
 //   - redirect: 302 + Location header (Authelia login flow)
 //   - slow:     sleep 600 ms before replying 200 (used to trigger timeout)
+//   - anonymous: 200 OK with no identity header (an Authelia `bypass`
+//               policy, an anonymous allow)
+//   - public:   200 with `Remote-User: alice` when `X-Forwarded-Uri`
+//               starts with `/public`, 403 otherwise (a per-path policy)
+//   - bearer:   200 with `Remote-User: alice` when the request carries
+//               `Authorization: Bearer good`, 401 otherwise
 //   - any other / missing: 401 "unauthorised"
 // The forwarded header arrives as `X-Forwarded-*` in a real request. We
 // also read it directly in case the test bypasses the proxy - easier
@@ -121,14 +130,22 @@ async fn spawn_mock_upstream() -> SocketAddr {
 // ---------------------------------------------------------------------------
 
 async fn spawn_mock_auth() -> SocketAddr {
+    spawn_counting_mock_auth().await.0
+}
+
+/// [`spawn_mock_auth`], with the number of sub-requests it has answered.
+async fn spawn_counting_mock_auth() -> (SocketAddr, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_seen = Arc::clone(&calls);
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = match listener.accept().await {
                 Ok(p) => p,
                 Err(_) => return,
             };
+            calls_seen.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut buf = Vec::with_capacity(8192);
                 let mut tmp = [0u8; 4096];
@@ -156,8 +173,41 @@ async fn spawn_mock_auth() -> SocketAddr {
                 let verdict_owned = extract_cookie_value(&req_text, "verdict")
                     .unwrap_or_else(|| "missing".to_string());
                 let verdict: &str = verdict_owned.as_str();
+                let identified = "HTTP/1.1 200 OK\r\n\
+                                  Remote-User: alice\r\n\
+                                  Content-Length: 2\r\n\
+                                  Connection: close\r\n\
+                                  \r\nok"
+                    .to_string();
+                let refused = "HTTP/1.1 403 Forbidden\r\n\
+                               Content-Length: 6\r\n\
+                               Connection: close\r\n\
+                               \r\nrefuse"
+                    .to_string();
 
                 let resp = match verdict {
+                    "anonymous" => "HTTP/1.1 200 OK\r\n\
+                                    Content-Length: 2\r\n\
+                                    Connection: close\r\n\
+                                    \r\nok"
+                        .to_string(),
+                    "public" => {
+                        let uri = request_field(&req_text, "x-forwarded-uri").unwrap_or_default();
+                        if uri.starts_with("/public") {
+                            identified
+                        } else {
+                            refused
+                        }
+                    }
+                    "bearer" => {
+                        if request_field(&req_text, "authorization").as_deref()
+                            == Some("Bearer good")
+                        {
+                            identified
+                        } else {
+                            refused
+                        }
+                    }
                     "allow" => {
                         let body = "ok";
                         format!(
@@ -227,7 +277,7 @@ async fn spawn_mock_auth() -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, calls)
 }
 
 fn extract_cookie_value(req_text: &str, key: &str) -> Option<String> {
@@ -246,6 +296,17 @@ fn extract_cookie_value(req_text: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The value of the first `name` field in `req_text`, the name compared
+/// without case.
+fn request_field(req_text: &str, name: &str) -> Option<String> {
+    req_text.lines().find_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        field
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
+    })
 }
 
 fn extract_fwd_method(req_text: &str) -> Option<String> {
@@ -297,7 +358,7 @@ fn init_crypto_provider_once() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -824,4 +885,132 @@ async fn forward_auth_forwards_client_context_headers_to_auth() {
             .and_then(|v| v.to_str().ok()),
         Some("alice")
     );
+}
+
+/// A proxy serving one forward-auth route that copies `Remote-User`
+/// from the auth service at `auth`, its allow answers cached for a
+/// minute, in front of the echoing upstream.
+async fn cached_route_harness(auth: SocketAddr) -> ProxyHarness {
+    let upstream = spawn_mock_upstream().await;
+    let route = test_route(
+        "_",
+        Some(ForwardAuthConfig {
+            address: format!("http://{auth}/verify"),
+            timeout_ms: 2_000,
+            response_headers: vec!["Remote-User".into()],
+            verdict_cache_ttl_ms: 60_000,
+        }),
+    );
+    let config = ProxyConfig::from_store(
+        vec![route],
+        vec![test_backend("b-upstream", upstream)],
+        vec![],
+        vec![("r-fa".into(), "b-upstream".into())],
+        ProxyConfigGlobals::default(),
+    );
+    ProxyHarness::start(Arc::new(ArcSwap::from_pointee(config))).await
+}
+
+fn plain_client() -> reqwest::Client {
+    lorica_tls::http_client::client_builder(lorica_tls::http_client::public().expect("trust roots"))
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+/// What the upstream saw as `Remote-User`, every copy comma-joined.
+fn upstream_remote_user(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get("x-upstream-remote-user")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("<no upstream answer>")
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_copy_of_a_copied_header_never_reaches_the_upstream() {
+    let (auth, calls) = spawn_counting_mock_auth().await;
+    let harness = cached_route_harness(auth).await;
+    let client = plain_client();
+
+    // The auth service allows without naming anyone: the upstream must
+    // not take the client's word for who it is, neither on the fresh
+    // verdict nor on the cached one.
+    for attempt in ["fresh", "cached"] {
+        let resp = client
+            .get(harness.url())
+            .header("Cookie", "verdict=anonymous")
+            .header("Remote-User", "admin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{attempt}");
+        assert_eq!(upstream_remote_user(&resp), "", "{attempt} verdict");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the second request must have been answered from the cache"
+    );
+
+    // The auth service names the user: its value, and only its value.
+    let resp = client
+        .get(harness.url())
+        .header("Cookie", "verdict=allow")
+        .header("Remote-User", "admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(upstream_remote_user(&resp), "alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_allow_answers_only_the_request_it_was_given_for() {
+    let (auth, calls) = spawn_counting_mock_auth().await;
+    let harness = cached_route_harness(auth).await;
+    let client = plain_client();
+    let at = |path: &str| format!("http://127.0.0.1:{}{path}", harness.port);
+
+    // The cache still works for the very same request.
+    for _ in 0..2 {
+        let resp = client
+            .get(at("/public/page"))
+            .header("Cookie", "verdict=public")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(upstream_remote_user(&resp), "alice");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // A path the auth service refuses is asked about, not served the
+    // allow the same session earned on another path.
+    let resp = client
+        .get(at("/admin"))
+        .header("Cookie", "verdict=public")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403, "a per-path policy must hold");
+
+    // An allow earned with a bearer token does not admit the same
+    // cookie without it.
+    let resp = client
+        .get(at("/"))
+        .header("Cookie", "verdict=bearer")
+        .header("Authorization", "Bearer good")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = client
+        .get(at("/"))
+        .header("Cookie", "verdict=bearer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403, "the token must be asked for again");
 }

@@ -332,7 +332,9 @@ nft add rule inet filter input tcp dport 9446 drop
 
 Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 - TLS 1.2 and 1.3 only (no SSLv3, TLS 1.0, 1.1)
-- Strong cipher suites only (ring crypto provider)
+- Strong cipher suites only (aws-lc-rs crypto provider)
+- The post-quantum hybrid key exchange X25519MLKEM768 with any client
+  that prefers it, a classical group with one that does not
 - Certificate verification for upstream TLS backends
 
 ## 3. Authentication
@@ -348,9 +350,9 @@ Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 ### Session Management
 
 - Sessions use **HTTP-only** cookies (not accessible via JavaScript)
-- Sessions are stored in-memory (cleared on restart)
-- No session persistence across restarts by design (forces re-authentication)
+- Sessions are persisted in `lorica.db` and survive a restart. Since 1.11.1 the database holds the SHA-256 of each session id, never the id the cookie carries, so a backup or a copied database file opens no session
 - Sessions end after 30 minutes without activity. Since 1.11.0 the dashboard's background polling does not count as activity (it marks those requests `X-Lorica-Background: 1`), so a tab left open signs out
+- Since 1.11.1 every session also ends 12 hours after its login, however active it is
 
 ## 4. WAF Configuration
 

@@ -28,7 +28,7 @@ use lorica_timeout::timeout;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::ready;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 use crate::protocols::http::authority::validate_request_authority_fields;
@@ -149,7 +149,7 @@ pub(crate) async fn accept_downstream_sessions<F>(
     // Lorica: when the current idle period ends. Set once the connection has
     // nothing in flight and cleared only by an accepted session, so a stream
     // rejected during acceptance does not start the period over.
-    let mut idle_deadline: Option<Instant> = None;
+    let mut idle_deadline: Option<tokio::time::Instant> = None;
     loop {
         let h2_stream = if shutdown_initiated {
             HttpSession::from_h2_conn_with_malformed_budget(
@@ -245,15 +245,20 @@ impl ActiveSessions {
     }
 }
 
+// Lorica: Tokio's timer, where upstream sleeps on the fast timer. The fast
+// timer truncates a deadline to the millisecond before rounding it to its
+// 10 ms tick, so it can fire just short of the deadline; Tokio's never
+// fires before it, and runs on a test's paused clock.
 async fn wait_for_idle_timeout(
     active: &ActiveSessions,
     idle_timeout: Duration,
-    idle_deadline: &mut Option<Instant>,
+    idle_deadline: &mut Option<tokio::time::Instant>,
 ) {
     active.wait_until_idle().await;
     if !idle_timeout.is_zero() {
-        let deadline = *idle_deadline.get_or_insert_with(|| Instant::now() + idle_timeout);
-        lorica_timeout::sleep(deadline.saturating_duration_since(Instant::now())).await;
+        let deadline =
+            *idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + idle_timeout);
+        tokio::time::sleep_until(deadline).await;
     }
 }
 
@@ -1424,50 +1429,57 @@ mod test {
         driver.abort();
     }
 
-    #[tokio::test]
+    // On a paused clock, which Tokio advances only when every task waits on
+    // a timer: the stream train and the idle deadline then keep their order
+    // however loaded the machine is.
+    #[tokio::test(start_paused = true)]
     async fn test_rejected_streams_do_not_restart_the_idle_period() {
         let (client, server) = duplex(65536);
         let (client_done, wait_client_done) = oneshot::channel::<()>();
 
         // One malformed stream every 100 ms for 2 s, under the malformed
         // budget: each is rejected during acceptance and none starts a
-        // session, so none may extend the 400 ms idle period.
+        // session, so none may extend the 400 ms idle period. Restarting it
+        // would hold the connection until 400 ms after the last stream.
         let client = tokio::spawn(async move {
             let (h2, connection) = h2::client::handshake(client).await.unwrap();
             tokio::spawn(async move {
                 let _ = connection.await;
             });
             let mut h2 = h2;
+            let mut refused = 0usize;
             for _ in 0..20 {
                 let Ok(ready) = h2.ready().await else { break };
                 h2 = ready;
+                // A Host that disagrees with :authority: the h2 codec passes
+                // it on and the fork's acceptance check answers it 400. Not
+                // conflicting Content-Length values, which h2 >= 0.4.20
+                // resets itself before the accept loop ever sees them.
                 let request = Request::builder()
                     .method(Method::GET)
-                    .uri("https://www.example.com/")
-                    .header("content-length", "5")
-                    .header("content-length", "6")
+                    .uri("https://authority.example/")
+                    .header(header::HOST, "other.example")
                     .body(())
                     .unwrap();
-                // A body matching the first value, so the h2 codec accepts
-                // the stream and the fork's own framing check rejects it.
-                let Ok((_response, mut body)) = h2.send_request(request, false) else {
+                let Ok((response, _)) = h2.send_request(request, true) else {
                     break;
                 };
-                body.reserve_capacity(5);
-                if body.send_data("abcde".into(), true).is_err() {
-                    break;
+                match response.await {
+                    Ok(response) if response.status() == StatusCode::BAD_REQUEST => refused += 1,
+                    _ => break,
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             let _ = wait_client_done.await;
+            refused
         });
 
         let connection = handshake(Box::new(server), None).await.unwrap();
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let accepted = Arc::new(AtomicUsize::new(0));
         let accepted_in_loop = accepted.clone();
         let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
-        timeout(
+        tokio::time::timeout(
             Duration::from_millis(1500),
             accept_downstream_sessions(
                 connection,
@@ -1488,7 +1500,10 @@ mod test {
         assert_eq!(accepted.load(Ordering::Relaxed), 0, "no stream was valid");
 
         let _ = client_done.send(());
-        client.await.unwrap();
+        // Streams at 0, 100, 200 and 300 ms reached the acceptance check
+        // inside the idle period, so the period was challenged and held.
+        let refused = client.await.unwrap();
+        assert!(refused >= 4, "only {refused} streams were refused");
     }
 
     #[tokio::test]

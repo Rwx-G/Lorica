@@ -69,8 +69,8 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn install_tls_provider() {
-    let _ =
-        lorica_cluster::tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = lorica_cluster::tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+        .install_default();
 }
 
 /// `lorica cluster init`: generate the cluster CA and persist it

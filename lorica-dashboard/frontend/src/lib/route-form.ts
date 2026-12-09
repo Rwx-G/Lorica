@@ -1312,6 +1312,13 @@ export function validateRedirectHostname(value: string): string {
 export interface ValidationResult {
   message: string;
   tab: string | null;
+  /**
+   * The DOM id of the offending input, so the drawer can put the user
+   * on it even before the field shows its own inline error. `null`
+   * for a row of a list (a path rule, a traffic split), whose inputs
+   * live in a row that may be collapsed.
+   */
+  field: string | null;
 }
 
 /**
@@ -1321,18 +1328,22 @@ export interface ValidationResult {
  * field (F-02 UX review finding).
  */
 export function validateRouteFormWithTab(form: RouteFormState): ValidationResult {
-  const r = (message: string, tab: string | null = null): ValidationResult => ({ message, tab });
+  const r = (message: string, tab: string | null = null, field: string | null = null): ValidationResult => ({
+    message,
+    tab,
+    field,
+  });
 
   const hostErr = validateHostname(form.hostname);
-  if (hostErr) return r(hostErr, 'general');
+  if (hostErr) return r(hostErr, 'general', 'hostname');
   const redirHostErr = validateRedirectHostname(form.redirect_hostname);
-  if (redirHostErr) return r(`Redirect to another host: ${redirHostErr}`, 'general');
+  if (redirHostErr) return r(`Redirect to another host: ${redirHostErr}`, 'general', 'redirect-hostname');
   const redirToErr = validateUrl(form.redirect_to);
-  if (redirToErr !== null) return r(`Redirect to (full URL): ${redirToErr}`, 'general');
+  if (redirToErr !== null) return r(`Redirect to (full URL): ${redirToErr}`, 'general', 'redirect-to');
   const prePatternErr = validateRegex(form.path_rewrite_pattern);
-  if (prePatternErr !== null) return r(`Path rewrite pattern: ${prePatternErr}`, 'transform');
+  if (prePatternErr !== null) return r(`Path rewrite pattern: ${prePatternErr}`, 'transform', 'rewrite-pattern');
   const preReplErr = validateRewriteReplacement(form.path_rewrite_replacement, form.path_rewrite_pattern);
-  if (preReplErr !== null) return r(`Path rewrite replacement: ${preReplErr}`, 'transform');
+  if (preReplErr !== null) return r(`Path rewrite replacement: ${preReplErr}`, 'transform', 'rewrite-replacement');
   for (let i = 0; i < form.path_rules.length; i++) {
     const pr = form.path_rules[i];
     const prRedirErr = validateUrl(pr.redirect_to);
@@ -1345,86 +1356,86 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     }
   }
   const pathPrefixErr = validateRoutePath(form.path_prefix);
-  if (pathPrefixErr !== null) return r(`Path prefix: ${pathPrefixErr}`, 'general');
+  if (pathPrefixErr !== null) return r(`Path prefix: ${pathPrefixErr}`, 'general', 'path');
   const stripErr = validateRoutePath(form.strip_path_prefix);
-  if (stripErr !== null) return r(`Strip path prefix: ${stripErr}`, 'transform');
+  if (stripErr !== null) return r(`Strip path prefix: ${stripErr}`, 'transform', 'strip-path');
   const addErr = validateRoutePath(form.add_path_prefix);
-  if (addErr !== null) return r(`Add path prefix: ${addErr}`, 'transform');
+  if (addErr !== null) return r(`Add path prefix: ${addErr}`, 'transform', 'add-path');
   for (let i = 0; i < form.path_rules.length; i++) {
     const prPathErr = validateRoutePath(form.path_rules[i].path);
     if (prPathErr !== null) return r(`Path rule #${i + 1} path: ${prPathErr}`, 'routing');
   }
   const aliasErr = validateHostnameAliasList(form.hostname_aliases);
-  if (aliasErr !== null) return r(`Hostname aliases: ${aliasErr}`, 'general');
+  if (aliasErr !== null) return r(`Hostname aliases: ${aliasErr}`, 'general', 'hostname-aliases');
   const groupErr = validateGroupName(form.group_name);
-  if (groupErr !== null) return r(`Group: ${groupErr}`, 'general');
+  if (groupErr !== null) return r(`Group: ${groupErr}`, 'general', 'route-group');
   const nodeSelectorErr = validateNodeSelectorText(form.node_selector);
-  if (nodeSelectorErr !== null) return r(`Node selector: ${nodeSelectorErr}`, 'general');
+  if (nodeSelectorErr !== null) return r(`Node selector: ${nodeSelectorErr}`, 'general', 'route-node-selector');
   const retryErr = validateHttpMethodList(form.retry_on_methods);
-  if (retryErr !== null) return r(`Retry on methods: ${retryErr}`, 'upstream');
+  if (retryErr !== null) return r(`Retry on methods: ${retryErr}`, 'upstream', 'retry-methods');
   const errorPageErr = validateErrorPageHtml(form.error_page_html);
-  if (errorPageErr !== null) return r(`Error page HTML: ${errorPageErr}`, 'general');
+  if (errorPageErr !== null) return r(`Error page HTML: ${errorPageErr}`, 'general', 'error-page-html');
   const proxyHeadersErr = validateHeadersMapText(form.proxy_headers);
-  if (proxyHeadersErr) return r(`Proxy headers: ${proxyHeadersErr}`, 'transform');
+  if (proxyHeadersErr) return r(`Proxy headers: ${proxyHeadersErr}`, 'transform', 'proxy-headers');
   const respHeadersErr = validateHeadersMapText(form.response_headers);
-  if (respHeadersErr) return r(`Response headers: ${respHeadersErr}`, 'transform');
+  if (respHeadersErr) return r(`Response headers: ${respHeadersErr}`, 'transform', 'response-headers');
   const proxyHeadersRemoveErr = validateHttpHeaderNameList(form.proxy_headers_remove);
-  if (proxyHeadersRemoveErr) return r(`Remove proxy headers: ${proxyHeadersRemoveErr}`, 'transform');
+  if (proxyHeadersRemoveErr) return r(`Remove proxy headers: ${proxyHeadersRemoveErr}`, 'transform', 'proxy-headers-remove');
   const respHeadersRemoveErr = validateHttpHeaderNameList(form.response_headers_remove);
-  if (respHeadersRemoveErr) return r(`Remove response headers: ${respHeadersRemoveErr}`, 'transform');
+  if (respHeadersRemoveErr) return r(`Remove response headers: ${respHeadersRemoveErr}`, 'transform', 'response-headers-remove');
   const cacheVaryErr = validateHttpHeaderNameList(form.cache_vary_headers);
-  if (cacheVaryErr) return r(`Cache vary headers: ${cacheVaryErr}`, 'cache');
+  if (cacheVaryErr) return r(`Cache vary headers: ${cacheVaryErr}`, 'cache', 'cache-vary');
   const corsOriginsErr = validateCorsOriginList(form.cors_allowed_origins);
-  if (corsOriginsErr) return r(`CORS allowed origins: ${corsOriginsErr}`, 'transform');
+  if (corsOriginsErr) return r(`CORS allowed origins: ${corsOriginsErr}`, 'transform', 'cors-origins');
   const corsMethodsErr = validateHttpMethodList(form.cors_allowed_methods);
-  if (corsMethodsErr) return r(`CORS allowed methods: ${corsMethodsErr}`, 'transform');
-  if (intOutside(form.connect_timeout_s, 1, 3600)) return r('Connect timeout must be between 1 and 3600', 'upstream');
-  if (intOutside(form.read_timeout_s, 1, 3600)) return r('Read timeout must be between 1 and 3600', 'upstream');
-  if (intOutside(form.send_timeout_s, 1, 3600)) return r('Send timeout must be between 1 and 3600', 'upstream');
-  if (form.max_body_mb && Number(form.max_body_mb) <= 0) return r('Max body size must be greater than 0', 'protection');
+  if (corsMethodsErr) return r(`CORS allowed methods: ${corsMethodsErr}`, 'transform', 'cors-methods');
+  if (intOutside(form.connect_timeout_s, 1, 3600)) return r('Connect timeout must be between 1 and 3600', 'upstream', 'connect-timeout');
+  if (intOutside(form.read_timeout_s, 1, 3600)) return r('Read timeout must be between 1 and 3600', 'upstream', 'read-timeout');
+  if (intOutside(form.send_timeout_s, 1, 3600)) return r('Send timeout must be between 1 and 3600', 'upstream', 'send-timeout');
+  if (form.max_body_mb && Number(form.max_body_mb) <= 0) return r('Max body size must be greater than 0', 'protection', 'max-body');
   const wafBodyScanErr = validateWafBodyScanMb(form.waf_body_scan_max_mb);
-  if (wafBodyScanErr) return r(wafBodyScanErr, 'protection');
+  if (wafBodyScanErr) return r(wafBodyScanErr, 'protection', 'waf-body-scan-max');
   const compressionErr = validateCompressionSettings(form);
-  if (compressionErr) return r(compressionErr, 'transform');
+  if (compressionErr) return r(compressionErr, 'transform', 'compression-encodings');
   // Cache TTL / max size : 0 is a valid sentinel (always-
   // revalidate for TTL, no size cap for max_size). See the
   // matching backend comment in `validate_route_numeric_bounds`.
-  if (intOutside(form.cache_ttl_s, 0, 31_536_000)) return r('Cache TTL must be between 0 and 31536000 (1 year)', 'cache');
-  if (!Number.isFinite(form.cache_max_mb) || form.cache_max_mb < 0 || form.cache_max_mb > 131_072) return r('Cache max size must be between 0 and 131072 MiB (128 GiB)', 'cache');
-  if (intOutside(form.stale_while_revalidate_s, 0, 86_400)) return r('Stale-while-revalidate must be between 0 and 86400 (1 day)', 'cache');
-  if (intOutside(form.stale_if_error_s, 0, 86_400)) return r('Stale-if-error must be between 0 and 86400 (1 day)', 'cache');
+  if (intOutside(form.cache_ttl_s, 0, 31_536_000)) return r('Cache TTL must be between 0 and 31536000 (1 year)', 'cache', 'cache-ttl');
+  if (!Number.isFinite(form.cache_max_mb) || form.cache_max_mb < 0 || form.cache_max_mb > 131_072) return r('Cache max size must be between 0 and 131072 MiB (128 GiB)', 'cache', 'cache-max-mb');
+  if (intOutside(form.stale_while_revalidate_s, 0, 86_400)) return r('Stale-while-revalidate must be between 0 and 86400 (1 day)', 'cache', 'stale-revalidate');
+  if (intOutside(form.stale_if_error_s, 0, 86_400)) return r('Stale-if-error must be between 0 and 86400 (1 day)', 'cache', 'stale-error');
   if (form.max_connections) {
     const n = Number(form.max_connections);
-    if (!Number.isInteger(n) || n < 1 || n > 1_000_000) return r('Max connections must be between 1 and 1000000', 'protection');
+    if (!Number.isInteger(n) || n < 1 || n > 1_000_000) return r('Max connections must be between 1 and 1000000', 'protection', 'max-connections');
   }
   if (intOutside(form.slowloris_threshold_ms, 100, 600_000)) {
-    return r('Slowloris threshold must be between 100 and 600000 ms', 'protection');
+    return r('Slowloris threshold must be between 100 and 600000 ms', 'protection', 'slowloris-threshold');
   }
   if (form.auto_ban_threshold) {
     const n = Number(form.auto_ban_threshold);
-    if (!Number.isInteger(n) || n < 1 || n > 10_000) return r('Auto-ban threshold must be between 1 and 10000', 'protection');
+    if (!Number.isInteger(n) || n < 1 || n > 10_000) return r('Auto-ban threshold must be between 1 and 10000', 'protection', 'auto-ban-threshold');
   }
   if (intOutside(form.auto_ban_duration_s, 1, 31_536_000)) {
-    return r('Auto-ban duration must be between 1 and 31536000 (1 year)', 'protection');
+    return r('Auto-ban duration must be between 1 and 31536000 (1 year)', 'protection', 'auto-ban-duration');
   }
   if (form.retry_attempts) {
     const n = Number(form.retry_attempts);
-    if (!Number.isInteger(n) || n < 0 || n > 10) return r('Retry attempts must be between 0 and 10', 'upstream');
+    if (!Number.isInteger(n) || n < 0 || n > 10) return r('Retry attempts must be between 0 and 10', 'upstream', 'retry-attempts');
   }
   if (form.return_status) {
     const n = Number(form.return_status);
-    if (!Number.isInteger(n) || n < 100 || n > 599) return r('Return status must be an HTTP code in 100..599', 'general');
+    if (!Number.isInteger(n) || n < 100 || n > 599) return r('Return status must be an HTTP code in 100..599', 'general', 'return-status');
   }
   if (form.cors_max_age_s) {
     const n = Number(form.cors_max_age_s);
-    if (!Number.isInteger(n) || n < 0) return r('CORS max age must be a non-negative integer', 'transform');
+    if (!Number.isInteger(n) || n < 0) return r('CORS max age must be a non-negative integer', 'transform', 'cors-max-age');
   }
   const allowErr = validateIpList(form.ip_allowlist);
-  if (allowErr) return r(`IP allowlist: ${allowErr}`, 'security');
+  if (allowErr) return r(`IP allowlist: ${allowErr}`, 'security', 'ip-allow');
   const denyErr = validateIpList(form.ip_denylist);
-  if (denyErr) return r(`IP denylist: ${denyErr}`, 'security');
+  if (denyErr) return r(`IP denylist: ${denyErr}`, 'security', 'ip-deny');
   if (form.basic_auth_username.trim() !== '' && form.basic_auth_password === '' && !form.basic_auth_has_password) {
-    return r('Basic auth needs a password; clear the username to turn it off', 'security');
+    return r('Basic auth needs a password; clear the username to turn it off', 'security', 'basic-auth-pass');
   }
   // Traffic splits
   let totalWeight = 0;
@@ -1444,75 +1455,75 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (form.forward_auth_address.trim() !== '') {
     const addr = form.forward_auth_address.trim();
     if (!/^https?:\/\/[^\s/]+/.test(addr)) {
-      return r('Forward auth URL must start with http:// or https:// and include a host', 'security');
+      return r('Forward auth URL must start with http:// or https:// and include a host', 'security', 'fa-address');
     }
     const t = Number(form.forward_auth_timeout_ms);
     if (!Number.isInteger(t) || t < 1 || t > FORWARD_AUTH_TIMEOUT_MAX_MS) {
-      return r(`Forward auth timeout must be 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} ms`, 'security');
+      return r(`Forward auth timeout must be 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} ms`, 'security', 'fa-timeout');
     }
     if (intOutside(form.forward_auth_verdict_cache_ttl_ms, 0, FORWARD_AUTH_VERDICT_CACHE_MAX_MS)) {
-      return r(`Forward auth verdict cache must be 0..${FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms`, 'security');
+      return r(`Forward auth verdict cache must be 0..${FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms`, 'security', 'fa-verdict-cache');
     }
   }
   // Mirror (absorbed into Routing tab in the v1.4.0 UX refactor)
   if (form.mirror_backend_ids.length > 0) {
     const pct = Number(form.mirror_sample_percent);
     if (!Number.isInteger(pct) || pct < 0 || pct > 100) {
-      return r('Mirror sample percent must be 0..100', 'routing');
+      return r('Mirror sample percent must be 0..100', 'routing', 'mirror-sample');
     }
     const mt = Number(form.mirror_timeout_ms);
     if (!Number.isInteger(mt) || mt < 1 || mt > 60000) {
-      return r('Mirror timeout must be 1..60000 ms', 'routing');
+      return r('Mirror timeout must be 1..60000 ms', 'routing', 'mirror-timeout');
     }
     const mb = Number(form.mirror_max_body_bytes);
     if (!Number.isInteger(mb) || mb < 0 || mb > 128 * 1048576) {
-      return r('Mirror max body bytes must be 0..134217728 (128 MiB; 0 = headers only)', 'routing');
+      return r('Mirror max body bytes must be 0..134217728 (128 MiB; 0 = headers only)', 'routing', 'mirror-max-body');
     }
   }
   // Response rewrite
   if (form.response_rewrite_rules.length > 0) {
     const mb = Number(form.response_rewrite_max_body_bytes);
     if (!Number.isInteger(mb) || mb < 1 || mb > 128 * 1048576) {
-      return r('Response rewrite max body bytes must be 1..134217728 (128 MiB)', 'transform');
+      return r('Response rewrite max body bytes must be 1..134217728 (128 MiB)', 'transform', 'rr-max-body');
     }
     for (let i = 0; i < form.response_rewrite_rules.length; i++) {
       const rule = form.response_rewrite_rules[i];
       if (!rule.pattern.trim()) {
-        return r(`Response rewrite rule ${i + 1}: pattern must not be empty`, 'transform');
+        return r(`Response rewrite rule ${i + 1}: pattern must not be empty`, 'transform', `rr-pattern-${i}`);
       }
       if (rule.pattern.length > 4096) {
-        return r(`Response rewrite rule ${i + 1}: pattern must be <= 4096 characters`, 'transform');
+        return r(`Response rewrite rule ${i + 1}: pattern must be <= 4096 characters`, 'transform', `rr-pattern-${i}`);
       }
       if (rule.replacement.length > 4096) {
-        return r(`Response rewrite rule ${i + 1}: replacement must be <= 4096 characters`, 'transform');
+        return r(`Response rewrite rule ${i + 1}: replacement must be <= 4096 characters`, 'transform', `rr-replacement-${i}`);
       }
       if (rule.is_regex) {
         try {
 
           new RegExp(rule.pattern);
         } catch (e) {
-          return r(`Response rewrite rule ${i + 1}: invalid regex (${(e as Error).message})`, 'transform');
+          return r(`Response rewrite rule ${i + 1}: invalid regex (${(e as Error).message})`, 'transform', `rr-pattern-${i}`);
         }
         const replErr = validateRewriteReplacement(rule.replacement, rule.pattern);
         if (replErr) {
-          return r(`Response rewrite rule ${i + 1}: ${replErr}`, 'transform');
+          return r(`Response rewrite rule ${i + 1}: ${replErr}`, 'transform', `rr-replacement-${i}`);
         }
       }
       const maxStr = rule.max_replacements.trim();
       if (maxStr !== '') {
         const n = Number(maxStr);
         if (!Number.isInteger(n) || n < 1) {
-          return r(`Response rewrite rule ${i + 1}: max_replacements must be a positive integer (or empty for unlimited)`, 'transform');
+          return r(`Response rewrite rule ${i + 1}: max_replacements must be a positive integer (or empty for unlimited)`, 'transform', `rr-max-${i}`);
         }
       }
     }
   }
   // mTLS
   const mtlsPemErr = validateMtlsPemShape(form.mtls_ca_cert_pem);
-  if (mtlsPemErr) return r(`mTLS CA PEM: ${mtlsPemErr}`, 'security');
+  if (mtlsPemErr) return r(`mTLS CA PEM: ${mtlsPemErr}`, 'security', 'mtls-ca');
   if (form.mtls_ca_cert_pem.trim() !== '') {
     const orgErr = validateMtlsOrganizationList(form.mtls_allowed_organizations);
-    if (orgErr) return r(`mTLS allowed organizations: ${orgErr}`, 'security');
+    if (orgErr) return r(`mTLS allowed organizations: ${orgErr}`, 'security', 'mtls-orgs');
   }
   return r('', null);
 }

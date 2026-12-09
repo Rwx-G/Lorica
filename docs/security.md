@@ -67,6 +67,20 @@ dashboard (Story 8.3):
 - Sessions carry the role at login; any role change, disable, or
   admin password reset invalidates every session of the target user
   immediately (no stale-privilege window).
+- **The session cookie is `__Host-lorica_session` (since 1.11.1)**,
+  `HttpOnly; Secure; SameSite=Strict; Path=/`. A browser stores a
+  `__Host-` cookie only when it is `Secure`, has `Path=/` and no
+  `Domain`, so no other host of the site (a sibling subdomain, a page
+  served over plain HTTP) can set or overwrite the session cookie. The
+  management listener terminates TLS on every connection and has no
+  plain-HTTP mode, so the `Secure` cookie always reaches the browser.
+- **The database holds no usable session (since 1.11.1).** The
+  `sessions` table stores the SHA-256 of each session id, never the id
+  the cookie carries, and every lookup hashes the cookie it is given,
+  so a backup or a copy of `lorica.db` opens no session. A session
+  stored before 1.11.1 is keyed by its raw id, which no cookie hashes
+  to, so the upgrade signs every user out once; those rows are purged
+  as they expire.
 - Login rejects disabled accounts with the same generic message and
   post-verification timing as a wrong password (no account
   enumeration oracle).
@@ -84,6 +98,11 @@ dashboard (Story 8.3):
   request the dashboard makes more than 10 s after the operator's last
   click or key press carries `X-Lorica-Background: 1` and leaves the
   30-minute idle timeout running, so an unattended tab signs out.
+- **Every session ends 12 hours after its login (since 1.11.1)**,
+  however active it is, the break-glass SuperAdmin's included. Before,
+  a session in use slid its idle expiry forever. The lifetime is a
+  constant (`SESSION_ABSOLUTE_LIFETIME_HOURS` in
+  `lorica-api/src/middleware/auth.rs`), as the idle timeout is.
 - Password policy on set/change: minimum 14 characters plus
   upper/lower/digit/symbol classes by default; Argon2id (19 MiB, t=2)
   for storage. A SuperAdmin tunes it with `password_min_length` and
@@ -569,11 +588,14 @@ so `charset` parameters do not matter, and the comparison is
 case-insensitive. Everything else, **an absent or malformed
 `Content-Type` included**, is not inspected.
 
-**Why the list is that list.** The engine scans text. A body that
-does not decode as UTF-8 returns a Pass on the first byte, so every
-byte buffered for a binary upload was wasted work, and on a
-WAF-Blocking route the `413` that followed was a rejection with no
-rule behind it. That is the choice this removes: a route serving
+**Why the list is that list.** The engine scans text, and a binary
+upload is not text: before 1.11.1 a body that did not decode as UTF-8
+returned a Pass on its first byte, so every byte buffered for it was
+wasted work, and on a WAF-Blocking route the `413` that followed was a
+rejection with no rule behind it. Since 1.11.1 an inspected body is
+read lossily (a stray byte becomes U+FFFD and the rest is still
+scanned, so one byte no longer hides a payload), which makes scanning
+a binary upload pure cost: the list keeps it out. That is the choice this removes: a route serving
 Nextcloud, ownCloud, Seafile, WebDAV or any S3-style upload endpoint
 no longer has to pick between "WAF on the route" and "uploads work".
 
@@ -659,8 +681,8 @@ your upstream, the WAF is not the control to rely on for its request
 bodies: the application's own input handling is.
 
 A second gap of the same family: a `Content-Encoding: gzip` body is
-not valid UTF-8, so it was already passing uninspected before this
-change. Decompressing before inspection needs a decompression-bomb
+scanned in its compressed form, where no signature can match, so it
+passes uninspected in effect. Decompressing before inspection needs a decompression-bomb
 budget of its own and is backlog, not shipped.
 
 **What the backend sees (v1.9.0).** In Blocking mode an inspectable
@@ -829,11 +851,11 @@ which on a shared or multi-tenant host any local user could otherwise
 read. Since v1.7.0 the global setting `metrics_require_auth` defaults
 to `true` and every scrape must present ONE of:
 
-- a valid dashboard session cookie sent explicitly by an API client
-  (`curl -H "Cookie: lorica_session=..."`); the cookie is scoped to
-  `Path=/api`, so a browser does not send it to `/metrics`. An operator
-  who wants the document in a browser reads the same text at
-  `GET /api/v1/metrics`, behind the ordinary session gate, or
+- a valid dashboard session cookie, which a signed-in browser sends
+  and an API client sends as a header
+  (`curl -H "Cookie: __Host-lorica_session=..."`). The dashboard reads
+  the same text at `GET /api/v1/metrics`, behind the ordinary session
+  gate, whatever `metrics_require_auth` says, or
 - a static bearer token supplied as `Authorization: Bearer <token>`.
 
 The token is configured via the `prometheus_scrape_token` setting or,

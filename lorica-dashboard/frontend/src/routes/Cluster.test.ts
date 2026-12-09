@@ -470,7 +470,7 @@ describe('Cluster page, button styles', () => {
     await waitFor(() => expect(screen.getByText('edge-a')).toBeInTheDocument());
     (screen.getAllByText('edge-a')[0] as HTMLElement).click();
     await waitFor(() => expect(screen.getByText('Revoke node')).toBeInTheDocument());
-    screen.getByRole('button', { name: 'Add node' }).click();
+    screen.getByRole('button', { name: '+ Add Node' }).click();
     await waitFor(() => expect(screen.getByText('Mint token')).toBeInTheDocument());
 
     expect(screen.getByRole('button', { name: 'Cancel' })).toHaveClass('btn', 'btn-cancel');
@@ -528,7 +528,7 @@ describe('Cluster page, follower controls', () => {
 
     render(Cluster);
 
-    await waitFor(() => expect(screen.getByText('Add node')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('+ Add Node')).toBeInTheDocument());
     expect(screen.queryByText('Open break-glass')).toBeNull();
     expect(screen.queryByText('Leave the fleet')).toBeNull();
   });
@@ -575,8 +575,8 @@ describe('Cluster page, adding a node', () => {
     });
 
     render(Cluster);
-    await waitFor(() => expect(screen.getByText('Add node')).toBeInTheDocument());
-    await fireEvent.click(screen.getByRole('button', { name: 'Add node' }));
+    await waitFor(() => expect(screen.getByText('+ Add Node')).toBeInTheDocument());
+    await fireEvent.click(screen.getByRole('button', { name: '+ Add Node' }));
     await fireEvent.input(screen.getByLabelText('Node name'), { target: { value: 'edge-01' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Mint token' }));
 
@@ -595,8 +595,8 @@ describe('Cluster page, adding a node', () => {
     clusterStatus.set(status('control_plane'));
     vi.spyOn(api, 'listClusterNodes').mockResolvedValue({ data: [] });
     render(Cluster);
-    await waitFor(() => expect(screen.getByText('Add node')).toBeInTheDocument());
-    await fireEvent.click(screen.getByRole('button', { name: 'Add node' }));
+    await waitFor(() => expect(screen.getByText('+ Add Node')).toBeInTheDocument());
+    await fireEvent.click(screen.getByRole('button', { name: '+ Add Node' }));
     expect(screen.getByLabelText('Valid for (seconds)')).toHaveAttribute('min', '1');
   });
 });
@@ -703,9 +703,9 @@ describe('Cluster page, join tokens', () => {
     await waitFor(() => expect(within(section).getByText('pub-live')).toBeInTheDocument());
     expect(within(section).getByText(/1 live token/)).toBeInTheDocument();
     // Only the live token can be withdrawn.
-    expect(within(section).getAllByRole('button', { name: 'Withdraw' })).toHaveLength(1);
+    expect(within(section).getAllByRole('button', { name: /^Withdraw / })).toHaveLength(1);
 
-    await fireEvent.click(within(section).getByRole('button', { name: 'Withdraw' }));
+    await fireEvent.click(within(section).getByRole('button', { name: /^Withdraw / }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Withdraw' }));
     await waitFor(() => expect(withdraw).toHaveBeenCalledWith('pub-live'));
     await waitFor(() => expect(within(section).getByText('withdrawn')).toBeInTheDocument());

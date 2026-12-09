@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, type GenerateSelfSignedRequest } from '../../lib/api';
+  import Modal from '../Modal.svelte';
 
   interface Props {
     onClose: () => void;
@@ -11,10 +12,6 @@
   let selfSignedDomain = $state('');
   let selfSignedError = $state('');
   let selfSignedSubmitting = $state(false);
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
-  }
 
   async function handleSubmit() {
     if (!selfSignedDomain.trim()) {
@@ -40,27 +37,23 @@
   }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" tabindex="-1">
-  <div class="modal" role="document">
-    <h2>Generate Self-signed Certificate</h2>
+<Modal title="New Self-signed Certificate" onrequestclose={onClose}>
+  {#if selfSignedError}
+    <div class="form-error">{selfSignedError}</div>
+  {/if}
 
-    {#if selfSignedError}
-      <div class="form-error">{selfSignedError}</div>
-    {/if}
-
-    <div class="form-group">
-      <label for="selfsign-domain">Domain <span class="required">*</span></label>
-      <input id="selfsign-domain" type="text" bind:value={selfSignedDomain} placeholder="localhost" />
-    </div>
-
-    <div class="form-actions">
-      <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
-      <button class="btn btn-primary" disabled={selfSignedSubmitting} onclick={handleSubmit}>
-        {selfSignedSubmitting ? 'Generating...' : 'Generate'}
-      </button>
-    </div>
+  <div class="form-group">
+    <label for="selfsign-domain">Domain <span class="required">*</span></label>
+    <input id="selfsign-domain" type="text" bind:value={selfSignedDomain} placeholder="localhost" />
   </div>
-</div>
+
+  <div class="form-actions">
+    <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
+    <button class="btn btn-primary" disabled={selfSignedSubmitting} onclick={handleSubmit}>
+      {selfSignedSubmitting ? 'Generating...' : 'Generate'}
+    </button>
+  </div>
+</Modal>
 
 <style>
   .form-error {
@@ -110,36 +103,5 @@
     justify-content: flex-end;
     gap: 0.75rem;
     margin-top: 1.5rem;
-  }
-
-  .btn {
-    padding: 0.5rem 1rem;
-    border-radius: 0.375rem;
-    font-weight: 500;
-    border: none;
-    font-size: 0.875rem;
-  }
-
-  .btn-primary {
-    background: var(--color-primary);
-    color: white;
-  }
-
-  .btn-primary:hover {
-    background: var(--color-primary-hover);
-  }
-
-  .btn-primary:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  .btn-cancel {
-    background: var(--color-bg-input);
-    color: var(--color-text);
-  }
-
-  .btn-cancel:hover {
-    background: var(--color-bg-hover);
   }
 </style>

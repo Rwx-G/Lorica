@@ -26,6 +26,10 @@
   import SecurityTab from './route-tabs/SecurityTab.svelte';
   import ProtectionTab from './route-tabs/ProtectionTab.svelte';
   import UpstreamTab from './route-tabs/UpstreamTab.svelte';
+  import Icon from './Icon.svelte';
+
+  const dialogTitleId = $props.id();
+
   // Former standalone tabs (HeadersTab, CorsTab, TimeoutsTab) have
   // been absorbed as inline subsections and their files deleted.
   // Still-alive tab components that live as embedded panels inside
@@ -94,30 +98,42 @@
     return t?.label ?? id;
   }
 
+  let drawerEl: HTMLElement | undefined = $state();
+
   /**
-   * Jump from the validation banner to the offending tab, wait one
-   * animation frame for the new tab's DOM to mount, then scroll the
-   * first `.field-error` (or the `.invalid` input fallback) into
-   * view and focus it. Covers both blur-time inline errors added in
-   * the guard-rails pass and the per-row `.invalid` class used by
-   * PathRules / HeaderRules / Canary.
+   * Jump from the validation banner to the offending field: switch to
+   * its tab, wait one animation frame for the tab to mount, then
+   * scroll the field into view, focus it and flash its form group.
+   * The validator names the field, because a required field left
+   * empty shows no inline error until it is blurred. A row of a list
+   * has no field id: the first `.field-error` or `.invalid` stands in.
    */
-  function jumpToErrorTab(targetTab: string) {
+  function jumpToError(targetTab: string, field: string | null) {
     activeTab = targetTab;
     requestAnimationFrame(() => {
-      const drawer = document.querySelector('.drawer');
-      if (!drawer) return;
-      const target = drawer.querySelector<HTMLElement>('.field-error, .invalid');
+      if (!drawerEl) return;
+      const byId = field ? document.getElementById(field) : null;
+      const named = byId && drawerEl.contains(byId) ? byId : null;
+      const shown = drawerEl.querySelector<HTMLElement>('.field-error, .invalid');
+      const input = named ?? (shown?.classList.contains('field-error')
+        ? (shown.previousElementSibling as HTMLElement | null)
+        : shown);
+      const target = input ?? shown;
       if (!target) return;
       target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      // Focus the related input when the error is a sibling of one.
-      const input = target.classList.contains('invalid')
-        ? target
-        : (target.previousElementSibling as HTMLElement | null);
-      if (input && typeof (input as HTMLInputElement).focus === 'function') {
-        (input as HTMLInputElement).focus({ preventScroll: true });
-      }
+      input?.focus({ preventScroll: true });
+      flash(target.closest<HTMLElement>('.form-group') ?? target);
     });
+  }
+
+  function flash(element: HTMLElement) {
+    element.classList.remove('field-flash');
+    // Restart the animation when the same field is shown twice.
+    void element.offsetWidth;
+    element.classList.add('field-flash');
+    // The pulse ends by itself; the outline drawn instead under reduced
+    // motion stays until the user moves on from the field.
+    element.addEventListener('focusout', () => element.classList.remove('field-flash'), { once: true });
   }
 
   // Reset form when drawer opens - untrack body so form/editing changes
@@ -362,7 +378,7 @@
         // gives us an identifiable field name. Falls back to staying
         // put when the message doesn't map to a known field.
         const inferredTab = inferTabFromBackendError(res.error.message);
-        if (inferredTab) jumpToErrorTab(inferredTab);
+        if (inferredTab) jumpToError(inferredTab, null);
         formSubmitting = false;
         return;
       }
@@ -373,7 +389,7 @@
       if (res.error) {
         formError = res.error.message;
         const inferredTab = inferTabFromBackendError(res.error.message);
-        if (inferredTab) jumpToErrorTab(inferredTab);
+        if (inferredTab) jumpToError(inferredTab, null);
         formSubmitting = false;
         return;
       }
@@ -390,18 +406,18 @@
   <div
     class="drawer-overlay"
     onkeydown={handleKeydown}
-    role="dialog"
+    role="dialog" aria-labelledby={dialogTitleId}
     aria-modal="true"
     tabindex="-1"
   >
     <!-- Backdrop: separate DOM branch so clicks don't interfere with drawer buttons (Svelte 5 event delegation) -->
     <div class="drawer-backdrop" role="presentation" onclick={handleClose} onkeydown={(e) => { if (e.key === 'Escape') handleClose(); }}></div>
-    <div class="drawer" role="document">
+    <div class="drawer" role="document" bind:this={drawerEl}>
       <!-- Header -->
       <div class="drawer-header">
         <div class="drawer-header-left">
           <div class="drawer-title-row">
-            <h2>{readOnly ? 'Route' : editing ? 'Edit Route' : 'New Route'}</h2>
+            <h2 id={dialogTitleId}>{readOnly ? 'Route' : editing ? 'Edit Route' : 'New Route'}</h2>
             {#if form.hostname}
               <span class="hostname-preview">{form.hostname}{form.path_prefix !== '/' ? form.path_prefix : ''}</span>
             {/if}
@@ -415,9 +431,8 @@
           {/if}
         </div>
         <div class="drawer-header-right">
-          <button class="btn-close" onclick={handleClose} title="Close" aria-label="Close drawer">
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html closeIcon}
+          <button class="btn-icon" onclick={handleClose} title="Close" aria-label="Close drawer">
+            <Icon name="x" size={20} />
           </button>
         </div>
       </div>
@@ -501,7 +516,7 @@
               <button
                 type="button"
                 class="validation-banner-jump"
-                onclick={() => { if (liveValidation.tab) jumpToErrorTab(liveValidation.tab); }}
+                onclick={() => { if (liveValidation.tab) jumpToError(liveValidation.tab, liveValidation.field); }}
               >{liveValidation.tab !== activeTab ? `Go to ${tabLabel(liveValidation.tab)}` : 'Show'}</button>
             {/if}
           </div>
@@ -526,7 +541,7 @@
 
 {#if showUnsavedConfirm}
   <ConfirmDialog
-    title="Discard unsaved changes?"
+    title="Discard Unsaved Changes"
     message="You have unsaved edits in this drawer. Closing now will lose them."
     confirmLabel="Discard"
     confirmStyle="danger"
@@ -534,10 +549,6 @@
     oncancel={() => { showUnsavedConfirm = false; }}
   />
 {/if}
-
-<script lang="ts" module>
-  const closeIcon = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-</script>
 
 <style>
   .drawer-overlay {
@@ -652,25 +663,6 @@
     align-items: center;
     gap: 0.75rem;
     flex-shrink: 0;
-  }
-
-  .btn-close {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2rem;
-    height: 2rem;
-    border: none;
-    border-radius: 0.375rem;
-    background: none;
-    color: var(--color-text-muted);
-    cursor: pointer;
-    transition: background-color 0.15s, color 0.15s;
-  }
-
-  .btn-close:hover {
-    background: var(--color-bg-hover);
-    color: var(--color-text);
   }
 
   .form-error {

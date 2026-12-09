@@ -15,7 +15,7 @@
 //! The `tls-server-end-point` channel binding of RFC 5929, which IIS
 //! Extended Protection requires in the SPNEGO token (Epic 13 D2).
 
-use ring::digest;
+use aws_lc_rs::digest;
 use x509_parser::certificate::X509Certificate;
 
 use crate::AdcsError;

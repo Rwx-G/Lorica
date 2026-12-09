@@ -137,8 +137,8 @@ pub(crate) fn sign_hs256(secret: &[u8], kid: &str, claims: &serde_json::Value) -
         b64(header.to_string().as_bytes()),
         b64(claims.to_string().as_bytes())
     );
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    let tag = ring::hmac::sign(&key, message.as_bytes());
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    let tag = aws_lc_rs::hmac::sign(&key, message.as_bytes());
     format!("{message}.{}", b64(tag.as_ref()))
 }
 

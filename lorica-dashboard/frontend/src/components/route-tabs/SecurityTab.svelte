@@ -257,6 +257,7 @@
           <label for="ip-allow">IP allowlist</label>
           {#if isImported('ip_allowlist')}<span class="imported-badge">imported</span>{/if}
           <ChipListInput
+            id="ip-allow"
             bind:value={form.ip_allowlist}
             separator="lines"
             validator={validateCidr}
@@ -269,6 +270,7 @@
           <label for="ip-deny">IP denylist</label>
           {#if isImported('ip_denylist')}<span class="imported-badge">imported</span>{/if}
           <ChipListInput
+            id="ip-deny"
             bind:value={form.ip_denylist}
             separator="lines"
             validator={validateCidr}
@@ -329,7 +331,7 @@
     <div class="inline-action">
       <button
         type="button"
-        class="btn-inline-action"
+        class="btn btn-secondary btn-sm"
         onclick={runForwardAuthTest}
         disabled={form.forward_auth_address.trim() === '' || faTest.status === 'running'}
       >
@@ -385,9 +387,9 @@
       title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
     />
     <span class="hint">
-      How long an allow answer is reused for the same session cookie before
-      the auth service is asked again; a request without a cookie is always
-      asked. 0 = ask on every request (default). At most
+      How long an allow answer is reused for an identical request (same
+      method, host, path, client, cookie and authorization) before the auth
+      service is asked again; a request without a cookie is always asked. 0 = ask on every request (default). At most
       {FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms; a session revoked at the auth
       service stays admitted until its cached verdict expires.
     </span>
@@ -423,7 +425,7 @@
     <div class="inline-action">
       <button
         type="button"
-        class="btn-inline-action"
+        class="btn btn-secondary btn-sm"
         onclick={runMtlsValidate}
         disabled={form.mtls_ca_cert_pem.trim() === '' || mtlsValidation.status === 'running'}
       >
@@ -613,18 +615,6 @@
      by the Test connection / Validate PEM affordances. Kept low-key
      visually so it doesn't compete with primary form controls. */
   .inline-action { margin-top: 0.375rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
-  .btn-inline-action {
-    padding: 0.25rem 0.625rem;
-    font-size: 0.75rem;
-    font-weight: 500;
-    color: var(--color-primary);
-    background: transparent;
-    border: 1px solid var(--color-primary);
-    border-radius: 0.25rem;
-    cursor: pointer;
-  }
-  .btn-inline-action:hover:not(:disabled) { background: rgba(59, 130, 246, 0.08); }
-  .btn-inline-action:disabled { opacity: 0.5; cursor: not-allowed; }
   .action-result {
     font-size: 0.75rem;
     padding: 0.125rem 0.5rem;

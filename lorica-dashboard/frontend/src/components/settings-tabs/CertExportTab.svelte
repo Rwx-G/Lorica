@@ -14,6 +14,7 @@
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
   import ScopeBadge from '../settings/ScopeBadge.svelte';
+  import Icon from '../Icon.svelte';
 
   /**
    * Form shape for the cert-export section. The fields on the
@@ -444,7 +445,7 @@
       {/if}
 
       {#if aclsLoading && acls.length === 0}
-        <p class="settings-hint">Loading ACLs...</p>
+        <p class="loading">Loading ACLs...</p>
       {:else if acls.length === 0}
         <p class="acl-empty">
           No ACL rules yet. Without at least one pattern, no
@@ -458,7 +459,7 @@
               <th>UID</th>
               <th>GID</th>
               <th>Created</th>
-              <th></th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -468,16 +469,20 @@
                 <td>{acl.allowed_uid ?? '-'}</td>
                 <td>{acl.allowed_gid ?? '-'}</td>
                 <td><time datetime={acl.created_at}>{formatDateTime(acl.created_at, '-')}</time></td>
-                <td class="acl-row-actions">
-                  {#if $isSuperAdmin}
-                    <button
-                      type="button"
-                      class="settings-btn-action settings-btn-delete"
-                      onclick={() => (deletingAcl = acl)}
-                    >
-                      Delete
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $isSuperAdmin}
+                      <button
+                        type="button"
+                        class="btn-icon btn-icon-danger"
+                        title="Delete"
+                        aria-label="Delete the ACL of {acl.hostname_pattern}"
+                        onclick={() => (deletingAcl = acl)}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}
@@ -541,7 +546,7 @@
               <th>Hostname</th>
               <th>Size</th>
               <th>Last modified</th>
-              <th aria-label="Actions"></th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -550,16 +555,20 @@
                 <td><code>{o.name}</code></td>
                 <td>{formatBytes(o.size_bytes)}</td>
                 <td>{formatDateTime(o.modified_at, '-')}</td>
-                <td class="acl-row-actions">
-                  {#if $isSuperAdmin}
-                    <button
-                      type="button"
-                      class="settings-btn-action settings-btn-delete"
-                      onclick={() => (deletingOrphan = o)}
-                    >
-                      Delete
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $isSuperAdmin}
+                      <button
+                        type="button"
+                        class="btn-icon btn-icon-danger"
+                        title="Delete"
+                        aria-label="Delete {o.name}"
+                        onclick={() => (deletingOrphan = o)}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}
@@ -583,7 +592,7 @@
 
 {#if deletingOrphan}
   <ConfirmDialog
-    title="Delete orphan directory"
+    title="Delete Orphan Directory"
     message={`Permanently delete ${deletingOrphan.name}/ from the export directory? The four PEM files (including privkey.pem) will be removed. Any consumer still reading from this path will start failing.`}
     onconfirm={confirmDeleteOrphan}
     oncancel={() => (deletingOrphan = null)}
@@ -625,9 +634,6 @@
   }
   .acl-add-actions {
     margin-top: 0.5rem;
-  }
-  .acl-row-actions {
-    text-align: right;
   }
   .acl-empty {
     font-size: var(--text-md);

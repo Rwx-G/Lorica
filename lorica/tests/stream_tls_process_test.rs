@@ -66,7 +66,7 @@ const NAME_UNROUTED: &str = "c.stream-tls.test";
 const NAME_TERMINATED: &str = "t.stream-tls.test";
 
 fn crypto() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A CA the clients trust, and the leaves it issues.
@@ -79,7 +79,8 @@ impl Pki {
     fn new() -> Pki {
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("test setup: CA");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let key = KeyPair::generate().expect("test setup: CA key");
+        let key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: CA key");
         let cert = params
             .self_signed(&key)
             .expect("test setup: CA certificate");
@@ -91,7 +92,8 @@ impl Pki {
 
     /// A leaf for `name` alone: its certificate and its key.
     fn leaf(&self, name: &str) -> (rcgen::Certificate, KeyPair) {
-        let key = KeyPair::generate().expect("test setup: leaf key");
+        let key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: leaf key");
         let cert = CertificateParams::new(vec![name.to_string()])
             .expect("test setup: leaf params")
             .signed_by(&key, &self.issuer)

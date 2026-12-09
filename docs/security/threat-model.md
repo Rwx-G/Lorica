@@ -89,6 +89,7 @@ Internet  -->  [ Stream listeners (TCP, UDP), opened per stream ]  -->  Stream b
 | CSRF | Same-origin cookie policy, JSON-only API | Implemented |
 | Weak passwords | 14-character minimum + complexity classes by default (`password_min_length`, `password_require_complexity`), forced change on first login and after an admin reset. Since 1.11.0 the server enforces the change: until it is made, every call but the change itself, `/auth/me` and logout answers `403 password_change_required`; before, only the dashboard's screen stood in the way and a page reload walked past it | Implemented |
 | A session kept alive by an unattended tab | Since 1.11.0 a request the dashboard makes more than 10 s after the last user input is marked `X-Lorica-Background: 1` and does not renew the session, so the 30-minute idle timeout runs | Implemented |
+| A stolen or forgotten session kept alive by use | Since 1.11.1 every session ends 12 hours after its login whatever its activity, the break-glass SuperAdmin's included; a renewal never moves its expiry past that point | Implemented |
 | API abuse | All mutations require authenticated session | Implemented |
 
 ### T4: Data at Rest
@@ -97,6 +98,7 @@ Internet  -->  [ Stream listeners (TCP, UDP), opened per stream ]  -->  Stream b
 |--------|-----------|--------|
 | Certificate key theft | AES-256-GCM encryption for private keys in SQLite | Implemented |
 | Database tampering | WAL mode, file permissions (0600 on key files) | Implemented |
+| Session theft from a copy of the database | Since 1.11.1 the `sessions` table stores the SHA-256 of each session id and every lookup hashes the presented cookie, so a backup or a copied `lorica.db` yields no cookie a browser could replay | Implemented |
 | Config exfiltration | Export requires auth, TOML export sanitizes keys | Implemented |
 | Log data leakage | Access logs, WAF events, stream rows and the audit trail are persisted in `access-log.db` under the data directory (the unit's `UMask=0077`), each bounded by its retention setting, and read through the management API by role; the audit trail stores payload hashes, never payloads. The log sinks send the same rows off the node by an operator's choice (`docs/security/hardening-guide.md`, "Log Export and Capture Sinks") | Implemented |
 
@@ -164,7 +166,7 @@ The automation plane is opt-in twice over: the listener does not open unless the
 |--------|-----------|--------|
 | Reaching the automation socket from an unexpected host | The source allowlist is checked on accept, BEFORE the TLS handshake: an address outside it gets no handshake, no certificate and no byte read from it. The allowlist is mandatory and default-deny (an empty list refuses to open the listener and is refused live), and it reloads with the configuration so narrowing it during an incident bites on the next connection instead of on the next restart | Implemented |
 | Automation socket as a resource-exhaustion primitive | The cluster plane's pre-auth budgets, in the same order and held across the handshake: a global handshake permit, a per-source concurrency slot, a per-source attempt window, a handshake timeout. Each refusal has its own counter so an operator can tell which budget is biting | Implemented |
-| Session credentials crossing onto the automation plane | The plane accepts bearer credentials only. A `lorica_session` cookie presented here authenticates nothing: the automation router has no session store, no cookie layer and no CSRF pairing, which is why it is a separate listener rather than a path on the management API | Implemented |
+| Session credentials crossing onto the automation plane | The plane accepts bearer credentials only. A `__Host-lorica_session` cookie presented here authenticates nothing: the automation router has no session store, no cookie layer and no CSRF pairing, which is why it is a separate listener rather than a path on the management API | Implemented |
 | Automation writes on a node whose configuration is replaced by replication | A node holding a follower identity refuses to open the listener, naming the control plane as the place the writes belong. The same question is asked through one `ConfigStore::is_follower`, whose answer on an unreadable store is "follower", so an unreadable node never writes | Implemented |
 | Theft of a static automation token from the database | Only the HMAC-SHA256 digest is stored, under a dedicated key that is encrypted at rest and rotated with the master key. Verification is constant time against a dummy digest when the `public_id` is unknown, so a lookup miss and a bad secret take the same path | Implemented |
 | A minted token leaking through argv, logs or history | The secret is only ever an output: there is no flag that takes one. It is printed once on stdout with nothing else on that stream, the informational line naming the `public_id` goes to stderr, and the server logs and audits the `public_id` only | Implemented |

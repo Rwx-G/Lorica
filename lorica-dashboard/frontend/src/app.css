@@ -269,7 +269,34 @@ input, select, textarea {
   background: var(--color-red-fill-hover);
 }
 
+/* A button inside a row or a panel, beside other content rather than
+   at the foot of a form. Composes with any variant above. */
+.btn-sm {
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+}
+
+/* The one action of a form that has no other, as Sign in: it spans the
+   form. */
+.btn-full {
+  width: 100%;
+  padding: 0.625rem;
+}
+
+/* The second click of a two-click remove in a rule editor: the first
+   click arms it, and it disarms on its own after a few seconds, which
+   the pulse says. Composes with .btn-danger-solid. */
+.btn-armed {
+  animation: pulse-arm 1s ease-in-out infinite;
+}
+
+@keyframes pulse-arm {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.7; }
+}
+
 .btn-primary:disabled,
+.btn-secondary:disabled,
 .btn-warning:disabled,
 .btn-danger-solid:disabled {
   opacity: 0.5;
@@ -287,6 +314,47 @@ input, select, textarea {
 
 .page-header h1 {
   margin: 0;
+}
+
+/* The buttons on the right of a page header. */
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* The search, and its filters, above a list page's table. */
+.filter-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.search-input {
+  width: 100%;
+  max-width: 400px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-input);
+  color: var(--color-text);
+  font-size: var(--text-md);
+}
+
+.search-input:focus {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px var(--color-primary-subtle);
+}
+
+.group-filter {
+  padding: 0.375rem 0.5rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-input);
+  color: var(--color-text);
+  font-size: var(--text-md);
 }
 
 /* Error banner */
@@ -389,9 +457,28 @@ tbody tr:hover td {
   font-size: var(--text-sm);
 }
 
-/* Action buttons in tables */
+/* A row of buttons outside a table (a dialog's or a panel's). */
 .actions {
   display: flex;
+  gap: var(--space-1);
+}
+
+/* A table's action column, the last of every list: as narrow as its
+   buttons and flush right, so the actions sit at the table's right edge
+   on every page whatever the other columns hold. The cell stays a table
+   cell (a flex <td> is not one, and lost its row's alignment); the
+   buttons line up in the .row-actions inside it. */
+th.col-actions,
+td.col-actions {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
   gap: var(--space-1);
 }
 
@@ -419,9 +506,44 @@ tbody tr:hover td {
   outline-offset: 1px;
 }
 
+/* The compact size, for the controls of an item inside a form (move a
+   rule up, expand it, remove it) rather than a table row's actions. */
+.btn-icon-sm {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+
+/* An enable/disable toggle; orange while the item is off, so a disabled
+   row reads at a glance, as a route in maintenance shows its wrench. */
+.btn-icon-power.off {
+  color: var(--color-orange);
+}
+
+/* The wrench of a route in maintenance, the colour the toggle above
+   borrows. It stays orange on a managed route, whose button is inert. */
+.btn-icon-maintenance[aria-pressed="true"],
+.btn-icon-maintenance[aria-pressed="true"]:disabled {
+  color: var(--color-orange);
+}
+
+/* Starts something (a load test): green while it can. */
+.btn-icon-run:not(:disabled) {
+  color: var(--color-green);
+}
+
 .btn-icon-danger:hover {
   background: var(--color-red-subtle);
   color: var(--color-red);
+}
+
+/* A managed row keeps its action buttons visible but inert, so the
+   operator reads the tooltip instead of wondering where Edit went. */
+.btn-icon:disabled,
+.btn-icon:disabled:hover {
+  opacity: 0.4;
+  cursor: not-allowed;
+  background: none;
+  color: var(--color-text-muted);
 }
 
 /* A table cell's name that opens its detail view */
@@ -441,35 +563,7 @@ tbody tr:hover td {
   text-decoration: underline;
 }
 
-/* Modals */
-.overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.6);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-  animation: fadeIn var(--transition-fast);
-}
-
-.modal {
-  background: var(--color-bg-elevated);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-xl);
-  padding: var(--space-6);
-  width: 90%;
-  max-width: 520px;
-  max-height: 90vh;
-  overflow-y: auto;
-  box-shadow: var(--shadow-lg);
-  animation: slideUp var(--transition-base);
-}
-
-.modal h2 {
-  margin: 0 0 var(--space-5);
-}
-
+/* Dialog entrance, played by Modal.svelte */
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes slideUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 
@@ -773,6 +867,10 @@ tbody tr:hover td {
    from its content and scrolls inside .settings-table-wrap. */
 .settings-table-wide { table-layout: auto; }
 .settings-table-wide th:nth-child(n) { width: auto; }
+/* The action column keeps its shape (th.col-actions) in a settings
+   table: these selectors outweigh the generic ones above. */
+.settings-table th.col-actions { text-align: right; }
+.settings-table-wide th.col-actions { width: 1%; }
 .settings-table td {
   padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--color-border);
@@ -787,57 +885,10 @@ tbody tr:hover td {
   border-radius: var(--radius-sm);
 }
 
-.settings-btn-action {
-  padding: 0.25rem 0.5rem;
-  border-radius: var(--radius-sm);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  border: 1px solid;
-  background: transparent;
-  cursor: pointer;
-  transition: all 0.15s;
-  white-space: nowrap;
-}
-.settings-btn-action:disabled { opacity: 0.5; cursor: not-allowed; }
-.settings-btn-edit { color: var(--color-primary); border-color: var(--color-primary); }
-.settings-btn-edit:hover:not(:disabled) { background: var(--color-primary-subtle); }
-.settings-btn-delete { color: var(--color-red); border-color: var(--color-red); }
-.settings-btn-delete:hover:not(:disabled) { background: var(--color-red-subtle); }
-.settings-btn-test { color: var(--color-green); border-color: var(--color-green); }
-.settings-btn-test:hover:not(:disabled) { background: var(--color-green-subtle); }
-
 .settings-actions-left {
   display: flex;
   justify-content: flex-start;
   margin-top: var(--space-3);
-}
-
-.settings-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.6);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-  animation: fadeIn var(--transition-fast);
-}
-
-.settings-dialog {
-  background: var(--color-bg-elevated);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-xl);
-  padding: var(--space-6);
-  max-width: 500px;
-  width: 90%;
-  max-height: 90vh;
-  overflow-y: auto;
-  box-shadow: var(--shadow-lg);
-  animation: slideUp var(--transition-base);
-}
-
-.settings-dialog h3 {
-  margin: 0 0 var(--space-4);
 }
 
 .settings-form-error {
@@ -1060,17 +1111,29 @@ tbody tr:hover td {
   background: var(--color-text-muted);
 }
 
-.settings-actions-cell {
-  display: flex;
-  gap: 0.5rem;
-}
-
 /* A field's own check, under it. */
 .field-error {
   display: block;
   color: var(--color-red);
   font-size: var(--text-xs);
   margin-top: var(--space-1);
+}
+
+/* The field a "Show" or "Go to" button jumps to, pulsing so the eye
+   lands on it. Without motion it is outlined until focus leaves it. */
+.field-flash {
+  border-radius: var(--radius-sm);
+  animation: field-flash 0.6s ease-in-out 3;
+}
+@keyframes field-flash {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; background-color: transparent; }
+  50% { box-shadow: 0 0 0 4px var(--color-primary); background-color: var(--color-primary-subtle); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .field-flash {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 4px;
+  }
 }
 
 /* A sub-heading inside a settings section, with the rule above it that

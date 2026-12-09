@@ -97,10 +97,12 @@ impl StubAuthority {
     }
 
     fn slow(answer: Answer, delay: Duration) -> Arc<StubAuthority> {
-        let root_key = rcgen::KeyPair::generate().expect("test setup: root key");
+        let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test setup: root key");
         let root_params = ca_params("Example Root CA");
         let root = rcgen::Issuer::new(root_params, root_key);
-        let issuing_key = rcgen::KeyPair::generate().expect("test setup: issuing key");
+        let issuing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test setup: issuing key");
         let issuing_params = ca_params("Example Issuing CA");
         let issuing_cert = issuing_params
             .signed_by(&issuing_key, &root)
@@ -224,7 +226,8 @@ impl AdcsClient for StubAuthority {
                 disposition_message: Some("Issued".to_string()),
             }),
             Answer::ForeignChain => {
-                let impostor_key = rcgen::KeyPair::generate().expect("test setup: impostor key");
+                let impostor_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                    .expect("test setup: impostor key");
                 let impostor = ca_params("Example Issuing CA")
                     .self_signed(&impostor_key)
                     .expect("test setup: impostor CA");

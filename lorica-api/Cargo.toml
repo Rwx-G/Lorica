@@ -1,6 +1,6 @@
 [package]
 name = "lorica-api"
-version = "1.11.0"
+version = "1.11.1"
 authors = ["Rwx-G"]
 license = "Apache-2.0"
 edition = "2021"
@@ -8,38 +8,38 @@ repository = "https://github.com/Rwx-G/Lorica"
 description = "REST API for Lorica reverse proxy management"
 
 [dependencies]
-lorica-acme = { version = "1.11.0", path = "../lorica-acme" }
+lorica-acme = { version = "1.11.1", path = "../lorica-acme" }
 # The AD CS enrollment client (Epic 13). Every binary that links this
 # crate links the system GSS-API library through it (PRD D7, D8): the
 # management API is where the authority's password is decrypted and
 # the client is called, on the control plane only.
-lorica-adcs = { version = "1.11.0", path = "../lorica-adcs" }
+lorica-adcs = { version = "1.11.1", path = "../lorica-adcs" }
 lorica-cache = { version = "0.1.0", path = "../lorica-cache" }
-lorica-config = { version = "1.11.0", path = "../lorica-config" }
+lorica-config = { version = "1.11.1", path = "../lorica-config" }
 # The settings allowlist and the route and backend protection rules
 # the automation plane enforces, declared where `lorica-mcp` reads
 # them too.
-lorica-automation-policy = { version = "1.11.0", path = "../lorica-automation-policy" }
-lorica-dashboard = { version = "1.11.0", path = "../lorica-dashboard" }
-lorica-metrics = { version = "1.11.0", path = "../lorica-metrics" }
-lorica-waf = { version = "1.11.0", path = "../lorica-waf" }
-lorica-notify = { version = "1.11.0", path = "../lorica-notify" }
-lorica-bench = { version = "1.11.0", path = "../lorica-bench" }
-lorica-cluster = { version = "1.11.0", path = "../lorica-cluster" }
+lorica-automation-policy = { version = "1.11.1", path = "../lorica-automation-policy" }
+lorica-dashboard = { version = "1.11.1", path = "../lorica-dashboard" }
+lorica-metrics = { version = "1.11.1", path = "../lorica-metrics" }
+lorica-waf = { version = "1.11.1", path = "../lorica-waf" }
+lorica-notify = { version = "1.11.1", path = "../lorica-notify" }
+lorica-bench = { version = "1.11.1", path = "../lorica-bench" }
+lorica-cluster = { version = "1.11.1", path = "../lorica-cluster" }
 # The fleet runtime the cluster handlers act through (backlog #52).
 # It must not depend back on this crate.
-lorica-fleet = { version = "1.11.0", path = "../lorica-fleet" }
+lorica-fleet = { version = "1.11.1", path = "../lorica-fleet" }
 # The bind-state and fd budget types of the stream plane (Story 12.2):
 # the API reads the registry its reconcile driver writes and refuses
 # what the node would refuse at bind.
-lorica-stream = { version = "1.11.0", path = "../lorica-stream" }
+lorica-stream = { version = "1.11.1", path = "../lorica-stream" }
 # The shared MCP core (Story 11.1 AC #9 and AC #10). The Streamable
 # HTTP binding is a path on the automation listener rather than a
 # second process, so the adapter runs here and reaches the protocol
 # core through this edge. The inversion is deliberate: `lorica-mcp`
 # must not depend on `lorica-api`, or the stdio subprocess would carry
 # the whole management crate.
-lorica-mcp = { version = "1.11.0", path = "../lorica-mcp" }
+lorica-mcp = { version = "1.11.1", path = "../lorica-mcp" }
 # Used in `certificates.rs::validate_certificate_bundle` to gate
 # every cert upload (POST /certificates, PUT /certificates/{id},
 # POST /config/import) with the exact loader the worker uses :
@@ -66,12 +66,12 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros", "
 # `Router` -> `hyper-util` auto (h1/h2) connection server over a
 # `tokio-rustls` acceptor. Both crates are already in the workspace
 # lockfile (transitive via the rustls / hyper stack); promoted to direct
-# deps here. `tokio-rustls` pins the `ring` provider (no aws-lc-rs) to
-# match the rest of the workspace, which installs the ring default
-# provider at process start. `hyper-util` needs `server-auto` (protocol
+# deps here. `tokio-rustls` names the `aws-lc-rs` provider, as every
+# rustls entry of the workspace does (`lorica-tls/Cargo.toml` says why),
+# and the binary installs it as the process default at start. `hyper-util` needs `server-auto` (protocol
 # auto-detect), `service` (`TowerToHyperService` bridge), and `tokio`
 # (the `TokioIo` / `TokioExecutor` adapters).
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "aws_lc_rs"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "service", "tokio"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -96,9 +96,13 @@ ed25519-dalek = "3"
 jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 rand = "0.10"
 rand_chacha = "0.10"
-rcgen = "0.14"
+rcgen = { workspace = true }
 regex = "1"
-ring = "0.17"
+# Digests and HMACs (certificate and session fingerprints, the audit
+# chain, the upgrade checksum): the workspace's crypto stack. The OIDC
+# verifier tests also sign their mock issuer's tokens with an RSA key
+# generated here, rather than one checked into the repository.
+aws-lc-rs = { workspace = true }
 # Bumped 0.16 -> 0.18 in v1.5.2 (audit L-15) for the BER/DER
 # decoder fixes accumulated since 0.16. API surface used in
 # `certificates.rs` + `routes/mtls.rs` (parse_x509_certificate,
@@ -154,13 +158,6 @@ default = []
 route53 = ["lorica-acme/route53"]
 
 [dev-dependencies]
-# Test-only RSA key generation for the OIDC verifier tests (Story
-# 10.5): the mock issuer needs a signing key and neither `ring` nor
-# `jsonwebtoken` can generate one. Not a new crate in the tree: it is
-# the backend `jsonwebtoken` already builds above, named here so the
-# tests can reach it directly instead of checking a private key into
-# the repository.
-aws-lc-rs = "1"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 hyper = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }

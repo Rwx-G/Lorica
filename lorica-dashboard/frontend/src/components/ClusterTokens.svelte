@@ -3,6 +3,7 @@
   import { api } from '../lib/api';
   import { tokenIsLive, type JoinTokenResponse } from '../lib/cluster';
   import { showToast } from '../lib/toast';
+  import Icon from './Icon.svelte';
 
   interface Props {
     /** Bumped by the page after it mints a token, so the list re-reads. */
@@ -92,7 +93,7 @@
           <th>Minted by</th>
           <th>Expires</th>
           <th>State</th>
-          <th></th>
+          <th class="col-actions">Actions</th>
         </tr>
       </thead>
       <tbody>
@@ -105,10 +106,12 @@
             <td>{token.created_by}</td>
             <td class="mono">{token.expires_at}</td>
             <td><span class="badge {STATE_BADGE[tokenState]}">{tokenState}</span></td>
-            <td>
-              {#if tokenState === 'live'}
-                <button class="btn btn-danger" onclick={() => (withdrawing = token)}>Withdraw</button>
-              {/if}
+            <td class="col-actions">
+              <div class="row-actions">
+                {#if tokenState === 'live'}
+                  <button class="btn-icon btn-icon-danger" title="Withdraw" aria-label="Withdraw {token.public_id}" onclick={() => (withdrawing = token)}><Icon name="slash" /></button>
+                {/if}
+              </div>
             </td>
           </tr>
         {/each}
@@ -119,8 +122,8 @@
 
 {#if withdrawing}
   <ConfirmDialog
-    title="Withdraw this token?"
-    message="A node holding it can no longer join with it. The enrollment window closes once no live token is left."
+    title="Withdraw Join Token"
+    message="A node holding {withdrawing.public_id} can no longer join with it. The enrollment window closes once no live token is left."
     confirmLabel="Withdraw"
     onconfirm={() => void confirmWithdraw()}
     oncancel={() => (withdrawing = null)}

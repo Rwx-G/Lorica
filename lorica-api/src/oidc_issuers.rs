@@ -166,7 +166,7 @@ fn certificates_of(ca_pem: &str) -> Vec<CertificateDer<'static>> {
 /// the file is rewrapped or a trailing newline changes.
 fn ca_fingerprint(ca_pem: &str) -> Option<String> {
     let first = certificates_of(ca_pem).into_iter().next()?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, first.as_ref());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, first.as_ref());
     Some(
         digest
             .as_ref()

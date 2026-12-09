@@ -594,12 +594,12 @@ API="$CP_API"
 SESSION="$CP_SESSION"
 EDGE_B_ID=$(api_get /api/v1/cluster/nodes | jq -r '.data[] | select(.name == "edge-b") | .node_id')
 
-# The session cookie is scoped `Path=/api`, so a cookie JAR never sends
-# it to /metrics (the first run of this phase read every counter as 0
-# through a silent 401). The value is sent as an explicit header
-# instead, which is what the base suite does too.
+# The session value is sent to /metrics as an explicit header, which is
+# what the base suite does too (the first run of this phase, when the
+# cookie was scoped to /api and the jar left it out, read every counter
+# as 0 through a silent 401).
 cp_cookie_header() {
-    awk -F'\t' '$6 == "lorica_session" { print "Cookie: " $6 "=" $7 }' "$CP_SESSION" | head -1
+    awk -F'\t' '$6 == "__Host-lorica_session" { print "Cookie: " $6 "=" $7 }' "$CP_SESSION" | head -1
 }
 ingested_for() {
     curl -sk -H "$(cp_cookie_header)" "$CP_API/metrics" 2>/dev/null \

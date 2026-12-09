@@ -226,7 +226,7 @@ fn released_schemas() -> Vec<Released> {
 /// `compute_chain_hash` as v1.6.0 shipped it, kept here as the formula
 /// the rows on disk were written with.
 fn released_chain_hash(prev: &str, fields: &[&str; 10]) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for field in std::iter::once(&prev).chain(fields.iter()) {
         ctx.update(&(field.len() as u64).to_le_bytes());
         ctx.update(field.as_bytes());

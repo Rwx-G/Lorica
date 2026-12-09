@@ -6,10 +6,64 @@ import {
   validateAbsolutePath,
   validateCertExportPattern,
   validateExtraSd,
+  validateHeadersMapText,
   validateHostPort,
+  validateHttpHeaderName,
+  validateHttpHeaderNameList,
+  validateHttpHeaderValue,
   validateOctalMode,
   validatePosixId,
 } from './validators';
+import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+
+describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
+  it('holds a vector set to replay', () => {
+    expect(HEADER_VALUE_REFUSED_BYTES.length).toBeGreaterThan(0);
+  });
+
+  it('refuses a value exactly when one of its ASCII characters is in the set', () => {
+    for (let byte = 0; byte <= 0x7f; byte++) {
+      const value = `a${String.fromCharCode(byte)}b`;
+      const refused = HEADER_VALUE_REFUSED_BYTES.includes(byte);
+      expect(validateHttpHeaderValue(value) !== null, `byte ${byte}`).toBe(refused);
+    }
+  });
+
+  it('accepts UTF-8, whose bytes are all from 0x80 up', () => {
+    expect(validateHttpHeaderValue('Zoé, Ünïcode, 💯')).toBeNull();
+  });
+
+  it('names the character a header map line holds', () => {
+    expect(validateHeadersMapText('X-Good=ok\nX-Note=a\u0001b')).toBe(
+      'line 2: header value contains the control character 0x01, which an HTTP header cannot carry',
+    );
+  });
+});
+
+describe('validateHttpHeaderValue caps the length as the API does', () => {
+  it('counts bytes of UTF-8, not UTF-16 units', () => {
+    expect(validateHttpHeaderValue('a'.repeat(4096))).toBeNull();
+    expect(validateHttpHeaderValue('a'.repeat(4097))).not.toBeNull();
+    // 2048 two-byte characters fill the cap; one more passes it, though
+    // the string is only 2049 UTF-16 units long.
+    expect(validateHttpHeaderValue('é'.repeat(2048))).toBeNull();
+    expect(validateHttpHeaderValue('é'.repeat(2049))).toBe('header value must be <= 4096 bytes of UTF-8');
+  });
+});
+
+describe('validateHttpHeaderName checks the name as it is stored', () => {
+  it('refuses whitespace around a name, which the API refuses too', () => {
+    for (const name of [' X-Note', 'X-Note ', '\tX-Note']) {
+      expect(validateHttpHeaderName(name), JSON.stringify(name)).not.toBeNull();
+    }
+    expect(validateHttpHeaderName('X-Note')).toBeNull();
+  });
+
+  it('accepts what the text fields store, which they trim before sending', () => {
+    expect(validateHeadersMapText('  X-Note = a  ')).toBeNull();
+    expect(validateHttpHeaderNameList(' Server , X-Powered-By ')).toBeNull();
+  });
+});
 
 describe('validateAbsolutePath', () => {
   it('accepts empty string (feature off)', () => {

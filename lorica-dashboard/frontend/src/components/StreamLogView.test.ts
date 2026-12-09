@@ -144,21 +144,12 @@ describe('StreamLogView', () => {
     );
   });
 
-  it('offers Clear to an Operator and not to a Viewer', async () => {
-    const { unmount } = render(StreamLogView, { props: { autoRefresh: false } });
-    expect(screen.getByRole('button', { name: 'Clear' })).toBeInTheDocument();
-    unmount();
-    signIn('viewer');
-    render(StreamLogView, { props: { autoRefresh: false } });
-    expect(screen.queryByRole('button', { name: 'Clear' })).toBeNull();
-  });
-
   it('clears after confirmation', async () => {
     const clear = vi.spyOn(api, 'clearStreamLogs').mockResolvedValue({ data: { message: 'ok' } });
-    render(StreamLogView, { props: { autoRefresh: false } });
+    const { component } = render(StreamLogView, { props: { autoRefresh: false } });
     await screen.findByText('source_denied');
-    await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
-    const dialog = screen.getByRole('dialog');
+    component.askClear();
+    const dialog = await screen.findByRole('dialog');
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Clear' }));
     expect(clear).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByText('source_denied')).toBeNull());
@@ -166,9 +157,9 @@ describe('StreamLogView', () => {
 
   it('exports the rows the filters select', async () => {
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
-    render(StreamLogView, { props: { autoRefresh: false, initialStreamId: 'pg-id' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Export' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+    const { component } = render(StreamLogView, { props: { autoRefresh: false, initialStreamId: 'pg-id' } });
+    component.toggleExport();
+    await fireEvent.click(await screen.findByRole('button', { name: 'Download' }));
     expect(open).toHaveBeenCalledWith('/api/v1/stream-logs/export?stream_id=pg-id&format=csv', '_blank');
   });
 });
@@ -232,19 +223,17 @@ describe('StreamLogView on a control plane', () => {
     await fireEvent.change(screen.getByLabelText('Filter by node'), { target: { value: choice } });
   }
 
-  it("opens on this node's own rows, with its actions and no Node column", async () => {
+  it("opens on this node's own rows, with no Node column", async () => {
     render(StreamLogView, { props: { autoRefresh: false } });
     await screen.findByText('192.0.2.10:40000');
     expect(api.getStreamLogs).toHaveBeenCalled();
     expect(api.getFleetStreamLogs).not.toHaveBeenCalled();
     expect((screen.getByLabelText('Filter by node') as HTMLSelectElement).value).toBe('');
     expect(screen.queryByRole('option', { name: 'All followers' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Export' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Clear' })).toBeInTheDocument();
     expect(screen.queryByRole('columnheader', { name: 'Node' })).toBeNull();
   });
 
-  it("reads a picked follower's fanned-in rows under the filters, labelled, with no action on this node", async () => {
+  it("reads a picked follower's fanned-in rows under the filters, labelled", async () => {
     render(StreamLogView, { props: { autoRefresh: false, initialStreamId: 'pg-id' } });
     await screen.findByText('192.0.2.10:40000');
 
@@ -256,8 +245,6 @@ describe('StreamLogView on a control plane', () => {
     expect(screen.getByRole('columnheader', { name: 'Node' })).toBeInTheDocument();
     expect(within(rowOf('198.51.100.20:40000')).getAllByRole('cell')[0]).toHaveTextContent('node-b');
     expect(screen.getByText('1 entries')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Export' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Clear' })).toBeNull();
   });
 
   it("drops this node's read when it lands after a follower was picked", async () => {

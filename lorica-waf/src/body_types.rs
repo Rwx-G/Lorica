@@ -15,11 +15,10 @@
 //! Which request bodies the engine can parse, decided on the declared
 //! `Content-Type`.
 //!
-//! [`crate::engine::WafEngine::evaluate_body`] returns
-//! [`crate::WafVerdict::Pass`] on any body that does not decode as
-//! UTF-8, so every byte buffered for a binary upload is wasted work,
-//! and on a Blocking route the oversize rejection that follows is a
-//! false positive with no rule behind it. This module moves that
+//! [`crate::engine::WafEngine::evaluate_body`] scans text, so every
+//! byte buffered for a binary upload is work for a scan with nothing
+//! to find, and on a Blocking route the oversize rejection that follows
+//! is a false positive with no rule behind it. This module moves that
 //! decision in front of the buffer: the caller asks
 //! [`body_is_inspectable`] once, with the request header still in
 //! hand, and skips buffering entirely when the answer is no.

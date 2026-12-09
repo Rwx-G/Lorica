@@ -27,6 +27,8 @@
     type StreamRates,
   } from '../lib/streams';
   import { showToast } from '../lib/toast';
+  import Icon from '../components/Icon.svelte';
+  import SortHeader from '../components/SortHeader.svelte';
 
   /** As on the System page: the live counters move every 5 s. */
   const REFRESH_MS = 5000;
@@ -202,11 +204,6 @@
     }
   }
 
-  function sortMark(col: string): string {
-    if (sortColumn !== col) return '';
-    return sortDirection === 'asc' ? '↑' : '↓';
-  }
-
   const availableGroups: string[] = $derived.by(() => {
     const seen: Record<string, true> = {};
     for (const s of streams) if (s.group_name) seen[s.group_name] = true;
@@ -277,10 +274,13 @@
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading streams...</p>
   {:else if streams.length === 0}
     <div class="empty-state">
       <p>No streams configured yet. A stream forwards TCP connections or UDP datagrams from a listening port to its backends.</p>
+      {#if $canWrite}
+        <button class="btn btn-primary" onclick={() => void openDrawer(null)}>Create your first stream</button>
+      {/if}
     </div>
   {:else}
     <div class="filter-bar">
@@ -306,15 +306,9 @@
         <thead>
           <tr>
             {#each COLUMNS as col (col.key)}
-              <th
-                class="sortable"
-                tabindex="0"
-                role="button"
-                onclick={() => toggleSort(col.key)}
-                onkeydown={(e) => { if (e.key === 'Enter') toggleSort(col.key); }}
-              >{col.label} {sortMark(col.key)}</th>
+              <SortHeader column={col.key} label={col.label} {sortColumn} {sortDirection} onsort={toggleSort} />
             {/each}
-            <th>Actions</th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -378,20 +372,38 @@
               <td>
                 <span class="enabled-indicator" class:on={stream.enabled}>{stream.enabled ? 'Yes' : 'No'}</span>
               </td>
-              <td class="actions">
-                <button class="btn btn-secondary btn-sm" aria-label="{$canWrite ? 'Edit' : 'View'} {stream.name}" onclick={() => void openDrawer(stream)}>{$canWrite ? 'Edit' : 'View'}</button>
-                <a class="btn btn-secondary btn-sm" href={streamLogsHref(stream.id)} title="Access log of {stream.name}">Logs</a>
-                <a class="btn btn-secondary btn-sm" href={streamSlaHref(stream.id)} title="SLA of {stream.name}">SLA</a>
-                {#if $canWrite}
+              <td class="col-actions">
+                <div class="row-actions">
                   <button
-                    class="btn btn-secondary btn-sm"
-                    title={disableHint(stream)}
-                    aria-label="{stream.enabled ? 'Disable' : 'Enable'} {stream.name}"
-                    disabled={togglingId === stream.id}
-                    onclick={() => void toggleEnabled(stream)}
-                  >{stream.enabled ? 'Disable' : 'Enable'}</button>
-                  <button class="btn btn-danger btn-sm" aria-label="Delete {stream.name}" onclick={() => (deleting = stream)}>Delete</button>
-                {/if}
+                    class="btn-icon"
+                    title={$canWrite ? 'Edit' : 'View'}
+                    aria-label="{$canWrite ? 'Edit' : 'View'} {stream.name}"
+                    onclick={() => void openDrawer(stream)}
+                  >
+                    <Icon name={$canWrite ? 'edit' : 'eye'} />
+                  </button>
+                  <a class="btn-icon" href={streamLogsHref(stream.id)} title="Access log" aria-label="Access log of {stream.name}">
+                    <Icon name="list" />
+                  </a>
+                  <a class="btn-icon" href={streamSlaHref(stream.id)} title="SLA" aria-label="SLA of {stream.name}">
+                    <Icon name="activity" />
+                  </a>
+                  {#if $canWrite}
+                    <button
+                      class="btn-icon btn-icon-power"
+                      class:off={!stream.enabled}
+                      title={disableHint(stream)}
+                      aria-label="{stream.enabled ? 'Disable' : 'Enable'} {stream.name}"
+                      disabled={togglingId === stream.id}
+                      onclick={() => void toggleEnabled(stream)}
+                    >
+                      <Icon name="power" />
+                    </button>
+                    <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {stream.name}" onclick={() => (deleting = stream)}>
+                      <Icon name="trash" />
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
           {/each}
@@ -420,15 +432,14 @@
   />
 {/if}
 
+<script lang="ts" module>
+  // The logs and SLA icons are the navigation's own, so a row's link
+  // shows the page it leads to.
+</script>
+
 <style>
   .streams-page { max-width: none; }
   .fleet-note { margin: 0 0 var(--space-4); font-size: var(--text-sm); }
-  .filter-bar { display: flex; gap: var(--space-2); margin-bottom: var(--space-4); }
-  .search-input { width: 100%; max-width: 400px; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg-input); color: var(--color-text); font-size: var(--text-md); }
-  .search-input:focus { outline: none; border-color: var(--color-primary); box-shadow: 0 0 0 3px var(--color-primary-subtle); }
-  .group-filter { padding: 0.375rem 0.5rem; border: 1px solid var(--color-border); border-radius: 0.375rem; background: var(--color-bg-input); color: var(--color-text); font-size: 0.875rem; }
-  .sortable { cursor: pointer; user-select: none; white-space: nowrap; }
-  .sortable:hover { color: var(--color-text-heading); }
   .name { font-weight: 600; color: var(--color-text-heading); }
   .badges { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); font-weight: 400; }
   .badges .badge { cursor: help; font-size: var(--text-xs); }
@@ -449,6 +460,4 @@
   .enabled-indicator { color: var(--color-text-muted); }
   .enabled-indicator.on { color: var(--color-green); }
   tr.row-disabled td { opacity: 0.7; }
-  .actions { display: flex; gap: var(--space-1); flex-wrap: wrap; }
-  .btn-sm { padding: var(--space-1) var(--space-2); font-size: var(--text-sm); text-decoration: none; }
 </style>

@@ -99,7 +99,7 @@ LOGIN_HTTP=$(curl -s -o /tmp/login_body.json -w '%{http_code}' -D "$LOGIN_HEADER
 
 # Extract session cookie from Set-Cookie header directly
 SESSION_COOKIE=$(grep -i "Set-Cookie:" "$LOGIN_HEADERS" 2>/dev/null | \
-    grep -o 'lorica_session=[^;]*' | head -1 || echo "")
+    grep -o '__Host-lorica_session=[^;]*' | head -1 || echo "")
 
 if [ "$LOGIN_HTTP" = "200" ] && [ -n "$SESSION_COOKIE" ]; then
     SESSION="$SESSION_COOKIE"
@@ -125,7 +125,7 @@ if [ "$LOGIN_HTTP" = "200" ] && [ -n "$SESSION_COOKIE" ]; then
                 -H "Content-Type: application/json" \
                 -d "$RELOGIN_JSON" 2>/dev/null
             SESSION_COOKIE=$(grep -i "Set-Cookie:" "$RELOGIN_HEADERS" 2>/dev/null | \
-                grep -o 'lorica_session=[^;]*' | head -1 || echo "")
+                grep -o '__Host-lorica_session=[^;]*' | head -1 || echo "")
             SESSION="$SESSION_COOKIE"
             rm -f "$RELOGIN_HEADERS"
         else
@@ -1720,7 +1720,7 @@ PY
         -H "Content-Type: application/json" \
         -d "$RELOGIN_JSON" 2>/dev/null
     SESSION=$(grep -i "Set-Cookie:" "$RELOGIN_HEADERS" 2>/dev/null | \
-        grep -o 'lorica_session=[^;]*' | head -1 || echo "$SESSION")
+        grep -o '__Host-lorica_session=[^;]*' | head -1 || echo "$SESSION")
     rm -f "$RELOGIN_HEADERS"
     ok "Re-logged in after logout test"
 

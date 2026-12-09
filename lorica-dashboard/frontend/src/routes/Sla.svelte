@@ -16,6 +16,8 @@
   import { streamOf } from '../lib/stream-links';
   import { showToast } from '../lib/toast';
   import { visibleInterval } from '../lib/visible-interval';
+  import RefreshControl from '../components/RefreshControl.svelte';
+  import Modal from '../components/Modal.svelte';
 
   /** How often the figures on screen are re-read. */
   const REFRESH_MS = 30_000;
@@ -218,17 +220,17 @@
 
 <div class="sla-page">
   <div class="page-header">
-    <h1>SLA Monitoring</h1>
+    <h1>SLA</h1>
+    <div class="header-actions">
+      <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void refreshAll(false)} />
+    </div>
+  </div>
+
+  <div class="filter-bar">
     <NodeFilter
       value={selectedNode}
       onchange={(id) => (selectedNode = id)}
     />
-    {#if lastRefresh}
-      <span class="refresh-indicator" title="Auto-refresh every 30s">
-        <span class="refresh-dot"></span>
-        Last update: {lastRefresh.toLocaleTimeString()}
-      </span>
-    {/if}
   </div>
 
   {#if error}
@@ -294,12 +296,12 @@
                    this node's store, never on a picked follower's. -->
               {#if !nodeParam}
                 {#if $canWrite}
-                  <button class="btn btn-small" onclick={openConfigModal}>Configure</button>
+                  <button class="btn btn-secondary btn-sm" onclick={openConfigModal}>Configure</button>
                 {/if}
-                <button class="btn btn-small" onclick={() => handleExport('csv')}>Export CSV</button>
-                <button class="btn btn-small" onclick={() => handleExport('json')}>Export JSON</button>
+                <button class="btn btn-secondary btn-sm" onclick={() => handleExport('csv')}>Export CSV</button>
+                <button class="btn btn-secondary btn-sm" onclick={() => handleExport('json')}>Export JSON</button>
                 {#if $canWrite}
-                  <button class="btn btn-small btn-danger" onclick={() => (showClearModal = true)}>Clear SLA</button>
+                  <button class="btn btn-danger btn-sm" onclick={() => (showClearModal = true)}>Clear SLA</button>
                 {/if}
               {/if}
             </div>
@@ -409,67 +411,54 @@
 
   <!-- Config modal -->
   {#if showConfigModal}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showConfigModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showConfigModal = false; }}>
-      <div class="modal">
-        <h2>SLA Configuration</h2>
-        {#if cfgError}
-          <div class="error-banner">{cfgError}</div>
-        {/if}
+    <Modal title="SLA Configuration" onrequestclose={() => (showConfigModal = false)}>
+      {#if cfgError}
+        <div class="error-banner">{cfgError}</div>
+      {/if}
+      <div class="form-group">
+        <label for="sla-target-pct">Target SLA (%)</label>
+        <input id="sla-target-pct" type="number" bind:value={cfgTargetPct} step="0.1" min="0" max="100" />
+      </div>
+      <div class="form-group">
+        <label for="sla-max-latency">Max Latency (ms)</label>
+        <input id="sla-max-latency" type="number" bind:value={cfgMaxLatency} min="1" />
+      </div>
+      <div class="form-row">
         <div class="form-group">
-          <label for="sla-target-pct">Target SLA (%)</label>
-          <input id="sla-target-pct" type="number" bind:value={cfgTargetPct} step="0.1" min="0" max="100" />
+          <label for="sla-status-min">Success Status Min</label>
+          <input id="sla-status-min" type="number" bind:value={cfgStatusMin} min="100" max="599" />
         </div>
         <div class="form-group">
-          <label for="sla-max-latency">Max Latency (ms)</label>
-          <input id="sla-max-latency" type="number" bind:value={cfgMaxLatency} min="1" />
-        </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label for="sla-status-min">Success Status Min</label>
-            <input id="sla-status-min" type="number" bind:value={cfgStatusMin} min="100" max="599" />
-          </div>
-          <div class="form-group">
-            <label for="sla-status-max">Success Status Max</label>
-            <input id="sla-status-max" type="number" bind:value={cfgStatusMax} min="100" max="599" />
-          </div>
-        </div>
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => (showConfigModal = false)}>Cancel</button>
-          <button class="btn btn-primary" onclick={saveConfig} disabled={cfgSaving}>
-            {cfgSaving ? 'Saving...' : 'Save'}
-          </button>
+          <label for="sla-status-max">Success Status Max</label>
+          <input id="sla-status-max" type="number" bind:value={cfgStatusMax} min="100" max="599" />
         </div>
       </div>
-    </div>
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => (showConfigModal = false)}>Cancel</button>
+        <button class="btn btn-primary" onclick={saveConfig} disabled={cfgSaving}>
+          {cfgSaving ? 'Saving...' : 'Save'}
+        </button>
+      </div>
+    </Modal>
   {/if}
 
   <!-- Clear SLA confirmation modal -->
   {#if showClearModal}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showClearModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') showClearModal = false; }}>
-      <div class="modal">
-        <h2>Clear SLA Data</h2>
-        <p>This will permanently delete all SLA buckets for <strong>{getRouteHostname(selectedRouteId)}</strong>.</p>
-        <p class="text-muted">This action cannot be undone.</p>
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => (showClearModal = false)}>Cancel</button>
-          <button class="btn btn-danger" onclick={clearSlaData} disabled={clearing}>
-            {clearing ? 'Clearing...' : 'Clear all data'}
-          </button>
-        </div>
+    <Modal title="Clear SLA Data" onrequestclose={() => (showClearModal = false)}>
+      <p>This will permanently delete all SLA buckets for <strong>{getRouteHostname(selectedRouteId)}</strong>.</p>
+      <p class="text-muted">This action cannot be undone.</p>
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => (showClearModal = false)}>Cancel</button>
+        <button class="btn btn-danger" onclick={clearSlaData} disabled={clearing}>
+          {clearing ? 'Clearing...' : 'Clear all data'}
+        </button>
       </div>
-    </div>
+    </Modal>
   {/if}
 </div>
 
 <style>
   .sla-page { max-width: none; }
-
-  .page-header { display: flex; align-items: baseline; gap: var(--space-4); margin-bottom: var(--space-2); }
-  .page-header h1 { margin: 0; }
-
-  .refresh-indicator { font-size: var(--text-xs); color: var(--color-text-muted); display: flex; align-items: center; gap: var(--space-2); }
-  .refresh-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-green); animation: pulse 2s ease-in-out infinite; }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
   .overview-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--space-4); margin-bottom: var(--space-8); }
   .sla-card { background: var(--color-bg-card); border: 1px solid var(--color-border); border-radius: var(--radius-xl); padding: var(--space-4); text-align: left; cursor: pointer; box-shadow: var(--shadow-sm); transition: border-color var(--transition-fast), box-shadow var(--transition-base), transform var(--transition-fast); }
@@ -495,6 +484,4 @@
 
   .config-info { display: flex; gap: var(--space-6); padding: var(--space-3) var(--space-4); background: var(--color-bg-card); border: 1px solid var(--color-border); border-radius: var(--radius-lg); font-size: var(--text-base); color: var(--color-text-muted); margin-bottom: var(--space-6); }
 
-  .btn-small { padding: var(--space-1) var(--space-3); border-radius: var(--radius-md); font-size: var(--text-base); font-weight: 500; border: 1px solid var(--color-border); background: transparent; color: var(--color-text); cursor: pointer; transition: background-color var(--transition-fast); }
-  .btn-small:hover { background: var(--color-bg-hover); }
 </style>

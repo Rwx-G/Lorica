@@ -93,8 +93,8 @@ describe('RouteProtectionRecordsTab clear', () => {
       .mockResolvedValue({ data: record() });
     render(RouteProtectionRecordsTab, { props: props() });
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Clear' })).toBeInTheDocument());
-    await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Clear the record of / })).toBeInTheDocument());
+    await fireEvent.click(screen.getByRole('button', { name: /^Clear the record of / }));
     expect(clear).not.toHaveBeenCalled();
     expect(screen.getByRole('dialog')).toHaveTextContent('app.example.com, www.example.com');
 
@@ -102,7 +102,7 @@ describe('RouteProtectionRecordsTab clear', () => {
     expect(clear).not.toHaveBeenCalled();
     expect(screen.getByText('app.example.com')).toBeInTheDocument();
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await fireEvent.click(screen.getByRole('button', { name: /^Clear the record of / }));
     const confirm = screen
       .getAllByRole('button', { name: 'Clear' })
       .find((button) => button.closest('[role="dialog"]') !== null);
@@ -123,8 +123,8 @@ describe('RouteProtectionRecordsTab clear', () => {
     });
     render(RouteProtectionRecordsTab, { props: props() });
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Clear' })).toBeInTheDocument());
-    await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Clear the record of / })).toBeInTheDocument());
+    await fireEvent.click(screen.getByRole('button', { name: /^Clear the record of / }));
     const confirm = screen
       .getAllByRole('button', { name: 'Clear' })
       .find((button) => button.closest('[role="dialog"]') !== null);
@@ -140,7 +140,7 @@ describe('RouteProtectionRecordsTab clear', () => {
     auth.set({ status: 'authenticated', username: 'viewer', role: 'viewer' });
     const { unmount } = render(RouteProtectionRecordsTab, { props: props() });
     await waitFor(() => expect(screen.getByText('app.example.com')).toBeInTheDocument());
-    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Clear the record of / })).not.toBeInTheDocument();
     unmount();
 
     // A follower refuses the clear outside a break-glass window.
@@ -148,6 +148,6 @@ describe('RouteProtectionRecordsTab clear', () => {
     clusterStatus.set({ role: 'follower' } as ClusterStatus);
     render(RouteProtectionRecordsTab, { props: props() });
     await waitFor(() => expect(screen.getByText('app.example.com')).toBeInTheDocument());
-    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Clear the record of / })).not.toBeInTheDocument();
   });
 });

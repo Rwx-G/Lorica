@@ -7,7 +7,7 @@ info:
 
 
     This is NOT the management API. The two planes share no credential
-    and no socket. A request arriving here with a valid `lorica_session`
+    and no socket. A request arriving here with a valid `__Host-lorica_session`
     cookie and no `Authorization` header is a 401, and the cookie is
     never read. The management API is described in `openapi.yaml`.
 
@@ -25,7 +25,7 @@ info:
     reachable by no token, including a token carrying every scope in the
     enum: refusing outright is what keeps a path added without a
     declaration from silently inheriting the widest grant.
-  version: "1.11.0"
+  version: "1.11.1"
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0

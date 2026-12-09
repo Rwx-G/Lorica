@@ -29,14 +29,14 @@
 //! memory-hard KDF buys nothing and would turn an unauthenticated
 //! endpoint into a memory-exhaustion primitive.
 //! [`verify_automation_secret`] is constant-time
-//! (`ring::hmac::verify`), and a caller whose `public_id` is unknown
+//! (`aws_lc_rs::hmac::verify`), and a caller whose `public_id` is unknown
 //! runs it against [`dummy_automation_secret_hmac_hex`] so the unknown
 //! and known paths cost the same.
 
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use super::hostname_pattern::matches_one_label;

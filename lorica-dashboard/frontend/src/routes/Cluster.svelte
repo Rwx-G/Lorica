@@ -21,12 +21,16 @@
   } from '../lib/cluster';
   import { BIND_STATE_BADGE, nodeStreamRows, streamEndpoint, unboundCounts } from '../lib/streams';
   import { showToast } from '../lib/toast';
+  import Icon from '../components/Icon.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
+  import Modal from '../components/Modal.svelte';
 
   /** How often the roster refreshes while the page is open. */
   const REFRESH_MS = 10_000;
 
   let nodes = $state<ClusterNodeResponse[]>([]);
   let loading = $state(true);
+  let lastRefresh: Date | null = $state(null);
   let loadError = $state<string | null>(null);
   let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -259,6 +263,7 @@
     } else {
       loadError = null;
       nodes = nodesRes.data ?? [];
+      lastRefresh = new Date();
       // Keep the open drawer pointing at fresh data rather than a
       // snapshot from whenever it was opened.
       if (selected) {
@@ -406,7 +411,7 @@
   const nodeNames = $derived(Object.fromEntries(nodes.map((n) => [n.node_id, n.name])));
 </script>
 
-<div class="page">
+<div>
   <header class="page-header">
     <div>
       <h1>Cluster</h1>
@@ -422,9 +427,14 @@
         {/if}
       </p>
     </div>
-    {#if status?.role === 'control_plane' && superAdmin}
-      <button class="btn btn-primary" onclick={openMint}>Add node</button>
-    {/if}
+    <div class="header-actions">
+      {#if readsRoster}
+        <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void load()} />
+      {/if}
+      {#if status?.role === 'control_plane' && superAdmin}
+        <button class="btn btn-primary" onclick={openMint}>+ Add Node</button>
+      {/if}
+    </div>
   </header>
 
   {#if reissue}
@@ -463,7 +473,7 @@
       is shown to Operators and above.
     </p>
   {:else if loading}
-    <p class="muted">Loading the fleet…</p>
+    <p class="loading">Loading the fleet...</p>
   {:else if loadError}
     <p class="error-text">{loadError}</p>
   {:else if nodes.length === 0}
@@ -563,7 +573,7 @@
     <header class="drawer-header">
       <h2>{node.name}</h2>
       <button class="btn-icon" title="Close" aria-label="Close" onclick={() => (selected = null)}>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <Icon name="x" size={18} />
       </button>
     </header>
 
@@ -876,8 +886,8 @@
 
 {#if revoking}
   <ConfirmDialog
-    title="Revoke {revoking.name}?"
-    message="Its certificate goes on the revocation list and its session is dropped immediately. The node keeps serving the configuration it already has until it is stopped, and it cannot rejoin without a new token."
+    title="Revoke Node"
+    message="{revoking.name}'s certificate goes on the revocation list and its session is dropped immediately. The node keeps serving the configuration it already has until it is stopped, and it cannot rejoin without a new token."
     confirmLabel="Revoke"
     onconfirm={() => void confirmRevoke()}
     oncancel={() => (revoking = null)}
@@ -885,116 +895,114 @@
 {/if}
 
 {#if showMint}
-  <div class="overlay" role="dialog" aria-modal="true">
-    <div class="modal" role="document">
-      {#if !minted}
-        <h2>Add a node</h2>
-        <p class="text-muted">
-          The token names the node it may enrol. That name is what route
-          selectors resolve against, so it decides which certificate keys the
-          node receives; binding it here is what makes the choice yours rather
-          than the joining machine's.
-        </p>
-        <div class="form-group">
-          <label for="mint-name">Node name</label>
-          <input
-            id="mint-name"
-            type="text"
-            bind:value={mintName}
-            placeholder="edge-01"
-            autocomplete="off"
-          />
-        </div>
-        <div class="form-group">
-          <label for="mint-ttl">Valid for (seconds)</label>
-          <input id="mint-ttl" type="number" bind:value={mintTtl} min="1" max="86400" />
-        </div>
-        <div class="form-group">
-          <label for="mint-cidr">Source CIDR (optional)</label>
-          <input
-            id="mint-cidr"
-            type="text"
-            bind:value={mintCidr}
-            placeholder="192.0.2.0/24"
-            autocomplete="off"
-          />
-        </div>
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={closeMint}>Cancel</button>
+  <!-- Neither Escape nor the backdrop closes it: the minted token is
+       shown once, and a stray press would lose it. -->
+  <Modal title={minted ? `Token for ${minted.bound_node_name}` : 'Add Node'} closeOnEscape={false} closeOnBackdrop={false} onrequestclose={closeMint}>
+    {#if !minted}
+      <p class="text-muted">
+        The token names the node it may enrol. That name is what route
+        selectors resolve against, so it decides which certificate keys the
+        node receives; binding it here is what makes the choice yours rather
+        than the joining machine's.
+      </p>
+      <div class="form-group">
+        <label for="mint-name">Node name</label>
+        <input
+          id="mint-name"
+          type="text"
+          bind:value={mintName}
+          placeholder="edge-01"
+          autocomplete="off"
+        />
+      </div>
+      <div class="form-group">
+        <label for="mint-ttl">Valid for (seconds)</label>
+        <input id="mint-ttl" type="number" bind:value={mintTtl} min="1" max="86400" />
+      </div>
+      <div class="form-group">
+        <label for="mint-cidr">Source CIDR (optional)</label>
+        <input
+          id="mint-cidr"
+          type="text"
+          bind:value={mintCidr}
+          placeholder="192.0.2.0/24"
+          autocomplete="off"
+        />
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={closeMint}>Cancel</button>
+        <button
+          class="btn btn-primary"
+          disabled={minting || mintName.trim() === ''}
+          onclick={() => void mint()}
+        >
+          {minting ? 'Minting…' : 'Mint token'}
+        </button>
+      </div>
+    {:else}
+      <!--
+        Bound once here rather than read through `minted` at each use:
+        the copy handler is a closure, and TypeScript cannot carry the
+        `{#if !minted}` narrowing into a callback that runs later.
+      -->
+      {@const token = minted}
+      <p class="warn-text">
+        This is shown once and is not recoverable. It expires in
+        {secondsUntil(token.expires_at, new Date(now))} seconds.
+      </p>
+
+      <div class="form-group">
+        <label for="join-address">Control plane address the new node dials</label>
+        <input
+          id="join-address"
+          type="text"
+          bind:value={joinAddress}
+          placeholder="host:port"
+          autocomplete="off"
+        />
+        {#if !status?.control_plane}
+          <p class="text-muted">
+            This control plane advertises no address a node can dial (it binds a
+            wildcard without <code>--cluster-advertise</code>): enter the
+            <code>host:port</code> the new node reaches it at.
+          </p>
+        {/if}
+      </div>
+
+      <div class="form-group">
+        <label for="join-cmd">1. Run this on the new node</label>
+        <div class="copy-row">
+          <code id="join-cmd" class="mono block">{joinCmd}</code>
           <button
-            class="btn btn-primary"
-            disabled={minting || mintName.trim() === ''}
-            onclick={() => void mint()}
+            class="btn btn-cancel"
+            disabled={joinAddress.trim() === ''}
+            onclick={() => void copy(joinCmd, 'Command')}
           >
-            {minting ? 'Minting…' : 'Mint token'}
+            Copy
           </button>
         </div>
-      {:else}
-        <!--
-          Bound once here rather than read through `minted` at each use:
-          the copy handler is a closure, and TypeScript cannot carry the
-          `{#if !minted}` narrowing into a callback that runs later.
-        -->
-        {@const token = minted}
-        <h2>Token for {token.bound_node_name}</h2>
-        <p class="warn-text">
-          This is shown once and is not recoverable. It expires in
-          {secondsUntil(token.expires_at, new Date(now))} seconds.
-        </p>
+      </div>
 
-        <div class="form-group">
-          <label for="join-address">Control plane address the new node dials</label>
-          <input
-            id="join-address"
-            type="text"
-            bind:value={joinAddress}
-            placeholder="host:port"
-            autocomplete="off"
-          />
-          {#if !status?.control_plane}
-            <p class="text-muted">
-              This control plane advertises no address a node can dial (it binds a
-              wildcard without <code>--cluster-advertise</code>): enter the
-              <code>host:port</code> the new node reaches it at.
-            </p>
-          {/if}
+      <div class="form-group">
+        <label for="join-token">2. Paste the token into its stdin</label>
+        <div class="copy-row">
+          <code id="join-token" class="mono block secret">{token.token}</code>
+          <button class="btn btn-cancel" onclick={() => void copy(token.token, 'Token')}>
+            Copy
+          </button>
         </div>
+      </div>
+      <p class="text-muted">
+        The token is deliberately kept off the command line: argv is readable
+        through <code>/proc</code>, lands in shell history, and is logged
+        verbatim by CI and configuration-management tools.
+      </p>
 
-        <div class="form-group">
-          <label for="join-cmd">1. Run this on the new node</label>
-          <div class="copy-row">
-            <code id="join-cmd" class="mono block">{joinCmd}</code>
-            <button
-              class="btn btn-cancel"
-              disabled={joinAddress.trim() === ''}
-              onclick={() => void copy(joinCmd, 'Command')}
-            >
-              Copy
-            </button>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label for="join-token">2. Paste the token into its stdin</label>
-          <div class="copy-row">
-            <code id="join-token" class="mono block secret">{token.token}</code>
-            <button class="btn btn-cancel" onclick={() => void copy(token.token, 'Token')}>
-              Copy
-            </button>
-          </div>
-        </div>
-        <p class="text-muted">
-          The token is deliberately kept off the command line: argv is readable
-          through <code>/proc</code>, lands in shell history, and is logged
-          verbatim by CI and configuration-management tools.
-        </p>
-
-        <div class="form-actions">
-          <button class="btn btn-primary" onclick={closeMint}>Done</button>
-        </div>
-      {/if}
-    </div>
-  </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" onclick={closeMint}>Done</button>
+      </div>
+    {/if}
+  </Modal>
 {/if}
 
 {#if status && breakGlassActive(status)}
@@ -1057,7 +1065,7 @@
 
 {#if confirmLeave}
   <ConfirmDialog
-    title="Leave the fleet?"
+    title="Leave Fleet"
     message="This node stops receiving configuration and certificate keys from the control plane and keeps only what it already has. Its fleet identity is wiped, so rejoining needs a new join token."
     confirmLabel="Leave"
     onconfirm={() => void leaveFleet()}
@@ -1152,24 +1160,13 @@
     display: block;
     margin-bottom: 0.5rem;
   }
-  .page {
-    padding: 1.5rem;
-  }
-  .page-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 1rem;
-    margin-bottom: 1.25rem;
-  }
-  h1 {
-    margin: 0 0 0.25rem;
-    font-size: 1.5rem;
-  }
   .subtitle,
   .muted {
     color: var(--color-text-muted);
     margin: 0;
+  }
+  .subtitle {
+    margin-top: var(--space-1);
   }
   .error-text {
     color: var(--color-red);

@@ -113,7 +113,9 @@ message VerdictPush {
 // and propagated to the downstream request on a cache hit.
 message ForwardAuthHeader {
   string name = 1;
-  string value = 2;
+  // Bytes, not string: a header value may hold obs-text such as a
+  // UTF-8 display name.
+  bytes value = 2;
 }
 
 message BreakerQuery { string route_id = 1; string backend = 2; }

@@ -36,6 +36,10 @@
   import { managedDeleteHint, managedEditHint } from '../lib/managed-by';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
+  import Icon from '../components/Icon.svelte';
+  import SortHeader from '../components/SortHeader.svelte';
+  import { sortedByKey, type SortKey } from '../lib/sort';
+  import Modal from '../components/Modal.svelte';
 
   let backends: BackendResponse[] = $state([]);
   // The routes and streams each backend serves (Story 12.10 D-j), joined
@@ -98,8 +102,17 @@
 
   // Search and sort state
   let searchQuery = $state('');
+  let groupFilter = $state('');
   let sortColumn = $state('');
   let sortDirection: 'asc' | 'desc' = $state('asc');
+
+  /** What each sortable column orders the backends by. */
+  const BACKEND_SORT_KEYS: Partial<Record<string, (backend: BackendResponse) => SortKey>> = {
+    name: (b) => (b.name ?? '').toLowerCase(),
+    group: (b) => (b.group_name ?? '').toLowerCase(),
+    address: (b) => b.address.toLowerCase(),
+    health: (b) => b.health_status,
+  };
 
   function toggleSort(col: string) {
     if (sortColumn === col) {
@@ -120,23 +133,19 @@
         b.address.toLowerCase().includes(q)
       );
     }
-    if (sortColumn) {
-      result = [...result].sort((a, b) => {
-        let va: string | number = '';
-        let vb: string | number = '';
-        switch (sortColumn) {
-          case 'name': va = (a.name ?? '').toLowerCase(); vb = (b.name ?? '').toLowerCase(); break;
-          case 'group': va = (a.group_name ?? '').toLowerCase(); vb = (b.group_name ?? '').toLowerCase(); break;
-          case 'address': va = a.address.toLowerCase(); vb = b.address.toLowerCase(); break;
-          case 'health': va = a.health_status; vb = b.health_status; break;
-        }
-        if (va < vb) return sortDirection === 'asc' ? -1 : 1;
-        if (va > vb) return sortDirection === 'asc' ? 1 : -1;
-        return 0;
-      });
+    if (groupFilter === '_none') {
+      result = result.filter((b) => !b.group_name);
+    } else if (groupFilter !== '') {
+      result = result.filter((b) => b.group_name === groupFilter);
     }
+    const keyOf = BACKEND_SORT_KEYS[sortColumn];
+    if (keyOf) result = sortedByKey(result, keyOf, sortDirection);
     return result;
   });
+
+  const availableGroups: string[] = $derived(
+    [...new Set(backends.map((b) => b.group_name).filter((g) => g !== ''))].sort(),
+  );
 
   function validateAddress(value: string): string {
     const check = validateBackendAddress(value);
@@ -164,13 +173,17 @@
     if (checksBlockedBy !== '') formHealthCheckEnabled = false;
   });
 
-  function usageTitle(u: BackendUsage | undefined): string {
-    const routeCount = u?.routes.length ?? 0;
-    const streamCount = new Set((u?.streams ?? []).map((l) => l.stream.id)).size;
-    return `${routeCount} route${routeCount === 1 ? '' : 's'}, ${streamCount} stream${streamCount === 1 ? '' : 's'}`;
+  /** The kinds of user a backend has, a kind it has none of left out. */
+  function usageTitle(u: BackendUsage): string {
+    const routeCount = u.routes.length;
+    const streamCount = new Set(u.streams.map((l) => l.stream.id)).size;
+    const parts = [];
+    if (routeCount > 0) parts.push(`${routeCount} route${routeCount === 1 ? '' : 's'}`);
+    if (streamCount > 0) parts.push(`${streamCount} stream${streamCount === 1 ? '' : 's'}`);
+    return parts.join(', ');
   }
 
-  /** Each stream once, with how it links the backend. */
+  /** Each link of a stream to the backend, with how it links it. */
   function streamLinks(u: BackendUsage): { name: string; how: string }[] {
     return u.streams.map((l) => ({
       name: l.stream.name,
@@ -179,6 +192,15 @@
         .join(', '),
     }));
   }
+
+  // The users of a backend open in a row of their own under it, from the
+  // "Used by" column to the end of the table, so the list never widens
+  // the columns.
+  let usageExpanded: Record<string, boolean> = $state({});
+  let headerRow: HTMLTableRowElement | undefined = $state();
+  let usedByHeader: HTMLTableCellElement | undefined = $state();
+  const columnsBeforeUsage = $derived(usedByHeader?.cellIndex ?? 0);
+  const columnsFromUsage = $derived((headerRow?.cells.length ?? 1) - columnsBeforeUsage);
 
   function validate(): string {
     const addrErr = validateAddress(formAddress);
@@ -546,7 +568,7 @@
   <div class="page-header">
     <h1>Backends</h1>
     {#if $canWrite}
-      <button class="btn btn-primary" onclick={openCreateForm}>Add Backend</button>
+      <button class="btn btn-primary" onclick={openCreateForm}>+ New Backend</button>
     {/if}
   </div>
 
@@ -560,40 +582,43 @@
     <div class="empty-state">
       <p>No backends configured yet.</p>
       {#if $canWrite}
-        <button class="btn btn-primary" onclick={openCreateForm}>Add your first backend</button>
+        <button class="btn btn-primary" onclick={openCreateForm}>Create your first backend</button>
       {/if}
     </div>
   {:else}
     <div class="filter-bar">
-      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by name, group, or address..." />
+      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by name, group, or address..." aria-label="Search backends" />
+      {#if availableGroups.length > 0}
+        <select class="group-filter" bind:value={groupFilter} aria-label="Filter by group">
+          <option value="">All groups</option>
+          <option value="_none">Ungrouped</option>
+          {#each availableGroups as g (g)}
+            <option value={g}>{g}</option>
+          {/each}
+        </select>
+      {/if}
     </div>
     <div class="table-wrapper">
       <table>
         <thead>
-          <tr>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('name')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('name'); }}>
-              Name {sortColumn === 'name' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('group')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('group'); }}>
-              Group {sortColumn === 'group' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('address')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('address'); }}>
-              Address {sortColumn === 'address' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
-            <th class="sortable" tabindex="0" role="button" onclick={() => toggleSort('health')} onkeydown={(e) => { if (e.key === 'Enter') toggleSort('health'); }}>
-              Health {sortColumn === 'health' ? (sortDirection === 'asc' ? '\u2191' : '\u2193') : ''}
-            </th>
+          <tr bind:this={headerRow}>
+            <SortHeader column="name" label="Name" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="group" label="Group" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="address" label="Address" {sortColumn} {sortDirection} onsort={toggleSort} />
+            <SortHeader column="health" label="Health" {sortColumn} {sortDirection} onsort={toggleSort} />
             <th>Weight</th>
             <th>Health Check</th>
             <th>TLS</th>
-            <th>Used by</th>
+            <th bind:this={usedByHeader}>Used by</th>
             <th>Connections</th>
             <th>EWMA</th>
-            <th></th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
-        <tbody>
-          {#each filteredBackends as b (b.id)}
+        {#each filteredBackends as b (b.id)}
+          {@const u = usage[b.id]}
+          {@const expanded = !!usageExpanded[b.id]}
+          <tbody class="backend-group">
             <tr>
               <td>
                 {b.name || '-'}
@@ -631,52 +656,86 @@
                 {/if}
               </td>
               <td class="used-by">
-                {#if usage[b.id]}
-                  {@const u = usage[b.id]}
-                  <details>
-                    <summary aria-label="Used by {b.name || b.address}: {usageTitle(u)}">{usageTitle(u)}</summary>
-                    <ul class="usage-list">
-                      {#each u.routes as r (r.id)}
-                        <li><a href="#/routes">{r.hostname}</a> <span class="text-muted">route</span></li>
-                      {/each}
-                      {#each streamLinks(u) as link, i (i)}
-                        <li><a href="#/streams">{link.name}</a> <span class="text-muted">stream, {link.how}</span></li>
-                      {/each}
-                    </ul>
-                  </details>
+                {#if u}
+                  <button
+                    type="button"
+                    class="usage-toggle"
+                    aria-expanded={expanded}
+                    aria-controls="usage-{b.id}"
+                    aria-label="Used by {b.name || b.address}: {usageTitle(u)}"
+                    onclick={() => (usageExpanded[b.id] = !expanded)}
+                  >
+                    <span class="chevron" class:open={expanded}><Icon name="chevron-right" size={12} strokeWidth={2.5} /></span>
+                    {usageTitle(u)}
+                  </button>
                 {:else}
                   <span class="text-muted">-</span>
                 {/if}
               </td>
               <td class="mono">{b.active_connections}</td>
               <td class="mono">{b.ewma_score_us > 0 ? `${(b.ewma_score_us / 1000).toFixed(1)}ms` : '-'}</td>
-              <td class="actions">
-                {#if $canWrite}
-                  <button
-                    class="btn-icon"
-                    onclick={() => openEditForm(b)}
-                    title={b.managed_by ? managedEditHint(b.managed_by) : 'Edit'}
-                    aria-label="Edit {b.name || b.address}"
-                    disabled={!!b.managed_by}
-                  >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html editIcon}
-                  </button>
-                  <button
-                    class="btn-icon btn-icon-danger"
-                    onclick={() => openDeleteDialog(b)}
-                    title={b.managed_by ? managedDeleteHint(b.managed_by) : 'Delete'}
-                    aria-label="Delete {b.name || b.address}"
-                    disabled={!!b.managed_by}
-                  >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html trashIcon}
-                  </button>
-                {/if}
+              <td class="col-actions">
+                <div class="row-actions">
+                  {#if $canWrite}
+                    <button
+                      class="btn-icon"
+                      onclick={() => openEditForm(b)}
+                      title={b.managed_by ? managedEditHint(b.managed_by) : 'Edit'}
+                      aria-label="Edit {b.name || b.address}"
+                      disabled={!!b.managed_by}
+                    >
+                      <Icon name="edit" />
+                    </button>
+                    <button
+                      class="btn-icon btn-icon-danger"
+                      onclick={() => openDeleteDialog(b)}
+                      title={b.managed_by ? managedDeleteHint(b.managed_by) : 'Delete'}
+                      aria-label="Delete {b.name || b.address}"
+                      disabled={!!b.managed_by}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  {/if}
+                </div>
               </td>
             </tr>
-          {/each}
-        </tbody>
+            {#if u}
+              <tr class="usage-row">
+                {#if columnsBeforeUsage > 0}
+                  <td colspan={columnsBeforeUsage}></td>
+                {/if}
+                <td colspan={columnsFromUsage}>
+                  <div id="usage-{b.id}" class="usage-panel" class:open={expanded} inert={!expanded} data-testid="usage-panel">
+                    <div class="usage-clip">
+                      <div class="usage-content">
+                        {#if u.routes.length > 0}
+                          <div class="usage-group">
+                            <span class="usage-label">Routes</span>
+                            <ul>
+                              {#each u.routes as r (r.id)}
+                                <li><a href="#/routes">{r.hostname}</a></li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                        {#if u.streams.length > 0}
+                          <div class="usage-group">
+                            <span class="usage-label">Streams</span>
+                            <ul>
+                              {#each streamLinks(u) as link, i (i)}
+                                <li><a href="#/streams">{link.name}</a> <span class="text-muted">{link.how}</span></li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                      </div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            {/if}
+          </tbody>
+        {/each}
       </table>
     </div>
   {/if}
@@ -692,199 +751,183 @@
   {/if}
 
   {#if showForm}
-    <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showForm = false; }}>
-      <div class="modal">
-        <h2>{editingBackend ? 'Edit Backend' : 'Add Backend'}</h2>
+    <Modal title={editingBackend ? 'Edit Backend' : 'New Backend'} onrequestclose={() => (showForm = false)}>
+      {#if formError}
+        <div class="form-error">{formError}</div>
+      {/if}
 
-        {#if formError}
-          <div class="form-error">{formError}</div>
-        {/if}
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="backend-name">Name</label>
-            <input id="backend-name" type="text" bind:value={formName} placeholder="e.g. web-server-01, wazuh-node" />
-          </div>
-          <div class="form-group">
-            <label for="backend-group">Group</label>
-            <input id="backend-group" type="text" bind:value={formGroupName} placeholder="e.g. kubernetes, production, dmz" />
-          </div>
-        </div>
-
+      <div class="form-row">
         <div class="form-group">
-          <label for="backend-address">Address <span class="required">*</span></label>
-          <input id="backend-address" type="text" bind:value={formAddress} placeholder="10.0.0.1:8080" onblur={handleAddressBlur} oninput={handleAddressBlur} />
-          <span class="hint">host:port, or a host with no port for a port-range stream, which forwards each listen port to the same port of its backends.</span>
-          {#if addressError}
-            <span class="field-error">{addressError}</span>
-          {/if}
+          <label for="backend-name">Name</label>
+          <input id="backend-name" type="text" bind:value={formName} placeholder="e.g. web-server-01, wazuh-node" />
         </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="backend-weight">Weight</label>
-            <input id="backend-weight" type="number" bind:value={formWeight} min={BACKEND_WEIGHT_MIN} max={BACKEND_WEIGHT_MAX} onblur={handleWeightBlur} oninput={handleWeightBlur} />
-            {#if weightError}<span class="field-error">{weightError}</span>{/if}
-          </div>
-          <div class="form-group">
-            <label for="backend-healthcheck-interval">Health Check Interval (s)</label>
-            <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder="Default (Settings)" onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
-            {#if hcIntervalError}<span class="field-error">{hcIntervalError}</span>{/if}
-          </div>
-        </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="backend-healthcheck-kind">Health Check Type</label>
-            <select id="backend-healthcheck-kind" bind:value={formHealthCheckKind}>
-              <option value="tcp_connect">TCP connect</option>
-              <option value="http">HTTP GET (HTTP routes only)</option>
-              <option value="tcp_template">TCP protocol template</option>
-              <option value="tcp_send_expect">TCP send/expect (custom bytes)</option>
-            </select>
-          </div>
-          {#if formHealthCheckKind === 'http'}
-            <div class="form-group">
-              <label for="backend-healthcheck-path">Health Check Path <span class="required">*</span></label>
-              <input id="backend-healthcheck-path" type="text" bind:value={formHealthCheckPath} placeholder="/healthz" onblur={handleHcPathBlur} oninput={handleHcPathBlur} />
-              {#if hcPathError}<span class="field-error">{hcPathError}</span>{/if}
-            </div>
-          {:else if formHealthCheckKind === 'tcp_template'}
-            <div class="form-group">
-              <label for="backend-healthcheck-template">Template</label>
-              <select id="backend-healthcheck-template" bind:value={formTemplate}>
-                {#each TCP_CHECK_TEMPLATES as template (template.name)}
-                  <option value={template.name}>{template.name}</option>
-                {/each}
-              </select>
-            </div>
-          {/if}
-        </div>
-
-        {#if formHealthCheckKind === 'tcp_template' && selectedTemplate}
-          <div class="template-bytes" data-testid="template-bytes">
-            <p class="hint">{selectedTemplate.summary}</p>
-            <p class="hint">
-              Sends {#if selectedTemplate.send}<code>{selectedTemplate.send.shown}</code>{:else}nothing{/if};
-              expects {describeAnswers(selectedTemplate)}.
-            </p>
-          </div>
-        {/if}
-
-        {#if formHealthCheckKind === 'tcp_send_expect'}
-          <fieldset class="exchange">
-            <legend>Send/expect exchange (plaintext TCP)</legend>
-            <div class="form-row">
-              <div class="form-group">
-                <label for="backend-healthcheck-send">Send</label>
-                <input id="backend-healthcheck-send" type="text" class="mono" bind:value={formSend} placeholder={formSendEncoding === 'hex' ? '0000000804d2162f' : 'PING\\r\\n'} />
-              </div>
-              <div class="form-group encoding">
-                <label for="backend-healthcheck-send-encoding">Send as</label>
-                <select id="backend-healthcheck-send-encoding" bind:value={formSendEncoding}>
-                  <option value="text">Text</option>
-                  <option value="hex">Hex</option>
-                </select>
-              </div>
-            </div>
-            <span class="hint">
-              Leave empty to send nothing. Text takes the escapes \r, \n, \t and \\; use hex for any
-              other byte. At most {SEND_MAX_BYTES} bytes. Never put a credential here: it is stored in
-              clear and shown to every operator.
-            </span>
-
-            <p class="exchange-label">Healthy when the backend answers, any of (at most {EXPECT_MAX_ALTERNATIVES}, {EXPECT_MAX_BYTES} bytes each):</p>
-            {#each formExpect as answer, index (index)}
-              <div class="answer-row">
-                <select aria-label="Answer {index + 1} match" bind:value={answer.match}>
-                  <option value="prefix">starts with</option>
-                  <option value="contains">contains</option>
-                </select>
-                <input type="text" class="mono" aria-label="Answer {index + 1} bytes" bind:value={answer.value} />
-                <select aria-label="Answer {index + 1} encoding" bind:value={answer.encoding}>
-                  <option value="text">Text</option>
-                  <option value="hex">Hex</option>
-                </select>
-                <button type="button" class="link-btn" aria-label="Remove answer {index + 1}" disabled={formExpect.length === 1} onclick={() => { formExpect = formExpect.filter((_, i) => i !== index); }}>Remove</button>
-              </div>
-            {/each}
-            <button type="button" class="btn btn-secondary" disabled={formExpect.length >= EXPECT_MAX_ALTERNATIVES} onclick={() => { formExpect = [...formExpect, newExpectDraft()]; }}>Add an answer</button>
-          </fieldset>
-        {/if}
-
-        {#if formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect'}
-          <div class="form-group">
-            <label for="backend-healthcheck-timeout">Probe Timeout (ms)</label>
-            <input id="backend-healthcheck-timeout" type="number" bind:value={formProbeTimeout} min={PROBE_TIMEOUT_MS_MIN} max={PROBE_TIMEOUT_MS_MAX} placeholder="Default ({PROBE_TIMEOUT_MS_DEFAULT})" />
-            <span class="hint">Connect, send and read within this deadline, {PROBE_TIMEOUT_MS_MIN} to {PROBE_TIMEOUT_MS_MAX} ms.</span>
-          </div>
-        {/if}
-
-        <div class="checkbox-row">
-          <label class="checkbox-item" title={checksBlockedBy || undefined}>
-            <input type="checkbox" bind:checked={formHealthCheckEnabled} disabled={checksBlockedBy !== ''} />
-            Health check enabled
-          </label>
-          <label class="checkbox-item">
-            <input type="checkbox" bind:checked={formTlsUpstream} />
-            TLS upstream (HTTP routes only; streams ignore it)
-          </label>
-          <label class="checkbox-item">
-            <input type="checkbox" bind:checked={formH2Upstream} />
-            HTTP/2 upstream (h2c for plaintext, ALPN h2 for TLS; HTTP routes only; streams ignore it)
-          </label>
-        </div>
-
-        {#if checksBlockedBy}
-          <p class="hint checks-blocked" role="note">{checksBlockedBy}</p>
-        {/if}
-
-        {#if formTlsUpstream}
-          <div class="form-group">
-            <label class="checkbox-item">
-              <input type="checkbox" bind:checked={formTlsSkipVerify} />
-              Skip TLS verification (self-signed certificates; HTTP routes only; streams ignore it)
-            </label>
-          </div>
-          <div class="form-group">
-            <label for="form-tls-sni">TLS SNI override (HTTP routes only; streams ignore it)</label>
-            <input id="form-tls-sni" type="text" bind:value={formTlsSni} placeholder="Leave empty to use route hostname" />
-            <span class="hint">Override the server name sent during TLS handshake to the backend</span>
-          </div>
-        {/if}
-
-        <div class="form-actions">
-          <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
-          <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
-            {formSubmitting ? 'Saving...' : editingBackend ? 'Update' : 'Create'}
-          </button>
+        <div class="form-group">
+          <label for="backend-group">Group</label>
+          <input id="backend-group" type="text" bind:value={formGroupName} placeholder="e.g. kubernetes, production, dmz" />
         </div>
       </div>
-    </div>
+
+      <div class="form-group">
+        <label for="backend-address">Address <span class="required">*</span></label>
+        <input id="backend-address" type="text" bind:value={formAddress} placeholder="10.0.0.1:8080" onblur={handleAddressBlur} oninput={handleAddressBlur} />
+        <span class="hint">host:port, or a host with no port for a port-range stream, which forwards each listen port to the same port of its backends.</span>
+        {#if addressError}
+          <span class="field-error">{addressError}</span>
+        {/if}
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="backend-weight">Weight</label>
+          <input id="backend-weight" type="number" bind:value={formWeight} min={BACKEND_WEIGHT_MIN} max={BACKEND_WEIGHT_MAX} onblur={handleWeightBlur} oninput={handleWeightBlur} />
+          {#if weightError}<span class="field-error">{weightError}</span>{/if}
+        </div>
+        <div class="form-group">
+          <label for="backend-healthcheck-interval">Health Check Interval (s)</label>
+          <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder="Default (Settings)" onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
+          {#if hcIntervalError}<span class="field-error">{hcIntervalError}</span>{/if}
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="backend-healthcheck-kind">Health Check Type</label>
+          <select id="backend-healthcheck-kind" bind:value={formHealthCheckKind}>
+            <option value="tcp_connect">TCP connect</option>
+            <option value="http">HTTP GET (HTTP routes only)</option>
+            <option value="tcp_template">TCP protocol template</option>
+            <option value="tcp_send_expect">TCP send/expect (custom bytes)</option>
+          </select>
+        </div>
+        {#if formHealthCheckKind === 'http'}
+          <div class="form-group">
+            <label for="backend-healthcheck-path">Health Check Path <span class="required">*</span></label>
+            <input id="backend-healthcheck-path" type="text" bind:value={formHealthCheckPath} placeholder="/healthz" onblur={handleHcPathBlur} oninput={handleHcPathBlur} />
+            {#if hcPathError}<span class="field-error">{hcPathError}</span>{/if}
+          </div>
+        {:else if formHealthCheckKind === 'tcp_template'}
+          <div class="form-group">
+            <label for="backend-healthcheck-template">Template</label>
+            <select id="backend-healthcheck-template" bind:value={formTemplate}>
+              {#each TCP_CHECK_TEMPLATES as template (template.name)}
+                <option value={template.name}>{template.name}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
+      </div>
+
+      {#if formHealthCheckKind === 'tcp_template' && selectedTemplate}
+        <div class="template-bytes" data-testid="template-bytes">
+          <p class="hint">{selectedTemplate.summary}</p>
+          <p class="hint">
+            Sends {#if selectedTemplate.send}<code>{selectedTemplate.send.shown}</code>{:else}nothing{/if};
+            expects {describeAnswers(selectedTemplate)}.
+          </p>
+        </div>
+      {/if}
+
+      {#if formHealthCheckKind === 'tcp_send_expect'}
+        <fieldset class="exchange">
+          <legend>Send/expect exchange (plaintext TCP)</legend>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="backend-healthcheck-send">Send</label>
+              <input id="backend-healthcheck-send" type="text" class="mono" bind:value={formSend} placeholder={formSendEncoding === 'hex' ? '0000000804d2162f' : 'PING\\r\\n'} />
+            </div>
+            <div class="form-group encoding">
+              <label for="backend-healthcheck-send-encoding">Send as</label>
+              <select id="backend-healthcheck-send-encoding" bind:value={formSendEncoding}>
+                <option value="text">Text</option>
+                <option value="hex">Hex</option>
+              </select>
+            </div>
+          </div>
+          <span class="hint">
+            Leave empty to send nothing. Text takes the escapes \r, \n, \t and \\; use hex for any
+            other byte. At most {SEND_MAX_BYTES} bytes. Never put a credential here: it is stored in
+            clear and shown to every operator.
+          </span>
+
+          <p class="exchange-label">Healthy when the backend answers, any of (at most {EXPECT_MAX_ALTERNATIVES}, {EXPECT_MAX_BYTES} bytes each):</p>
+          {#each formExpect as answer, index (index)}
+            <div class="answer-row">
+              <select aria-label="Answer {index + 1} match" bind:value={answer.match}>
+                <option value="prefix">starts with</option>
+                <option value="contains">contains</option>
+              </select>
+              <input type="text" class="mono" aria-label="Answer {index + 1} bytes" bind:value={answer.value} />
+              <select aria-label="Answer {index + 1} encoding" bind:value={answer.encoding}>
+                <option value="text">Text</option>
+                <option value="hex">Hex</option>
+              </select>
+              <button type="button" class="link-btn" aria-label="Remove answer {index + 1}" disabled={formExpect.length === 1} onclick={() => { formExpect = formExpect.filter((_, i) => i !== index); }}>Remove</button>
+            </div>
+          {/each}
+          <button type="button" class="btn btn-secondary" disabled={formExpect.length >= EXPECT_MAX_ALTERNATIVES} onclick={() => { formExpect = [...formExpect, newExpectDraft()]; }}>Add an answer</button>
+        </fieldset>
+      {/if}
+
+      {#if formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect'}
+        <div class="form-group">
+          <label for="backend-healthcheck-timeout">Probe Timeout (ms)</label>
+          <input id="backend-healthcheck-timeout" type="number" bind:value={formProbeTimeout} min={PROBE_TIMEOUT_MS_MIN} max={PROBE_TIMEOUT_MS_MAX} placeholder="Default ({PROBE_TIMEOUT_MS_DEFAULT})" />
+          <span class="hint">Connect, send and read within this deadline, {PROBE_TIMEOUT_MS_MIN} to {PROBE_TIMEOUT_MS_MAX} ms.</span>
+        </div>
+      {/if}
+
+      <div class="checkbox-row">
+        <label class="checkbox-item" title={checksBlockedBy || undefined}>
+          <input type="checkbox" bind:checked={formHealthCheckEnabled} disabled={checksBlockedBy !== ''} />
+          Health check enabled
+        </label>
+        <label class="checkbox-item">
+          <input type="checkbox" bind:checked={formTlsUpstream} />
+          TLS upstream (HTTP routes only; streams ignore it)
+        </label>
+        <label class="checkbox-item">
+          <input type="checkbox" bind:checked={formH2Upstream} />
+          HTTP/2 upstream (h2c for plaintext, ALPN h2 for TLS; HTTP routes only; streams ignore it)
+        </label>
+      </div>
+
+      {#if checksBlockedBy}
+        <p class="hint checks-blocked" role="note">{checksBlockedBy}</p>
+      {/if}
+
+      {#if formTlsUpstream}
+        <div class="form-group">
+          <label class="checkbox-item">
+            <input type="checkbox" bind:checked={formTlsSkipVerify} />
+            Skip TLS verification (self-signed certificates; HTTP routes only; streams ignore it)
+          </label>
+        </div>
+        <div class="form-group">
+          <label for="form-tls-sni">TLS SNI override (HTTP routes only; streams ignore it)</label>
+          <input id="form-tls-sni" type="text" bind:value={formTlsSni} placeholder="Leave empty to use route hostname" />
+          <span class="hint">Override the server name sent during TLS handshake to the backend</span>
+        </div>
+      {/if}
+
+      <div class="form-actions">
+        <button class="btn btn-cancel" onclick={() => (showForm = false)}>Cancel</button>
+        <button class="btn btn-primary" onclick={handleSubmit} disabled={formSubmitting}>
+          {formSubmitting ? 'Saving...' : editingBackend ? 'Update' : 'Create'}
+        </button>
+      </div>
+    </Modal>
   {/if}
 </div>
-
-<script lang="ts" module>
-  const editIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-</script>
 
 <style>
   .backends-page { max-width: none; }
   .badge-lifecycle { display: inline-block; margin-left: var(--space-1); padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-orange-subtle); color: var(--color-orange-text); }
   .badge-on { display: inline-block; padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-green-subtle); color: var(--color-green-text); }
   .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-  .filter-bar { margin-bottom: var(--space-4); }
-  .search-input { width: 100%; max-width: 400px; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg-input); color: var(--color-text); font-size: var(--text-md); }
-  .search-input:focus { outline: none; border-color: var(--color-primary); box-shadow: 0 0 0 3px var(--color-primary-subtle); }
-  .sortable { cursor: pointer; user-select: none; }
-  .sortable:hover { color: var(--color-text-heading); }
   .checkbox-row { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-6); margin-top: var(--space-2); margin-bottom: var(--space-4); }
   .checkbox-row .checkbox-item { white-space: nowrap; }
   /* A managed row keeps its action buttons visible but inert, so the
      operator reads the tooltip instead of wondering where Edit went. */
-  .btn-icon:disabled { opacity: 0.4; cursor: not-allowed; }
-  .btn-icon:disabled:hover { background: none; color: var(--color-text-muted); }
   .template-bytes { margin-bottom: var(--space-4); }
   .template-bytes code { font-family: var(--font-mono, monospace); }
   .exchange { border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); margin: 0 0 var(--space-4); }
@@ -893,7 +936,28 @@
   .exchange-label { margin: var(--space-3) 0 var(--space-2); font-size: var(--text-sm); }
   .answer-row { display: flex; gap: var(--space-2); align-items: center; margin-bottom: var(--space-2); }
   .answer-row input { flex: 1; min-width: 0; }
-  .used-by summary { cursor: pointer; white-space: nowrap; }
-  .usage-list { margin: var(--space-1) 0 0; padding-left: var(--space-4); font-size: var(--text-sm); }
+  /* One tbody per backend, its usage row included: the separator and the
+     hover belong to the pair, never between a backend and its users. */
+  .backend-group td { border-bottom: none; }
+  .backend-group + .backend-group { border-top: 1px solid var(--color-border-subtle); }
+  .backend-group:hover td { background: var(--color-bg-hover); }
+  .usage-toggle { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0; border: none; background: none; color: inherit; font: inherit; white-space: nowrap; cursor: pointer; }
+  .usage-toggle:hover { color: var(--color-primary); }
+  .usage-toggle:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; border-radius: var(--radius-sm); }
+  .chevron { display: inline-flex; flex: none; transition: transform var(--transition-base); }
+  .chevron.open { transform: rotate(90deg); }
+  .usage-row td { padding: 0; }
+  /* Rows animate from 0fr to 1fr: the panel opens to its content's
+     height, whatever it is, without measuring it. */
+  .usage-panel { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--transition-base); }
+  .usage-panel.open { grid-template-rows: 1fr; }
+  .usage-clip { min-height: 0; overflow: hidden; }
+  /* `width: 0; min-width: 100%` fills the cell without counting in the
+     table's column sizing: the list wraps in the space the columns
+     already have instead of widening them. */
+  .usage-content { display: flex; flex-direction: column; gap: var(--space-2); width: 0; min-width: 100%; box-sizing: border-box; padding: 0 var(--space-4) var(--space-3); }
+  .usage-group { display: flex; align-items: baseline; gap: var(--space-3); }
+  .usage-label { flex: none; min-width: 4.5rem; font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--color-text-muted); }
+  .usage-group ul { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-width: 0; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); overflow-wrap: anywhere; }
   .checks-blocked { margin-top: 0; }
 </style>

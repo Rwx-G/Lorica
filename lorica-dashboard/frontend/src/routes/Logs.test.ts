@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
 import { get } from 'svelte/store';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -534,5 +534,60 @@ describe('Logs page live tail and stored reads', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(pathsOnScreen()).toEqual(['/failed']);
+  });
+});
+
+describe('Logs page header, on either table', () => {
+  beforeEach(() => {
+    localStorage.setItem('lorica-logs-autorefresh', 'false');
+    auth.set({ status: 'authenticated', username: 'user01', role: 'operator' });
+  });
+
+  const actions = () => {
+    const header = within(document.querySelector('.page-header') as HTMLElement);
+    return ['Refresh', 'Export', 'Clear'].filter((name) => header.queryByRole('button', { name }) !== null);
+  };
+
+  it('offers the same actions on the stream table as on the HTTP table, acting on the stream log', async () => {
+    const clear = vi.spyOn(api, 'clearStreamLogs').mockResolvedValue({ data: { message: 'ok' } });
+    hash.set('/logs');
+    render(Logs);
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalled());
+    expect(actions()).toEqual(['Refresh', 'Export', 'Clear']);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Streams' }));
+    await waitFor(() => expect(getStreamLogs).toHaveBeenCalledTimes(1));
+    expect(actions()).toEqual(['Refresh', 'Export', 'Clear']);
+    expect(await screen.findByText(/^Last update:/)).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(getStreamLogs).toHaveBeenCalledTimes(2));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    expect(screen.getByText('The rows matching the filters below, oldest first.')).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear Stream Logs' })).getByRole('button', { name: 'Clear' }));
+    expect(clear).toHaveBeenCalled();
+  });
+
+  it('offers Clear on the stream table to an Operator and not to a Viewer', async () => {
+    auth.set({ status: 'authenticated', username: 'user01', role: 'viewer' });
+    hash.set(streamLogsHref('pg-id').slice(1));
+    render(Logs);
+    await waitFor(() => expect(getStreamLogs).toHaveBeenCalled());
+    expect(actions()).toEqual(['Refresh', 'Export']);
+  });
+
+  it("drops Export and Clear while the stream table shows a follower's rows", async () => {
+    vi.spyOn(api, 'getFleetStreamLogs').mockResolvedValue({ data: { node: 'node-b', entries: [] } });
+    clusterStatus.set(controlPlane());
+    hash.set(streamLogsHref('pg-id').slice(1));
+    render(Logs);
+    await screen.findByRole('option', { name: 'edge-02' });
+    expect(actions()).toEqual(['Refresh', 'Export', 'Clear']);
+
+    await fireEvent.change(screen.getByLabelText('Filter by node'), { target: { value: 'node-b' } });
+    await waitFor(() => expect(actions()).toEqual(['Refresh']));
   });
 });

@@ -139,7 +139,7 @@ in_cidr() {
     python3 -c 'import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]) else 1)' "$1" "$2"
 }
 
-# login_as <username> <password> -> echoes "lorica_session=..." or "".
+# login_as <username> <password> -> echoes "__Host-lorica_session=..." or "".
 login_as() {
     local username="$1" password="$2"
     local headers http
@@ -149,7 +149,7 @@ login_as() {
         -H "Content-Type: application/json" \
         -d "{\"username\":\"$username\",\"password\":\"$password\"}")
     if [ "$http" = "200" ]; then
-        grep -i 'Set-Cookie:' "$headers" | grep -o 'lorica_session=[^;]*' | head -1
+        grep -i 'Set-Cookie:' "$headers" | grep -o '__Host-lorica_session=[^;]*' | head -1
     fi
     rm -f "$headers"
 }

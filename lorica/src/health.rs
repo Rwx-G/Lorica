@@ -54,13 +54,7 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// probe, not an end-to-end TLS chain check). The probe target is the
 /// operator-configured backend; the trust boundary is the operator's
 /// network, not the public internet.
-static HEALTH_HTTP_CONNECTOR: Lazy<HttpConnector> = Lazy::new(|| {
-    // The binary installs the provider before anything else runs
-    // (`main`); a unit test has nobody to do it, and the connector's TLS
-    // context needs one.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    HttpConnector::new(None)
-});
+static HEALTH_HTTP_CONNECTOR: Lazy<HttpConnector> = Lazy::new(|| HttpConnector::new(None));
 
 /// How long a checked connection may idle in the connector's pool.
 const HEALTH_HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1245,6 +1239,9 @@ mod tests {
         assert_eq!(result, ProbeResult::Down(ProbeFailure::HttpFailed));
     }
 
+    /// Passed as `wanted`: read the first TLS record whole.
+    const TLS_RECORD: usize = usize::MAX;
+
     /// The first bytes a check of `backend` sends to a listener that
     /// answers nothing.
     async fn first_bytes_of_a_check(mut backend: Backend, wanted: usize) -> Vec<u8> {
@@ -1258,15 +1255,23 @@ mod tests {
             .to_string();
         let read = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("the check connects");
-            let mut bytes = vec![0u8; wanted];
-            let mut filled = 0;
-            while filled < wanted {
-                match socket.read(&mut bytes[filled..]).await {
+            let mut bytes = Vec::new();
+            let mut wanted = wanted;
+            let mut chunk = [0u8; 4096];
+            while bytes.len() < wanted {
+                match socket.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => filled += n,
+                    Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                }
+                // `TLS_RECORD` asks for the whole first TLS record: its
+                // length is in the 5-byte header, and a ClientHello's size
+                // moves with the key shares it carries (an ML-KEM share
+                // alone is over a kilobyte).
+                if wanted == TLS_RECORD && bytes.len() >= 5 {
+                    wanted = 5 + usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
                 }
             }
-            bytes.truncate(filled);
+            bytes.truncate(wanted);
             bytes
         });
         let ProbeTarget::Http(check) = probe_for(&backend) else {
@@ -1289,8 +1294,7 @@ mod tests {
     async fn a_tls_backend_with_an_sni_override_is_checked_with_that_name() {
         let mut backend = backend_checked_by(Some("/healthz"), true);
         backend.tls_sni = Some("internal.example.org".to_string());
-        // A ClientHello fits in the first kilobyte read.
-        let sent = first_bytes_of_a_check(backend, 512).await;
+        let sent = first_bytes_of_a_check(backend, TLS_RECORD).await;
         assert_eq!(sent.first(), Some(&0x16), "a TLS handshake record");
         assert!(
             sent.windows(b"internal.example.org".len())

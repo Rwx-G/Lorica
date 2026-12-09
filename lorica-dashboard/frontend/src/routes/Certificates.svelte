@@ -28,13 +28,16 @@
   import { nodeRole } from '../lib/cluster';
   import {
     adcsErrorMessage,
-    adcsRenewalOffered,
+    adcsIssuanceBlocker,
     adcsRenewOutcome,
     downloadPartRefusal,
     isAdcsFollower,
     type AdcsRenewOutcome,
   } from '../lib/adcs-issuance';
   import { ADCS_NO_ISSUING_CA_HINT, adcsAdoptionBanner } from '../lib/adcs-adoption';
+  import { CERTIFICATE_SOURCE_LABELS } from '../lib/adcs.generated';
+  import Icon from '../components/Icon.svelte';
+  import NewCertificateMenu from '../components/certificates/NewCertificateMenu.svelte';
 
   let certificates: CertificateResponse[] = $state([]);
   let routes: RouteResponse[] = $state([]);
@@ -42,6 +45,16 @@
   let dnsProviders: DnsProviderResponse[] = $state([]);
   let error = $state('');
   let loading = $state(true);
+
+  let searchQuery = $state('');
+  const filteredCertificates: CertificateResponse[] = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return certificates;
+    return certificates.filter((cert) =>
+      [cert.domain, cert.issuer, CERTIFICATE_SOURCE_LABELS[cert.source], ...cert.san_domains, ...cert.san_ips]
+        .some((field) => field.toLowerCase().includes(q)),
+    );
+  });
 
   // Threshold configuration
   let warningDays = $state(30);
@@ -71,13 +84,17 @@
   // follower in a break-glass window regains `canWrite`, but the API
   // refuses every AD CS operation on a follower.
   let adcsState = $state<AdcsAuthorityState | null>(null);
-  let adcsRenewable = $derived(
-    adcsRenewalOffered({
+  // Why AD CS is greyed out in the New Certificate menu, `null` when it
+  // is offered. A renewal is an issuance at the authority, refused under
+  // the same conditions, so the same answer gates "Renew now".
+  let adcsBlocker = $derived(
+    adcsIssuanceBlocker({
       canIssue: $canWriteRole,
       follower: $nodeRole === 'follower',
       state: adcsState,
     }),
   );
+  let adcsRenewable = $derived(adcsBlocker === null);
   let adcsRenewConfirm: CertificateResponse | null = $state(null);
   let adcsRenewResult: { domain: string; outcome: AdcsRenewOutcome } | null = $state(null);
 
@@ -385,15 +402,17 @@
     <div class="header-actions">
       {#if $isSuperAdmin}
         <button class="btn btn-secondary" onclick={() => showThresholdConfig = true} title="Configure expiration thresholds">
-          <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-          {@html gearIcon}
+          <Icon name="settings" />
         </button>
       {/if}
       {#if $canWrite}
-        <button class="btn btn-secondary" onclick={openSelfSigned}>Self-signed</button>
-        <button class="btn btn-acme" onclick={openAcmeForm}>Let's Encrypt</button>
-        <button class="btn btn-secondary" onclick={() => showAdcsForm = true}>AD CS</button>
-        <button class="btn btn-primary" onclick={() => showUploadForm = true}>+ Upload Certificate</button>
+        <NewCertificateMenu
+          {adcsBlocker}
+          onacme={openAcmeForm}
+          onadcs={() => (showAdcsForm = true)}
+          onselfsigned={openSelfSigned}
+          onupload={() => (showUploadForm = true)}
+        />
       {/if}
     </div>
   </div>
@@ -451,23 +470,39 @@
           Renewing {domain} from AD CS did not complete: {outcome.message}
         {/if}
       </span>
-      <button class="btn-dismiss" aria-label="Dismiss" onclick={() => (adcsRenewResult = null)}>&times;</button>
+      <button class="btn-icon btn-icon-sm" aria-label="Dismiss" onclick={() => (adcsRenewResult = null)}><Icon name="x" size={14} /></button>
     </div>
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading certificates...</p>
   {:else if certificates.length === 0}
     <div class="empty-state">
       <p>No certificates configured yet.</p>
-      <p class="text-muted">You can upload a PEM certificate, generate a self-signed certificate for testing, or provision a free Let's Encrypt certificate.</p>
+      <p class="text-muted">You can provision a free Let's Encrypt certificate, issue one from an AD CS authority, generate a self-signed certificate for testing, or upload a PEM certificate.</p>
       {#if $canWrite}
-        <button class="btn btn-primary" onclick={() => showUploadForm = true}>Upload your first certificate</button>
+        <NewCertificateMenu
+          label="Create your first certificate"
+          {adcsBlocker}
+          onacme={openAcmeForm}
+          onadcs={() => (showAdcsForm = true)}
+          onselfsigned={openSelfSigned}
+          onupload={() => (showUploadForm = true)}
+        />
       {/if}
     </div>
   {:else}
+    <div class="filter-bar">
+      <input
+        type="text"
+        class="search-input"
+        bind:value={searchQuery}
+        placeholder="Search by domain, SAN, issuer or source..."
+        aria-label="Search certificates"
+      />
+    </div>
     <CertificateList
-      {certificates}
+      certificates={filteredCertificates}
       {routes}
       {streams}
       {warningDays}
@@ -532,7 +567,7 @@
 
 {#if revertConfirm}
   <ConfirmDialog
-    title="Revert to manual"
+    title="Revert to Manual"
     message={revertMessage(revertConfirm)}
     confirmLabel="Revert to manual"
     confirmStyle="warning"
@@ -543,7 +578,7 @@
 
 {#if pendingDownload}
   <ConfirmDialog
-    title="Download private key"
+    title="Download Private Key"
     message={pendingDownload.part === 'bundle'
       ? `The bundle for ${pendingDownload.cert.domain} includes the private key in plain text. Store the downloaded file in a secure location (encrypted volume or password manager). The download is also audit-logged server-side.`
       : `The private key for ${pendingDownload.cert.domain} is about to leave Lorica in plain text. Store the downloaded file in a secure location (encrypted volume or password manager). The download is also audit-logged server-side.`}
@@ -605,30 +640,9 @@
   />
 {/if}
 
-<script lang="ts" module>
-  const gearIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
-</script>
-
 <style>
   .certs-page {
     max-width: none;
-  }
-
-  .page-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 1.5rem;
-  }
-
-  .page-header h1 {
-    margin: 0;
-  }
-
-  .header-actions {
-    display: flex;
-    gap: 0.5rem;
-    align-items: center;
   }
 
   .text-muted {
@@ -672,55 +686,5 @@
 
   .adcs-renew-result code {
     word-break: break-all;
-  }
-
-  .btn-dismiss {
-    background: none;
-    border: none;
-    color: inherit;
-    font-size: 1.125rem;
-    line-height: 1;
-    padding: 0;
-  }
-
-  .btn {
-    padding: 0.5rem 1rem;
-    border-radius: 0.375rem;
-    font-weight: 500;
-    border: none;
-    font-size: 0.875rem;
-  }
-
-  .btn-primary {
-    background: var(--color-primary);
-    color: white;
-  }
-
-  .btn-primary:hover {
-    background: var(--color-primary-hover);
-  }
-
-  .btn-secondary {
-    background: var(--color-bg-input);
-    color: var(--color-text);
-  }
-
-  .btn-secondary:hover {
-    background: var(--color-bg-hover);
-  }
-
-  .btn-acme {
-    padding: 0.5rem 1rem;
-    border-radius: var(--radius-md);
-    font-weight: 500;
-    border: 1px solid var(--color-green);
-    background: var(--color-green-subtle);
-    color: var(--color-green);
-    font-size: var(--text-md);
-    cursor: pointer;
-    transition: background-color var(--transition-fast);
-  }
-  .btn-acme:hover {
-    opacity: 0.85;
   }
 </style>

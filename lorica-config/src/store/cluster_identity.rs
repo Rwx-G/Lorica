@@ -8,8 +8,8 @@
 //! key therefore rotates the token key too, which invalidates every
 //! outstanding join token - the right outcome for a key event.
 
+use aws_lc_rs::rand::SecureRandom;
 use chrono::Utc;
-use ring::rand::SecureRandom;
 use rusqlite::{params, OptionalExtension};
 
 use super::row_helpers::parse_datetime;
@@ -193,7 +193,7 @@ impl ConfigStore {
             Some(ciphertext) => self.decrypt_bytes(&ciphertext)?,
             None => {
                 let mut fresh = [0u8; TOKEN_HMAC_KEY_LEN];
-                ring::rand::SystemRandom::new()
+                aws_lc_rs::rand::SystemRandom::new()
                     .fill(&mut fresh)
                     .map_err(|_| ConfigError::Validation("token key generation failed".into()))?;
                 let ciphertext = self.encrypt_bytes(&fresh)?;

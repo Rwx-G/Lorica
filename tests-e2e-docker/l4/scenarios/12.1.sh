@@ -64,6 +64,15 @@ l4l_echo() {
     l4_client python3 -c "$L4L_ECHO" "$L4L_STREAM_PORT" | tr -d '\r'
 }
 
+# On the scenario's exit: the 1.10.7 container goes, and the node comes
+# back if the scenario ended while it was stopped, so a failure here
+# leaves the next scenario of the profile a node to run against.
+l4l_restore() {
+    l4l_baseline rm -sf "$L4L_BASELINE" >/dev/null 2>&1 || true
+    if [ -z "$(l4_compose ps -q --status running "$L4_NODE" 2>/dev/null)" ]; then
+        l4s_restart_node
+    fi
+}
 # Wait until the API on l4-node answers, whichever binary serves it.
 l4l_wait_api() {
     local service="$1" i
@@ -88,7 +97,7 @@ l4l_wait_api() {
 scenario_12_1_ac3_rollback_cold_1_10_7() {
     local client_ip http echo stream hc_http hc_se stream_before schema_new version schema_old \
         status_old echo_old listed path_old schema_back hc_http_back hc_se_back stream_after bound echo_back
-    trap 'l4l_baseline rm -sf "$L4L_BASELINE" >/dev/null 2>&1 || true' EXIT
+    trap l4l_restore EXIT
     l4s_cleanup_streams l4l-
     l4s_echo_backends
     l4s_client_daemon tcp "$L4S_HTTP_PORT" python3 /tests/l4/http_loop.py serve --port "$L4S_HTTP_PORT"

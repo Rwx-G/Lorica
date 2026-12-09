@@ -99,7 +99,7 @@
   });
 </script>
 
-<div class="step-content">
+<div class="wizard-step">
   <h3>Analysis results</h3>
 
   <!-- Unresolved includes -->
@@ -270,7 +270,7 @@
   {/if}
 
   <div class="step-actions">
-    <button class="btn btn-ghost" onclick={onBack}>Back</button>
+    <button class="btn btn-cancel" onclick={onBack}>Back</button>
     <button
       class="btn btn-primary"
       disabled={hasBlockingErrors || importRoutes.length === 0}

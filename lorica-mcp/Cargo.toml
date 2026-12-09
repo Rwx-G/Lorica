@@ -1,6 +1,6 @@
 [package]
 name = "lorica-mcp"
-version = "1.11.0"
+version = "1.11.1"
 authors = ["Rwx-G"]
 license = "Apache-2.0"
 edition = "2021"
@@ -31,7 +31,7 @@ path = "src/main.rs"
 # with `serde` as its only dependency: `lorica-config` and `lorica-api`
 # stay out of this graph, which is what keeps bundled SQLite out of a
 # stdio subprocess that reads no database, and CI checks it.
-lorica-automation-policy = { version = "1.11.0", path = "../lorica-automation-policy" }
+lorica-automation-policy = { version = "1.11.1", path = "../lorica-automation-policy" }
 # The JSON-RPC envelope, the tool schemas and every answer that crosses
 # the seam are JSON. `serde` derive is here for the config file alone.
 serde = { version = "1.0", features = ["derive"] }
@@ -71,7 +71,7 @@ thiserror = "2"
 # The CA-bundle tests trust a real certificate rather than a committed
 # fixture, which would expire and fail the suite on a date nobody
 # chose.
-rcgen = "0.14"
+rcgen = { workspace = true }
 tempfile = "3"
 # The loopback TLS listener the CA-bundle handshake test serves from.
 tokio = { version = "1", features = ["net"] }

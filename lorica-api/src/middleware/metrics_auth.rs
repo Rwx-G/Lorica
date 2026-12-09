@@ -6,10 +6,11 @@
 //! is a straight pass-through. Since v1.7.0 the default is `true`, and
 //! a scrape must present ONE of:
 //!
-//! - a valid dashboard session cookie sent explicitly by an API client
-//!   (the cookie is scoped `Path=/api`, so a browser does NOT send it
-//!   to `/metrics`; a browser reads the same document at
-//!   `/api/v1/metrics`, behind the ordinary session gate), or
+//! - a valid dashboard session cookie, which a signed-in browser sends
+//!   on its own and an API client sends as a `Cookie` header (the
+//!   dashboard reads the same document at `/api/v1/metrics`, behind
+//!   the ordinary session gate); a session that still owes its
+//!   password change is refused, as it is everywhere but that change, or
 //! - the static bearer token in `prometheus_scrape_token` (or its
 //!   environment override `LORICA_PROMETHEUS_SCRAPE_TOKEN`), supplied
 //!   as `Authorization: Bearer <token>`.
@@ -110,10 +111,16 @@ pub async fn metrics_auth(req: Request, next: Next) -> Result<Response, ApiError
         return Ok(next.run(req).await);
     }
     let session_store = req.extensions().get::<SessionStore>().cloned();
-    let session_id = session_cookie_value(&req);
+    let session_id = crate::middleware::auth::session_cookie_value(req.headers());
 
     if let (Some(store), Some(sid)) = (session_store, session_id) {
-        if store.get(&sid).await.is_some() {
+        // A session that owes its password change may do nothing else,
+        // here as behind the authorize layer.
+        let usable = store
+            .get(&sid)
+            .await
+            .is_some_and(|session| !session.must_change_password);
+        if usable {
             return Ok(next.run(req).await);
         }
     }
@@ -156,17 +163,6 @@ fn bearer_authorized(req: &Request, setting_token: Option<&str>) -> bool {
         return false;
     };
     provided.as_bytes().ct_eq(expected.as_bytes()).into()
-}
-
-/// Extract the `lorica_session` cookie value from the request, if present.
-fn session_cookie_value(req: &Request) -> Option<String> {
-    let cookie_header = req.headers().get(header::COOKIE)?.to_str().ok()?;
-    for cookie in cookie_header.split(';') {
-        if let Some(value) = cookie.trim().strip_prefix("lorica_session=") {
-            return Some(value.to_string());
-        }
-    }
-    None
 }
 
 /// Build the `401 Unauthorized` response with the metrics `WWW-Authenticate`
@@ -258,14 +254,5 @@ mod tests {
             .body(axum::body::Body::empty())
             .expect("test request");
         assert!(!bearer_authorized(&req, Some("s3cret")));
-    }
-
-    #[test]
-    fn session_cookie_is_extracted() {
-        let req = Request::builder()
-            .header(header::COOKIE, "foo=bar; lorica_session=abc-123; x=y")
-            .body(axum::body::Body::empty())
-            .expect("test request");
-        assert_eq!(session_cookie_value(&req), Some("abc-123".to_string()));
     }
 }

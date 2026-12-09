@@ -2,6 +2,7 @@
 //! `require_auth` axum guard.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::extract::Request;
@@ -15,8 +16,24 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 
-const SESSION_COOKIE_NAME: &str = "lorica_session";
+/// The session cookie's name. The `__Host-` prefix makes a browser
+/// refuse the cookie unless it is `Secure`, has `Path=/` and no
+/// `Domain`, so no other host of the site (a sibling subdomain, a page
+/// served over plain HTTP) can set or overwrite it. The management
+/// listener speaks TLS only (`crate::server::start_server`), so the
+/// `Secure` cookie the prefix requires always reaches the browser.
+pub const SESSION_COOKIE_NAME: &str = "__Host-lorica_session";
 const SESSION_TIMEOUT_MINUTES: i64 = 30;
+/// The longest a session lives after its login, however active it is.
+/// Without it a session in use, the break-glass SuperAdmin's included,
+/// never ended: every request it made slid the idle expiry forward.
+/// A constant like the idle timeout beside it, sized so a working day
+/// fits in one session and the next day starts with a fresh login.
+pub const SESSION_ABSOLUTE_LIFETIME_HOURS: i64 = 12;
+/// How often the process removes expired sessions ([`SessionStore::spawn_gc`]).
+/// A row no lookup reaches again, an abandoned session or one stored
+/// under its raw id by 1.11.0 or earlier, leaves the table only this way.
+pub const SESSION_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Authenticated session injected into request extensions by [`require_auth`].
 #[derive(Debug, Clone)]
@@ -31,7 +48,8 @@ pub struct Session {
     pub role: Role,
     /// Creation timestamp (first login).
     pub created_at: DateTime<Utc>,
-    /// Expiry timestamp ; requests past this point are rejected 401.
+    /// Idle expiry; requests past this point are rejected 401. A
+    /// renewal never moves it past [`Session::absolute_expires_at`].
     pub expires_at: DateTime<Utc>,
     /// Whether the account must change its password before anything
     /// else (first run, or an admin reset). Read from the account, not
@@ -42,7 +60,52 @@ pub struct Session {
     pub must_change_password: bool,
 }
 
+impl Session {
+    /// When the session ends whatever its activity: its login plus
+    /// [`SESSION_ABSOLUTE_LIFETIME_HOURS`]. Derived from `created_at`,
+    /// which is stored, so a restart or a database fallback cannot
+    /// lose it.
+    pub fn absolute_expires_at(&self) -> DateTime<Utc> {
+        self.created_at + Duration::hours(SESSION_ABSOLUTE_LIFETIME_HOURS)
+    }
+
+    /// Whether the session still admits a request at `now`: before
+    /// both its idle expiry and its absolute one. Checked as well as
+    /// capped at renewal, so a row whose idle expiry reaches past the
+    /// cap (a copy edited by hand, a cap shortened by an upgrade) is
+    /// refused all the same.
+    fn is_live(&self, now: DateTime<Utc>) -> bool {
+        now < self.expires_at && now < self.absolute_expires_at()
+    }
+}
+
+/// The key a session is stored under, in SQLite and in the cache: the
+/// SHA-256 of the cookie value, in lowercase hex. The cookie keeps the
+/// raw value and every lookup hashes what it presents, so a read of the
+/// database (a backup, a copied file) yields no cookie anyone can replay.
+///
+/// No salt and no secret key: the cookie value is a random UUIDv4, 122
+/// bits nobody can enumerate, so the hash cannot be inverted by
+/// guessing. Nor does the lookup need a constant-time comparison: the
+/// map and the SQLite primary key compare hashes, and a caller who times
+/// how far a presented hash matches a stored one learns nothing about
+/// any cookie, since choosing a hash's bytes means inverting SHA-256.
+fn storage_key(session_id: &str) -> String {
+    use std::fmt::Write;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, session_id.as_bytes());
+    digest
+        .as_ref()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
 /// Session store backed by SQLite with an in-memory cache for fast lookups.
+///
+/// Both are keyed by [`storage_key`], never by the cookie value: the
+/// public methods take the cookie value and hash it on the way in.
 ///
 /// # Consistency model
 ///
@@ -57,9 +120,13 @@ pub struct Session {
 /// next request will be unauthenticated and the user re-logs in. An
 /// accepted trade-off for login latency vs durability on a crash.
 ///
-/// **Deletes:** `remove()` is async; the cache and SQLite are updated
-/// in the same task. A failed SQLite delete leaves the row dangling
-/// until the next startup rebuild filters it out by `expires_at`.
+/// **Deletes:** `remove()` and `remove_all_for_user()` delete from
+/// SQLite first, await it, then drop the cache entries and count a
+/// revocation. A lookup that missed the cache and read a row before the
+/// delete sees the count move and looks again, so a revoked session
+/// cannot be put back into the cache by a read that raced its
+/// revocation. A failed SQLite delete leaves the row until its expiry,
+/// after which the GC ([`SessionStore::spawn_gc`]) removes it.
 ///
 /// **Worker mode:** The supervisor owns the only `SessionStore`. Workers
 /// never read/write sessions; authentication happens in the supervisor
@@ -67,6 +134,10 @@ pub struct Session {
 #[derive(Clone)]
 pub struct SessionStore {
     pub(crate) sessions: Arc<Mutex<HashMap<String, Session>>>,
+    /// How many revocations have run, read and moved only under the
+    /// `sessions` lock. A database fallback admits what it read only if
+    /// the count has not moved since its cache miss.
+    revocations: Arc<AtomicU64>,
     db: Arc<Mutex<ConfigStore>>,
     /// Tracker for the fire-and-forget SQLite writes (`delete_session`,
     /// `update_session_expiry`, `cleanup_expired_sessions`). Defaults
@@ -98,21 +169,22 @@ impl SessionStore {
                 });
             match store.load_all_sessions() {
                 Ok(rows) => {
-                    for (id, user_id, username, role, created_at, expires_at) in rows {
+                    let now = Utc::now();
+                    for (key, user_id, username, role, created_at, expires_at) in rows {
                         let must_change_password = must_change
                             .as_ref()
                             .is_none_or(|ids| ids.contains(&user_id));
-                        cache.insert(
-                            id,
-                            Session {
-                                user_id,
-                                username,
-                                role,
-                                created_at,
-                                expires_at,
-                                must_change_password,
-                            },
-                        );
+                        let session = Session {
+                            user_id,
+                            username,
+                            role,
+                            created_at,
+                            expires_at,
+                            must_change_password,
+                        };
+                        if session.is_live(now) {
+                            cache.insert(key, session);
+                        }
                     }
                     if !cache.is_empty() {
                         tracing::info!(count = cache.len(), "restored sessions from database");
@@ -126,6 +198,7 @@ impl SessionStore {
 
         Self {
             sessions: Arc::new(Mutex::new(cache)),
+            revocations: Arc::new(AtomicU64::new(0)),
             db,
             task_tracker: tokio_util::task::TaskTracker::new(),
         }
@@ -163,6 +236,7 @@ impl SessionStore {
         must_change_password: bool,
     ) -> String {
         let session_id = Uuid::new_v4().to_string();
+        let key = storage_key(&session_id);
         let now = Utc::now();
         let session = Session {
             user_id: user_id.clone(),
@@ -176,13 +250,13 @@ impl SessionStore {
         // Persist to SQLite (blocking pool: a contended WAL must not
         // stall the reactor, audit H-3 / backlog #31)
         {
-            let sid = session_id.clone();
+            let key = key.clone();
             let uid = user_id.clone();
             let uname = username.clone();
             let created_at = session.created_at;
             let expires_at = session.expires_at;
             let persisted = crate::db::db_blocking(&self.db, move |store| {
-                store.save_session(&sid, &uid, &uname, role, &created_at, &expires_at)
+                store.save_session(&key, &uid, &uname, role, &created_at, &expires_at)
             })
             .await;
             if let Err(e) = persisted {
@@ -191,57 +265,82 @@ impl SessionStore {
         }
 
         // Insert into memory cache
-        self.sessions
-            .lock()
-            .await
-            .insert(session_id.clone(), session);
+        self.sessions.lock().await.insert(key, session);
         session_id
     }
 
-    /// Get a session by ID, returning None if expired or not found.
+    /// The session behind the cookie value `session_id`, or `None` if
+    /// it expired or does not exist.
     pub async fn get(&self, session_id: &str) -> Option<Session> {
-        // Check memory cache first
-        {
-            let mut sessions = self.sessions.lock().await;
-            if let Some(session) = sessions.get(session_id) {
-                if session.expires_at > Utc::now() {
-                    return Some(session.clone());
-                }
-                // Expired - remove from cache and DB
-                sessions.remove(session_id);
-                let db = self.db.clone();
-                let sid = session_id.to_string();
-                self.task_tracker.spawn(async move {
-                    let _ =
-                        crate::db::db_blocking(&db, move |store| store.delete_session(&sid)).await;
-                });
-                return None;
-            }
-        }
+        self.get_by_key(&storage_key(session_id)).await
+    }
 
-        // Fallback: check database (blocking pool; a DB error or join
-        // failure reads as "no session", same as before)
-        let sid = session_id.to_string();
-        let session = crate::db::db_blocking(&self.db, move |store| {
-            Ok::<_, ApiError>(match store.get_session(&sid) {
+    /// The session stored under `key`, from the cache or else from the
+    /// database, which then fills the cache.
+    async fn get_by_key(&self, key: &str) -> Option<Session> {
+        loop {
+            let revocations_at_miss = {
+                let mut sessions = self.sessions.lock().await;
+                if let Some(session) = sessions.get(key) {
+                    if session.is_live(Utc::now()) {
+                        return Some(session.clone());
+                    }
+                    // Expired - remove from cache and DB
+                    sessions.remove(key);
+                    let db = self.db.clone();
+                    let key = key.to_string();
+                    self.task_tracker.spawn(async move {
+                        let _ =
+                            crate::db::db_blocking(&db, move |store| store.delete_session(&key))
+                                .await;
+                    });
+                    return None;
+                }
+                self.revocations.load(Ordering::Relaxed)
+            };
+
+            let session = self.load_from_database(key).await;
+
+            let mut sessions = self.sessions.lock().await;
+            if session.is_some() && self.revocations.load(Ordering::Relaxed) != revocations_at_miss
+            {
+                // A revocation ran while the row was read, so the row
+                // may be one it has since deleted. Look again: the
+                // database now answers after that delete.
+                continue;
+            }
+            if let Some(ref s) = session {
+                sessions.insert(key.to_string(), s.clone());
+            }
+            return session;
+        }
+    }
+
+    /// The live session stored under `key` in the database (blocking
+    /// pool; a DB error or join failure reads as "no session").
+    async fn load_from_database(&self, key: &str) -> Option<Session> {
+        let stored_key = key.to_string();
+        crate::db::db_blocking(&self.db, move |store| {
+            Ok::<_, ApiError>(match store.get_session(&stored_key) {
                 Ok(Some((user_id, username, role, created_at, expires_at))) => {
-                    if expires_at > Utc::now() {
-                        // Fails closed like the startup load.
-                        let must_change_password = store
-                            .get_user(&user_id)
-                            .ok()
-                            .flatten()
-                            .is_none_or(|u| u.must_change_password);
-                        Some(Session {
-                            user_id,
-                            username,
-                            role,
-                            created_at,
-                            expires_at,
-                            must_change_password,
-                        })
+                    // Fails closed like the startup load.
+                    let must_change_password = store
+                        .get_user(&user_id)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|u| u.must_change_password);
+                    let session = Session {
+                        user_id,
+                        username,
+                        role,
+                        created_at,
+                        expires_at,
+                        must_change_password,
+                    };
+                    if session.is_live(Utc::now()) {
+                        Some(session)
                     } else {
-                        let _ = store.delete_session(&sid);
+                        let _ = store.delete_session(&stored_key);
                         None
                     }
                 }
@@ -250,119 +349,112 @@ impl SessionStore {
         })
         .await
         .ok()
-        .flatten();
-
-        // Populate cache if found in DB
-        if let Some(ref s) = session {
-            self.sessions
-                .lock()
-                .await
-                .insert(session_id.to_string(), s.clone());
-        }
-
-        session
+        .flatten()
     }
 
-    /// Remove a session.
+    /// Remove the session behind the cookie value `session_id`.
     pub async fn remove(&self, session_id: &str) {
-        self.sessions.lock().await.remove(session_id);
-        let sid = session_id.to_string();
-        let _ = crate::db::db_blocking(&self.db, move |store| store.delete_session(&sid)).await;
+        let key = storage_key(session_id);
+        let stored_key = key.clone();
+        let _ =
+            crate::db::db_blocking(&self.db, move |store| store.delete_session(&stored_key)).await;
+        let mut sessions = self.sessions.lock().await;
+        self.revocations.fetch_add(1, Ordering::Relaxed);
+        sessions.remove(&key);
     }
 
-    /// Renew a session's expiry (sliding window).
+    /// Renew the expiry of the session behind the cookie value
+    /// `session_id` (sliding window), never past its absolute expiry.
     pub async fn renew(&self, session_id: &str) {
-        let new_expiry = Utc::now() + Duration::minutes(SESSION_TIMEOUT_MINUTES);
+        self.renew_by_key(storage_key(session_id)).await;
+    }
+
+    /// [`SessionStore::renew`] for the session stored under `key`.
+    async fn renew_by_key(&self, key: String) {
+        let idle_expiry = Utc::now() + Duration::minutes(SESSION_TIMEOUT_MINUTES);
         let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(session_id) {
+        if let Some(session) = sessions.get_mut(&key) {
+            let new_expiry = idle_expiry.min(session.absolute_expires_at());
             session.expires_at = new_expiry;
 
             let db = self.db.clone();
-            let sid = session_id.to_string();
             self.task_tracker.spawn(async move {
                 let _ = crate::db::db_blocking(&db, move |store| {
-                    store.update_session_expiry(&sid, &new_expiry)
+                    store.update_session_expiry(&key, &new_expiry)
                 })
                 .await;
             });
         }
     }
 
-    /// Get the expiration time of a session.
+    /// The expiry of the session behind the cookie value `session_id`.
     pub async fn expires_at(&self, session_id: &str) -> Option<DateTime<Utc>> {
         self.sessions
             .lock()
             .await
-            .get(session_id)
+            .get(&storage_key(session_id))
             .map(|s| s.expires_at)
     }
 
-    /// Remove all sessions for a user except the given session ID.
-    pub async fn remove_all_for_user_except(&self, user_id: &str, keep_session_id: &str) {
-        let mut sessions = self.sessions.lock().await;
-        sessions.retain(|sid, session| session.user_id != user_id || sid == keep_session_id);
-
-        let db = self.db.clone();
-        let uid = user_id.to_string();
-        let keep = keep_session_id.to_string();
-        self.task_tracker.spawn(async move {
-            let _ = crate::db::db_blocking(&db, move |store| {
-                store.delete_sessions_for_user_except(&uid, &keep)
-            })
-            .await;
-        });
-    }
-
     /// Remove every session belonging to a user, including the
-    /// currently-active one. Used by the password-change flow so
-    /// a stolen cookie cannot survive a rotation (v1.5.0 audit
-    /// finding LOW-13). Caller is expected to follow up with
-    /// `create(...)` to mint a fresh session + `Set-Cookie` on
-    /// the response so the legitimate user stays logged in.
+    /// currently-active one: a password change (so a stolen cookie
+    /// cannot survive a rotation, v1.5.0 audit finding LOW-13), a role
+    /// change, a disable, a delete. The password change follows up
+    /// with `create(...)` and a `Set-Cookie` so the legitimate user
+    /// stays logged in.
     ///
-    /// The DB purge is **awaited** here, not fire-and-forget, so
-    /// an immediate follow-up `get(old_session_id)` call cannot
-    /// re-hydrate the deleted row from the DB fallback path.
-    /// Latency impact: one SQLite DELETE (~1 ms on a warm page
-    /// cache), negligible in the password-change flow.
+    /// The database delete is awaited before the cache is touched (see
+    /// the consistency model above), so once this returns no lookup,
+    /// one already in flight included, can bring a removed session back
+    /// with the role it had.
     pub async fn remove_all_for_user(&self, user_id: &str) {
-        {
-            let mut sessions = self.sessions.lock().await;
-            sessions.retain(|_sid, session| session.user_id != user_id);
-        }
         let uid = user_id.to_string();
         let _ = crate::db::db_blocking(&self.db, move |store| {
             store.delete_all_sessions_for_user(&uid)
         })
         .await;
+        let mut sessions = self.sessions.lock().await;
+        self.revocations.fetch_add(1, Ordering::Relaxed);
+        sessions.retain(|_key, session| session.user_id != user_id);
     }
 
-    /// Remove all expired sessions from memory and database.
+    /// Remove all expired sessions from memory and database, and return
+    /// how many the cache held.
+    ///
+    /// The table is swept on every call, not only when the cache dropped
+    /// something: a row the cache never held (expired before the
+    /// restart that would have restored it, or stored under its raw id
+    /// before the ids were hashed) is otherwise never removed.
     pub async fn purge_expired(&self) -> usize {
         let now = Utc::now();
         let mut sessions = self.sessions.lock().await;
         let before = sessions.len();
-        sessions.retain(|_, s| s.expires_at > now);
+        sessions.retain(|_, s| s.is_live(now));
         let purged = before - sessions.len();
 
-        if purged > 0 {
-            let db = self.db.clone();
-            self.task_tracker.spawn(async move {
-                let _ = crate::db::db_blocking(&db, |store| store.cleanup_expired_sessions()).await;
-            });
-        }
+        let db = self.db.clone();
+        self.task_tracker.spawn(async move {
+            let _ = crate::db::db_blocking(&db, |store| store.cleanup_expired_sessions()).await;
+        });
 
         purged
     }
 
-    /// Spawn a background task that purges expired sessions at a fixed
-    /// interval, until the process's shutdown begins ([`crate::shutdown`]).
-    pub fn spawn_gc(self, interval: std::time::Duration) -> tokio::task::JoinHandle<()> {
-        let tracker = self.task_tracker.clone();
+    /// Spawn a background task on `tracker` that purges expired sessions
+    /// at a fixed interval, until the process's shutdown begins
+    /// ([`crate::shutdown`]). The tracker is named here, as for the
+    /// other periodic tasks, so the drain that waits on it does not
+    /// depend on [`SessionStore::with_task_tracker`] having run first.
+    pub fn spawn_gc(
+        &self,
+        tracker: &tokio_util::task::TaskTracker,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let store = self.clone();
         tracker.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             while crate::shutdown::tick(&mut ticker).await {
-                let purged = self.purge_expired().await;
+                let purged = store.purge_expired().await;
                 if purged > 0 {
                     tracing::debug!(purged, "session GC: removed expired sessions");
                 }
@@ -371,26 +463,43 @@ impl SessionStore {
     }
 }
 
-/// Extract the session cookie value from a request.
-fn extract_session_cookie(req: &Request) -> Option<String> {
-    let cookie_header = req.headers().get(http::header::COOKIE)?.to_str().ok()?;
-    for cookie in cookie_header.split(';') {
-        let cookie = cookie.trim();
-        if let Some(value) = cookie.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+/// The value of the session cookie ([`SESSION_COOKIE_NAME`]) among
+/// `headers`, if the request carries one.
+///
+/// Every `Cookie` field is read, since an HTTP/2 client may send each
+/// cookie in a field of its own, and each pair is read from its bytes:
+/// a cookie holding bytes outside visible ASCII, which another host of
+/// the site can set on the parent domain, is skipped on its own rather
+/// than hiding the whole line.
+pub fn session_cookie_value(headers: &http::HeaderMap) -> Option<String> {
+    let name = SESSION_COOKIE_NAME.as_bytes();
+    headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .flat_map(|field| field.as_bytes().split(|&byte| byte == b';'))
+        .find_map(|pair| {
+            let value = pair.trim_ascii().strip_prefix(name)?.strip_prefix(b"=")?;
+            std::str::from_utf8(value).ok().map(str::to_string)
+        })
 }
 
 /// Build a Set-Cookie header value for the session.
 pub fn session_cookie(session_id: &str) -> String {
-    format!("{SESSION_COOKIE_NAME}={session_id}; HttpOnly; Secure; SameSite=Strict; Path=/api")
+    format!("{SESSION_COOKIE_NAME}={session_id}; HttpOnly; Secure; SameSite=Strict; Path=/")
 }
 
 /// Build a Set-Cookie header to clear the session.
 pub fn clear_session_cookie() -> String {
-    format!("{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=0")
+    format!("{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")
+}
+
+/// A Set-Cookie header that expires `lorica_session`, the cookie 1.11.0
+/// and earlier set on `Path=/api`. A browser that still holds it sends it
+/// on every API call beside [`SESSION_COOKIE_NAME`] until it is expired,
+/// which login and logout do. A cookie is expired only by one with the
+/// same name, path and (absent) domain.
+pub fn clear_pre_1_11_1_session_cookie() -> &'static str {
+    "lorica_session=; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=0"
 }
 
 /// The header a client sets on a request no user action caused: a
@@ -413,11 +522,13 @@ pub async fn require_auth(req: Request, next: Next) -> Result<Response, ApiError
         .cloned()
         .ok_or_else(|| ApiError::Internal("session store not configured".into()))?;
 
-    let session_id = extract_session_cookie(&req)
+    let session_id = session_cookie_value(req.headers())
         .ok_or_else(|| ApiError::Unauthorized("missing session cookie".into()))?;
 
+    // Hashed once for the lookup and the renewal both.
+    let key = storage_key(&session_id);
     let session = session_store
-        .get(&session_id)
+        .get_by_key(&key)
         .await
         .ok_or_else(|| ApiError::Unauthorized("invalid or expired session".into()))?;
 
@@ -425,7 +536,7 @@ pub async fn require_auth(req: Request, next: Next) -> Result<Response, ApiError
     // the dashboard made on its own (a poll) does not, or a tab left
     // open would keep its session alive forever (backlog #96).
     if !is_background_request(&req) {
-        session_store.renew(&session_id).await;
+        session_store.renew_by_key(key).await;
     }
 
     let mut req = req;
@@ -471,6 +582,50 @@ mod tests {
         assert!(store.get(&sid).await.is_none());
     }
 
+    /// A lookup that read a session from the database just before its
+    /// account's sessions were revoked must not put it back into the
+    /// cache afterwards, with the role it had. Driven step by step on
+    /// the single-threaded test runtime: the test holds the database
+    /// lock so the lookup queues on it first and the revocation second.
+    #[tokio::test]
+    async fn a_session_read_while_it_is_revoked_does_not_come_back() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let store = SessionStore::new(db.clone()).await;
+        let sid = store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+        // Out of the cache, so the lookup goes to the database.
+        store.sessions.lock().await.remove(&storage_key(&sid));
+
+        let held = db.lock().await;
+        let lookup = tokio::spawn({
+            let store = store.clone();
+            let sid = sid.clone();
+            async move { store.get(&sid).await }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let revocation = tokio::spawn({
+            let store = store.clone();
+            async move { store.remove_all_for_user("user-1").await }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        lookup.await.expect("lookup");
+        revocation.await.expect("revocation");
+
+        assert!(
+            store.sessions.lock().await.is_empty(),
+            "the revoked session is back in the cache"
+        );
+        assert!(store.get(&sid).await.is_none());
+    }
+
     #[tokio::test]
     async fn test_session_store_expires_at() {
         let store = test_store().await;
@@ -500,10 +655,19 @@ mod tests {
             expires_at: Utc::now() - Duration::minutes(1),
             must_change_password: false,
         };
-        store.sessions.lock().await.insert(sid.clone(), expired);
+        store
+            .sessions
+            .lock()
+            .await
+            .insert(storage_key(&sid), expired);
         assert!(store.get(&sid).await.is_none());
         // Verify the expired session was removed from the map
-        assert!(store.sessions.lock().await.get(&sid).is_none());
+        assert!(store
+            .sessions
+            .lock()
+            .await
+            .get(&storage_key(&sid))
+            .is_none());
     }
 
     #[tokio::test]
@@ -529,7 +693,7 @@ mod tests {
             .sessions
             .lock()
             .await
-            .insert(expired_sid.clone(), expired);
+            .insert(storage_key(&expired_sid), expired);
 
         let purged = store.purge_expired().await;
         assert_eq!(purged, 1);
@@ -537,7 +701,12 @@ mod tests {
         // Valid session still exists
         assert!(store.get(&valid_sid).await.is_some());
         // Expired session gone
-        assert!(store.sessions.lock().await.get(&expired_sid).is_none());
+        assert!(store
+            .sessions
+            .lock()
+            .await
+            .get(&storage_key(&expired_sid))
+            .is_none());
     }
 
     #[tokio::test]
@@ -559,12 +728,262 @@ mod tests {
             .create("user-1".into(), "admin".into(), Role::SuperAdmin)
             .await;
 
-        // Verify session exists in database
+        // Verify session exists in database, under its hash
         let db_lock = db.lock().await;
-        let row = db_lock.get_session(&sid).expect("test setup");
+        let row = db_lock.get_session(&storage_key(&sid)).expect("test setup");
         assert!(row.is_some());
         let (user_id, _username, _role, _created, _expires) = row.expect("test setup");
         assert_eq!(user_id, "user-1");
+    }
+
+    #[test]
+    fn the_storage_key_is_the_sha256_of_the_cookie_value_in_hex() {
+        // FIPS 180-2 test vector for "abc".
+        assert_eq!(
+            storage_key("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_database_holds_the_hash_of_the_cookie_never_the_cookie() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let store = SessionStore::new(db.clone()).await;
+        let sid = store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+
+        let rows = db.lock().await.load_all_sessions().expect("rows");
+        let stored: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(stored, vec![storage_key(&sid).as_str()]);
+        assert!(
+            rows.iter().all(|row| !row.0.contains(&sid)),
+            "the cookie value is in the database"
+        );
+        assert!(db.lock().await.get_session(&sid).expect("lookup").is_none());
+        assert!(
+            !store.sessions.lock().await.contains_key(&sid),
+            "the cache is keyed by the cookie value"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stolen_database_row_cannot_be_replayed_as_a_cookie() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let sid = SessionStore::new(db.clone())
+            .await
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+        let stolen: String = db.lock().await.load_all_sessions().expect("rows")[0]
+            .0
+            .clone();
+
+        // A restart, so the lookup goes through what the database holds.
+        let store = SessionStore::new(db.clone()).await;
+        let router = axum::Router::new()
+            .route("/api/v1/routes", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(require_auth));
+        let call = |cookie_value: &str| {
+            let mut req = Request::builder()
+                .uri("/api/v1/routes")
+                .header(
+                    http::header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={cookie_value}"),
+                )
+                .body(axum::body::Body::empty())
+                .expect("request");
+            req.extensions_mut().insert(store.clone());
+            req
+        };
+
+        use tower::ServiceExt;
+        let replayed = router.clone().oneshot(call(&stolen)).await.expect("answer");
+        assert_eq!(replayed.status(), http::StatusCode::UNAUTHORIZED);
+        let genuine = router.oneshot(call(&sid)).await.expect("answer");
+        assert_eq!(genuine.status(), http::StatusCode::OK);
+    }
+
+    /// `store`'s session behind `sid`, made to have logged in `age` ago
+    /// and to have its idle expiry still 20 minutes ahead.
+    async fn backdate(store: &SessionStore, sid: &str, age: Duration) {
+        let now = Utc::now();
+        let mut sessions = store.sessions.lock().await;
+        let session = sessions.get_mut(&storage_key(sid)).expect("live");
+        session.created_at = now - age;
+        session.expires_at = now + Duration::minutes(20);
+    }
+
+    #[tokio::test]
+    async fn an_active_session_past_its_absolute_lifetime_is_refused() {
+        let store = test_store().await;
+        let lifetime = Duration::hours(SESSION_ABSOLUTE_LIFETIME_HOURS);
+        let sid = store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+
+        backdate(&store, &sid, lifetime - Duration::minutes(1)).await;
+        assert!(store.get(&sid).await.is_some(), "still inside the cap");
+
+        backdate(&store, &sid, lifetime + Duration::minutes(1)).await;
+        let router = axum::Router::new()
+            .route("/api/v1/routes", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(require_auth));
+        let mut req = Request::builder()
+            .uri("/api/v1/routes")
+            .header(http::header::COOKIE, format!("{SESSION_COOKIE_NAME}={sid}"))
+            .body(axum::body::Body::empty())
+            .expect("request");
+        req.extensions_mut().insert(store.clone());
+        use tower::ServiceExt;
+        let resp = router.oneshot(req).await.expect("answer");
+        assert_eq!(resp.status(), http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_stored_session_past_its_absolute_lifetime_is_refused_after_a_restart() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let now = Utc::now();
+        let logged_in =
+            now - Duration::hours(SESSION_ABSOLUTE_LIFETIME_HOURS) - Duration::minutes(1);
+        let idle_expiry = now + Duration::minutes(20);
+        let save = |cookie: &str| {
+            let db = db.clone();
+            let key = storage_key(cookie);
+            async move {
+                db.lock()
+                    .await
+                    .save_session(
+                        &key,
+                        "user-1",
+                        "admin",
+                        Role::SuperAdmin,
+                        &logged_in,
+                        &idle_expiry,
+                    )
+                    .expect("test setup");
+            }
+        };
+
+        // Restored at startup.
+        save("restored").await;
+        let store = SessionStore::new(db.clone()).await;
+        assert!(
+            store.sessions.lock().await.is_empty(),
+            "restored past its cap"
+        );
+        assert!(store.get("restored").await.is_none());
+
+        // Read through the database fallback, the cache never holding it.
+        save("fallback").await;
+        assert!(store.get("fallback").await.is_none());
+        assert!(store.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_renewal_never_moves_the_expiry_past_the_absolute_lifetime() {
+        let store = test_store().await;
+        let sid = store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+        let lifetime = Duration::hours(SESSION_ABSOLUTE_LIFETIME_HOURS);
+        backdate(&store, &sid, lifetime - Duration::minutes(5)).await;
+        store.renew(&sid).await;
+        let session = store.get(&sid).await.expect("still inside the cap");
+        assert_eq!(session.expires_at, session.absolute_expires_at());
+
+        // A fresh session renews the full idle window, well inside it.
+        let fresh = store
+            .create("user-2".into(), "other".into(), Role::Viewer)
+            .await;
+        store.renew(&fresh).await;
+        let session = store.get(&fresh).await.expect("live");
+        assert!(session.expires_at < session.absolute_expires_at());
+    }
+
+    #[tokio::test]
+    async fn a_session_stored_before_the_hashing_opens_nothing_and_goes_with_its_expiry() {
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup"),
+        ));
+        let now = Utc::now();
+        // Rows a 1.11.0 node left behind: keyed by the raw id its cookie
+        // carried, one still inside its idle window, one already past it.
+        let live_raw = Uuid::new_v4().to_string();
+        let expired_raw = Uuid::new_v4().to_string();
+        {
+            let store = db.lock().await;
+            store
+                .save_session(
+                    &live_raw,
+                    "user-1",
+                    "admin",
+                    Role::SuperAdmin,
+                    &now,
+                    &(now + Duration::minutes(30)),
+                )
+                .expect("test setup");
+            store
+                .save_session(
+                    &expired_raw,
+                    "user-1",
+                    "admin",
+                    Role::SuperAdmin,
+                    &(now - Duration::hours(1)),
+                    &(now - Duration::minutes(1)),
+                )
+                .expect("test setup");
+        }
+
+        // The upgraded node restores them without complaint...
+        let tracker = tokio_util::task::TaskTracker::new();
+        let store = SessionStore::new(db.clone())
+            .await
+            .with_task_tracker(tracker.clone());
+
+        // ...and the cookie that used to open the live one opens nothing.
+        let router = axum::Router::new()
+            .route("/api/v1/routes", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(require_auth));
+        let mut req = Request::builder()
+            .uri("/api/v1/routes")
+            .header(
+                http::header::COOKIE,
+                format!("{SESSION_COOKIE_NAME}={live_raw}"),
+            )
+            .body(axum::body::Body::empty())
+            .expect("request");
+        req.extensions_mut().insert(store.clone());
+        use tower::ServiceExt;
+        let resp = router.oneshot(req).await.expect("answer");
+        assert_eq!(resp.status(), http::StatusCode::UNAUTHORIZED);
+
+        // Once its idle expiry is behind it, the GC removes it, and the
+        // one that had already expired, from the table.
+        let past = now - Duration::seconds(1);
+        db.lock()
+            .await
+            .update_session_expiry(&live_raw, &past)
+            .expect("test setup");
+        store
+            .sessions
+            .lock()
+            .await
+            .get_mut(&live_raw)
+            .expect("restored under its raw id")
+            .expires_at = past;
+        store.purge_expired().await;
+        tracker.close();
+        tracker.wait().await;
+        let db = db.lock().await;
+        assert!(db.get_session(&live_raw).expect("lookup").is_none());
+        assert!(db.get_session(&expired_raw).expect("lookup").is_none());
+        assert!(db.load_all_sessions().expect("rows").is_empty());
     }
 
     #[tokio::test]
@@ -647,7 +1066,7 @@ mod tests {
             .sessions
             .lock()
             .await
-            .get_mut(&sid)
+            .get_mut(&storage_key(&sid))
             .expect("live")
             .expires_at = near;
         let call = |background: bool| {
@@ -689,52 +1108,117 @@ mod tests {
         );
     }
 
+    /// The `name=value` pair of a Set-Cookie value, and its attributes
+    /// as `(lowercased name, value)`.
+    fn parse_set_cookie(set_cookie: &str) -> (&str, Vec<(String, String)>) {
+        let mut parts = set_cookie.split(';').map(str::trim);
+        let pair = parts.next().expect("a name=value pair");
+        let attributes = parts
+            .map(|attribute| {
+                let (name, value) = attribute.split_once('=').unwrap_or((attribute, ""));
+                (name.to_ascii_lowercase(), value.to_string())
+            })
+            .collect();
+        (pair, attributes)
+    }
+
+    /// What a browser demands of a `__Host-` cookie before it stores
+    /// it (RFC 6265bis, "Cookie Name Prefixes"), and what the session
+    /// needs on top.
+    fn assert_host_prefixed_session_cookie(set_cookie: &str, value: &str) {
+        let (pair, attributes) = parse_set_cookie(set_cookie);
+        assert!(SESSION_COOKIE_NAME.starts_with("__Host-"));
+        assert_eq!(pair, format!("{SESSION_COOKIE_NAME}={value}"));
+        let has = |name: &str| attributes.iter().any(|(n, _)| n == name);
+        let value_of = |name: &str| {
+            attributes
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert!(has("secure"), "{set_cookie}");
+        assert_eq!(value_of("path"), Some("/"), "{set_cookie}");
+        assert!(!has("domain"), "{set_cookie}");
+        assert!(has("httponly"), "{set_cookie}");
+        assert_eq!(value_of("samesite"), Some("Strict"), "{set_cookie}");
+    }
+
     #[test]
-    fn test_session_cookie_format() {
+    fn the_session_cookie_meets_the_host_prefix_rules() {
         let cookie = session_cookie("abc-123");
-        assert!(cookie.contains("lorica_session=abc-123"));
-        assert!(cookie.contains("HttpOnly"));
-        assert!(cookie.contains("Secure"));
-        assert!(cookie.contains("SameSite=Strict"));
-        assert!(cookie.contains("Path=/api"));
+        assert_host_prefixed_session_cookie(&cookie, "abc-123");
+        assert!(!parse_set_cookie(&cookie)
+            .1
+            .iter()
+            .any(|(name, _)| name == "max-age" || name == "expires"));
     }
 
     #[test]
-    fn test_clear_session_cookie_format() {
+    fn the_clearing_cookie_meets_the_same_rules_or_a_browser_ignores_it() {
         let cookie = clear_session_cookie();
-        assert!(cookie.contains("lorica_session="));
-        assert!(cookie.contains("Max-Age=0"));
-        assert!(cookie.contains("HttpOnly"));
+        assert_host_prefixed_session_cookie(&cookie, "");
+        let (_, attributes) = parse_set_cookie(&cookie);
+        assert!(attributes.contains(&("max-age".to_string(), "0".to_string())));
+    }
+
+    fn cookie_headers(cookie: &str) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::COOKIE,
+            http::HeaderValue::from_str(cookie).expect("header"),
+        );
+        headers
     }
 
     #[test]
-    fn test_extract_session_cookie_from_request() {
-        let req = Request::builder()
-            .header(
+    fn the_session_cookie_value_is_read_by_its_exact_name() {
+        let headers = cookie_headers(&format!(
+            "other=val; {SESSION_COOKIE_NAME}=test-sid-123; x=y"
+        ));
+        assert_eq!(
+            session_cookie_value(&headers).as_deref(),
+            Some("test-sid-123")
+        );
+
+        assert!(session_cookie_value(&http::HeaderMap::new()).is_none());
+        assert!(session_cookie_value(&cookie_headers("other_cookie=val")).is_none());
+        // The name before the prefix, and a name that only starts with
+        // the right one, are other cookies.
+        assert!(session_cookie_value(&cookie_headers("lorica_session=old")).is_none());
+        assert!(
+            session_cookie_value(&cookie_headers(&format!("{SESSION_COOKIE_NAME}x=val"))).is_none()
+        );
+    }
+
+    #[test]
+    fn the_session_cookie_is_found_in_any_cookie_field_whatever_its_neighbours() {
+        let session = format!("{SESSION_COOKIE_NAME}=test-sid-123");
+        // An HTTP/2 client may send each cookie in a field of its own.
+        let mut split = http::HeaderMap::new();
+        for field in ["other=val", "lorica_session=old", session.as_str()] {
+            split.append(
                 http::header::COOKIE,
-                "lorica_session=test-sid-123; other=val",
-            )
-            .body(axum::body::Body::empty())
-            .expect("test setup");
-        let result = extract_session_cookie(&req);
-        assert_eq!(result.expect("test setup"), "test-sid-123");
-    }
+                http::HeaderValue::from_str(field).expect("header"),
+            );
+        }
+        assert_eq!(
+            session_cookie_value(&split).as_deref(),
+            Some("test-sid-123")
+        );
 
-    #[test]
-    fn test_extract_session_cookie_missing() {
-        let req = Request::builder()
-            .body(axum::body::Body::empty())
-            .expect("test setup");
-        assert!(extract_session_cookie(&req).is_none());
-    }
-
-    #[test]
-    fn test_extract_session_cookie_wrong_name() {
-        let req = Request::builder()
-            .header(http::header::COOKIE, "other_cookie=val")
-            .body(axum::body::Body::empty())
-            .expect("test setup");
-        assert!(extract_session_cookie(&req).is_none());
+        // A cookie holding bytes outside visible ASCII, set by a sibling
+        // host on the parent domain, does not hide the session's.
+        let mut tossed = http::HeaderMap::new();
+        let mut line = b"junk=caf\xc3\xa9; ".to_vec();
+        line.extend_from_slice(session.as_bytes());
+        tossed.insert(
+            http::header::COOKIE,
+            http::HeaderValue::from_bytes(&line).expect("header"),
+        );
+        assert_eq!(
+            session_cookie_value(&tossed).as_deref(),
+            Some("test-sid-123")
+        );
     }
 
     // ------------------------------------------------------------------
@@ -759,7 +1243,7 @@ mod tests {
         {
             let mut cache = store.sessions.lock().await;
             cache.insert(
-                sid.clone(),
+                storage_key(&sid),
                 Session {
                     user_id: "u1".into(),
                     username: "u1".into(),

@@ -51,9 +51,13 @@ management_request() {
     printf "$@" | timeout 20 openssl s_client -quiet -connect "$MANAGEMENT_ADDRESS" 2> /dev/null
 }
 
-# Print the session cookie the response on stdin sets, if any.
+# Print the session cookie the response on stdin sets, if any. The
+# first login is on the release installed before the upgrade, which up
+# to 1.11.0 names it lorica_session; from 1.11.1 it is
+# __Host-lorica_session, sent beside an empty lorica_session that
+# expires the old one. The live session is the one with a value.
 session_cookie_set() {
-    tr -d '\r' | sed -n 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]: *\(lorica_session=[^;]*\).*/\1/p' | head -1
+    tr -d '\r' | sed -n 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]: *\(\(__Host-\)\{0,1\}lorica_session=[^;][^;]*\).*/\1/p' | head -1
 }
 
 # Log in as the first-run admin, which the node audits as `auth.login`,

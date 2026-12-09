@@ -28,6 +28,8 @@
     placeholder?: string;
     /** Label for screen readers; wired via aria-label. */
     ariaLabel?: string;
+    /** Id of the entry input, for a `<label for>` and a jump to the field. */
+    id?: string;
   }
 
   let {
@@ -36,6 +38,7 @@
     validator,
     placeholder = 'Type and press Enter',
     ariaLabel,
+    id,
   }: Props = $props();
 
   let draft = $state('');
@@ -116,6 +119,7 @@
     {/each}
     <li class="chip-input-wrap">
       <input
+        {id}
         bind:this={inputEl}
         bind:value={draft}
         type="text"

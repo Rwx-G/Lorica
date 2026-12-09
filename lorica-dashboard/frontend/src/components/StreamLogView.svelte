@@ -1,3 +1,9 @@
+<script lang="ts" module>
+  // Rows reach this table from the store only: the stream log has no
+  // live tail, so the page polls.
+  export const STREAM_LOG_REFRESH_MS = 5000;
+</script>
+
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
@@ -6,7 +12,7 @@
     type StreamLogsFilter,
     type StreamStatus,
   } from '../lib/api';
-  import { canReadFleet, canWrite } from '../lib/auth';
+  import { canReadFleet } from '../lib/auth';
   import { nodeScope } from '../lib/cluster';
   import { formatBytes } from '../lib/format';
   import { TIME_RANGES, createScopedLoader, formatLogTimestamp, rangeStart, type LogScope } from '../lib/log-view';
@@ -17,15 +23,24 @@
   interface Props {
     /** The stream a link opened the table on, `''` for every stream. */
     initialStreamId?: string;
-    /** Re-read the page every 5 s while true. */
+    /** Re-read the page every `STREAM_LOG_REFRESH_MS` while true. */
     autoRefresh: boolean;
+    /** When the rows on screen were read, for the page header. */
+    lastRefresh?: Date | null;
+    /**
+     * Which store the rows on screen came from. The page header offers
+     * Export and Clear, which act on this node's own log, only for
+     * `'local'`, and the Node column follows it too.
+     */
+    entriesSource?: LogScope<string>['store'];
   }
 
-  let { initialStreamId = '', autoRefresh }: Props = $props();
-
-  // Rows reach this table from the store only: the stream log has no
-  // live tail, so the page polls.
-  const REFRESH_MS = 5000;
+  let {
+    initialStreamId = '',
+    autoRefresh,
+    lastRefresh = $bindable(null),
+    entriesSource = $bindable('local'),
+  }: Props = $props();
 
   let entries: StreamLogEntry[] = $state([]);
   let total = $state(0);
@@ -58,11 +73,6 @@
     const choice = $canReadFleet ? nodeScope(filterNode) : { store: 'local' as const };
     return choice.store === 'fan-in' && choice.node ? { store: 'fan-in', node: choice.node } : { store: 'local' };
   });
-  /**
-   * Which store the rows on screen came from. The Node column and the
-   * actions on this node's own log follow it rather than the filter.
-   */
-  let entriesSource = $state<LogScope<string>['store']>('local');
   /** The follower the fan-in rows on screen came from, for the Node column. */
   let entriesNode = $state('');
 
@@ -117,6 +127,21 @@
     if (outcome.stale) return;
     error = outcome.error;
     loading = false;
+    if (!outcome.error) lastRefresh = new Date();
+  }
+
+  // The page header holds this table's actions, as it does the HTTP
+  // table's, so the two views offer the same buttons in the same place.
+  export function refresh() {
+    void loadRows();
+  }
+
+  export function toggleExport() {
+    showExport = !showExport;
+  }
+
+  export function askClear() {
+    showClearConfirm = true;
   }
 
   /**
@@ -161,7 +186,7 @@
 
   $effect(() => {
     if (!autoRefresh) return;
-    return visibleInterval(() => void loadRows(), REFRESH_MS);
+    return visibleInterval(() => void loadRows(), STREAM_LOG_REFRESH_MS);
   });
 
   function client(e: StreamLogEntry): string {
@@ -185,18 +210,6 @@
     return 'badge-gray';
   }
 </script>
-
-<div class="stream-log-toolbar">
-  <button class="btn btn-secondary" onclick={() => void loadRows()}>Refresh</button>
-  <!-- Export and Clear act on this node's own stream log, so they are
-       absent while the table shows a follower's rows. -->
-  {#if entriesSource === 'local'}
-    <button class="btn btn-secondary" onclick={() => (showExport = !showExport)}>Export</button>
-    {#if $canWrite}
-      <button class="btn btn-danger" onclick={() => (showClearConfirm = true)}>Clear</button>
-    {/if}
-  {/if}
-</div>
 
 {#if showExport && entriesSource === 'local'}
   <div class="export-panel">
@@ -278,7 +291,7 @@
 {/if}
 
 {#if loading}
-  <p class="loading">Loading...</p>
+  <p class="loading">Loading stream logs...</p>
 {:else if entries.length === 0 && !error}
   <div class="empty-state">
     <p>No stream log entries. A row is written when a stream connection or UDP session ends, or is refused.</p>
@@ -364,11 +377,6 @@
 {/if}
 
 <style>
-  .stream-log-toolbar {
-    display: flex;
-    gap: var(--space-3);
-    margin-bottom: var(--space-4);
-  }
   .export-panel {
     display: flex;
     align-items: flex-end;

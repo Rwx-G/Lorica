@@ -174,6 +174,12 @@ lives in.
   restarts the idle sleep on every loop iteration, so each stream
   rejected during acceptance (ambiguous `Content-Length`, conflicting
   authority) started the period over, up to the malformed-stream budget.
+  The deadline is a Tokio `Instant` awaited with `sleep_until`, where
+  upstream sleeps on `lorica_timeout`'s fast timer (since 1.11.1): the
+  fast timer truncates a deadline to the millisecond before rounding it
+  to its 10 ms tick, so it could fire just short of the period, and its
+  wall clock kept `test_rejected_streams_do_not_restart_the_idle_period`
+  off Tokio's paused clock, which the test now runs on.
 - **`lorica-core`, the HTTP/2 request body read timeout (v1.9.0).**
   Sites: `lorica-core/src/protocols/http/v2/server.rs`
   (`HttpSession::read_body_bytes`, where upstream leaves
@@ -373,7 +379,8 @@ lives in.
   `Client::build` when none is installed, and its default provider is
   `aws-lc-rs`. Lorica builds every client, the forks' test clients
   included, on a `ClientConfig` from `lorica_tls::http_client`, handed
-  over by `http_client::client_builder`: `ring`, rustls' default protocol
+  over by `http_client::client_builder`: the workspace's provider
+  (`aws-lc-rs` since v1.11.1, the crypto provider entry below), rustls' default protocol
   versions, ALPN `http/1.1`, and the webpki bundle plus the platform store
   (`public()`), or no verification at all where upstream called
   `danger_accept_invalid_certs(true)` (`unverified()`). reqwest leaves the
@@ -660,6 +667,94 @@ lives in.
   in `mod.rs`. On an upstream sync, keep the flag and the flush in each
   `encode`, and keep `response_header_filter` choosing the compressor by
   it.
+- **`lorica-tls`, `lorica-core` and `lorica-lb`, the `aws-lc-rs` crypto
+  provider, switched by Lorica beside upstream's own switch (v1.11.1).**
+  Upstream moved `pingora-rustls` from `ring` to `aws-lc-rs` in
+  `34bda86c`, the end of the 1.11.1 sync range; Lorica made its own
+  switch in the same release and did not take that commit (sync record
+  below). The two agree on the provider, on the `aws_lc_rs` feature of
+  `rustls` and `tokio-rustls`, and on the `aws-lc-rs` SHA-256 in
+  `hash_certificate` (`lorica-tls/src/lib.rs`). What stays Lorica's
+  own: rustls' `prefer-post-quantum` on the `lorica-tls` entry, which
+  upstream's `default-features = false` leaves out, so the hybrid
+  X25519MLKEM768 is offered first rather than only supported; the
+  `aws-lc-rs` dependency taken from the workspace entry rather than
+  upstream's own version and feature pin; and the sites upstream's diff
+  does not cover because upstream does not carry them or names no
+  provider there: the OCSP request's digests in `lorica-tls/src/ocsp.rs`
+  (fork-only), the `rustls` dev-dependency of `lorica-lb/Cargo.toml`,
+  and every test that installs or names the provider, in
+  `lorica-tls/src/lib.rs`, `lorica-core/src/connectors/`,
+  `lorica-core/src/listeners/mod.rs`, `lorica-core/tests/` and
+  `lorica-lb/src/` (upstream's diff changes one test, in the test module
+  of its `protocols/tls/rustls/server.rs`, which the fork's copy does
+  not carry). The backend connector
+  (`lorica-core/src/connectors/tls/rustls/mod.rs`) and the TLS listener
+  (`lorica-core/src/listeners/tls/rustls/mod.rs`) also name the provider
+  of every configuration and verifier they build, through
+  `lorica_tls::http_client::config_builder` and `crypto_provider`, where
+  upstream's `builder_with_protocol_versions` and
+  `WebPkiServerVerifier::builder` take the process-wide default. The
+  workspace `clippy.toml` refuses those constructors, so an incoming hunk
+  that uses one fails the lint until it names the provider. The manifest
+  entries carry a `Lorica:` comment; in the code the provider path is the
+  marker, and `grep -rnE 'aws_lc_rs|crypto_provider|config_builder'
+  lorica-core lorica-lb lorica-tls` lists the sites. Upstream's `ring` provider is
+  deprecated from rustls 0.23.48 for lacking post-quantum key exchange,
+  and `aws-lc-rs` was already in the binary through `jsonwebtoken` and
+  `rcgen`, so the fork runs on the one stack the rest of the workspace
+  uses (audit M-6) and its listeners negotiate the hybrid X25519MLKEM768
+  with a client that offers it (`lorica/tests/tls_key_exchange_test.rs`).
+  On an upstream sync, a hunk from `34bda86c` on is already on
+  `aws-lc-rs`; a `ring` provider or digest in an older hunk becomes its
+  `aws_lc_rs` counterpart, and a new `ring` dependency is not taken.
+- **`lorica-core`, the backend connector's CRL on every verifier
+  (v1.11.1).** Sites: `lorica-core/src/connectors/tls/rustls/mod.rs`
+  (`Verification`, `verifying_config`, `server_verifier`,
+  `DerivedConfigKey`, `TlsConnector::reload_crl`, `derive_config`, and
+  the body of `connect`), the `crl_file` of `ConnectorOptions` and the
+  `upstream_crl_file` of `ServerConf` it is read from. Upstream's
+  connector has no CRL. Lorica's reads `--upstream-crl-file`, reloads it
+  when its mtime changes (checked at most every 60 s, from `connect`),
+  and every verifier the connector builds carries it: its own
+  configuration, the one derived for a peer's own CA list or client
+  certificate, and the delegate of the custom verifier a peer gets with
+  the hostname check off or no SNI, where upstream builds each from the
+  roots alone. Until 1.11.1 only the connector's own configuration had
+  it, and a reload rebuilt that one without the connector's client
+  certificate. rustls refuses a certificate whose issuer no CRL in the
+  file covers (`UnknownStatusPolicy::Deny`), on every path alike. Tests:
+  `lorica-core/tests/tls_connector_verification.rs`, and the per-peer
+  CA cases in the connector's unit tests, since only the crate can build
+  a per-peer CA list (`WrappedX509::parsed`, test-only, in
+  `lorica-core/src/utils/tls/rustls.rs`); both drive the TLS backend of
+  `lorica-core/tests/utils/tls_backend.rs`. On an upstream sync, a
+  verifier or configuration an incoming hunk builds in `connect` goes
+  through `verifying_config` or `server_verifier`.
+- **`lorica-core`, the backend connector derives a peer's configuration
+  once per distinct settings (v1.11.1).** Sites:
+  `lorica-core/src/connectors/tls/rustls/mod.rs`
+  (`TlsConnector::client_config`, the `derived` map of `Verification`,
+  `MAX_DERIVED_CONFIGS`, and the session store `derive_config` shares).
+  Upstream derives the configuration on every connection, and rustls
+  resumes a session only under the verifier and client certificate that
+  stored it, so a peer whose settings get a verifier of their own never
+  resumed: in Lorica, a backend with `tls_skip_verify` and the HTTP
+  health check of a TLS backend. The connector keeps each derived
+  configuration under its `DerivedConfigKey` (the peer's CA list, client
+  certificate and key, ALPN, whether it sends SNI, and the two checks),
+  at most `MAX_DERIVED_CONFIGS` of them, and starts over when that is
+  reached; they share the session store of the connector's own
+  configuration, which rustls bounds. The map belongs to the CRL
+  generation, so a reload starts over with new configurations and an
+  empty session store: rustls does not check a certificate again on
+  resumption, and a session from before the reload would outlive the
+  revocation. Tests: `an_unverified_backend_resumes` and the resumption
+  step of `a_crl_reload_reaches_derived_configurations` in
+  `lorica-core/tests/tls_connector_verification.rs`, and in the
+  connector's unit tests `a_per_peer_ca_list_resumes_only_under_itself`,
+  `derived_configurations_are_shared_per_settings_and_crl_generation` and
+  `the_derived_configurations_stay_bounded`.
 
 ## Upstream sync record
 
@@ -670,6 +765,7 @@ commit; the `[1.7.0]` CHANGELOG entries describe the user-visible effect.
 
 | Cycle | Upstream range | Ported | Not ported (deliberate) |
 |-------|----------------|--------|-------------------------|
+| 1.11.1 (2026-12-09) | `4aa2e5ab`..`34bda86c` (`1f0925b2` and `bc4bdf87` weighed first, with the `http` 1.6 bump) | `1889a636` (a zero suffix-length `bytes=-0` is unsatisfiable, and a suffix range on an empty representation serves all of it instead of a 206 whose `Content-Range` end is `0 - 1`; with the multipart framing validation that rides along. Three hunks by hand: the `MultiRangeInfo` doc hunk, on the fork's private `content_type`, the length hunk, next to the fork's rand 0.10 boundary, and the test hunk, whose anchor test the fork does not carry; the `test_upstream.rs` and nginx origin hunks land in suites the fork removed in 1.10.2), `8f6abe2f` + `69b58ed4` (the fix as written on the fork's pre-task-API `proxy_handle_upstream`; the tests drop the `PipeState` argument and use the fork's `NoopProxy` in place of `ResponseFilter101` and `AbandonmentSignalProxy`, plus a case for a body a request filter held, which the fork queues before the duplex loop like the end of a bodyless request), `ef23407c` + `98651233` (as written; latent in Lorica, which calls `Rate` only from the request path of its one proxy service, run by a single runtime thread, while the race needs two threads in `maybe_reset` at once), `59f0c429` (by hand: the fork's `Lru` predates upstream's per-shard counters, and the same three methods, `evict_shard`, `remove` and `insert_tail`, moved the global counters after the guard dropped; the tests compare `len()` and `weight()` only, since the fork's `shard_len` takes the shard lock the observer holds, and use `remove` in place of `remove_if`. Lorica's HTTP cache evicts through `simple_lru`, not this `Lru`, so no running node was exposed), `ac63f3df` (by hand: the fork's `LinkedListIter` is not generic, same two-line fix, upstream's tests as written), `fb3c639f` (the rustls hunk only; the s2n hunks touch code the fork does not carry, and the admission test, on admission the fork defers, is replaced by a handshake against a server whose self-signed certificate the client does not trust, with a closed-connection control that stays `TLSHandshakeFailure`), `e55d680e` (test only; the `health_check.rs` test by hand at the end of its module, and the cache eviction test rewritten, since the fork's `Manager` has no `peek_lru` or `CacheEntryKey` and its `CacheKey::new` takes a namespace, so the order after a peek shows in what the next admission past the limit evicts), `1f0925b2` (`test_non_ascii` in `lorica-cache/src/cache_control.rs` builds its `Cache-Control` value with `HeaderValue::from_bytes`, since `http` 1.6 refuses non-ASCII text in the string conversions; taken with the `http` 1.6 bump, backlog #100) | Deferred: connection admission `9cc79fde` and `f993e8ab` (an opt-in connect queue, backoff and breaker for HTTP/1 dials, about 4,800 lines with 11 of 13 `connectors/mod.rs` hunks rejected on the fork's `RwLock` pool, and the proxy-side race that drops an admission wait for a client that left; the second builds on `adf99468`'s `downstream_gone`, deferred in 1.11.0, adding `wait_downstream_gone()` to every session type and a provided `GetTransportState::wait_transport_state()`; revisit both with `adf99468` and `5825456f` when Lorica wants backend connect-storm protection). `34bda86c` (aws-lc-rs as the rustls crypto provider of `pingora-rustls`): Lorica makes its own provider switch in this release, across `lorica-tls`, `lorica-core`, `lorica-lb` and the product crates, including the fork-only `lorica-tls` sites upstream's diff does not cover, so upstream's commit is not taken as such. Ruled out: `298e06a4` + `17f5ac9a` (reuse hash per ALPN class, and h2 downgrade retries over HTTP/1.1): both need a peer whose ALPN allows h2 and h1 together, and Lorica builds only `H1` or h2-only peers, so neither defect is reachable; revisit the day a backend can offer h2 with an h1 fallback, then port both (`17f5ac9a` also needs `DS` dropped and its `mark_shutdown` on the fork's `H2` session). `79b44fa1` (custom clients driving transport on the request task): the custom-protocol path Lorica does not wire, as `7de472d2` (1.10.0) and `33a9e210` (1.10.5). `2642b033` (`Lru::unload`): additive, for owners that persist the index, which Lorica's cache does not. `4fa603e0`, `df2257c0`, `aa0719ed`: BoringSSL only; `4fa603e0` also removes `upstream_tls_verify_callback`, which the fork never had (`cb16c871`, 1.10.2). `c0521b39`: a 32-bit Windows build fix; Linux only. `037d47e6`: points the crate docs at Pingora's user guide, which a Lorica crate should not. `bc4bdf87` (`#[allow(clippy::large_enum_variant)]` on the server `Session` enum, because `http` 1.6 shrinks `HeaderMap` and upstream's variants then differ in size past the lint's threshold): the workspace clippy gate (`--all-targets`, `-D warnings`) runs clean on `http` 1.6 without it, so on the fork's `Session` (`lorica-core/src/protocols/http/server.rs`, whose variants differ from upstream's) the `allow` would silence nothing. Take it if a later bump makes the lint fire. Docs only: `16b6b195`, `ffeda870`, on guides the fork does not carry |
 | 1.11.0 (2026-11-30) | `3f87e92c`..`4aa2e5ab` | `394ae317` + `0720194b` (by hand: upstream writes the fix on code the fork does not carry, the terminal `Errored` of the proxy task API family (`8683056e`, backlog #83) and the `H2BodySendError` that the cache-fill abandonment opt-in `989ed973` introduced (ruled out in the 1.10.0 row), all generic over `ProxyHttp<DS>` (`6dad9c44`, not taken); the port brings `ReadingStopped` onto the fork's state machine, where `maybe_finished` and `reset` leave it alone and `Errored` keeps the fork's semantics, an `H2BodySendError` carrying `upstream_write_failed` only, and the same handling in the transport loop and in the send before it, which in the fork also carries a body a request filter held (the initial body send divergence above); the `proxy_h1.rs` hunk keeps the upload error and adds the response read error as context, its test on a no-op test proxy in place of `AbandonmentSignalProxy`; the unit tests are upstream's on the fork's `bidirection_down_to_up` signature, with a `MemCache` in place of `WRITER_DEMAND_CACHE`, a caching test proxy in place of `AbandonmentSignalProxy`, a held-body case beside each retry-buffer case, and none for `early_body_buffer`, a feature the fork lacks (`da2af11e`, 1.10.2 row); the `test_upstream.rs` and `server_utils.rs` hunks land in suites the fork removed in 1.10.2), `66c1364c`, `18cf8ddb` (upstream PR #983, carried from its head `12fc297b` earlier in this cycle: the code and test were already identical, so only the `Lorica:` markers and the divergence entry go), `40e1d170` (the `lorica-core` and `lorica-pool` hunks; `pingora-foundations` is not in the fork, `lorica-cache/src/trace.rs` no longer names the `cf_rustracing` items it linked, and the `subrequest/pipe.rs` doc sits on `snapshot_for_error`, from the subrequest outcome API `c4beff8f`, one of the April commits under #83) | Deferred: `adf99468` (`ServerSession::downstream_gone`, a one-time check that the client has left): a new API with a public trait break, since every `IO` type must implement the new `GetTransportState`; its HTTP/1 close rule rests on `abort_on_close`, one of the April commits under #83, and its change to the idle read of `read_body_or_idle` (keep the early byte as overread, refuse reuse) sits on the pipelining overread the fork does not take (`4a9a34c5`, 1.7.0 row). The fork's idle read still returns `ConnectError` on early data, and the proxy then fails the downstream, so the byte it drops never reaches a reused connection. `5825456f` (the failover guide pattern that calls it from `upstream_peer` to stop retries, its test proxy, and a subrequest pipe disconnect test on a test module the fork does not carry) goes with it. Revisit both when Lorica wants its retries to stop for a client that already left. CI only: `4aa2e5ab` (upstream's stable job to Rust 1.99.1, which `rust-toolchain.toml` already pins). No commit in the range touches the response compression modules, so none is held for the compression rework (backlog #98) |
 | 1.10.5 (2026-11-12) | `1adcb381`..`3f87e92c` | `0358ae7f` (rand 0.10 calls; its test keeps a file of its own, as upstream's), `790916e1` (moves `thread_local` from a dependency of `lorica-runtime` to a dev-dependency, as upstream does), `47613cc8`, `b44baef4` + `c261234c` (by hand: the fork already had the fallible constructor as the Lorica-only `HttpPeer::try_new`, with `new` panicking on it; `try_new` is folded into `new`, which keeps its stricter refusal of an address that yields no socket address, where upstream still panics, so the `# Panics` section of `c261234c` is not carried; the docs/ and example hunks touch files the fork does not carry), `f8ecae90` (by hand: its `body.rs` hunks sit on the buffer handling of `bd054bad`, HTTP/1 pipelining without copies, which no pass took since it serves the pipelining feature `4a9a34c5` ruled out in the 1.7.0 row; the port brings the part of `bd054bad` the commit needs, a `BytesMut` holding only the bytes read and filled by `read_buf`, the partial chunk head compacted with its offsets committed before the await, the tail after the last chunk split off rather than copied, and leaves out its owned-preread init variants and overread hand-off, so upstream's tests run their borrowed-preread half; `stream.rs` has no `L4BufferSettings`, so `set_buffer` keeps its fixed sizes through a new `set_buffer_capacity`; recorded as a divergence above), `f2fca311` (by hand: borrowed prereads only, the L4 transport through `set_buffer_capacity`, rand 0.10, so its seeds do not replay upstream's cases), `8b91e00c` (it rewrites `FixedBuffer` whole and so also brings `b1572eee`, the release of a truncated retry buffer, an earlier upstream commit no pass recorded) | Deferred to Epic 12 by this pass, then ruled out in 1.11.0 (Story 12.2 D-l): `5104a3e0` (opt-in accept limits per listening endpoint: handshake timeout, open-connection and pending-handshake caps, closing peers that already left), because the HTTP listeners already bound what it bounds, with the fork's per-IP accept permit (Story 8.9) charged at accept and held through the handshake, and a second cap per endpoint and per process would refuse apart from the one operators configure; the HTTP fd reserve of Story 12.2 is subtracted from what streams may use and needs no cap on HTTP itself. Any later upstream commit building on it is ruled out with it. `4a9d66d8` (a listener `Tracer` reporting downstream connection lifetime from accept), because no HTTP consumer exists and the stream plane measures connection lifetime in its own accept loop, outside Pingora's listeners (Story 12.9's rows carry duration from accept); port it the day per-connection HTTP lifetime is wanted. `5104a3e0` also lands on `listeners/tls/rustls/mod.rs` and `l4/stream.rs`. `33a9e210` (abandon unfinished custom upstream responses): it extends the custom-session abandonment of the cache-fill opt-in `989ed973`, ruled out in the 1.10.0 row, so `proxy_custom.rs` here has nothing to extend, and Lorica does not wire the custom-protocol path; the same reason as `7de472d2` there. `2578e3a2` + `9c7b63ce` (`WrappedX509::parse` and its refusal of trailing bytes): additive API, and nothing in the workspace builds a `WrappedX509` outside `utils/tls`. `4f203931` (despite its title, wires `upgrade_sock_connect_accept_max_retries` into Pingora's own graceful upgrade): Lorica never sets the field (`ServerConf::new` leaves it `None`), with `None` the wired path behaves as it does now, and Lorica's hot upgrade calls `Fds::send_to_sock` and `get_from_sock` directly. CI only: `3f87e92c` (cargo nextest), `b5592940` (a soak step for the body reader fuzz in upstream's CI; the soak is ported as the ignored `body_reader_fuzz_soak`) |
 | 1.10.2 (2026-11-04) | `84f21ee9`..`1adcb381` | `80b68c34` + `56965c34` (by hand: neither connector hunk applied, the fork's `reused_stream` calls `matches_fd` without the `cfg(unix)` and its imports differ; the `idle_poll` signature change in `lorica-pool` came over as upstream wrote it, the `RwLock` pool itself is untouched; the hand-off race test sits in its own `reuse_race_tests` module rather than upstream's `any_tls`-gated `tests`, so that it also runs in the forked-crate test job's default-feature build; the gated module itself runs in that job's rustls step since the same cycle), `b5dea5a6` (with its strict round-trip tests), `1adcb381`, `a7106806` | early request body buffering before peer selection `da2af11e`, `23d43604`, `9836342e`, `7b709f12` (a new opt-in feature, its phase docs, and a fix to its `body_routing` example, an example binary the fork does not carry); it lands on exactly the sites of the initial body send divergence in `proxy_h1.rs`, `proxy_h2.rs` and `proxy_custom.rs`, which the WAF body hold depends on. `cb16c871` (TLS verify callback for upstream connections) and `b0c6e442` (vectored TLS write coalescing), both OpenSSL/BoringSSL-only; the fork is rustls-only. `95857fe8` (illumos and Solaris builds; Linux-only project). `e479d66c` (docs.rs metadata). `6502a633` (audit ignore for `crypto-bigint` 0.5.5, absent from Lorica's lockfile). `8d1adda2` (zstd 0.14.3, which Lorica's lockfile already resolves) |

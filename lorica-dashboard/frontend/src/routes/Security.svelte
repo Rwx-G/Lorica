@@ -6,6 +6,9 @@
   import { showToast } from '../lib/toast';
   import { canReadFleet, canWrite, canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import { ALL_AUDIT_CHAINS, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
+  import Icon from '../components/Icon.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
+  import Modal from '../components/Modal.svelte';
 
   /**
    * The events table. On a control plane showing followers the rows
@@ -55,6 +58,7 @@
   let customCategories: string[] = $state([]);
   let loading = $state(true);
   let error = $state('');
+  let lastRefresh: Date | null = $state(null);
   let filterCategory = $state('');
   /**
    * Node filter choice for events and bans (Story 9.7 AC #5): `''` for
@@ -218,6 +222,7 @@
     }
 
     loading = false;
+    lastRefresh = new Date();
   }
 
   async function loadStats() {
@@ -586,9 +591,9 @@
   <div class="page-header">
     <h1>Security</h1>
     <div class="header-actions">
-      <button class="btn btn-secondary" onclick={loadData}>Refresh</button>
+      <RefreshControl {lastRefresh} onrefresh={() => void loadData()} />
       {#if $canWrite && eventsSource === 'local' && activeTab === 'events' && events.length > 0}
-        <button class="btn btn-secondary" style="color: var(--color-red)" onclick={() => (showClearConfirm = true)}>Clear Events</button>
+        <button class="btn btn-danger" onclick={() => (showClearConfirm = true)}>Clear Events</button>
       {/if}
     </div>
   </div>
@@ -673,7 +678,7 @@
 
     <!-- Events table -->
     {#if loading}
-      <p class="loading">Loading...</p>
+      <p class="loading">Loading WAF events...</p>
     {:else if events.length === 0}
       <div class="empty-state">
         <p>No WAF events recorded.</p>
@@ -730,7 +735,7 @@
   {:else if activeTab === 'rules'}
     <!-- Rules table -->
     {#if loading}
-      <p class="loading">Loading...</p>
+      <p class="loading">Loading WAF rules...</p>
     {:else}
       <div class="table-wrapper">
         <table>
@@ -766,7 +771,7 @@
     <div class="custom-header">
       <p class="text-muted">User-defined WAF rules with custom regex patterns.</p>
       {#if $canWrite}
-        <button class="btn btn-primary" onclick={openCustomForm}>+ Add Rule</button>
+        <button class="btn btn-primary" onclick={openCustomForm}>+ New Rule</button>
       {/if}
     </div>
 
@@ -787,7 +792,7 @@
               <th>Severity</th>
               <th>Description</th>
               <th>Pattern</th>
-              <th></th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -798,13 +803,14 @@
                 <td><span class={severityClass(rule.severity)}>{rule.severity}/5</span></td>
                 <td>{rule.description}</td>
                 <td class="mono matched-value" title={rule.pattern}>{rule.pattern}</td>
-                <td>
-                  {#if $canWrite}
-                    <button class="btn-icon btn-icon-danger" onclick={() => (deletingCustomRule = rule)} title="Delete" aria-label="Delete">
-                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html trashIcon}
-                    </button>
-                  {/if}
+                <td class="col-actions">
+                  <div class="row-actions">
+                    {#if $canWrite}
+                      <button class="btn-icon btn-icon-danger" onclick={() => (deletingCustomRule = rule)} title="Delete" aria-label="Delete rule {rule.id}">
+                        <Icon name="trash" />
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}
@@ -815,7 +821,7 @@
 
     {#if deletingCustomRule}
       <ConfirmDialog
-        title="Delete Custom Rule"
+        title="Delete Custom WAF Rule"
         message="Delete rule #{deletingCustomRule.id} '{deletingCustomRule.description}'?"
         confirmLabel="Delete"
         onconfirm={handleDeleteCustomRule}
@@ -824,52 +830,49 @@
     {/if}
 
     {#if showCustomForm}
-      <div class="overlay" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showCustomForm = false; }} onkeydown={(e) => { if (e.key === 'Escape') showCustomForm = false; }}>
-        <div class="modal">
-          <h2>Add Custom WAF Rule</h2>
-          {#if crError}
-            <div class="form-error">{crError}</div>
-          {/if}
+      <Modal title="New Custom WAF Rule" onrequestclose={() => (showCustomForm = false)}>
+        {#if crError}
+          <div class="form-error">{crError}</div>
+        {/if}
 
-          <div class="form-row">
-            <div class="form-group">
-              <label for="custom-rule-id">Rule ID</label>
-              <input id="custom-rule-id" type="number" bind:value={crId} min="10000" />
-            </div>
-            <div class="form-group">
-              <label for="custom-rule-severity">Severity (1-5)</label>
-              <input id="custom-rule-severity" type="number" bind:value={crSeverity} min="1" max="5" />
-            </div>
-          </div>
-
+        <div class="form-row">
           <div class="form-group">
-            <label for="custom-rule-category">Category</label>
-            <select id="custom-rule-category" bind:value={crCategory}>
-              {#each customCategories as cat (cat)}
-                <option value={cat}>{categoryLabel(cat)}</option>
-              {/each}
-            </select>
+            <label for="custom-rule-id">Rule ID</label>
+            <input id="custom-rule-id" type="number" bind:value={crId} min="10000" />
           </div>
-
           <div class="form-group">
-            <label for="custom-rule-description">Description <span class="required">*</span></label>
-            <input id="custom-rule-description" type="text" bind:value={crDescription} placeholder="Block known exploit pattern" />
-          </div>
-
-          <div class="form-group">
-            <label for="custom-rule-pattern">Regex Pattern <span class="required">*</span></label>
-            <input id="custom-rule-pattern" type="text" bind:value={crPattern} placeholder="(?i)malicious_pattern" />
-            <span class="hint">Rust regex syntax. Case-insensitive with (?i) prefix.</span>
-          </div>
-
-          <div class="form-actions">
-            <button class="btn btn-cancel" onclick={() => (showCustomForm = false)}>Cancel</button>
-            <button class="btn btn-primary" onclick={handleCreateCustomRule} disabled={crSubmitting}>
-              {crSubmitting ? 'Creating...' : 'Create Rule'}
-            </button>
+            <label for="custom-rule-severity">Severity (1-5)</label>
+            <input id="custom-rule-severity" type="number" bind:value={crSeverity} min="1" max="5" />
           </div>
         </div>
-      </div>
+
+        <div class="form-group">
+          <label for="custom-rule-category">Category</label>
+          <select id="custom-rule-category" bind:value={crCategory}>
+            {#each customCategories as cat (cat)}
+              <option value={cat}>{categoryLabel(cat)}</option>
+            {/each}
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="custom-rule-description">Description <span class="required">*</span></label>
+          <input id="custom-rule-description" type="text" bind:value={crDescription} placeholder="Block known exploit pattern" />
+        </div>
+
+        <div class="form-group">
+          <label for="custom-rule-pattern">Regex Pattern <span class="required">*</span></label>
+          <input id="custom-rule-pattern" type="text" bind:value={crPattern} placeholder="(?i)malicious_pattern" />
+          <span class="hint">Rust regex syntax. Case-insensitive with (?i) prefix.</span>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn btn-cancel" onclick={() => (showCustomForm = false)}>Cancel</button>
+          <button class="btn btn-primary" onclick={handleCreateCustomRule} disabled={crSubmitting}>
+            {crSubmitting ? 'Creating...' : 'Create'}
+          </button>
+        </div>
+      </Modal>
     {/if}
 
   {:else if activeTab === 'blocklist'}
@@ -948,7 +951,7 @@
 
       {#if bansSource === 'fan-in'}
         {#if bansLoading && fleetBans.length === 0}
-          <p class="loading">Loading...</p>
+          <p class="loading">Loading the fleet's bans...</p>
         {:else if fleetBans.length === 0 && !bansError}
           <div class="empty-state">
             <p>No node reports a banned IP.</p>
@@ -980,7 +983,7 @@
           </div>
         {/if}
       {:else if bansLoading && bans.length === 0}
-        <p class="loading">Loading...</p>
+        <p class="loading">Loading bans...</p>
       {:else if bans.length === 0 && !bansError}
         <div class="empty-state">
           <p>No IPs currently banned.</p>
@@ -994,7 +997,7 @@
                 <th>Reason</th>
                 <th>Banned</th>
                 <th>Expires In</th>
-                <th></th>
+                <th class="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -1012,14 +1015,18 @@
                   </td>
                   <td>{formatDuration(ban.banned_seconds_ago)} ago</td>
                   <td>{formatDuration(ban.remaining_seconds)}</td>
-                  <td>
-                    <!-- Follower-local on the server (`follower_local_request`): a ban is this node's in-memory state. -->
-                    {#if $canWriteRole}
-                      <button
-                        class="btn btn-danger btn-sm"
-                        onclick={() => (unbanningIp = ban.ip)}
-                      >Unban</button>
-                    {/if}
+                  <td class="col-actions">
+                    <div class="row-actions">
+                      <!-- Follower-local on the server (`follower_local_request`): a ban is this node's in-memory state. -->
+                      {#if $canWriteRole}
+                        <button
+                          class="btn-icon btn-icon-danger"
+                          title="Unban"
+                          aria-label="Unban {ban.ip}"
+                          onclick={() => (unbanningIp = ban.ip)}
+                        ><Icon name="unlock" /></button>
+                      {/if}
+                    </div>
                   </td>
                 </tr>
               {/each}
@@ -1031,7 +1038,7 @@
 
     {#if fleetBanConfirm}
       <ConfirmDialog
-        title="Ban across the fleet"
+        title="Ban IP Across the Fleet"
         message="Ban {fleetBanIp.trim()} on every active node for {fleetBanMinutes} minute(s)? A node that does not answer now does not receive the ban later, and each node lifts it on its own."
         confirmLabel="Ban"
         onconfirm={handleFleetBan}
@@ -1175,7 +1182,7 @@
       {/if}
 
       {#if auditLoading}
-        <p class="loading">Loading...</p>
+        <p class="loading">Loading the audit log...</p>
       {:else if auditEntries.length === 0}
         <div class="empty-state">
           <p>No audit records match the current filters.</p>
@@ -1251,16 +1258,10 @@
   /** How often the page re-reads the WAF counters alone. */
   export const STATS_REFRESH_MS = 30000;
 
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
 </script>
 
 <style>
   .security-page { max-width: none; }
-
-  .header-actions {
-    display: flex;
-    gap: var(--space-2);
-  }
 
   .fleet-ban-form {
     display: flex;
@@ -1582,11 +1583,6 @@
 
   .bans-section > .text-muted {
     margin-bottom: var(--space-4);
-  }
-
-  .btn-sm {
-    padding: 0.25rem 0.625rem;
-    font-size: 0.75rem;
   }
 
   /* Audit log */

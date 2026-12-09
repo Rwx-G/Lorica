@@ -231,7 +231,9 @@ static LEAF_VIEWS: LazyLock<Mutex<HashMap<[u8; 32], LeafView>>> = LazyLock::new(
 
 fn pem_digest(cert_pem: &str) -> [u8; 32] {
     let mut out: [u8; 32] = [0; 32];
-    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, cert_pem.as_bytes()).as_ref());
+    out.copy_from_slice(
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert_pem.as_bytes()).as_ref(),
+    );
     out
 }
 
@@ -534,7 +536,7 @@ fn asn1_to_chrono(t: x509_parser::prelude::ASN1Time) -> chrono::DateTime<chrono:
 
 fn compute_fingerprint_from_der(der: &[u8]) -> String {
     use std::fmt::Write;
-    let digest = ring::digest::digest(&ring::digest::SHA256, der);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);
     let mut hex = String::with_capacity(digest.as_ref().len() * 3);
     for (i, byte) in digest.as_ref().iter().enumerate() {
         if i > 0 {
@@ -547,7 +549,7 @@ fn compute_fingerprint_from_der(der: &[u8]) -> String {
 
 fn compute_fingerprint_from_pem(cert_pem: &str) -> String {
     use std::fmt::Write;
-    let digest = ring::digest::digest(&ring::digest::SHA256, cert_pem.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert_pem.as_bytes());
     let mut hex = String::with_capacity(digest.as_ref().len() * 3);
     for (i, byte) in digest.as_ref().iter().enumerate() {
         if i > 0 {
@@ -965,7 +967,7 @@ pub async fn generate_self_signed(
         .map_err(|e| ApiError::Internal(format!("failed to create cert params: {e}")))?;
     params.is_ca = rcgen::IsCa::NoCa;
 
-    let key_pair = rcgen::KeyPair::generate()
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| ApiError::Internal(format!("failed to generate key pair: {e}")))?;
 
     let cert = params
@@ -1242,7 +1244,8 @@ mod download_tests {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, " #web.corp.example.org");
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let cert = params.self_signed(&key).expect("test setup: certificate");
         assert_eq!(
             subject_of(&cert.pem()),
@@ -1272,7 +1275,8 @@ mod download_tests {
                     .expect("test setup: v6"),
             ),
         ]);
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let pem: String = params
             .self_signed(&key)
             .expect("test setup: certificate")
@@ -1304,7 +1308,8 @@ mod download_tests {
         params.subject_alt_names.push(rcgen::SanType::IpAddress(
             "::ffff:192.0.2.10".parse().expect("test setup: mapped"),
         ));
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let pem: String = params
             .self_signed(&key)
             .expect("test setup: certificate")
@@ -1335,7 +1340,8 @@ mod download_tests {
     fn refresh_derived_metadata_follows_the_leaf() {
         let params = rcgen::CertificateParams::new(vec!["fresh.example.com".to_string()])
             .expect("test setup: params");
-        let key = rcgen::KeyPair::generate().expect("test setup: key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let pem = params.self_signed(&key).expect("test setup: cert").pem();
         let now = Utc::now();
         let mut row = lorica_config::models::Certificate {

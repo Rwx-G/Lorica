@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Lorica API
   description: REST API for Lorica reverse proxy management
-  version: "1.11.0"
+  version: "1.11.1"
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -117,7 +117,9 @@ paths:
             Set-Cookie:
               schema:
                 type: string
-              description: Session cookie (HttpOnly, SameSite=Strict)
+              description: >-
+                Session cookie `__Host-lorica_session` (HttpOnly, Secure,
+                SameSite=Strict, Path=/, no Domain).
           content:
             application/json:
               schema:
@@ -6970,13 +6972,15 @@ components:
     sessionCookie:
       type: apiKey
       in: cookie
-      name: lorica_session
+      name: __Host-lorica_session
       description: >-
         The session expires after 30 minutes without a request the user
         made. Every authenticated request slides that window, except one
         sent with `X-Lorica-Background: 1`, which is checked and does not
         renew it: the dashboard sets it on the requests no click or key
         press caused (its polls), so a tab left open lets its session expire.
+        Whatever its activity, a session ends 12 hours after its login: a
+        renewal never moves its expiry past that point.
 
   parameters:
     LogRoute:
@@ -9313,8 +9317,11 @@ components:
           maximum: 60000
           default: 0
           description: >-
-            How long an allow answer is reused for the same session cookie;
-            `0` asks the service on every request. Absent reads as 0.
+            How long an allow answer is reused for a request that would send
+            the auth service the same sub-request (same method, host, URI,
+            client address, Cookie, Authorization and User-Agent); a request
+            without a cookie is always asked. `0` asks the service on every
+            request. Absent reads as 0.
 
     MirrorConfig:
       type: object

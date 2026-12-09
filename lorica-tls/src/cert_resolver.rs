@@ -32,9 +32,9 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use log::warn;
 use lorica_error::{Error, ErrorType, OrErr, Result};
-// Pinned to `ring` to match the workspace-wide crypto stack
-// (audit M-6 : avoid carrying both ring + aws-lc-rs in the binary).
-use rustls::crypto::ring::sign::any_supported_type;
+// The `aws-lc-rs` provider's key loader, the one crypto stack of the
+// workspace (`lorica-tls/Cargo.toml` says why that one).
+use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
@@ -64,7 +64,7 @@ impl LeafFingerprint {
     /// The fingerprint of the leaf whose DER encoding is `der`.
     pub fn of_der(der: &[u8]) -> LeafFingerprint {
         let mut out: [u8; 32] = [0; 32];
-        out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, der).as_ref());
+        out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der).as_ref());
         LeafFingerprint(out)
     }
 
@@ -1233,7 +1233,8 @@ mod tests {
     }
 
     fn ip_cert(domain: &str, dns: &[&str], ips: &[IpAddr], not_after_epoch: i64) -> IpCert {
-        let key: rcgen::KeyPair = rcgen::KeyPair::generate().expect("test setup: key");
+        let key: rcgen::KeyPair =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let mut params: rcgen::CertificateParams = rcgen::CertificateParams::new(
             dns.iter()
                 .map(|d: &&str| d.to_string())
@@ -1366,12 +1367,13 @@ mod tests {
     /// `LocalIpConfigs` over `resolver`, on a base config with ALPN set,
     /// and that base.
     fn local_ip_configs(resolver: Arc<CertResolver>) -> (LocalIpConfigs, Arc<ServerConfig>) {
-        let mut base: ServerConfig =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("test setup: versions")
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
+        let mut base: ServerConfig = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("test setup: versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
         base.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let base: Arc<ServerConfig> = Arc::new(base);
         (LocalIpConfigs::new(Arc::clone(&base), resolver), base)

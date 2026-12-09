@@ -13,6 +13,7 @@
 //! shared terminal-response helper (`write_error_response`) and the
 //! WAF event persistence helpers they depend on.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -243,6 +244,40 @@ pub(crate) fn build_redirect_location(
     let query_suffix = req_query.map(|q| format!("?{q}")).unwrap_or_default();
     let base = target.trim_end_matches('/');
     format!("{base}{req_path}{query_suffix}")
+}
+
+/// `location` with every byte outside visible ASCII percent-encoded, the
+/// form a `Location` header carries.
+///
+/// A redirect target can hold UTF-8: a request path may (the parser
+/// keeps a UTF-8 target), and so may a `redirect_to` the API accepted.
+/// `http` refuses such text in a header value built from a string since
+/// 1.6, which failed the redirect. A URI is ASCII (RFC 3986), and for a
+/// path or a query this is the form a browser gives the raw text itself
+/// (the WHATWG URL serializer), so the client lands where it did when
+/// the bytes went out raw. A host is not serialized that way: a browser
+/// writes a host outside ASCII as punycode (`xn--`), not as percent
+/// escapes. A WHATWG URL parser percent-decodes a host before its IDNA
+/// step, so a browser still reaches the same domain from the escaped
+/// form; a client with a stricter parser may refuse it. `%` is left
+/// alone, so what was already encoded stays as it was. The result is
+/// always a valid header value.
+pub(crate) fn ascii_location(location: &str) -> Cow<'_, str> {
+    if location.bytes().all(|b| b.is_ascii_graphic()) {
+        return Cow::Borrowed(location);
+    }
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(location.len() + 16);
+    for b in location.bytes() {
+        if b.is_ascii_graphic() {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX_DIGITS[usize::from(b >> 4)]));
+            encoded.push(char::from(HEX_DIGITS[usize::from(b & 0x0F)]));
+        }
+    }
+    Cow::Owned(encoded)
 }
 
 /// Where an ACME CA fetches an HTTP-01 challenge token (RFC 8555
@@ -843,7 +878,7 @@ impl LoricaProxy {
                 let redir_query = req.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
                 let location = format!("https://{redir_host}{redir_path}{redir_query}");
                 let mut header = lorica_http::ResponseHeader::build(301, None)?;
-                header.insert_header("Location", &location)?;
+                header.insert_header("Location", &*ascii_location(&location))?;
                 session
                     .write_response_header(Box::new(header), true)
                     .await?;
@@ -859,7 +894,7 @@ impl LoricaProxy {
                 let scheme = ctx.forwarded_proto.unwrap_or("https");
                 let location = format!("{scheme}://{target}{redir_path}{redir_query}");
                 let mut header = lorica_http::ResponseHeader::build(301, None)?;
-                header.insert_header("Location", &location)?;
+                header.insert_header("Location", &*ascii_location(&location))?;
                 session
                     .write_response_header(Box::new(header), true)
                     .await?;
@@ -1206,8 +1241,10 @@ impl LoricaProxy {
                 } => {
                     ctx.block_reason = Some(format!("forward auth denied ({status})"));
                     let mut resp_header = ResponseHeader::build(status, None)?;
+                    // As bytes, which `from_bytes` checks again on the
+                    // way in: a value it refuses is skipped.
                     for (name, value) in &headers {
-                        let _ = resp_header.insert_header(name.clone(), value);
+                        let _ = resp_header.insert_header(name.clone(), value.as_slice());
                     }
                     let _ = resp_header.insert_header("Content-Length", body.len().to_string());
                     session
@@ -1597,7 +1634,7 @@ impl LoricaProxy {
                     ctx.path_rule_literal_redirect,
                 );
                 let mut header = lorica_http::ResponseHeader::build(status, None)?;
-                header.insert_header("Location", &location)?;
+                header.insert_header("Location", &*ascii_location(&location))?;
                 session
                     .write_response_header(Box::new(header), true)
                     .await?;
@@ -1641,7 +1678,7 @@ impl LoricaProxy {
                 ctx.path_rule_literal_redirect,
             );
             let mut header = lorica_http::ResponseHeader::build(301, None)?;
-            header.insert_header("Location", &location)?;
+            header.insert_header("Location", &*ascii_location(&location))?;
             session
                 .write_response_header(Box::new(header), true)
                 .await?;
@@ -2398,20 +2435,22 @@ impl LoricaProxy {
             }
         }
 
-        // Whether the WAF looks at this body at all. The engine
-        // passes on anything that does not decode as UTF-8, so a
-        // binary upload is buffered, capped and possibly rejected for
-        // a scan that was never going to fire. Deciding on the
-        // declared media type moves that verdict in front of the
-        // buffer: a 500 MB `application/octet-stream` PUT now flows
-        // through a WAF-Blocking route untouched, bounded by
-        // `max_request_body_bytes` alone.
-        ctx.waf_body_inspect = entry.route.waf_enabled
-            && lorica_waf::body_is_inspectable(
-                req.headers
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok()),
-            );
+        // Whether the WAF looks at this body at all. The engine scans
+        // text, so buffering a binary upload is work for a scan that
+        // has nothing to find, and a reason to reject it on size.
+        // Deciding on the declared media type moves that verdict in
+        // front of the buffer: a 500 MB `application/octet-stream` PUT
+        // now flows through a WAF-Blocking route untouched, bounded by
+        // `max_request_body_bytes` alone. The header is read lossily:
+        // through `to_str`, one byte outside visible ASCII in a
+        // parameter made `application/json` read as no type at all,
+        // and the body went upstream unscanned.
+        let content_type = req
+            .headers
+            .get("content-type")
+            .map(|v| String::from_utf8_lossy(v.as_bytes()));
+        ctx.waf_body_inspect =
+            entry.route.waf_enabled && lorica_waf::body_is_inspectable(content_type.as_deref());
 
         // The effective scan window for this request, resolved once
         // (Story 10.6 AC #5). `None` on the route means the crate
@@ -2500,18 +2539,28 @@ impl LoricaProxy {
         let path = req.uri.path();
         let query = req.uri.query();
 
-        // Collect headers for inspection. Every header carrying a valid
-        // UTF-8 value is scanned; non-UTF-8 (binary) values are skipped
-        // by `to_str().ok()`. A fixed name allowlist was a WAF bypass:
-        // any header a backend trusts but that was not on the list
-        // (`Forwarded`, `True-Client-IP`, app-specific headers, ...)
-        // carried injection payloads straight upstream with no event.
+        // Every header field is scanned, each field of a repeated name
+        // (the `cookie` fields of an HTTP/2 request) on its own. A fixed
+        // name allowlist was a WAF bypass: any header a backend trusts
+        // but that was not on the list (`Forwarded`, `True-Client-IP`,
+        // app-specific headers, ...) carried injection payloads straight
+        // upstream with no event. So was reading values through
+        // `to_str`, which refuses any byte outside visible ASCII: one
+        // such byte took the whole field out of the scan while the
+        // field still went upstream. A value is read lossily instead,
+        // each invalid byte becoming U+FFFD, which is what the engine's
+        // own percent-decoding makes of `%E9`, so a payload ends up
+        // matched the same whichever way its stray byte was spelled.
         // The Aho-Corasick prefilter short-circuits clean values cheaply,
         // so scanning every header is affordable on the hot path.
-        let headers: Vec<(&str, &str)> = req
+        let lossy_values: Vec<(&str, Cow<'_, str>)> = req
             .headers
             .iter()
-            .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v)))
+            .map(|(name, value)| (name.as_str(), String::from_utf8_lossy(value.as_bytes())))
+            .collect();
+        let headers: Vec<(&str, &str)> = lossy_values
+            .iter()
+            .map(|(name, value)| (*name, value.as_ref()))
             .collect();
 
         let waf_mode = match entry.route.waf_mode {
@@ -2650,6 +2699,32 @@ mod tests {
     use super::*;
     use ipnet::IpNet;
     use regex::Regex;
+
+    #[test]
+    fn an_ascii_location_is_left_as_it_is() {
+        let location = "https://example.com/a%20b?q=1&r=%C3%A9#frag";
+        assert!(matches!(ascii_location(location), Cow::Borrowed(l) if l == location));
+    }
+
+    #[test]
+    fn a_location_outside_ascii_is_percent_encoded_byte_by_byte() {
+        assert_eq!(
+            ascii_location("https://exämple.com/café?q=é"),
+            "https://ex%C3%A4mple.com/caf%C3%A9?q=%C3%A9"
+        );
+        assert_eq!(ascii_location("/a b\t\u{7f}"), "/a%20b%09%7F");
+    }
+
+    #[test]
+    fn every_encoded_location_is_a_header_value_built_from_a_string() {
+        for location in ["https://exämple.com/café", "/\u{1}\u{1f}x", "/💯 100"] {
+            let encoded = ascii_location(location);
+            assert!(
+                http::HeaderValue::from_str(&encoded).is_ok(),
+                "{location:?} encoded as {encoded:?}"
+            );
+        }
+    }
 
     #[test]
     fn an_acme_challenge_is_one_under_both_readings() {

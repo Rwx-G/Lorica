@@ -647,7 +647,7 @@ fn sort_object_keys(value: serde_json::Value) -> serde_json::Value {
 /// the whole encoder, which walks every replicated table and serialises
 /// it a second time.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
     digest
         .as_ref()
         .iter()

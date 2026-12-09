@@ -3,6 +3,7 @@
   import { CERTIFICATE_SOURCE_LABELS } from '../../lib/adcs.generated';
   import { acmeAutoRenews, certificateUsers } from '../../lib/cert-usage';
   import CertExpiryBadge from '../CertExpiryBadge.svelte';
+  import Modal from '../Modal.svelte';
 
   interface Props {
     detailCert: CertificateDetailResponse | null;
@@ -38,135 +39,123 @@
     const r = routes.find((r) => r.id === routeId);
     return r ? `${r.hostname}${r.path_prefix}` : routeId.slice(0, 8);
   }
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
-  }
 </script>
 
-<div class="overlay" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }} onkeydown={handleKeydown} role="dialog" aria-modal="true" tabindex="-1">
-  <div class="modal modal-wide" role="document">
-    {#if detailLoading}
-      <p class="loading">Loading certificate details...</p>
-    {:else if detailCert}
-      <h2>Certificate: {detailCert.domain}</h2>
-
-      <div class="detail-grid">
+<Modal title={detailCert ? `Certificate: ${detailCert.domain}` : 'Certificate'} size="lg" onrequestclose={onClose}>
+  {#if detailLoading}
+    <p class="loading">Loading certificate details...</p>
+  {:else if detailCert}
+    <div class="detail-grid">
+      <div class="detail-row">
+        <span class="detail-label">Domain</span>
+        <span class="detail-value">{detailCert.domain}</span>
+      </div>
+      {#if detailCert.san_domains.length > 0}
         <div class="detail-row">
-          <span class="detail-label">Domain</span>
-          <span class="detail-value">{detailCert.domain}</span>
+          <span class="detail-label">SAN Domains</span>
+          <span class="detail-value">{detailCert.san_domains.join(', ')}</span>
         </div>
-        {#if detailCert.san_domains.length > 0}
-          <div class="detail-row">
-            <span class="detail-label">SAN Domains</span>
-            <span class="detail-value">{detailCert.san_domains.join(', ')}</span>
-          </div>
-        {/if}
-        {#if detailCert.san_ips.length > 0}
-          <div class="detail-row">
-            <span class="detail-label">SAN IP Addresses</span>
-            <span class="detail-value mono" data-testid="cert-detail-san-ips">{detailCert.san_ips.join(', ')}</span>
-          </div>
-        {/if}
+      {/if}
+      {#if detailCert.san_ips.length > 0}
         <div class="detail-row">
-          <span class="detail-label">Subject</span>
-          <span class="detail-value mono" data-testid="cert-detail-subject">{detailCert.subject || 'not readable'}</span>
+          <span class="detail-label">SAN IP Addresses</span>
+          <span class="detail-value mono" data-testid="cert-detail-san-ips">{detailCert.san_ips.join(', ')}</span>
+        </div>
+      {/if}
+      <div class="detail-row">
+        <span class="detail-label">Subject</span>
+        <span class="detail-value mono" data-testid="cert-detail-subject">{detailCert.subject || 'not readable'}</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Issuer</span>
+        <span class="detail-value">{detailCert.issuer}</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Valid From</span>
+        <span class="detail-value">{formatDate(detailCert.not_before)}</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Valid Until</span>
+        <span class="detail-value">
+          {formatDate(detailCert.not_after)}
+          <CertExpiryBadge notAfter={detailCert.not_after} {warningDays} {criticalDays} />
+        </span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Fingerprint (SHA-256)</span>
+        <span class="detail-value mono">{detailCert.fingerprint}</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Source</span>
+        <span class="detail-value" data-testid="cert-detail-source">
+          {CERTIFICATE_SOURCE_LABELS[detailCert.source]}{autoRenews ? ' (auto-renew)' : ''}
+        </span>
+      </div>
+      {#if detailCert.source === 'adcs'}
+        <div class="detail-row">
+          <span class="detail-label">AD CS template</span>
+          <span class="detail-value">{detailCert.adcs_template ?? 'unknown'}</span>
         </div>
         <div class="detail-row">
-          <span class="detail-label">Issuer</span>
-          <span class="detail-value">{detailCert.issuer}</span>
+          <span class="detail-label">Template OID</span>
+          <span class="detail-value mono">{detailCert.adcs_template_oid ?? 'not observed'}</span>
         </div>
         <div class="detail-row">
-          <span class="detail-label">Valid From</span>
-          <span class="detail-value">{formatDate(detailCert.not_before)}</span>
+          <span class="detail-label">AD CS request id</span>
+          <span class="detail-value">{detailCert.adcs_request_id ?? 'unknown'}</span>
         </div>
+      {/if}
+      {#if detailCert.acme_method}
         <div class="detail-row">
-          <span class="detail-label">Valid Until</span>
+          <span class="detail-label">ACME Method</span>
           <span class="detail-value">
-            {formatDate(detailCert.not_after)}
-            <CertExpiryBadge notAfter={detailCert.not_after} {warningDays} {criticalDays} />
-          </span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Fingerprint (SHA-256)</span>
-          <span class="detail-value mono">{detailCert.fingerprint}</span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Source</span>
-          <span class="detail-value" data-testid="cert-detail-source">
-            {CERTIFICATE_SOURCE_LABELS[detailCert.source]}{autoRenews ? ' (auto-renew)' : ''}
-          </span>
-        </div>
-        {#if detailCert.source === 'adcs'}
-          <div class="detail-row">
-            <span class="detail-label">AD CS template</span>
-            <span class="detail-value">{detailCert.adcs_template ?? 'unknown'}</span>
-          </div>
-          <div class="detail-row">
-            <span class="detail-label">Template OID</span>
-            <span class="detail-value mono">{detailCert.adcs_template_oid ?? 'not observed'}</span>
-          </div>
-          <div class="detail-row">
-            <span class="detail-label">AD CS request id</span>
-            <span class="detail-value">{detailCert.adcs_request_id ?? 'unknown'}</span>
-          </div>
-        {/if}
-        {#if detailCert.acme_method}
-          <div class="detail-row">
-            <span class="detail-label">ACME Method</span>
-            <span class="detail-value">
-              {detailCert.acme_method}
-              {#if detailCert.acme_method.startsWith('dns01-') && detailCert.acme_method !== 'dns01-manual'}
-                {#if detailCert.acme_dns_provider_id}
-                  <span class="method-badge ok" data-testid="cert-detail-credentials">DNS provider stored</span>
-                {:else}
-                  <span class="method-badge missing" data-testid="cert-detail-credentials">no DNS provider: cannot renew</span>
-                {/if}
-              {:else if detailCert.acme_method === 'dns01-manual'}
-                <span class="method-hint">Renewed by running the manual DNS-01 flow again.</span>
+            {detailCert.acme_method}
+            {#if detailCert.acme_method.startsWith('dns01-') && detailCert.acme_method !== 'dns01-manual'}
+              {#if detailCert.acme_dns_provider_id}
+                <span class="method-badge ok" data-testid="cert-detail-credentials">DNS provider stored</span>
+              {:else}
+                <span class="method-badge missing" data-testid="cert-detail-credentials">no DNS provider: cannot renew</span>
               {/if}
-            </span>
-          </div>
-        {/if}
-        <div class="detail-row">
-          <span class="detail-label">Created</span>
-          <span class="detail-value">{formatDate(detailCert.created_at)}</span>
+            {:else if detailCert.acme_method === 'dns01-manual'}
+              <span class="method-hint">Renewed by running the manual DNS-01 flow again.</span>
+            {/if}
+          </span>
         </div>
+      {/if}
+      <div class="detail-row">
+        <span class="detail-label">Created</span>
+        <span class="detail-value">{formatDate(detailCert.created_at)}</span>
       </div>
+    </div>
 
-      <div class="detail-section">
-        <h3>Used by</h3>
-        {#if detailCert.associated_routes.length === 0 && usingStreams.length === 0}
-          <p class="text-muted">No route or stream uses this certificate.</p>
-        {:else}
-          <ul class="route-list">
-            {#each detailCert.associated_routes as routeId (routeId)}
-              <li>Route {getRouteHostname(routeId)}</li>
-            {/each}
-            {#each usingStreams as stream (stream.id)}
-              <li>Stream {stream.name}</li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
+    <div class="detail-section">
+      <h3>Used by</h3>
+      {#if detailCert.associated_routes.length === 0 && usingStreams.length === 0}
+        <p class="text-muted">No route or stream uses this certificate.</p>
+      {:else}
+        <ul class="route-list">
+          {#each detailCert.associated_routes as routeId (routeId)}
+            <li>Route {getRouteHostname(routeId)}</li>
+          {/each}
+          {#each usingStreams as stream (stream.id)}
+            <li>Stream {stream.name}</li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
 
-      <div class="detail-section">
-        <h3>Certificate Chain (PEM)</h3>
-        <pre class="pem-block">{detailCert.cert_pem}</pre>
-      </div>
+    <div class="detail-section">
+      <h3>Certificate Chain (PEM)</h3>
+      <pre class="pem-block">{detailCert.cert_pem}</pre>
+    </div>
 
-      <div class="form-actions">
-        <button class="btn btn-cancel" onclick={onClose}>Close</button>
-      </div>
-    {/if}
-  </div>
-</div>
+    <div class="form-actions">
+      <button class="btn btn-cancel" onclick={onClose}>Close</button>
+    </div>
+  {/if}
+</Modal>
 
 <style>
-  .modal-wide {
-    max-width: 680px;
-  }
-
   .method-badge {
     display: inline-block;
     padding: 0.0625rem 0.375rem;
@@ -277,22 +266,5 @@
     justify-content: flex-end;
     gap: 0.75rem;
     margin-top: 1.5rem;
-  }
-
-  .btn {
-    padding: 0.5rem 1rem;
-    border-radius: 0.375rem;
-    font-weight: 500;
-    border: none;
-    font-size: 0.875rem;
-  }
-
-  .btn-cancel {
-    background: var(--color-bg-input);
-    color: var(--color-text);
-  }
-
-  .btn-cancel:hover {
-    background: var(--color-bg-hover);
   }
 </style>

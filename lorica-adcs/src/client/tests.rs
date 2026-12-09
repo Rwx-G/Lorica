@@ -284,7 +284,7 @@ fn self_signed_localhost() -> (Vec<u8>, String, KeyPair) {
 
 fn acceptor_for(certificate_der: &[u8], key: &KeyPair) -> TlsAcceptor {
     let config: rustls::ServerConfig = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("protocol versions")
@@ -696,23 +696,44 @@ async fn the_operation_timeout_cuts_an_http_leg_short() {
     assert!(matches!(err, AdcsError::Timeout { .. }), "{err}");
 }
 
+/// A session whose probe is done, then whose operations get `operation`.
+///
+/// The two tests below are about a deadline that passes while a blocking
+/// GSS-API step runs. Counted against that deadline, the probe's TLS
+/// handshake and request could outlast it on a loaded machine, and the
+/// operation then timed out before the step ever ran: a wall-clock race
+/// that failed the test once. Probed first, under the default deadline,
+/// the operation under test starts straight at the step, and the step's
+/// delay, longer than `operation` and slept on its own thread after the
+/// deadline was set, passes the deadline whatever the load.
+async fn probed_session(
+    gss: &Arc<FakeGss>,
+    ces: &TestCes,
+    operation: Duration,
+) -> Session<FakeGss> {
+    let mut session: Session<FakeGss> = session(gss, ces).await;
+    session
+        .probe(&Deadline::after(session.operation_timeout))
+        .await
+        .expect("probe");
+    session.operation_timeout = operation;
+    session
+}
+
 /// D15: a GSS-API step that outlives the operation timeout is waited
 /// for, never abandoned, so the caller's single-flight guard is not
 /// released while its thread still talks to a KDC.
 #[tokio::test]
 async fn a_blocking_step_past_the_deadline_is_awaited_before_the_timeout() {
-    let acquire_delay: Duration = Duration::from_millis(800);
-    let operation: Duration = Duration::from_millis(300);
+    let acquire_delay: Duration = Duration::from_millis(200);
+    let operation: Duration = Duration::from_millis(1);
     let pending: String = pending_response("1");
     let ces: TestCes = TestCes::start(iis(move |_| Reply::new(200).body(&pending).proven())).await;
-    let mut params: CesParams = ces.params();
-    params.timeouts.operation = operation;
 
     let gss: Arc<FakeGss> = FakeGss::slow(acquire_delay);
+    let mut session: Session<FakeGss> = probed_session(&gss, &ces, operation).await;
     let started: tokio::time::Instant = tokio::time::Instant::now();
-    let err: AdcsError = enroll_with(Arc::clone(&gss), &params, &password(), b"csr")
-        .await
-        .expect_err("timeout");
+    let err: AdcsError = session.enroll(b"csr").await.expect_err("timeout");
     assert!(
         matches!(err, AdcsError::Timeout { after } if after == operation),
         "{err}"
@@ -725,7 +746,9 @@ async fn a_blocking_step_past_the_deadline_is_awaited_before_the_timeout() {
     );
 
     let gss: Arc<FakeGss> = FakeGss::slow(acquire_delay);
-    let err: AdcsError = test_connection_with(Arc::clone(&gss), &params, &password())
+    let err: AdcsError = probed_session(&gss, &ces, operation)
+        .await
+        .test()
         .await
         .expect_err("timeout");
     assert!(matches!(err, AdcsError::Timeout { .. }), "{err}");
@@ -734,7 +757,7 @@ async fn a_blocking_step_past_the_deadline_is_awaited_before_the_timeout() {
     assert_eq!(
         ces.seen().len(),
         2,
-        "one unauthenticated request per operation, nothing sent after the deadline"
+        "one unauthenticated request per session, nothing sent after the deadline"
     );
 }
 
@@ -743,18 +766,23 @@ async fn a_blocking_step_past_the_deadline_is_awaited_before_the_timeout() {
 #[tokio::test]
 async fn a_step_error_past_the_deadline_wins_over_the_timeout() {
     let ces: TestCes = TestCes::start(iis(|_| Reply::new(405).proven())).await;
-    let mut params: CesParams = ces.params();
-    params.timeouts.operation = Duration::from_millis(100);
+    let operation: Duration = Duration::from_millis(1);
+    let acquire_delay: Duration = Duration::from_millis(200);
     let gss: Arc<FakeGss> = Arc::new(FakeGss {
         acquisition: Acquisition::Fails(PREAUTH_FAILED_MINOR, "Preauthentication failed"),
         mutual: Mutual::Completes,
-        acquire_delay: Duration::from_millis(400),
+        acquire_delay,
         acquired: AtomicBool::new(false),
         log: Arc::new(Mutex::new(FakeLog::default())),
     });
-    let err: AdcsError = test_connection_with(gss, &params, &password())
-        .await
-        .expect_err("rejected");
+    let mut session: Session<FakeGss> = probed_session(&gss, &ces, operation).await;
+    let started: tokio::time::Instant = tokio::time::Instant::now();
+    let err: AdcsError = session.test().await.expect_err("rejected");
+    assert!(
+        started.elapsed() >= acquire_delay,
+        "the rejection came after the deadline: {:?}",
+        started.elapsed()
+    );
     assert_eq!(
         err.ticket_failure(),
         Some(TicketFailure::CredentialRejected),

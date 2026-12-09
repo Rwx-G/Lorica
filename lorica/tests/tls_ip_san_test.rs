@@ -58,7 +58,7 @@ const REPLY: &[u8] = b"ok";
 fn init_crypto() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -72,7 +72,7 @@ impl Pki {
     fn new() -> Pki {
         let mut params: CertificateParams = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let key: KeyPair = KeyPair::generate().unwrap();
+        let key: KeyPair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert: rcgen::Certificate = params.self_signed(&key).unwrap();
         Pki {
             ca_der: cert.der().clone(),
@@ -92,7 +92,7 @@ impl Pki {
         params
             .subject_alt_names
             .extend(ips.iter().map(|ip: &IpAddr| SanType::IpAddress(*ip)));
-        let key: KeyPair = KeyPair::generate().unwrap();
+        let key: KeyPair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert: rcgen::Certificate = params.signed_by(&key, &self.issuer).unwrap();
         let data = CertData {
             domain: domain.to_string(),
@@ -124,7 +124,7 @@ impl Pki {
     fn client_with_identity(&self) -> Arc<RusTlsClientConfig> {
         let mut params: CertificateParams = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let key: KeyPair = KeyPair::generate().unwrap();
+        let key: KeyPair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert: rcgen::Certificate = params.signed_by(&key, &self.issuer).unwrap();
         let key_der: PrivateKeyDer<'static> =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));

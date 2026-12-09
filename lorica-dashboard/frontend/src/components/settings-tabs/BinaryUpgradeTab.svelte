@@ -14,7 +14,7 @@
     type UpgradeStageResult,
   } from '../../lib/api';
   import { formatBytes } from '../../lib/format';
-  import { modalFocus } from '../../lib/modal-focus';
+  import Modal from '../Modal.svelte';
 
   /** The one global setting this section edits: the verifying key file. */
   interface SigningKeyForm {
@@ -134,12 +134,6 @@
     void loadPreview();
   }
 
-  function onConfirmKeydown(e: KeyboardEvent) {
-    // Enter deliberately does not confirm: the upgrade replaces this
-    // process and cannot be undone from the dashboard.
-    if (e.key === 'Escape') cancelUpgrade();
-  }
-
   async function confirmUpgrade() {
     confirming = false;
     previewRequest++;
@@ -199,7 +193,7 @@
           <div><span class="info-label">PID</span><span class="info-value">{proxy.pid}</span></div>
         </div>
       {:else}
-        <p class="hint">Loading...</p>
+        <p class="loading">Loading the upgrade status...</p>
       {/if}
 
       {#if settingsForm}
@@ -331,86 +325,76 @@
 </section>
 
 {#if confirming}
-  <div
-    class="overlay"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="upgrade-confirm-title"
-    tabindex="-1"
-    onclick={(e) => { if (e.target === e.currentTarget) cancelUpgrade(); }}
-    onkeydown={onConfirmKeydown}
-    {@attach modalFocus}
-  >
-    <div class="modal upgrade-confirm" role="document" data-testid="upgrade-confirm">
-      <h2 id="upgrade-confirm-title">Start binary upgrade?</h2>
-      <p class="confirm-text">
-        The server will verify the signature, stage the new binary, then
-        replace this process. This cannot be undone from the dashboard.
+  <!-- Enter deliberately does not confirm: the upgrade replaces this
+       process and cannot be undone from the dashboard. -->
+  <Modal title="Start binary upgrade?" class="upgrade-confirm" testid="upgrade-confirm" onrequestclose={cancelUpgrade}>
+    <p class="confirm-text">
+      The server will verify the signature, stage the new binary, then
+      replace this process. This cannot be undone from the dashboard.
+    </p>
+
+    {#if previewLoading}
+      <p class="hint" role="status">Reading this node's open connections...</p>
+    {:else if previewError}
+      <p class="hint" data-testid="upgrade-preview-error">
+        The upgrade preview could not be read ({previewError}). The upgrade
+        can still start.
       </p>
-
-      {#if previewLoading}
-        <p class="hint" role="status">Reading this node's open connections...</p>
-      {:else if previewError}
-        <p class="hint" data-testid="upgrade-preview-error">
-          The upgrade preview could not be read ({previewError}). The upgrade
-          can still start.
+    {:else if preview}
+      {#if preview.previous_generation}
+        <p class="upgrade-warning" role="note" data-testid="upgrade-previous-generation">
+          An earlier generation (PID {preview.previous_generation.pid}) is
+          still draining from the previous upgrade. Upgrading again is
+          allowed: it keeps its connections until its own deadline, beside
+          this process and the new one.
         </p>
-      {:else if preview}
-        {#if preview.previous_generation}
-          <p class="upgrade-warning" role="note" data-testid="upgrade-previous-generation">
-            An earlier generation (PID {preview.previous_generation.pid}) is
-            still draining from the previous upgrade. Upgrading again is
-            allowed: it keeps its connections until its own deadline, beside
-            this process and the new one.
-          </p>
-        {/if}
-        {#if preview.handoff_available}
-          <p class="confirm-text" data-testid="upgrade-drain">
-            Open connections drain for up to
-            <strong>{preview.drain_timeout_s} seconds</strong> (the drain
-            timeout in Settings) while the new process takes over, then the
-            old process closes what is still open.
-          </p>
-        {:else}
-          <p class="confirm-text" data-testid="upgrade-staged-only">
-            This node runs in single-process mode: the binary is staged and
-            takes effect on the next restart, with no live handoff.
-          </p>
-        {/if}
-        {#if openStreams.length > 0}
-          <div class="table-wrapper">
-            <table data-testid="upgrade-streams">
-              <thead>
-                <tr>
-                  <th>Stream</th>
-                  <th>Open</th>
-                  <th>On upgrade</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each openStreams as stream (stream.stream_id)}
-                  <tr>
-                    <td>{stream.name} <span class="protocol">{stream.protocol.toUpperCase()}</span></td>
-                    <td>{stream.established}</td>
-                    <td>{onUpgradeLabel(stream.on_upgrade, preview.drain_timeout_s)}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        {:else if preview.streams.length > 0}
-          <p class="hint">No stream holds an open connection on this node.</p>
-        {/if}
       {/if}
+      {#if preview.handoff_available}
+        <p class="confirm-text" data-testid="upgrade-drain">
+          Open connections drain for up to
+          <strong>{preview.drain_timeout_s} seconds</strong> (the drain
+          timeout in Settings) while the new process takes over, then the
+          old process closes what is still open.
+        </p>
+      {:else}
+        <p class="confirm-text" data-testid="upgrade-staged-only">
+          This node runs in single-process mode: the binary is staged and
+          takes effect on the next restart, with no live handoff.
+        </p>
+      {/if}
+      {#if openStreams.length > 0}
+        <div class="table-wrapper">
+          <table data-testid="upgrade-streams">
+            <thead>
+              <tr>
+                <th>Stream</th>
+                <th>Open</th>
+                <th>On upgrade</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each openStreams as stream (stream.stream_id)}
+                <tr>
+                  <td>{stream.name} <span class="protocol">{stream.protocol.toUpperCase()}</span></td>
+                  <td>{stream.established}</td>
+                  <td>{onUpgradeLabel(stream.on_upgrade, preview.drain_timeout_s)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {:else if preview.streams.length > 0}
+        <p class="hint">No stream holds an open connection on this node.</p>
+      {/if}
+    {/if}
 
-      <div class="form-actions">
-        <button class="btn btn-cancel" onclick={cancelUpgrade} data-autofocus>Cancel</button>
-        <button class="btn btn-warning" onclick={confirmUpgrade} disabled={previewLoading}>
-          Start upgrade
-        </button>
-      </div>
+    <div class="form-actions">
+      <button class="btn btn-cancel" onclick={cancelUpgrade} data-autofocus>Cancel</button>
+      <button class="btn btn-warning" onclick={confirmUpgrade} disabled={previewLoading}>
+        Start upgrade
+      </button>
     </div>
-  </div>
+  </Modal>
 {/if}
 
 <style>
@@ -483,7 +467,7 @@
     line-height: 1.45;
     margin: 0 0 0.75rem;
   }
-  .upgrade-confirm td {
+  :global(.upgrade-confirm) td {
     font-size: var(--text-sm);
   }
   .protocol {

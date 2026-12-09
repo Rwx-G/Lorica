@@ -30,8 +30,11 @@
 //!   cluster CA ONLY (no system roots) and presents the node's
 //!   `clientAuth` leaf.
 //!
-//! Everything runs on the ring provider, matching the management
+//! Everything runs on the aws-lc-rs provider, matching the management
 //! listener so exactly one rustls crypto provider exists per process.
+//! Every config and verifier here names it (`crypto_provider`) rather
+//! than taking the process default; the workspace `clippy.toml` refuses
+//! the rustls constructors that take the default.
 //!
 //! # TLS 1.3 only, ALPN `lorica-cluster/1`
 //!
@@ -52,7 +55,7 @@ use arc_swap::ArcSwap;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::crypto::WebPkiSupportedAlgorithms;
+use tokio_rustls::rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
@@ -80,7 +83,7 @@ pub fn negotiated_cluster_alpn(conn: &CommonState) -> bool {
 /// operational listener before the stream is split into an endpoint.
 pub fn peer_fingerprint(conn: &CommonState) -> Option<String> {
     let leaf = conn.peer_certificates()?.first()?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, leaf.as_ref());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, leaf.as_ref());
     Some(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -93,6 +96,14 @@ pub enum ClusterTlsError {
     /// rustls rejected the material or the verifier could not build.
     #[error("cluster TLS config rejected: {0}")]
     Rustls(String),
+}
+
+/// The crypto provider of every cluster config: aws-lc-rs, named here.
+/// The crate does not depend on `lorica-tls`, whose
+/// `http_client::crypto_provider` names the same one for the rest of
+/// the workspace.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn certs_from_pem(pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, ClusterTlsError> {
@@ -148,7 +159,7 @@ pub fn operational_server_config_with_crl(
     crl: Option<CertificateRevocationListDer<'static>>,
 ) -> Result<ServerConfig, ClusterTlsError> {
     let roots = ca_root_store(ca_pem)?;
-    let builder = WebPkiClientVerifier::builder(roots);
+    let builder = WebPkiClientVerifier::builder_with_provider(roots, crypto_provider());
     let builder = match crl {
         Some(crl) => builder.with_crls([crl]).only_check_end_entity_revocation(),
         None => builder,
@@ -156,7 +167,9 @@ pub fn operational_server_config_with_crl(
     let verifier = builder
         .build()
         .map_err(|e| ClusterTlsError::Rustls(format!("client verifier: {e}")))?;
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&version::TLS13])
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&version::TLS13])
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(
             certs_from_pem(server_cert_pem, "cluster server cert")?,
@@ -176,7 +189,9 @@ pub fn enrollment_server_config(
     server_cert_pem: &str,
     server_key_pem: &str,
 ) -> Result<ServerConfig, ClusterTlsError> {
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&version::TLS13])
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&version::TLS13])
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(
             certs_from_pem(server_cert_pem, "cluster server cert")?,
@@ -197,7 +212,9 @@ pub fn client_config(
     client_key_pem: &str,
 ) -> Result<ClientConfig, ClusterTlsError> {
     let roots = ca_root_store(ca_pem)?;
-    let mut config = ClientConfig::builder_with_protocol_versions(&[&version::TLS13])
+    let mut config = ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&version::TLS13])
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .with_root_certificates(roots)
         .with_client_auth_cert(
             certs_from_pem(client_cert_pem, "node client cert")?,
@@ -220,7 +237,7 @@ pub fn leaf_spki_sha256(cert_pem: &str) -> Result<[u8; 32], ClusterTlsError> {
 fn spki_sha256_of_der(der: &[u8]) -> Result<[u8; 32], ClusterTlsError> {
     let (_, cert) = X509Certificate::from_der(der)
         .map_err(|e| ClusterTlsError::Parse(format!("leaf DER: {e}")))?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, cert.public_key().raw);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.public_key().raw);
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
     Ok(out)
@@ -277,7 +294,7 @@ impl SpkiPinVerifier {
         if !host_matches {
             return Err("control-plane certificate SAN does not match the --control-plane host");
         }
-        let digest = ring::digest::digest(&ring::digest::SHA256, cert.public_key().raw);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.public_key().raw);
         // Constant-time is irrelevant here (public values), plain
         // comparison is fine.
         if digest.as_ref() != self.pin {
@@ -350,13 +367,13 @@ pub fn join_client_config(
             "the control-plane host must not be empty".into(),
         ));
     }
-    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let provider = crypto_provider();
     let verifier = SpkiPinVerifier {
         pin: *pin,
         expected_host: expected_host.to_string(),
         algorithms: provider.signature_verification_algorithms,
     };
-    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&version::TLS13])
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .dangerous()
@@ -405,13 +422,13 @@ mod tests {
     use super::*;
     use crate::ca::ClusterCa;
 
-    fn install_ring() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    fn install_crypto_provider() {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     #[test]
     fn all_three_configs_build_from_ca_material() {
-        install_ring();
+        install_crypto_provider();
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("ca");
         let (server_pem, server_key) = ca.issue_server_leaf("cp.internal").expect("server leaf");
         let (spki, client_key) = crate::ca::generate_node_keypair().expect("keypair");
@@ -427,7 +444,7 @@ mod tests {
 
     #[test]
     fn garbage_pem_is_rejected() {
-        install_ring();
+        install_crypto_provider();
         assert!(matches!(
             enrollment_server_config("not a cert", "not a key"),
             Err(ClusterTlsError::Parse(_))
@@ -436,7 +453,7 @@ mod tests {
 
     #[test]
     fn pin_verifier_accepts_the_pinned_leaf_and_refuses_everything_else() {
-        install_ring();
+        install_crypto_provider();
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("ca");
         let (server_pem, _key) = ca.issue_server_leaf("cp.internal").expect("server leaf");
         let (other_pem, _key) = ca.issue_server_leaf("cp.internal").expect("other leaf");
@@ -447,7 +464,7 @@ mod tests {
             .cert_pem;
         let (ip_pem, _key) = ca.issue_server_leaf("192.0.2.10").expect("ip leaf");
         let pin = leaf_spki_sha256(&server_pem).expect("pin");
-        let algorithms = tokio_rustls::rustls::crypto::ring::default_provider()
+        let algorithms = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms;
         let der = |pem: &str| {
             CertificateDer::from_pem_slice(pem.as_bytes())
@@ -497,7 +514,7 @@ mod tests {
 
     #[test]
     fn crl_backed_operational_config_builds() {
-        install_ring();
+        install_crypto_provider();
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("ca");
         let (server_pem, server_key) = ca.issue_server_leaf("cp.internal").expect("leaf");
         let crl = ca
@@ -513,7 +530,7 @@ mod tests {
 
     #[test]
     fn swappable_acceptor_serves_the_latest_config() {
-        install_ring();
+        install_crypto_provider();
         let ca = ClusterCa::generate("Lorica Cluster CA").expect("ca");
         let (server_pem, server_key) = ca.issue_server_leaf("cp.internal").expect("leaf");
         let first =

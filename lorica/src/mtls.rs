@@ -150,10 +150,7 @@ impl RouteClientVerifier {
             );
             return None;
         }
-        // An explicit provider, unlike the listener's `builder`: this runs
-        // on every snapshot build, tests and reloads included, and must
-        // not depend on a process-wide default having been installed.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = lorica_tls::http_client::crypto_provider();
         match WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build() {
             Ok(verifier) => Some(RouteClientVerifier {
                 verifier,
@@ -207,9 +204,12 @@ impl RouteClientVerifier {
 /// enforcement with `required = true` will correctly deny every
 /// request on affected routes.
 pub fn build_verifier(roots: RootCertStore) -> Option<Arc<dyn ClientCertVerifier>> {
-    match WebPkiClientVerifier::builder(Arc::new(roots))
-        .allow_unauthenticated()
-        .build()
+    match WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        lorica_tls::http_client::crypto_provider(),
+    )
+    .allow_unauthenticated()
+    .build()
     {
         Ok(v) => Some(v as Arc<dyn ClientCertVerifier>),
         Err(e) => {
@@ -275,7 +275,7 @@ mod tests {
         use std::sync::Once;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         });
     }
 
@@ -365,7 +365,7 @@ mod tests {
     fn gen_ca_pem() -> String {
         let mut params = rcgen::CertificateParams::new(vec!["Test CA".into()]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         params.self_signed(&key).unwrap().pem()
     }
 
@@ -577,7 +577,7 @@ mod tests {
 
     fn root_ca(cn: &str) -> TestCa {
         let params = ca_params(cn);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.self_signed(&key).unwrap();
         TestCa {
             pem: cert.pem(),
@@ -588,7 +588,7 @@ mod tests {
 
     fn intermediate_ca(parent: &TestCa, cn: &str) -> TestCa {
         let params = ca_params(cn);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.signed_by(&key, &parent.issuer).unwrap();
         TestCa {
             pem: cert.pem(),
@@ -605,7 +605,7 @@ mod tests {
         params
             .distinguished_name
             .push(rcgen::DnType::OrganizationName, org);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         params
             .signed_by(&key, &issuer.issuer)
             .unwrap()

@@ -11,6 +11,8 @@
   } from '../../lib/cert-usage';
   import { downloadPartRefusal } from '../../lib/adcs-issuance';
   import { CERTIFICATE_SOURCE_LABELS } from '../../lib/adcs.generated';
+  import Icon from '../Icon.svelte';
+  import SortHeader, { type SortDirection } from '../SortHeader.svelte';
 
   interface Props {
     certificates: CertificateResponse[];
@@ -55,6 +57,32 @@
     onDownload,
   }: Props = $props();
 
+  // The list sorts itself: the page hands it the certificates its
+  // search kept, in the order the API gave them.
+  let sortColumn = $state('');
+  let sortDirection: SortDirection = $state('asc');
+  const SORT_KEYS: Record<string, (cert: CertificateResponse) => string> = {
+    domain: (cert) => cert.domain.toLowerCase(),
+    issuer: (cert) => cert.issuer.toLowerCase(),
+    expires: (cert) => cert.not_after,
+  };
+
+  function toggleSort(column: string) {
+    if (sortColumn === column) {
+      sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
+    } else {
+      sortColumn = column;
+      sortDirection = 'asc';
+    }
+  }
+
+  const sortedCertificates = $derived.by(() => {
+    const key = SORT_KEYS[sortColumn];
+    if (!key) return certificates;
+    const sign = sortDirection === 'asc' ? 1 : -1;
+    return [...certificates].sort((a, b) => sign * key(a).localeCompare(key(b)));
+  });
+
   // `openMenuId` tracks which row's download menu is expanded. Only
   // one open at a time so the actions column does not grow a mile
   // when every row's menu pops at once.
@@ -94,29 +122,23 @@
     ok: 'var(--color-green)',
   } as const;
 
-  const eyeIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
-  const editIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
-  const trashIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-  const renewIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>';
-  const revertIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
-  const downloadIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 </script>
 
 <div class="table-wrapper">
   <table>
     <thead>
       <tr>
-        <th>Domain</th>
-        <th>Issuer</th>
-        <th>Expires</th>
+        <SortHeader column="domain" label="Domain" {sortColumn} {sortDirection} onsort={toggleSort} />
+        <SortHeader column="issuer" label="Issuer" {sortColumn} {sortDirection} onsort={toggleSort} />
+        <SortHeader column="expires" label="Expires" {sortColumn} {sortDirection} onsort={toggleSort} />
         <th>Days Left</th>
         <th>Status</th>
         <th>Routes</th>
-        <th>Actions</th>
+        <th class="col-actions">Actions</th>
       </tr>
     </thead>
     <tbody>
-      {#each certificates as cert (cert.id)}
+      {#each sortedCertificates as cert (cert.id)}
         <tr>
           <td class="domain">
             <button class="link-btn" onclick={() => onView(cert)}>{cert.domain}</button>
@@ -152,85 +174,80 @@
               {/if}
             {/if}
           </td>
-          <td class="actions">
-            <button class="btn-icon" title="View details" aria-label="View details" onclick={() => onView(cert)}>
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html eyeIcon}
-            </button>
-            {#if $canWrite}
-              <button class="btn-icon" title="Edit" aria-label="Edit" onclick={() => onEdit(cert)}>
-                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html editIcon}
+          <td class="col-actions">
+            <div class="row-actions">
+              <button class="btn-icon" title="View details" aria-label="View {cert.domain}" onclick={() => onView(cert)}>
+                <Icon name="eye" />
               </button>
-              {#if cert.is_acme}
-                <!-- A manual DNS-01 certificate renews by running the manual flow again, in place. -->
-                <button
-                  class="btn-icon"
-                  title={acmeRenewable(cert) ? 'Renew' : 'Renew via manual DNS-01'}
-                  aria-label={acmeRenewable(cert) ? 'Renew certificate' : 'Renew certificate via manual DNS-01'}
-                  onclick={() => onRenew(cert)}
-                  disabled={renewingId === cert.id}
-                >
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html renewIcon}
+              {#if $canWrite}
+                <button class="btn-icon" title="Edit" aria-label="Edit {cert.domain}" onclick={() => onEdit(cert)}>
+                  <Icon name="edit" />
                 </button>
-              {:else if cert.source === 'adcs' && adcsRenewable}
-                <button class="btn-icon" title="Renew now from AD CS" aria-label="Renew certificate from AD CS" onclick={() => onRenew(cert)} disabled={renewingId === cert.id}>
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html renewIcon}
-                </button>
-              {/if}
-              {#if cert.source === 'adcs' && adcsRevertable}
-                <button class="btn-icon" title="Revert to manual" aria-label="Revert to manual" onclick={() => onRevert(cert)}>
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html revertIcon}
-                </button>
-              {/if}
-            {/if}
-            <!--
-              Downloading is a read the server serves to an Operator on a
-              follower too (`follower_local_request` admits every GET), so
-              it follows the role rather than the node's read-only mode.
-            -->
-            {#if $canWriteRole}
-              <div class="download-menu-wrap">
-                <button
-                  class="btn-icon"
-                  title="Download PEM"
-                  aria-label="Download certificate"
-                  aria-haspopup="menu"
-                  aria-expanded={openMenuId === cert.id}
-                  onclick={() => toggleMenu(cert.id)}
-                >
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html downloadIcon}
-                </button>
-                {#if openMenuId === cert.id}
-                  {@const refusal = downloadRefusal(cert)}
-                  <div class="download-menu" role="menu">
-                    {#each DOWNLOAD_CHOICES as choice (choice.part)}
-                      {@const refused = downloadPartRefusal(cert, choice.part) !== null}
-                      <button
-                        role="menuitem"
-                        class:danger={choice.sensitive}
-                        disabled={refused}
-                        aria-describedby={refused ? `download-refusal-${cert.id}` : undefined}
-                        onclick={() => { onDownload(cert, choice.part); openMenuId = null; }}
-                      >{choice.label}</button>
-                    {/each}
-                    {#if refusal}
-                      <p class="download-refusal" id="download-refusal-{cert.id}" role="none" data-testid="download-refusal">{refusal}</p>
-                    {/if}
-                  </div>
+                {#if cert.is_acme}
+                  <!-- A manual DNS-01 certificate renews by running the manual flow again, in place. -->
+                  <button
+                    class="btn-icon"
+                    title={acmeRenewable(cert) ? 'Renew' : 'Renew via manual DNS-01'}
+                    aria-label={acmeRenewable(cert) ? `Renew ${cert.domain}` : `Renew ${cert.domain} via manual DNS-01`}
+                    onclick={() => onRenew(cert)}
+                    disabled={renewingId === cert.id}
+                  >
+                    <Icon name="rotate-cw" />
+                  </button>
+                {:else if cert.source === 'adcs' && adcsRenewable}
+                  <button class="btn-icon" title="Renew now from AD CS" aria-label="Renew {cert.domain} from AD CS" onclick={() => onRenew(cert)} disabled={renewingId === cert.id}>
+                    <Icon name="rotate-cw" />
+                  </button>
                 {/if}
-              </div>
-            {/if}
-            {#if $canWrite}
-              <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete" onclick={() => onDelete(cert)}>
-                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html trashIcon}
-              </button>
-            {/if}
+                {#if cert.source === 'adcs' && adcsRevertable}
+                  <button class="btn-icon" title="Revert to manual" aria-label="Revert {cert.domain} to manual" onclick={() => onRevert(cert)}>
+                    <Icon name="corner-up-left" />
+                  </button>
+                {/if}
+              {/if}
+              <!--
+                Downloading is a read the server serves to an Operator on a
+                follower too (`follower_local_request` admits every GET), so
+                it follows the role rather than the node's read-only mode.
+              -->
+              {#if $canWriteRole}
+                <div class="download-menu-wrap">
+                  <button
+                    class="btn-icon"
+                    title="Download PEM"
+                    aria-label="Download {cert.domain}"
+                    aria-haspopup="menu"
+                    aria-expanded={openMenuId === cert.id}
+                    onclick={() => toggleMenu(cert.id)}
+                  >
+                    <Icon name="download" />
+                  </button>
+                  {#if openMenuId === cert.id}
+                    {@const refusal = downloadRefusal(cert)}
+                    <div class="download-menu" role="menu">
+                      {#each DOWNLOAD_CHOICES as choice (choice.part)}
+                        {@const refused = downloadPartRefusal(cert, choice.part) !== null}
+                        <button
+                          role="menuitem"
+                          class:danger={choice.sensitive}
+                          disabled={refused}
+                          aria-describedby={refused ? `download-refusal-${cert.id}` : undefined}
+                          onclick={() => { onDownload(cert, choice.part); openMenuId = null; }}
+                        >{choice.label}</button>
+                      {/each}
+                      {#if refusal}
+                        <p class="download-refusal" id="download-refusal-{cert.id}" role="none" data-testid="download-refusal">{refusal}</p>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+              {#if $canWrite}
+                <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {cert.domain}" onclick={() => onDelete(cert)}>
+                  <Icon name="trash" />
+                </button>
+              {/if}
+            </div>
           </td>
         </tr>
       {/each}

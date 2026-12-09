@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { modalFocus } from '../lib/modal-focus';
+  import Modal from './Modal.svelte';
 
   interface Props {
     title: string;
@@ -12,8 +12,6 @@
 
   let { title, message, confirmLabel = 'Delete', confirmStyle = 'danger', onconfirm, oncancel }: Props = $props();
 
-  const titleId = $props.id();
-
   function confirmClass(s: 'danger' | 'primary' | 'warning'): string {
     if (s === 'primary') return 'btn-primary';
     if (s === 'warning') return 'btn-warning';
@@ -21,9 +19,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      oncancel();
-    } else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) {
+    if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) {
       // A focused button answers Enter itself: focus starts on Cancel,
       // and Enter there must cancel, not confirm.
       e.preventDefault();
@@ -32,61 +28,19 @@
   }
 </script>
 
-<div
-  class="overlay"
-  onclick={(e) => { if (e.target === e.currentTarget) oncancel(); }}
-  onkeydown={handleKeydown}
-  role="dialog"
-  aria-modal="true"
-  aria-labelledby={titleId}
-  tabindex="-1"
-  {@attach modalFocus}
->
-  <div class="dialog" role="document">
-    <h3 id={titleId}>{title}</h3>
-    <p>{message}</p>
-    <div class="actions">
-      <button class="btn btn-cancel" onclick={oncancel} data-autofocus>Cancel</button>
-      <button class="btn {confirmClass(confirmStyle)}" onclick={onconfirm}>{confirmLabel}</button>
-    </div>
-  </div>
-</div>
+<Modal {title} size="sm" onrequestclose={oncancel} onkeydown={handleKeydown}>
+  <p>{message}</p>
+  {#snippet footer()}
+    <button class="btn btn-cancel" onclick={oncancel} data-autofocus>Cancel</button>
+    <button class="btn {confirmClass(confirmStyle)}" onclick={onconfirm}>{confirmLabel}</button>
+  {/snippet}
+</Modal>
 
 <style>
-  .overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-  }
-
-  .dialog {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-radius: 0.75rem;
-    padding: 1.5rem;
-    max-width: 400px;
-    width: 90%;
-  }
-
-  h3 {
-    margin: 0 0 0.75rem;
-  }
-
   p {
     color: var(--color-text-muted);
-    margin: 0 0 1.25rem;
+    margin: 0;
     font-size: 0.875rem;
     line-height: 1.5;
   }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.75rem;
-  }
-
 </style>

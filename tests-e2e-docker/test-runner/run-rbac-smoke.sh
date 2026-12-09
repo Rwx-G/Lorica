@@ -35,7 +35,7 @@ done
 log "Lorica API ready"
 
 # --- Login helpers (cookie-string based, mirrors run-ai-bot-smoke.sh) ----
-# login_as <username> <password> -> echoes "lorica_session=..." or "".
+# login_as <username> <password> -> echoes "__Host-lorica_session=..." or "".
 login_as() {
     local username="$1" password="$2"
     local headers
@@ -46,7 +46,7 @@ login_as() {
         -H "Content-Type: application/json" \
         -d "{\"username\":\"$username\",\"password\":\"$password\"}")
     if [ "$http" = "200" ]; then
-        grep -i 'Set-Cookie:' "$headers" | grep -o 'lorica_session=[^;]*' | head -1
+        grep -i 'Set-Cookie:' "$headers" | grep -o '__Host-lorica_session=[^;]*' | head -1
     fi
     rm -f "$headers"
 }
@@ -69,7 +69,7 @@ LOGIN_HTTP=$(curl -s -o "$LOGIN_BODY" -D "$LOGIN_HEADERS" \
     -H "Content-Type: application/json" \
     -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PW}\"}")
 [ "$LOGIN_HTTP" = "200" ] || { fail "login HTTP $LOGIN_HTTP: $(cat "$LOGIN_BODY")"; exit 1; }
-SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o 'lorica_session=[^;]*' | head -1)
+SESSION=$(grep -i 'Set-Cookie:' "$LOGIN_HEADERS" | grep -o '__Host-lorica_session=[^;]*' | head -1)
 [ -n "$SESSION" ] || { fail "no session cookie returned"; exit 1; }
 ok "initial login succeeded"
 

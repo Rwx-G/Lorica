@@ -26,7 +26,7 @@
 //! endpoint or the reverse.
 //!
 //! The two planes therefore share no credential at all. A request on
-//! this listener carrying a perfectly valid `lorica_session` cookie
+//! this listener carrying a perfectly valid session cookie
 //! and no `Authorization` header is a 401, and the cookie is never
 //! read. There is no cookie layer, no CSRF layer and no session store
 //! anywhere in [`build_automation_router`].

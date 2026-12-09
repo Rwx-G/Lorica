@@ -85,7 +85,7 @@ mod tests {
     use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 
     fn leaf_with_organization(organization: &str) -> CertificateDer<'static> {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::new(vec!["client".into()]).unwrap();
         let mut dn = DistinguishedName::new();
         dn.push(DnType::OrganizationName, organization);
@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn a_bundle_that_does_not_load_builds_no_verifier() {
         assert!(verifier(&config("not a bundle", true, &[])).is_err());
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca = CertificateParams::new(vec!["ca".into()])
             .unwrap()
             .self_signed(&key)

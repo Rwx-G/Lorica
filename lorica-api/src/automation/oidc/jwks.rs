@@ -596,7 +596,8 @@ mod tests {
             .distinguished_name
             .push(rcgen::DnType::CommonName, "Lorica JWKS Test CA");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_key = rcgen::KeyPair::generate().expect("test setup: CA key");
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test setup: CA key");
         let ca_cert = ca_params
             .self_signed(&ca_key)
             .expect("test setup: CA self-signs");
@@ -611,7 +612,8 @@ mod tests {
         leaf_params.subject_alt_names = vec![rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(
             127, 0, 0, 1,
         )))];
-        let leaf_key = rcgen::KeyPair::generate().expect("test setup: leaf key");
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test setup: leaf key");
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), &ca_key)
             .expect("test setup: issuer from CA");
         let leaf_cert = leaf_params
@@ -629,7 +631,7 @@ mod tests {
     /// set is enough: these tests are about which certificate the fetch
     /// accepts, not about which keys come back.
     async fn spawn_jwks_endpoint(ca: &TestCa) -> SocketAddr {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certs: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(ca.leaf_cert_pem.as_bytes())
                 .filter_map(Result::ok)
@@ -637,10 +639,13 @@ mod tests {
                 .collect();
         let key = PrivateKeyDer::from_pem_slice(ca.leaf_key_pem.as_bytes())
             .expect("test setup: leaf key parses");
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("test setup: server config");
+        let config =
+            ServerConfig::builder_with_provider(lorica_tls::http_client::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("test setup: protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("test setup: server config");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("test setup: listener binds");

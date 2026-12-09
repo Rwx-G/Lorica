@@ -36,7 +36,7 @@ use lorica_command::{
 
 struct VerdictEntry {
     verdict: i32,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
     expires_at: Instant,
 }
 
@@ -44,7 +44,7 @@ struct VerdictCache {
     inner: DashMap<String, VerdictEntry>,
 }
 
-type VerdictLookupTriple = (i32, Vec<(String, String)>, u64);
+type VerdictLookupTriple = (i32, Vec<(String, Vec<u8>)>, u64);
 
 impl VerdictCache {
     fn new() -> Self {
@@ -74,7 +74,7 @@ impl VerdictCache {
         route: &str,
         cookie: &str,
         verdict: i32,
-        headers: Vec<(String, String)>,
+        headers: Vec<(String, Vec<u8>)>,
         ttl_ms: u64,
     ) {
         self.inner.insert(
@@ -361,7 +361,7 @@ async fn verdict_rpc_miss_then_hit_roundtrip() {
             assert_eq!(Verdict::from_i32(v.verdict), Verdict::Allow);
             assert_eq!(v.response_headers.len(), 1);
             assert_eq!(v.response_headers[0].name, "Remote-User");
-            assert_eq!(v.response_headers[0].value, "alice");
+            assert_eq!(v.response_headers[0].value, b"alice");
         }
         other => panic!("unexpected payload: {:?}", other),
     }

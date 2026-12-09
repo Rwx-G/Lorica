@@ -983,7 +983,7 @@ mod tests {
     /// A control plane over a throwaway CA, with its liveness receiver
     /// kept alive by the caller.
     fn test_control_plane() -> (Arc<ControlPlaneRuntime>, watch::Receiver<u32>) {
-        let _ = lorica_cluster::tokio_rustls::rustls::crypto::ring::default_provider()
+        let _ = lorica_cluster::tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
             .install_default();
         let ca = lorica_cluster::ClusterCa::generate("Test Cluster CA").expect("test setup");
         let (leaf_cert, leaf_key) = ca.issue_server_leaf("cp.internal").expect("test setup");

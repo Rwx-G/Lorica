@@ -28,6 +28,7 @@
   import ConnectionTab from './stream-tabs/ConnectionTab.svelte';
   import UdpTab from './stream-tabs/UdpTab.svelte';
   import ProtectionTab from './stream-tabs/ProtectionTab.svelte';
+  import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
@@ -112,9 +113,8 @@
             </div>
           {/if}
         </div>
-        <button class="btn-close" onclick={onclose} title="Close" aria-label="Close drawer">
-          <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-          {@html closeIcon}
+        <button class="btn-icon" onclick={onclose} title="Close" aria-label="Close drawer">
+          <Icon name="x" size={20} />
         </button>
       </div>
 
@@ -165,10 +165,6 @@
   </div>
 {/if}
 
-<script lang="ts" module>
-  const closeIcon = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-</script>
-
 <style>
   .drawer-overlay { position: fixed; inset: 0; z-index: 100; display: flex; justify-content: flex-end; }
   .drawer-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.5); }
@@ -197,19 +193,6 @@
   .endpoint-preview { font-size: 0.8125rem; color: var(--color-text-muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .drawer-badges { display: flex; flex-wrap: wrap; gap: 0.3125rem; }
   .drawer-badges .badge { cursor: help; font-size: var(--text-xs); }
-  .btn-close {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2rem;
-    height: 2rem;
-    border: none;
-    border-radius: 0.375rem;
-    background: none;
-    color: var(--color-text-muted);
-    cursor: pointer;
-  }
-  .btn-close:hover { background: var(--color-bg-hover); color: var(--color-text); }
   .tab-bar { display: flex; padding: 0 1.5rem; border-bottom: 1px solid var(--color-border); overflow-x: auto; flex-shrink: 0; }
   .tab-btn {
     padding: 0.75rem 1rem;

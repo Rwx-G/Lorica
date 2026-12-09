@@ -8,7 +8,7 @@
   } from '../../lib/api';
   import { adcsManagedCertificateNotice } from '../../lib/adcs-issuance';
   import { validCertificateDomain } from '../../lib/cert-usage';
-  import { modalFocus } from '../../lib/modal-focus';
+  import Modal from '../Modal.svelte';
 
   let {
     editingCert,
@@ -37,10 +37,6 @@
   // Auto-renew drives both renewal loops, ACME and AD CS (Epic 13 D14);
   // only a manual certificate has nothing to renew from.
   const renewable = $derived(editingCert.source !== 'manual');
-
-  function handleEditKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
-  }
 
   function validateEditForm(): string {
     if (!editDomain.trim()) return 'Domain is required';
@@ -96,89 +92,76 @@
 </script>
 
 <!-- Edit Form Modal -->
-<div
-  class="overlay"
-  onclick={(e) => { if (e.target === e.currentTarget) onClose(); }}
-  onkeydown={handleEditKeydown}
-  role="dialog"
-  aria-modal="true"
-  aria-labelledby="edit-cert-title"
-  tabindex="-1"
-  {@attach modalFocus}
->
-  <div class="modal" role="document">
-    <h2 id="edit-cert-title">Edit Certificate</h2>
+<Modal title="Edit Certificate" onrequestclose={onClose}>
+  {#if editError}
+    <div class="form-error" role="alert">{editError}</div>
+  {/if}
 
-    {#if editError}
-      <div class="form-error" role="alert">{editError}</div>
-    {/if}
+  {#if managedNotice}
+    <p class="managed-notice" role="note" id="edit-managed-notice" data-testid="adcs-managed-notice">{managedNotice}</p>
+  {/if}
 
-    {#if managedNotice}
-      <p class="managed-notice" role="note" id="edit-managed-notice" data-testid="adcs-managed-notice">{managedNotice}</p>
-    {/if}
-
-    <fieldset class="replace-fields" disabled={managedNotice !== null} aria-describedby={managedNotice ? 'edit-managed-notice' : undefined}>
-      <legend class="sr-only">Domain, certificate and key</legend>
-      <div class="form-group">
-        <label for="edit-domain">Domain</label>
-        <input id="edit-domain" type="text" bind:value={editDomain} />
-      </div>
-
-      <div class="form-group">
-        <label for="edit-cert">Replace Certificate PEM (optional)</label>
-        <textarea id="edit-cert" bind:value={editCertPem} placeholder="Leave empty to keep current certificate" rows="4"></textarea>
-      </div>
-
-      <div class="form-group">
-        <label for="edit-key">Replace Private Key PEM (optional)</label>
-        <textarea id="edit-key" bind:value={editKeyPem} placeholder="Leave empty to keep current key" rows="4"></textarea>
-      </div>
-    </fieldset>
-
-    {#if editingCert?.is_acme}
-      <div class="form-group">
-        <label for="edit-acme-method">ACME Method</label>
-        <select id="edit-acme-method" bind:value={editAcmeMethod}>
-          <option value="http01">HTTP-01</option>
-          <option value="dns01-ovh">DNS-01 (OVH)</option>
-          <option value="dns01-cloudflare">DNS-01 (Cloudflare)</option>
-          <option value="dns01-route53">DNS-01 (Route53)</option>
-          <option value="dns01-aliyun">DNS-01 (Alibaba Cloud DNS)</option>
-          <option value="dns01-manual">DNS-01 (Manual)</option>
-        </select>
-      </div>
-
-      {#if editAcmeMethod.startsWith('dns01-') && editAcmeMethod !== 'dns01-manual'}
-        <div class="form-group">
-          <label for="edit-dns-provider">DNS Provider</label>
-          <select id="edit-dns-provider" bind:value={editDnsProviderId}>
-            <option value="">-- Select provider --</option>
-            {#each dnsProviders as p (p.id)}
-              <option value={p.id}>{p.name} ({p.provider_type})</option>
-            {/each}
-          </select>
-          <span class="hint">Select the DNS provider for auto-renewal. Configure providers in Settings.</span>
-        </div>
-      {/if}
-    {/if}
-
-    {#if renewable}
-      <div class="form-group">
-        <label>
-          <input type="checkbox" bind:checked={editAutoRenew} />
-          Auto-renew
-        </label>
-      </div>
-    {/if}
-
-    <div class="form-actions">
-      <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
-      <button class="btn btn-primary" disabled={editSubmitting} onclick={handleEditSubmit}>
-        {editSubmitting ? 'Saving...' : 'Update'}
-      </button>
+  <fieldset class="replace-fields" disabled={managedNotice !== null} aria-describedby={managedNotice ? 'edit-managed-notice' : undefined}>
+    <legend class="sr-only">Domain, certificate and key</legend>
+    <div class="form-group">
+      <label for="edit-domain">Domain</label>
+      <input id="edit-domain" type="text" bind:value={editDomain} />
     </div>
+
+    <div class="form-group">
+      <label for="edit-cert">Replace Certificate PEM (optional)</label>
+      <textarea id="edit-cert" bind:value={editCertPem} placeholder="Leave empty to keep current certificate" rows="4"></textarea>
+    </div>
+
+    <div class="form-group">
+      <label for="edit-key">Replace Private Key PEM (optional)</label>
+      <textarea id="edit-key" bind:value={editKeyPem} placeholder="Leave empty to keep current key" rows="4"></textarea>
+    </div>
+  </fieldset>
+
+  {#if editingCert?.is_acme}
+    <div class="form-group">
+      <label for="edit-acme-method">ACME Method</label>
+      <select id="edit-acme-method" bind:value={editAcmeMethod}>
+        <option value="http01">HTTP-01</option>
+        <option value="dns01-ovh">DNS-01 (OVH)</option>
+        <option value="dns01-cloudflare">DNS-01 (Cloudflare)</option>
+        <option value="dns01-route53">DNS-01 (Route53)</option>
+        <option value="dns01-aliyun">DNS-01 (Alibaba Cloud DNS)</option>
+        <option value="dns01-manual">DNS-01 (Manual)</option>
+      </select>
+    </div>
+
+    {#if editAcmeMethod.startsWith('dns01-') && editAcmeMethod !== 'dns01-manual'}
+      <div class="form-group">
+        <label for="edit-dns-provider">DNS Provider</label>
+        <select id="edit-dns-provider" bind:value={editDnsProviderId}>
+          <option value="">-- Select provider --</option>
+          {#each dnsProviders as p (p.id)}
+            <option value={p.id}>{p.name} ({p.provider_type})</option>
+          {/each}
+        </select>
+        <span class="hint">Select the DNS provider for auto-renewal. Configure providers in Settings.</span>
+      </div>
+    {/if}
+  {/if}
+
+  {#if renewable}
+    <div class="form-group">
+      <label>
+        <input type="checkbox" bind:checked={editAutoRenew} />
+        Auto-renew
+      </label>
+    </div>
+  {/if}
+
+  <div class="form-actions">
+    <button class="btn btn-cancel" onclick={onClose}>Cancel</button>
+    <button class="btn btn-primary" disabled={editSubmitting} onclick={handleEditSubmit}>
+      {editSubmitting ? 'Saving...' : 'Update'}
+    </button>
   </div>
-</div>
+</Modal>
 
 <style>
   .replace-fields {

@@ -3,6 +3,7 @@
   import { api, type RecentCapture } from '../../lib/api';
   import { formatBytes } from '../../lib/format';
   import { showToast } from '../../lib/toast';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     /**
@@ -131,7 +132,7 @@
             <th>Client</th>
             <th>Latency</th>
             <th>Bodies</th>
-            <th></th>
+            <th class="col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -149,18 +150,27 @@
               <td class="mono small">{c.client_ip}</td>
               <td>{c.latency_ms} ms</td>
               <td class="small">req {bodySummary(c.request)}; resp {bodySummary(c.response)}</td>
-              <td class="actions">
-                <button class="btn btn-secondary btn-sm" onclick={() => (expanded = expanded === rowKey(c) ? null : rowKey(c))}>
-                  {expanded === rowKey(c) ? 'Hide' : 'Show'}
-                </button>
-                <button
-                  class="btn btn-secondary btn-sm"
-                  onclick={() => download(c)}
-                  aria-label="Download capture {c.request_id}"
-                  data-request-id={c.request_id}
-                >
-                  Download
-                </button>
+              <td class="col-actions">
+                <div class="row-actions">
+                  <button
+                    class="btn-icon"
+                    title={expanded === rowKey(c) ? 'Hide details' : 'Show details'}
+                    aria-label="{expanded === rowKey(c) ? 'Hide' : 'Show'} capture {c.request_id}"
+                    aria-expanded={expanded === rowKey(c)}
+                    onclick={() => (expanded = expanded === rowKey(c) ? null : rowKey(c))}
+                  >
+                    <Icon name={expanded === rowKey(c) ? 'chevron-up' : 'chevron-down'} />
+                  </button>
+                  <button
+                    class="btn-icon"
+                    title="Download"
+                    onclick={() => download(c)}
+                    aria-label="Download capture {c.request_id}"
+                    data-request-id={c.request_id}
+                  >
+                    <Icon name="download" />
+                  </button>
+                </div>
               </td>
             </tr>
             {#if expanded === rowKey(c)}
@@ -213,7 +223,6 @@
   .recent h2 { font-size: 1.125rem; margin: 0; }
   .ring-unavailable { border: 1px solid var(--color-orange); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); background: var(--color-bg-card); }
   .ring-unavailable p { margin: var(--space-2) 0 0; color: var(--color-text-muted); }
-  .btn-sm { padding: 0.25rem 0.5rem; font-size: var(--text-sm); }
   .detail-row td { background: var(--color-bg-hover); }
   .detail { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-4); }
   .detail h4 { margin: 0 0 var(--space-2); }

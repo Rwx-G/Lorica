@@ -506,7 +506,7 @@ fn gitlab_slug_suffix(name: &str) -> String {
     const BASE36: u64 = 36;
     const MODULUS: u64 = BASE36 * BASE36 * BASE36 * BASE36 * BASE36 * BASE36;
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let digest = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, name.as_bytes());
     let mut remainder: u64 = 0;
     for byte in digest.as_ref() {
         remainder = (remainder * 256 + u64::from(*byte)) % MODULUS;

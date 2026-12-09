@@ -310,8 +310,8 @@ mod imp {
     /// features say, so it verified every collector against an empty
     /// store and refused them all. tonic takes trust anchors rather than
     /// a finished rustls configuration, so the provider is its own: the
-    /// process default (ring, which `main` installs), else ring by its
-    /// `tls-ring` feature. An `http` endpoint ignores the setting.
+    /// process default (aws-lc-rs, which `main` installs), else aws-lc-rs
+    /// by its `tls-aws-lc` feature. An `http` endpoint ignores the setting.
     fn otlp_grpc_tls() -> Result<opentelemetry_otlp::tonic_types::transport::ClientTlsConfig, String>
     {
         let roots: lorica_tls::RootCertStore = lorica_tls::http_client::public_roots()

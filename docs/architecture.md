@@ -100,7 +100,7 @@ This document supplements the Pingora framework architecture by defining how new
 | HTTP Types | http | 1.x | Type definitions | Keep |
 | TLS | rustls | 0.23.12 | TLS termination | Keep - promote to sole backend |
 | TLS Async | tokio-rustls | 0.26.0 | Async TLS | Keep |
-| Crypto | ring | 0.17.12 | Cryptographic operations | Keep |
+| Crypto | ring | 0.17.12 | Cryptographic operations | **Replaced in v1.11.1** by `aws-lc-rs` (see `architecture/tech-stack.md`) |
 | Serialization | serde | 1.0 | Config, API payloads | Keep |
 | CLI | clap | 4.5 | Binary CLI arguments | Keep |
 | Concurrency | parking_lot | 0.12 | Fast mutexes/rwlocks | Keep |
@@ -425,7 +425,7 @@ graph TB
 
 **API Integration Strategy:** REST API over HTTPS on the management port. JSON request/response bodies. All state mutations go through the API - the dashboard and any future CLI are pure consumers.
 
-**Authentication:** Session-based. Login returns an HTTP-only secure cookie. Sessions are stored in SQLite (`sessions` table) with an in-memory cache in front, so they survive a restart. The idle timeout is a fixed 30 minutes (`SESSION_TIMEOUT_MINUTES` in `lorica-api/src/middleware/auth.rs`), slid by every request the user makes; a request marked `X-Lorica-Background: 1` (a dashboard poll) is checked without renewing it. A session whose account must change its password (first run, admin reset) may only change it, read `/auth/me` and log out; everything else answers 403 `password_change_required`. Rate limiting on login endpoint (5 attempts per minute).
+**Authentication:** Session-based. Login returns an HTTP-only secure cookie. Sessions are stored in SQLite (`sessions` table) with an in-memory cache in front, so they survive a restart; both are keyed by the SHA-256 of the session id, never the id the cookie carries. The idle timeout is a fixed 30 minutes (`SESSION_TIMEOUT_MINUTES` in `lorica-api/src/middleware/auth.rs`), slid by every request the user makes; a request marked `X-Lorica-Background: 1` (a dashboard poll) is checked without renewing it. Whatever its activity, a session ends 12 hours after its login (`SESSION_ABSOLUTE_LIFETIME_HOURS`, same file): a renewal never moves the idle expiry past that point. A session whose account must change its password (first run, admin reset) may only change it, read `/auth/me` and log out; everything else answers 403 `password_change_required`. Rate limiting on login endpoint (5 attempts per minute).
 
 **Versioning:** API path prefix `/api/v1/`. Version bump only on breaking changes. Non-breaking additions (new fields, new endpoints) don't require version bump.
 

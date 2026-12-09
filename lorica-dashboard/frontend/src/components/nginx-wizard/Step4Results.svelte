@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { LoricaRouteImport } from '../../lib/nginx-parser';
-  import { CHECK_ICON, X_ICON } from './maps';
   import type { ApplyResult, BackendCheck, CertEntry } from './types';
+  import Icon from '../Icon.svelte';
 
   interface Props {
     applyResults: ApplyResult[];
@@ -22,18 +22,16 @@
   }: Props = $props();
 </script>
 
-<div class="step-content">
+<div class="wizard-step">
   <h3>Import results</h3>
   <div class="results-list">
     {#each applyResults as result, i (i)}
       <div class="result-row" class:success={result.success} class:failure={!result.success}>
         <span class="result-icon">
           {#if result.success}
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html CHECK_ICON}
+            <Icon name="check" size={14} strokeWidth={3} />
           {:else}
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html X_ICON}
+            <Icon name="x" size={14} strokeWidth={3} />
           {/if}
         </span>
         <span class="result-type">{result.type === 'backend' ? 'Backend' : 'Route'}</span>

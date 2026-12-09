@@ -114,7 +114,7 @@ afterEach(() => {
 async function openEdit(stored: LoadTestConfigResponse): Promise<void> {
   vi.spyOn(api, 'listLoadTestConfigs').mockResolvedValue({ data: [stored] });
   render(LoadTest);
-  await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+  await fireEvent.click(await screen.findByRole('button', { name: 'Edit Nightly' }));
 }
 
 describe('Load Testing page: the form', () => {
@@ -131,7 +131,7 @@ describe('Load Testing page: the form', () => {
     const create = vi.spyOn(api, 'createLoadTestConfig').mockResolvedValue({ data: config() });
     vi.spyOn(api, 'listLoadTestConfigs').mockResolvedValue({ data: [] });
     render(LoadTest);
-    await fireEvent.click(await screen.findByRole('button', { name: 'New Test Config' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Test Config' }));
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'Shop' } });
     await fireEvent.change(screen.getByLabelText(/^Route/), { target: { value: 'route-2' } });
     await fireEvent.input(screen.getByLabelText('Path'), { target: { value: '/health' } });
@@ -150,7 +150,7 @@ describe('Load Testing page: the form', () => {
     vi.spyOn(api, 'listLoadTestConfigs').mockResolvedValue({ data: [config({ schedule_cron: '*/15 * * * *' })] });
     render(LoadTest);
     expect(await screen.findByText('*/15 * * * * (UTC)')).toBeInTheDocument();
-    await fireEvent.click(screen.getByRole('button', { name: 'New Test Config' }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Test Config' }));
     const options = Array.from((screen.getByLabelText('Method') as HTMLSelectElement).options).map((o) => o.value);
     expect(options).toEqual([...LOAD_TEST_METHODS]);
     expect(screen.getByLabelText(/^Schedule/).closest('.form-group')).toHaveTextContent('UTC');
@@ -168,14 +168,14 @@ describe('Load Testing page: a run', () => {
     socket().send(progress({ aborted: true, abort_reason: 'user requested abort' }));
     expect(await screen.findByText(/Aborting: Nightly/)).toBeInTheDocument();
     expect(screen.getByText(/Aborted: user requested abort/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Run / })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Abort' })).toBeNull();
 
     socket().send({ active: false });
     await waitFor(() => expect(toastMessages()).toContain('Load test Nightly aborted: user requested abort'));
     expect(api.getLoadTestResults).toHaveBeenCalledWith('lt-1');
     expect(screen.queryByText(/Aborting/)).toBeNull();
-    expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /^Run / })).toBeEnabled();
   });
 
   it('says an abort, a clone or a delete failed instead of toasting success', async () => {
@@ -186,8 +186,8 @@ describe('Load Testing page: a run', () => {
     await screen.findByText('Nightly');
     socket().send(progress());
     await fireEvent.click(await screen.findByRole('button', { name: 'Abort' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Clone' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Clone Nightly' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete Nightly' }));
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() =>
       expect(toastMessages()).toEqual([

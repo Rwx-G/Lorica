@@ -20,6 +20,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # pnpm comes from the corepack Node 22 ships, at the version and tarball
+  # hash `packageManager` pins in lorica-dashboard/frontend/package.json;
+  # corepack fetches it without asking.
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
 
 jobs:
   lint:
@@ -43,13 +47,12 @@ jobs:
         with:
           node-version: 22
 
-      # pnpm, as the e2e image: its lock file is the one dependency updates
-      # refresh and the one the security overrides in pnpm-workspace.yaml
-      # apply to. package-lock.json resolves without them.
+      # pnpm, as the e2e image: pnpm-lock.yaml is the dashboard's only lock
+      # file, and the security overrides in pnpm-workspace.yaml apply to it.
       - name: Build frontend (needed by lorica-api dependency)
         run: |
           cd lorica-dashboard/frontend
-          npm install -g pnpm@10
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm run build
 
@@ -89,6 +92,28 @@ jobs:
             echo "FAIL: lorica-mcp links: $linked"
             exit 1
           fi
+
+      # One crypto stack: the binaries run on aws-lc-rs, and `ring` stays
+      # in Cargo.lock only as an optional dependency no enabled feature
+      # reaches. A feature or a bump that builds it again fails here, for
+      # the binaries as the release builds them and with the otel feature
+      # CI builds them with. The whole tree is read, and must hold
+      # aws-lc-rs, so a query that went wrong cannot pass for "no ring";
+      # a cargo error fails the assignment, and with it the step.
+      - name: The binaries do not build ring
+        run: |
+          for features in "" "lorica/otel"; do
+            tree=$(cargo tree -p lorica -p lorica-mcp -e normal --prefix none --features "$features")
+            if ! grep -q '^aws-lc-rs v' <<<"$tree"; then
+              echo "FAIL: no aws-lc-rs in the tree (features: '${features:-default}'), so it is not the binaries' tree"
+              exit 1
+            fi
+            if grep -q '^ring v' <<<"$tree"; then
+              echo "FAIL: ring is built (features: '${features:-default}'), through:"
+              cargo tree -p lorica -p lorica-mcp -e normal --features "$features" -i ring
+              exit 1
+            fi
+          done
 
       - name: Cargo audit
         run: |
@@ -186,7 +211,7 @@ jobs:
       - name: Build frontend
         run: |
           cd lorica-dashboard/frontend
-          npm install -g pnpm@10
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm run build
 
@@ -252,12 +277,12 @@ jobs:
       - name: Build frontend (needed by lorica-api dependency)
         run: |
           cd lorica-dashboard/frontend
-          npm install -g pnpm@10
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm run build
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-llvm-cov
 
@@ -502,7 +527,7 @@ jobs:
       - name: Build frontend
         run: |
           cd lorica-dashboard/frontend
-          npm install -g pnpm@10
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm run build
 

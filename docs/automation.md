@@ -37,7 +37,7 @@ the gap by widening the management plane, a management port on the
 network, a service account holding a dashboard session, a reverse proxy
 in front of the proxy, is worse than the problem it solves. So the two
 planes share no credential at all: a request on the automation listener
-carrying a valid `lorica_session` cookie and no `Authorization` header
+carrying a valid `__Host-lorica_session` cookie and no `Authorization` header
 is a 401, and the cookie is never read, because the automation router
 has no cookie layer, no CSRF layer and no session store to read it
 with. A valid automation credential presented to the management port is
@@ -239,7 +239,7 @@ can produce the token again, the listing carries neither the secret nor
 its HMAC, and an operator who loses the string mints a new one. A
 memory-hard KDF would buy nothing against 256 bits of entropy and would
 turn an unauthenticated endpoint into a memory-exhaustion primitive.
-Verification is constant-time (`ring::hmac::verify`), and when the
+Verification is constant-time (`aws_lc_rs::hmac::verify`), and when the
 `public_id` names no row the verification still runs, against a dummy
 digest, so an unknown id and a known id with a wrong secret cost the
 same work and answer in the same time; the shape of the string is

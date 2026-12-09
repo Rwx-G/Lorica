@@ -4,7 +4,7 @@
   import { api, type LogEntry, type LogsQuery } from '../lib/api';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import NodeFilter from '../components/NodeFilter.svelte';
-  import StreamLogView from '../components/StreamLogView.svelte';
+  import StreamLogView, { STREAM_LOG_REFRESH_MS } from '../components/StreamLogView.svelte';
   import { canReadFleet, canWrite } from '../lib/auth';
   import { clusterStatus, nodeScope, type NodeScope } from '../lib/cluster';
   import { downloadFrom } from '../lib/download';
@@ -22,6 +22,7 @@
   import { logsViewOf, streamOf, type LogsView } from '../lib/stream-links';
   import { showToast } from '../lib/toast';
   import { visibleInterval } from '../lib/visible-interval';
+  import RefreshControl from '../components/RefreshControl.svelte';
 
   // HTTP access log or stream access log (Story 12.9), as the link that
   // opened the page asks; the stream table may arrive filtered on one
@@ -34,6 +35,10 @@
   let total = $state(0);
   let error = $state('');
   let loading = $state(true);
+  let lastRefresh: Date | null = $state(null);
+  let streamLog: StreamLogView | undefined = $state();
+  let streamLastRefresh: Date | null = $state(null);
+  let streamEntriesSource: 'local' | 'fan-in' = $state('local');
   let showClearConfirm = $state(false);
 
   // Filters
@@ -87,6 +92,26 @@
     const now = new Date();
     exportTo = toDatetimeLocal(now);
     exportFrom = toDatetimeLocal(new Date(now.getTime() - 24 * 60 * 60 * 1000));
+  }
+
+  // The header's Refresh, Export and Clear act on whichever table is shown.
+  function refreshView() {
+    if (view === 'streams') streamLog?.refresh();
+    else void loadLogs();
+  }
+
+  function toggleExport() {
+    if (view === 'streams') {
+      streamLog?.toggleExport();
+      return;
+    }
+    if (!showExport) initExportDefaults();
+    showExport = !showExport;
+  }
+
+  function askClear() {
+    if (view === 'streams') streamLog?.askClear();
+    else showClearConfirm = true;
   }
 
   /** The status bounds of the status filter's choice, if it has any. */
@@ -215,6 +240,7 @@
     if (outcome.stale) return;
     error = outcome.error;
     loading = false;
+    lastRefresh = new Date();
   }
 
   /**
@@ -331,37 +357,40 @@
 
 <div class="logs-page">
   <div class="page-header">
-    <h1>Access Logs</h1>
+    <h1>Logs</h1>
     <div class="header-actions">
       <div class="view-switch" role="group" aria-label="Log table">
         <button class="btn btn-secondary" class:active={view === 'http'} aria-pressed={view === 'http'} onclick={() => (view = 'http')}>HTTP</button>
         <button class="btn btn-secondary" class:active={view === 'streams'} aria-pressed={view === 'streams'} onclick={() => (view = 'streams')}>Streams</button>
       </div>
-      <label class="auto-refresh">
-        <input type="checkbox" bind:checked={autoRefresh} />
-        <span>{wsConnected ? 'Live (WebSocket)' : 'Auto-refresh (5s)'}</span>
-        {#if wsConnected}<span class="ws-dot" title="WebSocket connected"></span>{/if}
-      </label>
-      {#if view === 'http'}
-        <button class="btn btn-secondary" onclick={loadLogs}>Refresh</button>
-        <!-- Export and Clear act on this node's own log, so they are
-             absent while the table shows followers' rows rather than
-             wired to a target other than the one displayed. -->
-        {#if entriesSource === 'local'}
-          <button
-            class="btn btn-secondary"
-            onclick={() => { if (!showExport) initExportDefaults(); showExport = !showExport; }}
-          >Export</button>
-          {#if $canWrite}
-            <button class="btn btn-danger" onclick={() => (showClearConfirm = true)}>Clear</button>
-          {/if}
+      <RefreshControl
+        lastRefresh={view === 'http' ? lastRefresh : streamLastRefresh}
+        everyMs={view === 'http' ? POLL_INTERVAL_MS : STREAM_LOG_REFRESH_MS}
+        pausable
+        bind:auto={autoRefresh}
+        liveLabel={view === 'http' && wsConnected ? 'Live (WebSocket)' : null}
+        onrefresh={refreshView}
+      />
+      <!-- Export and Clear act on this node's own log, so they are
+           absent while the table shows followers' rows rather than
+           wired to a target other than the one displayed. -->
+      {#if (view === 'http' ? entriesSource : streamEntriesSource) === 'local'}
+        <button class="btn btn-secondary" onclick={toggleExport}>Export</button>
+        {#if $canWrite}
+          <button class="btn btn-danger" onclick={askClear}>Clear</button>
         {/if}
       {/if}
     </div>
   </div>
 
   {#if view === 'streams'}
-    <StreamLogView initialStreamId={linkedStream} {autoRefresh} />
+    <StreamLogView
+      bind:this={streamLog}
+      bind:lastRefresh={streamLastRefresh}
+      bind:entriesSource={streamEntriesSource}
+      initialStreamId={linkedStream}
+      {autoRefresh}
+    />
   {:else}
 
   {#if showExport && entriesSource === 'local'}
@@ -447,7 +476,7 @@
   {/if}
 
   {#if loading}
-    <p class="loading">Loading...</p>
+    <p class="loading">Loading logs...</p>
   {:else if entries.length === 0 && !error}
     <div class="empty-state">
       <p>No log entries yet. Logs appear when requests are proxied.</p>
@@ -532,12 +561,6 @@
 <style>
   .logs-page { max-width: none; }
 
-  .header-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-  }
-
   .view-switch {
     display: flex;
   }
@@ -560,18 +583,6 @@
     border-color: var(--color-primary);
   }
 
-  .auto-refresh {
-    display: flex;
-    align-items: center;
-    gap: 0.375rem;
-    font-size: var(--text-base);
-    color: var(--color-text-muted);
-    cursor: pointer;
-  }
-
-  .auto-refresh input {
-    accent-color: var(--color-primary);
-  }
 
   .export-panel {
     padding: var(--space-3) var(--space-4);
@@ -645,6 +656,7 @@
   .search-input {
     flex: 1;
     min-width: 200px;
+    max-width: none;
   }
 
   .route-input {
@@ -764,21 +776,5 @@
     white-space: nowrap;
     display: block;
     max-width: 200px;
-  }
-
-  .ws-dot {
-    display: inline-block;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--color-green);
-    margin-left: 6px;
-    vertical-align: middle;
-    animation: pulse 2s ease-in-out infinite;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
   }
 </style>

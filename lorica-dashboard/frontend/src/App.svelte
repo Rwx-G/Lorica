@@ -74,7 +74,7 @@
 </script>
 
 {#if checking}
-  <div class="boot-check"><p class="loading">Loading...</p></div>
+  <div class="boot-check"><p class="loading">Loading the session...</p></div>
 {:else if authState.status === 'unauthenticated'}
   <Login />
 {:else if authState.status === 'must_change_password'}

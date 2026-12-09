@@ -480,9 +480,12 @@ mod tests {
 
     /// A fresh self-signed leaf for 127.0.0.1, as `(cert_pem, key_pem)`.
     fn leaf() -> (String, String) {
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("rcgen");
-        (certified.cert.pem(), certified.signing_key.serialize_pem())
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .expect("params")
+            .self_signed(&key)
+            .expect("rcgen");
+        (cert.pem(), key.serialize_pem())
     }
 
     /// A TLS server on a free loopback port, serving `leaf` to one
@@ -495,7 +498,7 @@ mod tests {
         let key =
             rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("key");
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("versions")

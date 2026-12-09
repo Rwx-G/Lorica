@@ -111,8 +111,8 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
   it('links each stream to its log table and its SLA', async () => {
     render(Streams);
     await screen.findByText('[::]:53');
-    expect(within(rowOf('dns')).getByRole('link', { name: 'Logs' })).toHaveAttribute('href', streamLogsHref('dns-id'));
-    expect(within(rowOf('dns')).getByRole('link', { name: 'SLA' })).toHaveAttribute('href', streamSlaHref('dns-id'));
+    expect(within(rowOf('dns')).getByRole('link', { name: 'Access log of dns' })).toHaveAttribute('href', streamLogsHref('dns-id'));
+    expect(within(rowOf('dns')).getByRole('link', { name: 'SLA of dns' })).toHaveAttribute('href', streamSlaHref('dns-id'));
   });
 
   it('sends enabled alone to disable a stream', async () => {
@@ -126,8 +126,15 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...PG, enabled: false }] } });
     const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: PG });
     render(Streams);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Enable pg' }));
+    const enable = await screen.findByRole('button', { name: 'Enable pg' });
+    expect(enable).toHaveClass('off');
+    await fireEvent.click(enable);
     expect(update).toHaveBeenCalledWith('pg-id', { enabled: true });
+  });
+
+  it('shows the power of an enabled stream as on', async () => {
+    render(Streams);
+    expect(await screen.findByRole('button', { name: 'Disable pg' })).not.toHaveClass('off');
   });
 
   it('says a delete drains established connections for the drain timeout, then deletes', async () => {
@@ -149,7 +156,7 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     expect(screen.queryByRole('button', { name: /^(Enable|Disable|Delete|Edit) / })).toBeNull();
     expect(screen.queryByRole('button', { name: '+ New Stream' })).toBeNull();
     expect(within(rowOf('pg')).getByRole('button', { name: 'View pg' })).toBeInTheDocument();
-    expect(within(rowOf('pg')).getByRole('link', { name: 'Logs' })).toBeInTheDocument();
+    expect(within(rowOf('pg')).getByRole('link', { name: 'Access log of pg' })).toBeInTheDocument();
   });
 
   it('opens the drawer on a new stream for an Operator, with the backends to link', async () => {
@@ -159,6 +166,21 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     await fireEvent.click(await screen.findByRole('button', { name: '+ New Stream' }));
     expect(await screen.findByRole('heading', { name: 'New Stream' })).toBeInTheDocument();
     expect(api.listBackends).toHaveBeenCalled();
+  });
+
+  it('offers an Operator the first stream from the empty page, and a Viewer nothing', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [] } });
+    vi.spyOn(api, 'listBackends').mockResolvedValue({ data: { backends: [] } });
+    vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
+    const { unmount } = render(Streams);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Create your first stream' }));
+    expect(await screen.findByRole('heading', { name: 'New Stream' })).toBeInTheDocument();
+    unmount();
+
+    signIn('viewer');
+    render(Streams);
+    await screen.findByText(/No streams configured yet/);
+    expect(screen.queryByRole('button', { name: 'Create your first stream' })).toBeNull();
   });
 
   it('does not open the drawer on lists it could not read', async () => {
