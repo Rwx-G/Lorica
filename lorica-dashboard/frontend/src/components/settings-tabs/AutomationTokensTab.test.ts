@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { auth } from '../../lib/auth';
 import { clusterStatus } from '../../lib/cluster';
 import { api, type AutomationTokenResponse } from '../../lib/api';
+import { AUTOMATION_TOKEN_DEFAULT_LIFETIME_DAYS, LIFETIME_CEILING_DAYS } from '../../lib/automation-token-limits';
 import AutomationTokensTab, {
   ALL_SCOPES,
   carriesGrants,
@@ -98,6 +99,26 @@ describe('AutomationTokensTab listing', () => {
     expect(screen.getByText('never')).toBeInTheDocument();
   });
 
+  it('shows the backend ranges and the environment TTL ceiling a token carries', async () => {
+    vi.spyOn(api, 'listAutomationTokens').mockResolvedValue({
+      data: { tokens: [token({ allowed_backend_cidrs: ['10.0.0.0/8', '192.0.2.0/24'], max_ttl_seconds: 3600 })] },
+    });
+    render(AutomationTokensTab, { props: props() });
+
+    const row = (await screen.findByText('ci pipeline')).closest('tr') as HTMLElement;
+    expect(within(row).getByText('10.0.0.0/8')).toBeInTheDocument();
+    expect(within(row).getByText('192.0.2.0/24')).toBeInTheDocument();
+    expect(within(row).getByText('1 h')).toBeInTheDocument();
+  });
+
+  it('says a bounded token with no backend range admits none', async () => {
+    vi.spyOn(api, 'listAutomationTokens').mockResolvedValue({
+      data: { tokens: [token({ allowed_backend_cidrs: [] })] },
+    });
+    render(AutomationTokensTab, { props: props() });
+    expect(await screen.findByText('none admitted')).toBeInTheDocument();
+  });
+
   it('renders the grants of a token that carries no bounded scope as not applicable', async () => {
     // Typed absence: no path a read or settings token reaches consults
     // a grant. A row minted before the rule may still store one, and
@@ -116,7 +137,7 @@ describe('AutomationTokensTab listing', () => {
     render(AutomationTokensTab, { props: props() });
 
     await waitFor(() => expect(screen.getByText('mcp read')).toBeInTheDocument());
-    expect(screen.getByText('not applicable')).toBeInTheDocument();
+    expect(screen.getAllByText('not applicable')).toHaveLength(2);
     expect(screen.queryByText('*.legacy.example.com')).not.toBeInTheDocument();
   });
 
@@ -414,6 +435,21 @@ describe('AutomationTokensTab lifetime and TTL ceiling', () => {
     await waitFor(() => expect(create).toHaveBeenCalledOnce());
     expect(create.mock.calls[0][0]).toMatchObject({ lifetime_days: 30, max_ttl_seconds: 3600 });
     await waitFor(() => expect(screen.getByTestId('minted-token')).toBeInTheDocument());
+  });
+
+  it('shows the lifetime cap of a selected scope that has one, and the default otherwise', async () => {
+    await openForm();
+    const lifetime = screen.getByLabelText('Lifetime (days)');
+    expect(lifetime).toHaveAttribute('placeholder', String(AUTOMATION_TOKEN_DEFAULT_LIFETIME_DAYS));
+    expect(screen.queryByTestId('lifetime-ceiling')).toBeNull();
+    for (const [scope, days] of Object.entries(LIFETIME_CEILING_DAYS)) {
+      const box = screen.getByRole('checkbox', { name: scope });
+      await fireEvent.click(box);
+      expect(lifetime).toHaveAttribute('placeholder', String(days));
+      expect(screen.getByTestId('lifetime-ceiling')).toHaveTextContent(`lives at most ${days} days`);
+      await fireEvent.click(box);
+      expect(screen.queryByTestId('lifetime-ceiling')).toBeNull();
+    }
   });
 
   it('refuses a value that is not a whole number, without sending', async () => {

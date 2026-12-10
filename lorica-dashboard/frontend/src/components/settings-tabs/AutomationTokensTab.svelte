@@ -93,6 +93,11 @@
   import { showToast } from '../../lib/toast';
   import { formatDateTime } from '../../lib/format';
   import { isSuperAdmin } from '../../lib/auth';
+  import {
+    AUTOMATION_TOKEN_DEFAULT_LIFETIME_DAYS,
+    AUTOMATION_TOKEN_DEFAULT_MAX_TTL_SECONDS,
+    lifetimeCeiling,
+  } from '../../lib/automation-token-limits';
   import Modal from '../Modal.svelte';
 
   interface Props {
@@ -132,6 +137,16 @@
   let formError = $state('');
   let saving = $state(false);
   let formTier = $derived(readMcpTier(formScopes));
+  // A scope that caps the lifetime below the default makes an empty
+  // field a refusal, so the form says which value to enter instead.
+  let formLifetimeCeiling = $derived(lifetimeCeiling(formScopes));
+
+  /** A duration in seconds, in the largest whole unit it divides into. */
+  function formatSeconds(seconds: number): string {
+    if (seconds % 86_400 === 0) return `${seconds / 86_400} d`;
+    if (seconds % 3_600 === 0) return `${seconds / 3_600} h`;
+    return `${seconds} s`;
+  }
 
   /**
    * The full token, held only between the mint answer and the moment
@@ -276,6 +291,8 @@
               <th>Public id</th>
               <th>Scopes</th>
               <th>Hostnames</th>
+              <th>Backend CIDRs</th>
+              <th>Environment TTL ceiling</th>
               <th>Expires</th>
               <th>Last used</th>
               <th class="col-actions">Actions</th>
@@ -310,6 +327,18 @@
                     <span class="text-muted">not applicable</span>
                   {/if}
                 </td>
+                <td class="wrap-cell">
+                  {#if carriesGrants(token.scopes)}
+                    {#each token.allowed_backend_cidrs as cidr (cidr)}
+                      <code>{cidr}</code>
+                    {:else}
+                      <span class="text-muted">none admitted</span>
+                    {/each}
+                  {:else}
+                    <span class="text-muted">not applicable</span>
+                  {/if}
+                </td>
+                <td class="text-muted">{formatSeconds(token.max_ttl_seconds)}</td>
                 <td class="text-muted">{formatDateTime(token.expires_at)}</td>
                 <td class="text-muted">{formatDateTime(token.last_used_at)}</td>
                 <td class="col-actions">
@@ -329,7 +358,7 @@
               </tr>
             {/each}
             {#if tokens.length === 0 && !loading}
-              <tr><td colspan="7" class="text-muted">No automation tokens yet.</td></tr>
+              <tr><td colspan="9" class="text-muted">No automation tokens yet.</td></tr>
             {/if}
           </tbody>
         </table>
@@ -442,10 +471,18 @@
         type="text"
         inputmode="numeric"
         bind:value={formLifetimeDays}
-        placeholder="365"
+        placeholder={String(formLifetimeCeiling?.days ?? AUTOMATION_TOKEN_DEFAULT_LIFETIME_DAYS)}
         autocomplete="off"
       />
-      <span class="settings-hint">Leave empty for the default.</span>
+      {#if formLifetimeCeiling !== null}
+        <span class="settings-hint" data-testid="lifetime-ceiling">
+          A token carrying <code>{formLifetimeCeiling.scope}</code> lives at most
+          {formLifetimeCeiling.days} days: enter {formLifetimeCeiling.days} or less. The default,
+          {AUTOMATION_TOKEN_DEFAULT_LIFETIME_DAYS} days, is refused for it.
+        </span>
+      {:else}
+        <span class="settings-hint">Leave empty for the default, {AUTOMATION_TOKEN_DEFAULT_LIFETIME_DAYS} days.</span>
+      {/if}
     </div>
 
     <div class="settings-form-row">
@@ -455,12 +492,12 @@
         type="text"
         inputmode="numeric"
         bind:value={formMaxTtlSeconds}
-        placeholder="604800"
+        placeholder={String(AUTOMATION_TOKEN_DEFAULT_MAX_TTL_SECONDS)}
         autocomplete="off"
       />
       <span class="settings-hint">
         The longest lifetime an environment this token creates may request.
-        Leave empty for the default.
+        Leave empty for the default, {formatSeconds(AUTOMATION_TOKEN_DEFAULT_MAX_TTL_SECONDS)}.
       </span>
       {#if formError}<span class="field-error" role="alert">{formError}</span>{/if}
     </div>
