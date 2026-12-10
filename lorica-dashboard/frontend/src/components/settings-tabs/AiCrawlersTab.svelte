@@ -12,9 +12,11 @@
   import { settingsReadOnlyReason } from '../../lib/settings-access';
   import ScopeBadge from '../settings/ScopeBadge.svelte';
   import {
+    RDNS_SUFFIX_PLACEHOLDER,
     crawlerToEdit,
     editToBody,
     emptyCrawlerEdit,
+    verificationError,
     verificationKindLabel,
     verificationKindTooltip,
     verificationSummary,
@@ -139,6 +141,11 @@
     }
     if (!edit.user_agent_pattern.trim()) {
       formError = 'User-Agent pattern is required.';
+      return;
+    }
+    const verificationProblem = verificationError(edit);
+    if (verificationProblem !== null) {
+      formError = verificationProblem;
       return;
     }
     saving = true;
@@ -392,8 +399,8 @@
     {#if edit.kind === 'rdns'}
       <div class="settings-form-row">
         <label for="crawler-suffixes">rDNS suffixes</label>
-        <textarea id="crawler-suffixes" rows="3" bind:value={edit.suffixes} placeholder="googlebot.com&#10;search.msn.com" autocomplete="off" spellcheck="false"></textarea>
-        <span class="settings-hint">One suffix per line (or comma-separated). The client PTR must end with one of these and resolve back to the same IP.</span>
+        <textarea id="crawler-suffixes" rows="3" bind:value={edit.suffixes} placeholder={RDNS_SUFFIX_PLACEHOLDER} autocomplete="off" spellcheck="false"></textarea>
+        <span class="settings-hint">One suffix per line (or comma-separated), each starting with a dot so <code>.googlebot.com</code> does not match <code>evilgooglebot.com</code>. The client PTR must end with one of these and resolve back to the same IP.</span>
       </div>
     {:else if edit.kind === 'ip_ranges'}
       <div class="settings-form-row">

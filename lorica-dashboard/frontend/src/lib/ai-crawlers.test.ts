@@ -1,10 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
+  RDNS_SUFFIX_PLACEHOLDER,
   buildVerification,
   crawlerToEdit,
   editToBody,
   emptyCrawlerEdit,
   verificationKindLabel,
+  verificationError,
   verificationSummary,
   type CrawlerEditState,
 } from './ai-crawlers';
@@ -51,6 +53,25 @@ describe('buildVerification', () => {
       kind: 'rdns',
       suffixes: ['googlebot.com'],
     });
+  });
+});
+
+describe('verificationError', () => {
+  const rdns = (suffixes: string): CrawlerEditState => ({ ...emptyCrawlerEdit(), kind: 'rdns', suffixes });
+
+  it('accepts the placeholder the form shows', () => {
+    expect(verificationError(rdns(RDNS_SUFFIX_PLACEHOLDER))).toBeNull();
+  });
+
+  it('refuses a suffix without the leading dot, naming it', () => {
+    expect(verificationError(rdns('.googlebot.com, search.msn.com'))).toBe(
+      'rDNS suffix "search.msn.com" must start with a dot, as in .search.msn.com',
+    );
+  });
+
+  it('refuses an empty suffix list, and checks nothing for other kinds', () => {
+    expect(verificationError(rdns(' , '))).toBe('Enter at least one rDNS suffix.');
+    expect(verificationError({ ...emptyCrawlerEdit(), kind: 'ua_only', suffixes: 'no-dot.example' })).toBeNull();
   });
 });
 
