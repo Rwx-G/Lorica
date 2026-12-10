@@ -24,6 +24,8 @@
     syslog_extra_sd: string;
     otlp_logs_enabled: boolean;
     otlp_logs_auth_header: string;
+    /** Edited in the Observability section; read here for the header check. */
+    otlp_protocol: string;
     otlp_logs_access_enabled: boolean;
     otlp_logs_waf_enabled: boolean;
     otlp_logs_audit_enabled: boolean;
@@ -76,8 +78,16 @@
   const sevAccessError = $derived(integerInRange(settingsForm.syslog_severity_access, c.sevAccess));
   const sevWafError = $derived(integerInRange(settingsForm.syslog_severity_waf, c.sevWaf));
   const sevAuditError = $derived(integerInRange(settingsForm.syslog_severity_audit, c.sevAudit));
+  // The gRPC log exporter has no way to send this header, so a header
+  // set beside the gRPC protocol would be silently dropped; the API
+  // refuses the pair, and the form says so first.
+  const otlpAuthError = $derived(
+    settingsForm.otlp_protocol === 'grpc' && settingsForm.otlp_logs_auth_header.trim() !== ''
+      ? 'the gRPC protocol cannot send this header: choose an HTTP protocol under Observability, or clear the field'
+      : null,
+  );
   const hasFieldError = $derived(
-    [endpointError, extraSdError, facilityError, sevAccessError, sevWafError, sevAuditError].some(
+    [endpointError, extraSdError, facilityError, sevAccessError, sevWafError, sevAuditError, otlpAuthError].some(
       (err) => err !== null,
     ),
   );
@@ -477,9 +487,10 @@
           placeholder="e.g. Bearer <token>"
           autocomplete="off"
         />
+        {#if otlpAuthError}<span class="field-error" role="alert">{otlpAuthError}</span>{/if}
         <span class="hint">
           Sent as the <code>Authorization</code> header on OTLP log
-          exports. Secret: a saved value is shown as
+          exports over HTTP; the gRPC protocol cannot send it. Secret: a saved value is shown as
           <code>**REDACTED**</code> and resending that sentinel leaves
           it unchanged. Clear the field to remove the header.
         </span>

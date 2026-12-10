@@ -41,6 +41,7 @@ function form(overrides: Partial<FormShape> = {}): FormShape {
     syslog_extra_sd: '',
     otlp_logs_enabled: false,
     otlp_logs_auth_header: '',
+    otlp_protocol: 'http-proto',
     otlp_logs_access_enabled: true,
     otlp_logs_waf_enabled: true,
     otlp_logs_audit_enabled: true,
@@ -82,6 +83,29 @@ const KIND_TOGGLES: ReadonlyArray<[string, keyof FormShape]> = [
 function checkbox(label: string): HTMLInputElement {
   return screen.getByLabelText(label) as HTMLInputElement;
 }
+
+describe('LogExportTab OTLP authorization header', () => {
+  // The gRPC log exporter cannot send it, so the pair would drop the
+  // header silently; the API refuses it and the form says so first.
+  it('refuses a header beside the gRPC protocol and blocks the save', async () => {
+    const settingsForm = form({ otlp_protocol: 'grpc' });
+    render(LogExportTab, { props: props({ settingsForm, dirty: true }) });
+    const field = screen.getByLabelText('OTLP logs authorization header');
+    await fireEvent.input(field, { target: { value: 'Bearer abc' } });
+    expect(field.parentElement?.querySelector('[role="alert"]')?.textContent).toContain('gRPC protocol cannot send this header');
+    expect(screen.getByRole('button', { name: /^Save/ })).toBeDisabled();
+    await fireEvent.input(field, { target: { value: '' } });
+    expect(field.parentElement?.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('accepts a header beside an HTTP protocol', async () => {
+    render(LogExportTab, { props: props({ dirty: true }) });
+    const field = screen.getByLabelText('OTLP logs authorization header');
+    await fireEvent.input(field, { target: { value: 'Bearer abc' } });
+    expect(field.parentElement?.querySelector('[role="alert"]')).toBeNull();
+    expect(screen.getByRole('button', { name: /^Save/ })).toBeEnabled();
+  });
+});
 
 describe('LogExportTab per-kind toggles', () => {
   it('renders one checkbox per kind on each sink', () => {
