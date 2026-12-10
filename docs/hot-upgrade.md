@@ -360,6 +360,26 @@ configuration replication until it runs 1.11.0 again; the nodes keep
 serving. `docs/cluster.md`, "From 1.10.x to 1.11.0", has the reason
 and the upgrade order.
 
+**From 1.11.2 back to 1.11.1.** 1.11.2 adds one migration, 82: a
+nullable `acme_contact_email` column on `certificates`, the ACME
+contact a certificate was issued with. 1.11.1 opens a database at
+schema 82 and runs as before: its migration runner applies only the
+migrations above the highest recorded version, so it applies nothing,
+and it does not refuse a schema newer than its own. Every statement it
+runs on `certificates` names its columns, so it ignores the extra one:
+
+- a contact 1.11.2 stored stays in the database untouched, since a
+  renewal under 1.11.1 updates the row in place and leaves that column
+  alone, and 1.11.2 renews with it again on the next upgrade;
+- a certificate 1.11.1 issues stores no contact (the column stays
+  NULL), whatever contact its request named;
+- 1.11.1 renews every certificate without a contact, as it always did,
+  including one 1.11.2 stored a contact for.
+
+A configuration import run under 1.11.1 deletes the certificates and
+recreates them through its own certificate model, which has no
+contact, so the stored contacts are gone after it.
+
 ## Metrics to watch
 
 - `lorica_hot_upgrade_total{outcome="ok"}` - a successful verify + stage.
