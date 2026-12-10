@@ -3044,6 +3044,7 @@ dependencies = [
  "chrono",
  "ipnet",
  "lorica-automation-policy",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

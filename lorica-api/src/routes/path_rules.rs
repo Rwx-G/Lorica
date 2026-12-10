@@ -70,30 +70,16 @@ pub struct PathRuleRequest {
 }
 
 /// Validate a list of `PathRuleRequest`s and convert to the stored
-/// `PathRule` model. Rejects paths that don't start with `/` and
-/// unknown match-type strings. The rules' headers are checked with the
-/// rest of the route's, by `crud::validate_route_headers`.
+/// `PathRule` model: an unknown match type is refused here, the rest by
+/// [`validate_path_rule`](lorica_config::validation::route::validate_path_rule),
+/// the rule the TOML import holds a path rule to as well. The rules'
+/// headers are checked with the rest of the route's, by
+/// `crud::validate_route_headers`.
 pub(super) fn build_path_rules(
     prs: &[PathRuleRequest],
 ) -> Result<Vec<lorica_config::models::PathRule>, ApiError> {
     let mut rules = Vec::with_capacity(prs.len());
     for (i, pr) in prs.iter().enumerate() {
-        if !pr.path.starts_with('/') {
-            return Err(ApiError::BadRequest(format!(
-                "path_rules[{i}].path must start with '/': {}",
-                pr.path
-            )));
-        }
-        if pr.path.len() > 1024 {
-            return Err(ApiError::BadRequest(format!(
-                "path_rules[{i}].path must be <= 1024 characters"
-            )));
-        }
-        if pr.path.chars().any(|c| c.is_whitespace()) {
-            return Err(ApiError::BadRequest(format!(
-                "path_rules[{i}].path must not contain whitespace"
-            )));
-        }
         let match_type = pr
             .match_type
             .as_deref()
@@ -112,14 +98,7 @@ pub(super) fn build_path_rules(
             }
             None => None,
         };
-        if let Some(status) = pr.return_status {
-            if !(100..=599).contains(&status) {
-                return Err(ApiError::BadRequest(format!(
-                    "path_rules[{i}].return_status must be in 100..=599"
-                )));
-            }
-        }
-        rules.push(lorica_config::models::PathRule {
+        let rule = lorica_config::models::PathRule {
             path: pr.path.clone(),
             match_type,
             backend_ids: pr.backend_ids.clone(),
@@ -131,7 +110,10 @@ pub(super) fn build_path_rules(
             rate_limit_burst: pr.rate_limit_burst,
             redirect_to,
             return_status: pr.return_status,
-        });
+        };
+        lorica_config::validation::route::validate_path_rule(i, &rule)
+            .map_err(ApiError::BadRequest)?;
+        rules.push(rule);
     }
     Ok(rules)
 }

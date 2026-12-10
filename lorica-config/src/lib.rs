@@ -44,6 +44,7 @@ pub mod models;
 pub mod route_selection;
 /// SQLite-backed `ConfigStore` and its per-table helper modules.
 pub mod store;
+pub mod validation;
 
 #[cfg(test)]
 mod tests;

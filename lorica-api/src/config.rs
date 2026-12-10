@@ -409,6 +409,7 @@ mod tests {
     use axum::http::StatusCode;
     use lorica_config::models::{Role, User};
 
+    use crate::middleware::rate_limit::RateLimiter;
     use crate::tests::{send, setup_admin_and_login, test_state};
 
     /// A user of `role` with a password hash of its own.
@@ -538,5 +539,165 @@ mod tests {
             std::slice::from_ref(&admin)
         )
         .is_empty());
+    }
+
+    /// `value` as a TOML inline value: a JSON string literal is a valid
+    /// TOML basic string and a valid quoted key, and a `null` is an
+    /// absent key.
+    fn toml_inline(value: &serde_json::Value) -> String {
+        match value {
+            serde_json::Value::Object(fields) => {
+                let pairs: Vec<String> = fields
+                    .iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| format!("{} = {}", serde_json::json!(k), toml_inline(v)))
+                    .collect();
+                format!("{{ {} }}", pairs.join(", "))
+            }
+            serde_json::Value::Array(items) => {
+                let items: Vec<String> = items.iter().map(toml_inline).collect();
+                format!("[{}]", items.join(", "))
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// An export with every table named in `tables` taken out, nested
+    /// tables included.
+    fn without_tables(exported: &str, tables: &[&str]) -> String {
+        let mut kept = String::new();
+        let mut dropped = false;
+        for line in exported.lines() {
+            if line.starts_with('[') {
+                let name = line.trim_matches(|c| c == '[' || c == ']');
+                let table = name.split('.').next().unwrap_or(name);
+                dropped = tables.contains(&table);
+            }
+            let top_level_key = tables
+                .iter()
+                .any(|table| line.starts_with(&format!("{table} = ")));
+            if !dropped && !top_level_key {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        kept
+    }
+
+    /// Each route the write handlers refuse, as a patch on a valid route,
+    /// in the shape both the request body and the stored row spell it.
+    fn refused_route_patches() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({ "cache_ttl_s": -1 }),
+            serde_json::json!({ "connect_timeout_s": 0 }),
+            serde_json::json!({ "waf_body_scan_max_bytes": 1 }),
+            serde_json::json!({ "path_rewrite_pattern": "(" }),
+            serde_json::json!({ "redirect_to": "example.com" }),
+            serde_json::json!({ "security_headers": "no-such-preset" }),
+            serde_json::json!({ "ip_denylist": ["not-an-address"] }),
+            serde_json::json!({ "cors_allowed_origins": ["ftp://x.example.com"] }),
+            serde_json::json!({ "rate_limit": { "capacity": 0, "refill_per_sec": 1, "scope": "per_ip" } }),
+            serde_json::json!({ "path_rules": [{ "path": "/a", "match_type": "prefix", "cache_ttl_s": -1 }] }),
+            serde_json::json!({ "path_rules": [{ "path": "/a", "match_type": "prefix", "rate_limit_rps": 1_000_001 }] }),
+            serde_json::json!({ "header_rules": [{ "header_name": "X-Tenant", "match_type": "regex", "value": "(", "backend_ids": [] }] }),
+            serde_json::json!({ "response_rewrite": {
+                "rules": [{ "pattern": "(", "replacement": "x", "is_regex": true }],
+                "max_body_bytes": 1024, "content_type_prefixes": [],
+            } }),
+            serde_json::json!({ "forward_auth": {
+                "address": "https://auth.example.com/check", "timeout_ms": 1000,
+                "response_headers": ["Not A Name"], "verdict_cache_ttl_ms": 0,
+            } }),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_import_refuses_every_route_the_write_handlers_refuse() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let base = serde_json::json!({ "hostname": "parity.example.com" });
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/routes",
+            &admin,
+            Some(base.clone()),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::CREATED, "test setup: a route");
+        let (exported, stored) = {
+            let store = state.store.lock().await;
+            let exported = lorica_config::export::export_to_toml(&store).expect("export");
+            let route = store.list_routes().expect("routes").remove(0);
+            (exported, serde_json::to_value(route).expect("serialises"))
+        };
+        // The users carry redacted hashes the import refuses; a file
+        // without them leaves the accounts alone.
+        let file_without_routes = without_tables(&exported, &["users", "routes", "route_backends"]);
+        let import = |route: serde_json::Value| {
+            let mut content = file_without_routes.clone();
+            content.push_str("\n[[routes]]\n");
+            for (key, value) in route.as_object().expect("an object") {
+                if !value.is_null() {
+                    content.push_str(&format!("{key} = {}\n", toml_inline(value)));
+                }
+            }
+            serde_json::json!({ "toml_content": content })
+        };
+
+        let answer = send(
+            &state,
+            &sessions,
+            &RateLimiter::new(),
+            "POST",
+            "/api/v1/config/import",
+            &admin,
+            Some(import(stored.clone())),
+        )
+        .await;
+        assert_eq!(
+            answer.status(),
+            StatusCode::OK,
+            "the route as stored imports"
+        );
+
+        for patch in refused_route_patches() {
+            let mut body = base.clone();
+            let mut row = stored.clone();
+            for (key, value) in patch.as_object().expect("an object") {
+                body[key] = value.clone();
+                row[key] = value.clone();
+            }
+            body["hostname"] = serde_json::json!("other.example.com");
+            let created = send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/routes",
+                &admin,
+                Some(body),
+            )
+            .await;
+            assert!(created.status().is_client_error(), "handler: {patch}");
+            // The import's own rate budget is a few calls a minute.
+            let imported = send(
+                &state,
+                &sessions,
+                &RateLimiter::new(),
+                "POST",
+                "/api/v1/config/import",
+                &admin,
+                Some(import(row)),
+            )
+            .await;
+            assert_eq!(
+                imported.status(),
+                StatusCode::BAD_REQUEST,
+                "import: {patch}"
+            );
+        }
     }
 }

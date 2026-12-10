@@ -46,7 +46,9 @@ pub(super) fn default_forward_auth_timeout_ms() -> u32 {
 /// Validate and convert a `ForwardAuthConfigRequest` to the stored
 /// model. Rejects obvious operator mistakes at write time rather than at
 /// the first request: empty address, non-absolute URL, zero or absurd
-/// timeout, malformed response-header names.
+/// timeout, blank response-header names. Each response-header name is
+/// checked as an HTTP field name with the rest of the route's headers,
+/// by `crud::validate_route_headers`, which the TOML import runs too.
 pub(super) fn build_forward_auth(
     body: &ForwardAuthConfigRequest,
 ) -> Result<lorica_config::models::ForwardAuthConfig, ApiError> {

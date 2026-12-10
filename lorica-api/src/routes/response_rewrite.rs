@@ -41,8 +41,11 @@ fn default_rewrite_max_body_bytes() -> u32 {
     1_048_576
 }
 
-/// Validate a ResponseRewriteConfigRequest and convert to stored model.
-/// Rejects operator mistakes that would brick the feature:
+/// Validate a ResponseRewriteConfigRequest and convert to stored model,
+/// with
+/// [`validate_response_rewrite`](lorica_config::validation::route::validate_response_rewrite),
+/// the rule the TOML import holds a rewrite to as well. It refuses the
+/// operator mistakes that would brick the feature:
 ///   - an empty rules vec with a non-null config object (should have
 ///     sent null instead),
 ///   - rules with empty pattern,
@@ -54,82 +57,6 @@ fn default_rewrite_max_body_bytes() -> u32 {
 pub(super) fn build_response_rewrite(
     body: &ResponseRewriteConfigRequest,
 ) -> Result<lorica_config::models::ResponseRewriteConfig, ApiError> {
-    if body.rules.is_empty() {
-        return Err(ApiError::BadRequest(
-            "response_rewrite.rules must not be empty (use null/missing to disable)".into(),
-        ));
-    }
-    const REWRITE_MAX_BODY_CEILING: u32 = 128 * 1_048_576;
-    if body.max_body_bytes == 0 {
-        return Err(ApiError::BadRequest(
-            "response_rewrite.max_body_bytes must be > 0".into(),
-        ));
-    }
-    if body.max_body_bytes > REWRITE_MAX_BODY_CEILING {
-        return Err(ApiError::BadRequest(format!(
-            "response_rewrite.max_body_bytes must be <= {REWRITE_MAX_BODY_CEILING} ({} MiB)",
-            REWRITE_MAX_BODY_CEILING / 1_048_576
-        )));
-    }
-    const PATTERN_MAX_LEN: usize = 4096;
-    const REPLACEMENT_MAX_LEN: usize = 4096;
-    // `$N` capture-group references in the replacement - compiled
-    // once outside the per-rule loop.
-    static REF_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let ref_re = REF_RE.get_or_init(|| regex::Regex::new(r"\$(\d+)").expect("static regex"));
-    let mut rules = Vec::with_capacity(body.rules.len());
-    for (i, rule) in body.rules.iter().enumerate() {
-        if rule.pattern.is_empty() {
-            return Err(ApiError::BadRequest(format!(
-                "response_rewrite.rules[{i}]: pattern must not be empty"
-            )));
-        }
-        if rule.pattern.len() > PATTERN_MAX_LEN {
-            return Err(ApiError::BadRequest(format!(
-                "response_rewrite.rules[{i}]: pattern must be <= {PATTERN_MAX_LEN} characters"
-            )));
-        }
-        if rule.replacement.len() > REPLACEMENT_MAX_LEN {
-            return Err(ApiError::BadRequest(format!(
-                "response_rewrite.rules[{i}]: replacement must be <= {REPLACEMENT_MAX_LEN} characters"
-            )));
-        }
-        if rule.is_regex {
-            // Pre-compile: catches "(unclosed" before a reload.
-            let compiled = regex::Regex::new(&rule.pattern).map_err(|e| {
-                ApiError::BadRequest(format!("response_rewrite.rules[{i}]: invalid regex: {e}"))
-            })?;
-            // Guard against replacements that reference capture groups
-            // not present in the pattern (e.g. `$1` against `/foo` would
-            // emit literal `$1` into the response stream and the
-            // operator only notices once a user hits the page).
-            let max_ref = compiled.captures_len().saturating_sub(1);
-            let scan = rule.replacement.replace("$$", "");
-            for cap in ref_re.captures_iter(&scan) {
-                let n: usize = cap[1].parse().unwrap_or(0);
-                if n > max_ref {
-                    return Err(ApiError::BadRequest(format!(
-                        "response_rewrite.rules[{i}]: replacement references `${n}` \
-                         but the pattern has only {max_ref} capture group{s}",
-                        s = if max_ref == 1 { "" } else { "s" }
-                    )));
-                }
-            }
-        }
-        if let Some(n) = rule.max_replacements {
-            if n == 0 {
-                return Err(ApiError::BadRequest(format!(
-                    "response_rewrite.rules[{i}]: max_replacements must be > 0 (or null for unlimited)"
-                )));
-            }
-        }
-        rules.push(lorica_config::models::ResponseRewriteRule {
-            pattern: rule.pattern.clone(),
-            replacement: rule.replacement.clone(),
-            is_regex: rule.is_regex,
-            max_replacements: rule.max_replacements,
-        });
-    }
     // Trim content-type prefixes; drop empties.
     let prefixes: Vec<String> = body
         .content_type_prefixes
@@ -137,11 +64,23 @@ pub(super) fn build_response_rewrite(
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .collect();
-    Ok(lorica_config::models::ResponseRewriteConfig {
-        rules,
+    let config = lorica_config::models::ResponseRewriteConfig {
+        rules: body
+            .rules
+            .iter()
+            .map(|rule| lorica_config::models::ResponseRewriteRule {
+                pattern: rule.pattern.clone(),
+                replacement: rule.replacement.clone(),
+                is_regex: rule.is_regex,
+                max_replacements: rule.max_replacements,
+            })
+            .collect(),
         max_body_bytes: body.max_body_bytes,
         content_type_prefixes: prefixes,
-    })
+    };
+    lorica_config::validation::route::validate_response_rewrite(&config)
+        .map_err(ApiError::BadRequest)?;
+    Ok(config)
 }
 
 #[cfg(test)]

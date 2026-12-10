@@ -25,6 +25,10 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 tracing = "0.1"
 strum = { version = "0.28", features = ["derive"] }
+# The route write rules (`validation::route`) compile every regex a
+# route carries, with the engine the proxy matches it with, so the API
+# and the TOML import refuse a pattern the proxy could not run.
+regex = "1"
 
 [dev-dependencies]
 tempfile = "3"

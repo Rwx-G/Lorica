@@ -146,6 +146,7 @@ fn validate_structure(data: &ImportData) -> Result<()> {
         route.validate_compression().map_err(refused)?;
     }
 
+    validate_routes(data)?;
     validate_backend_health_checks(data)?;
     validate_users(data)?;
     validate_streams(data)
@@ -169,6 +170,19 @@ fn validate_users(data: &ImportData) -> Result<()> {
          to administer this node"
             .into(),
     ))
+}
+
+/// Every route held to the rules the route write handlers apply
+/// ([`crate::validation::route::validate_route`]), against the custom
+/// security header presets the file itself carries, since those are the
+/// presets the node will hold once it is imported.
+fn validate_routes(data: &ImportData) -> Result<()> {
+    let presets = &data.global_settings.custom_security_presets;
+    for route in &data.routes {
+        crate::validation::route::validate_route(route, presets)
+            .map_err(|reason| ConfigError::Validation(format!("route '{}': {reason}", route.id)))?;
+    }
+    Ok(())
 }
 
 /// Every backend's health check as the store writers check it (Story
@@ -387,11 +401,12 @@ fn validate(data: &ImportData) -> Result<()> {
 ///
 /// Backends, links and streams are written through the store's
 /// unchecked writers (Story 12.1, D-6): the attachment rule is checked
-/// once on the whole file. [`parse_toml`] already checked it and the
-/// backends' health checks; both are checked again here, before any
-/// write, so a caller holding an [`ImportData`] built any other way
-/// cannot skip them.
+/// once on the whole file. [`parse_toml`] already checked it, the
+/// routes' write rules, the users and the backends' health checks; all
+/// are checked again here, before any write, so a caller holding an
+/// [`ImportData`] built any other way cannot skip them.
 pub fn import_to_store(store: &ConfigStore, data: &ImportData) -> Result<Vec<String>> {
+    validate_routes(data)?;
     validate_backend_health_checks(data)?;
     validate_users(data)?;
     validate_streams(data)?;
