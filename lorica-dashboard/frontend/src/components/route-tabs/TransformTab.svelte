@@ -80,9 +80,9 @@
 
   // Setting Access-Control-* in the free-form Response headers block
   // clashes with the dedicated CORS subsection, which already emits
-  // those headers when origins are configured. The merge is
-  // last-write-wins so the result is order-dependent and surprising.
-  // (Resolves UXUI.md finding #24.)
+  // those headers when origins are configured. The route's own
+  // headers win, so the fixed value replaces the one CORS computes per
+  // request. (Resolves UXUI.md finding #24.)
   let corsInResponseHeaders = $derived.by(() => {
     const hasCors = /(^|\n)\s*access-control-/i.test(form.response_headers);
     const corsConfigured = form.cors_allowed_origins.trim().length > 0;
@@ -180,8 +180,8 @@
           <strong>CORS clash detected.</strong>
           You have CORS origins configured (subsection below) and
           <code>Access-Control-*</code> headers listed here.
-          The response filter merges both with last-write-wins semantics, so the final
-          headers are order-dependent. Configure CORS below and leave
+          The headers listed here win over the ones CORS computes, so each response carries
+          the fixed value from this list instead of the per-request one. Configure CORS below and leave
           <code>Access-Control-*</code> out of this list.
         </div>
       {/if}
@@ -192,7 +192,7 @@
           placeholder={RESPONSE_HEADERS_PLACEHOLDER} onblur={checkRespHeaders} oninput={checkRespHeaders}></textarea>
         {#if respHeadersError}<span class="field-error" role="alert">{respHeadersError}</span>{/if}
         <span class="hint">
-          Format: <code>key=value</code>, one per line. Avoid <code>Access-Control-*</code> here - set them via the CORS subsection below.
+          Format: <code>key=value</code>, one per line. A header listed here wins over the same header from the security preset or CORS. Avoid <code>Access-Control-*</code> here - set them via the CORS subsection below.
         </span>
       </div>
       <div class="form-group" class:modified={isModified('response_headers_remove')}>
@@ -427,9 +427,13 @@
       preset</strong> which ships curated defaults.
     </p>
     <p>
-      Do NOT set <code>Access-Control-*</code> headers here - they are
-      emitted by the CORS subsection below and a clash causes
-      last-write-wins ambiguity.
+      A header listed here wins over the same header from the
+      security-header preset or the CORS subsection.
+    </p>
+    <p>
+      Do NOT set <code>Access-Control-*</code> headers here - the CORS
+      subsection below computes them per request, and a fixed value
+      listed here would replace that answer on every response.
     </p>
   </HelpModal>
 {:else if activeHelp === 'section:cors'}

@@ -56,6 +56,14 @@ describe('ProtectionTab number inputs keep the form text-typed', () => {
   });
 });
 
+describe('ProtectionTab max connections copy', () => {
+  it('says the limit is counted per process', () => {
+    render(ProtectionTab, { props: { form: routeForm() } });
+    const text = input('max-connections').parentElement?.textContent ?? '';
+    expect(text).toContain('counted per process');
+  });
+});
+
 describe('ProtectionTab auto-ban copy', () => {
   it('names the rate limit as the trigger, not the WAF', () => {
     render(ProtectionTab, { props: { form: routeForm() } });

@@ -233,7 +233,7 @@
           {#if isImported('max_connections')}<span class="imported-badge">imported</span>{/if}
           <input id="max-connections" type="number" min="1" max="1000000" bind:value={() => form.max_connections, (v) => { form.max_connections = numberInputText(v); }} placeholder="No limit" onblur={checkMaxConn} oninput={checkMaxConn} />
           {#if maxConnError}<span class="field-error" role="alert">{maxConnError}</span>{/if}
-          <span class="hint">Max concurrent connections for this route. Nginx: <code>limit_conn</code>.</span>
+          <span class="hint">Max concurrent connections for this route, counted per process: with workers, each worker allows this many, so the node allows up to the worker count times this value. Nginx: <code>limit_conn</code>.</span>
         </div>
         <div class="form-group" class:modified={isModified('slowloris_threshold_ms')}>
           <label for="slowloris-threshold">Slowloris threshold (ms)</label>

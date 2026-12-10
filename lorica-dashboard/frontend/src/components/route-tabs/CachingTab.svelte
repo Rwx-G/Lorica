@@ -76,11 +76,11 @@
     return importedFields?.has(field) ?? false;
   }
 
-  // Caching and response body rewrite are mutually exclusive at the
-  // proxy layer - the cache wins and rewrites are silently skipped
-  // to avoid serving stale rewritten bytes after a rule edit. Warn
-  // the operator before they save a combination that will no-op.
-  // (Resolves UXUI.md finding #21.)
+  // A response the cache handles is not rewritten, so cached bytes do
+  // not drift from the rules; a request the cache bypasses still is
+  // (`request_cache_filter` in the proxy). The route then behaves two
+  // ways depending on the request, which the operator should see
+  // before saving. (Resolves UXUI.md finding #21.)
   let cacheRewriteClash = $derived(form.cache_enabled && form.response_rewrite_rules.length > 0);
 </script>
 
@@ -90,18 +90,21 @@
   <section class="subsection">
     <SubsectionHeader
       title="Cache config"
-      description="Response caching with TTL + stale serving. Mutually exclusive with response body rewrite - caching silently wins if both are configured."
+      description="Response caching with TTL + stale serving. A response the cache handles skips the response body rewrite; one it bypasses is still rewritten."
       accent="cyan"
       onhelp={() => { activeHelp = 'section:cache_config'; }}
     />
     <div class="subsection-body">
       {#if cacheRewriteClash}
         <div class="warn-banner" role="note">
-          <strong>Caching + response body rewrite are mutually exclusive.</strong>
+          <strong>Caching and response body rewrite apply to different requests.</strong>
           This route has response-rewrite rules configured (Transform &rarr; Response body rewrite).
-          With caching on, rewrites are silently skipped so cached bytes do not drift from the active rules,
+          A response the cache handles is not rewritten, so cached bytes do not drift from the active rules,
           and with compression on, the responses a rewrite would have edited go out uncompressed.
-          Turn caching off or clear the rewrite rules to use either feature.
+          A request the cache bypasses is still rewritten: a method other than GET or HEAD, a request
+          carrying <code>Authorization</code> or <code>Cookie</code>, or one sending
+          <code>Cache-Control: no-cache</code> or <code>no-store</code>.
+          Turn caching off or clear the rewrite rules for one behaviour on every request.
         </div>
       {/if}
       <div class="form-group" class:modified={isModified('cache_enabled')}>
