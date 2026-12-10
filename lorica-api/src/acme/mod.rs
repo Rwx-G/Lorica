@@ -117,7 +117,45 @@ pub(crate) fn issued_certificate(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     }
+}
+
+/// The ACME account contact an operator gave, as it is ordered with and
+/// stored: trimmed, and `None` when absent or blank.
+///
+/// It becomes the account's `mailto:` contact, so a value that would not
+/// read back as one address is refused here rather than by the CA in
+/// the middle of an order: a second `@`, a blank part, a domain without
+/// a dot, whitespace, or a character that separates or extends a
+/// `mailto:` URI (`,` lists recipients, `?` starts header fields).
+///
+/// # Errors
+///
+/// `BadRequest` naming `field` when the value is not one address.
+pub(crate) fn acme_contact(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, crate::error::ApiError> {
+    let Some(contact) = raw.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(None);
+    };
+    let refused =
+        || crate::error::ApiError::BadRequest(format!("{field} must be one email address"));
+    if contact
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || ",;?#<>\"".contains(c))
+    {
+        return Err(refused());
+    }
+    let (local, domain) = contact.split_once('@').ok_or_else(refused)?;
+    let domain_has_a_dot = domain
+        .split_once('.')
+        .is_some_and(|(head, tail)| !head.is_empty() && !tail.is_empty() && !tail.ends_with('.'));
+    if local.is_empty() || domain.contains('@') || !domain_has_a_dot {
+        return Err(refused());
+    }
+    Ok(Some(contact.to_string()))
 }
 
 /// Write an automated ACME issuance: a new row on first issuance, the
@@ -126,9 +164,11 @@ pub(crate) fn issued_certificate(
 /// A renewal keeps the row's `acme_auto_renew`: the operator's opt-out
 /// is a setting of the certificate, not of the order, and a manual
 /// Renew used to store the issuance default over it, so the loop then
-/// renewed a certificate the operator had taken out of its hands.
-/// `created_at` needs nothing here, `update_certificate` never writes
-/// it. `cert` is left as stored, for the disk export that follows.
+/// renewed a certificate the operator had taken out of its hands. It
+/// keeps the row's `acme_contact_email` too when the order carried
+/// none: a renewal never erases the contact. `created_at` needs
+/// nothing here, `update_certificate` never writes it. `cert` is left
+/// as stored, for the disk export that follows.
 ///
 /// # Errors
 ///
@@ -146,6 +186,9 @@ pub(crate) fn store_issued_certificate(
         .get_certificate(&cert.id)?
         .ok_or_else(|| crate::error::ApiError::NotFound(format!("certificate {}", cert.id)))?;
     cert.acme_auto_renew = current.acme_auto_renew;
+    if cert.acme_contact_email.is_none() {
+        cert.acme_contact_email = current.acme_contact_email;
+    }
     store.update_certificate(cert)?;
     Ok(())
 }

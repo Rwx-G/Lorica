@@ -205,6 +205,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     // Cert expiring in 2 days (critical level)
@@ -228,6 +229,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     // Cert expiring in 30 days (no alert)
@@ -251,6 +253,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     store
@@ -527,6 +530,7 @@ fn renewal_cert_fixture(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     }
 }
 
@@ -593,6 +597,7 @@ fn should_auto_renew_accepts_exactly_at_threshold() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
     assert!(
         should_auto_renew(&cert, now, 30),
@@ -785,6 +790,7 @@ fn orphan_cert_fixture(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     }
 }
 
@@ -1098,6 +1104,91 @@ export const ACME_STAGING_ISSUER_VECTORS: readonly (readonly [string, boolean])[
         "\nacme-staging.generated.ts is not what a renewal reads off each issuer.\n\
          Replace its content with exactly:\n\n{expected}"
     );
+}
+
+/// An issuance stores its contact, a renewal orders with it,
+/// and storing the renewed leaf keeps it: an order that carried none
+/// does not erase it, one that carried another replaces it.
+#[test]
+fn a_renewal_orders_with_and_keeps_the_stored_acme_contact() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: store");
+    let now = chrono::Utc::now();
+    let mut row = renewal_cert_fixture(now, 5, true, true, Some("http01"));
+    row.acme_contact_email = Some("admin@example.com".into());
+    super::store_issued_certificate(&store, &mut row, false).expect("issuance stored");
+    let issued = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        issued.acme_contact_email.as_deref(),
+        Some("admin@example.com"),
+        "an issuance stores its contact"
+    );
+
+    let config = super::renewal::renewal_acme_config(&row);
+    assert_eq!(config.contact_email.as_deref(), Some("admin@example.com"));
+
+    let mut renewed = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    renewed.id = row.id.clone();
+    super::store_issued_certificate(&store, &mut renewed, true).expect("renewal stored");
+    let stored = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        stored.acme_contact_email.as_deref(),
+        Some("admin@example.com"),
+        "an order without a contact keeps the stored one"
+    );
+    assert_eq!(renewed.acme_contact_email, stored.acme_contact_email);
+
+    let mut renewed = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    renewed.id = row.id.clone();
+    renewed.acme_contact_email = Some("ops@example.com".into());
+    super::store_issued_certificate(&store, &mut renewed, true).expect("renewal stored");
+    let stored = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        stored.acme_contact_email.as_deref(),
+        Some("ops@example.com")
+    );
+}
+
+/// The contact an issuance orders with is one address or none, the
+/// value a `mailto:` contact reads back as.
+#[test]
+fn an_acme_contact_is_one_address_or_none() {
+    for (raw, kept) in [
+        (None, None),
+        (Some(""), None),
+        (Some("   "), None),
+        (Some(" admin@example.com "), Some("admin@example.com")),
+        (
+            Some("first.last+tag@sub.example.org"),
+            Some("first.last+tag@sub.example.org"),
+        ),
+    ] {
+        assert_eq!(
+            super::acme_contact(raw, "contact_email")
+                .expect("accepted")
+                .as_deref(),
+            kept,
+            "{raw:?}"
+        );
+    }
+    for raw in [
+        "admin",
+        "@example.com",
+        "admin@",
+        "admin@example",
+        "admin@.com",
+        "admin@example.",
+        "admin@a@example.com",
+        "admin @example.com",
+        "admin@example.com,other@example.com",
+        "admin@example.com?subject=x",
+        "admin@example.com\nBcc:x@example.com",
+    ] {
+        let refused = super::acme_contact(Some(raw), "contact_email");
+        assert!(
+            matches!(&refused, Err(crate::error::ApiError::BadRequest(m)) if m.contains("contact_email")),
+            "{raw:?}: {refused:?}"
+        );
+    }
 }
 
 /// Inline DNS-01 credentials become a provider renewal can use: the

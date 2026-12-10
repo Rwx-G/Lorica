@@ -51,6 +51,10 @@ pub struct CertificateResponse {
     /// Global DNS provider ID for DNS-01 renewals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acme_dns_provider_id: Option<String>,
+    /// The contact address of the ACME account the certificate's orders
+    /// use, renewals included; absent when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme_contact_email: Option<String>,
     /// The leaf's subject as issued, an RFC 4514 string, RDNs last to first
     /// as the RFC writes them; empty when the stored PEM cannot be read.
     pub subject: String,
@@ -121,6 +125,9 @@ pub struct UpdateCertificateRequest {
     pub acme_dns_provider_id: Option<String>,
     /// Toggle auto-renewal for this cert.
     pub acme_auto_renew: Option<bool>,
+    /// New ACME account contact for the certificate's renewals; an
+    /// empty string removes it. ACME certificates only.
+    pub acme_contact_email: Option<String>,
 }
 
 /// Detailed certificate view returned by `GET /api/v1/certificates/:id`,
@@ -161,6 +168,10 @@ pub struct CertificateDetailResponse {
     /// without one an automated DNS-01 certificate cannot renew.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acme_dns_provider_id: Option<String>,
+    /// The contact address of the ACME account the certificate's orders
+    /// use, renewals included; absent when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme_contact_email: Option<String>,
     /// The leaf's subject as issued, an RFC 4514 string, RDNs last to first
     /// as the RFC writes them; empty when the stored PEM cannot be read.
     pub subject: String,
@@ -187,6 +198,7 @@ pub(crate) fn cert_to_response(c: &lorica_config::models::Certificate) -> Certif
         created_at: c.created_at.to_rfc3339(),
         acme_method: c.acme_method.clone(),
         acme_dns_provider_id: c.acme_dns_provider_id.clone(),
+        acme_contact_email: c.acme_contact_email.clone(),
         subject: leaf.subject,
         source: c.source(),
         adcs: AdcsCertificateFields::of(c),
@@ -626,6 +638,7 @@ pub async fn create_certificate(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
@@ -698,6 +711,7 @@ pub async fn get_certificate(
         associated_routes,
         acme_method: cert.acme_method.clone(),
         acme_dns_provider_id: cert.acme_dns_provider_id.clone(),
+        acme_contact_email: cert.acme_contact_email.clone(),
         subject: leaf.subject,
         source: cert.source(),
         adcs: AdcsCertificateFields::of(&cert),
@@ -739,6 +753,11 @@ pub async fn update_certificate(
         Some(domain) => Some(domain.to_string()),
         None => None,
     };
+    let acme_contact_email: Option<Option<String>> = body
+        .acme_contact_email
+        .as_deref()
+        .map(|raw| crate::acme::acme_contact(Some(raw), "acme_contact_email"))
+        .transpose()?;
     let updated = db_blocking(&state.store, move |store| {
         let mut cert = store
             .get_certificate(&id)?
@@ -773,10 +792,17 @@ pub async fn update_certificate(
             cert.key_pem = key_pem;
         }
         let touches_acme = body.acme_method.is_some() || body.acme_dns_provider_id.is_some();
-        if touches_acme && cert.source() != CertificateSource::Acme {
+        if (touches_acme || acme_contact_email.is_some())
+            && cert.source() != CertificateSource::Acme
+        {
             return Err(ApiError::BadRequest(
-                "acme_method and acme_dns_provider_id apply to ACME certificates only".into(),
+                "acme_method, acme_dns_provider_id and acme_contact_email apply to ACME \
+                 certificates only"
+                    .into(),
             ));
+        }
+        if let Some(contact) = acme_contact_email {
+            cert.acme_contact_email = contact;
         }
         if let Some(method) = body.acme_method {
             cert.acme_method = if method.is_empty() {
@@ -1000,6 +1026,7 @@ pub async fn generate_self_signed(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     let (certificate, export_snapshot) = db_blocking(&state.store, move |store| {
@@ -1363,6 +1390,7 @@ mod download_tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         };
         refresh_derived_metadata(&mut row);
         let parsed = parse_cert_pem(&pem);

@@ -1807,10 +1807,11 @@ paths:
         certificate its issuing CA signed. Revert it to manual first; its
         `acme_auto_renew` stays editable.
 
-        The domain is trimmed and must not be empty. `acme_method` and
-        `acme_dns_provider_id` apply to ACME certificates only; the method
-        is `http01`, `dns01-manual` or `dns01-<provider>`, and the last
-        needs a DNS provider of that type. A new `cert_pem` or `key_pem`
+        The domain is trimmed and must not be empty. `acme_method`,
+        `acme_dns_provider_id` and `acme_contact_email` apply to ACME
+        certificates only; the method is `http01`, `dns01-manual` or
+        `dns01-<provider>`, and the last needs a DNS provider of that
+        type. The contact is one address, and an empty string removes it. A new `cert_pem` or `key_pem`
         is exported to the certificate export zone, rotates the bot
         cookie secret and is pushed to the followers holding the key; an
         auto-renew toggle does none of that.
@@ -1835,6 +1836,11 @@ paths:
                   type: string
                 acme_auto_renew:
                   type: boolean
+                acme_contact_email:
+                  type: string
+                  description: >-
+                    The ACME account contact the certificate's renewals
+                    order with; an empty string removes it.
       responses:
         "200":
           description: Certificate updated
@@ -12456,6 +12462,13 @@ components:
             The DNS provider a DNS-01 renewal reads; absent when none is
             stored, and an automated DNS-01 certificate without one cannot
             renew.
+        acme_contact_email:
+          type: string
+          format: email
+          description: >-
+            The contact address of the ACME account the certificate's
+            orders use, renewals included; absent when there is none. The
+            automation plane does not answer it.
         created_at:
           type: string
           format: date-time

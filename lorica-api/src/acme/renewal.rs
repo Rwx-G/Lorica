@@ -788,13 +788,13 @@ fn seconds_until(now: DateTime<Utc>, until: DateTime<Utc>) -> u64 {
 ///
 /// The directory is the one the certificate came from, read off its
 /// issuer: a staging CA names itself `(STAGING) ...`. The contact is
-/// none: the address typed at issuance is not kept anywhere (no column
-/// holds it, and every order creates a fresh account), so a renewal
-/// cannot repeat it.
+/// the one stored with the certificate: every order creates a fresh
+/// account, so a renewal ordered without it would leave the CA with no
+/// one to write to about the certificate.
 pub(super) fn renewal_acme_config(cert: &lorica_config::models::Certificate) -> AcmeConfig {
     AcmeConfig {
         staging: cert.issuer.to_ascii_uppercase().contains("STAGING"),
-        contact_email: None,
+        contact_email: cert.acme_contact_email.clone(),
     }
 }
 

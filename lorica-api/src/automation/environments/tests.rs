@@ -124,6 +124,7 @@ async fn seed_certificate(state: &AppState, id: &str, domain: &str, not_after: &
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         })
         .expect("test setup: certificate stored");
 }

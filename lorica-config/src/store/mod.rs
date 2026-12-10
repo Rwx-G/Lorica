@@ -211,6 +211,7 @@ const MIGRATIONS: &[Migration] = &[
     (79, migrate_stream_sla),
     (80, migrate_subscribe_stream_observability_alerts),
     (81, migrate_route_compression_settings),
+    (82, migrate_certificate_acme_contact),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -1961,6 +1962,20 @@ fn migrate_route_compression_settings(conn: &Connection) -> rusqlite::Result<()>
     Ok(())
 }
 
+/// The ACME account contact a certificate was issued with, so its
+/// renewals order with the same one: every order creates a fresh
+/// account, and the address the operator typed was kept nowhere. NULL
+/// for every existing row, which is what each of them renewed with, and
+/// for every certificate ACME does not issue.
+fn migrate_certificate_acme_contact(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(
+        conn,
+        "certificates",
+        "acme_contact_email",
+        "TEXT DEFAULT NULL",
+    )
+}
+
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
 /// which the matchers no longer let cover one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3085,6 +3100,48 @@ mod migration_tests {
                 expected
             );
         }
+    }
+
+    /// A certificate stored by 1.11.1, before migration 82, reads back
+    /// once it has run (twice) with no contact, which is what it renewed
+    /// with; the column then takes one.
+    #[test]
+    fn a_certificate_stored_before_migration_82_reads_with_no_contact() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .conn
+            .execute(
+                "ALTER TABLE certificates DROP COLUMN acme_contact_email",
+                [],
+            )
+            .expect("test setup: back to the 1.11.1 shape");
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
+                     issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
+                     acme_method)
+                 VALUES ('c-1', 'shop.example.com', '[\"shop.example.com\"]', 'fp', 'pem',
+                     CAST('key' AS BLOB), 'CN=R11', '2026-11-01T00:00:00+00:00',
+                     '2027-01-30T00:00:00+00:00', 1, 1, '2026-11-01T00:00:00+00:00', 'http01');",
+            )
+            .expect("test setup: a 1.11.1 row");
+        for _ in 0..2 {
+            migrate_certificate_acme_contact(&store.conn).expect("migration 82 runs");
+        }
+        let mut read = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(read.acme_contact_email, None);
+        assert_eq!(read.acme_method.as_deref(), Some("http01"));
+
+        read.acme_contact_email = Some("admin@example.com".to_string());
+        store
+            .update_certificate(&read)
+            .expect("the column takes a contact");
+        let read = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(
+            read.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
     }
 
     /// A stream and a link written with the 12.1 columns only read back,

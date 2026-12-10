@@ -122,6 +122,12 @@
           </span>
         </div>
       {/if}
+      {#if detailCert.is_acme}
+        <div class="detail-row">
+          <span class="detail-label">ACME contact</span>
+          <span class="detail-value" data-testid="cert-detail-acme-contact">{detailCert.acme_contact_email ?? 'none'}</span>
+        </div>
+      {/if}
       <div class="detail-row">
         <span class="detail-label">Created</span>
         <span class="detail-value">{formatDate(detailCert.created_at)}</span>

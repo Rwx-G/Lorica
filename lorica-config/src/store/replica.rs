@@ -1013,6 +1013,7 @@ mod tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 
@@ -1301,6 +1302,37 @@ mod tests {
         let users = target.list_users().expect("users");
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].username, "edge-operator");
+    }
+
+    /// The ACME contact is certificate metadata and replicates with the
+    /// rest of it.
+    #[test]
+    fn a_certificate_s_acme_contact_replicates() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        let mut cert = source
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        cert.acme_contact_email = Some("admin@example.com".to_string());
+        source
+            .update_certificate(&cert)
+            .expect("test setup: contact");
+
+        let config = prepared(&source).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 1, "h1")
+            .expect("apply");
+
+        let replicated = target
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        assert_eq!(
+            replicated.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
     }
 
     #[test]

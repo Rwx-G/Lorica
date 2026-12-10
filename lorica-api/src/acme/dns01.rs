@@ -39,7 +39,8 @@ pub struct AcmeDnsProvisionRequest {
     /// rate limit for the domain. The dashboard always sends it.
     #[serde(default = "default_true")]
     pub staging: bool,
-    /// Contact email for Let's Encrypt.
+    /// Contact address of the ACME account, kept on the certificate so
+    /// its renewals order with it. Blank means none.
     pub contact_email: Option<String>,
     /// DNS provider configuration (inline credentials - legacy).
     #[serde(default)]
@@ -113,7 +114,7 @@ pub async fn provision_certificate_dns(
 
     let config = AcmeConfig {
         staging: body.staging,
-        contact_email: body.contact_email.clone(),
+        contact_email: super::acme_contact(body.contact_email.as_deref(), "contact_email")?,
     };
 
     let acme_method = format!("dns01-{}", dns_config.provider);
@@ -268,6 +269,7 @@ pub(super) async fn provision_with_acme_dns(
         dns_provider_id,
         true,
     );
+    cert.acme_contact_email = config.contact_email.clone();
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
         if let Some(provider) = &new_provider {

@@ -52,7 +52,9 @@ pub struct AcmeDnsManualRequest {
     /// rate limit for the domain. The dashboard always sends it.
     #[serde(default = "default_true")]
     pub staging: bool,
-    /// Contact email for the Let's Encrypt account.
+    /// Contact address of the ACME account, kept on the certificate.
+    /// Blank means none; on a renewal (`certificate_id`) it means the
+    /// one the certificate was issued with.
     pub contact_email: Option<String>,
     /// The manual DNS-01 certificate to renew in place: the confirm
     /// step writes the new leaf onto that row, so its id and every
@@ -123,6 +125,7 @@ pub async fn provision_dns_manual(
     }
     let primary_domain = domains[0].clone();
 
+    let mut contact_email = super::acme_contact(body.contact_email.as_deref(), "contact_email")?;
     if let Some(cert_id) = body.certificate_id.clone() {
         let renewed = db_blocking(&state.store, move |store| {
             store
@@ -135,11 +138,16 @@ pub async fn provision_dns_manual(
                 "certificate_id must name a manual DNS-01 certificate".into(),
             ));
         }
+        // A renewal started without a contact orders with the one the
+        // certificate was issued with, as the automated methods do.
+        if contact_email.is_none() {
+            contact_email = renewed.acme_contact_email;
+        }
     }
 
     let config = AcmeConfig {
         staging: body.staging,
-        contact_email: body.contact_email.clone(),
+        contact_email,
     };
 
     info!(
@@ -188,7 +196,7 @@ pub async fn provision_dns_manual(
         domains: domains.clone(),
         account_credentials_json: manual_order.account_credentials_json,
         staging: body.staging,
-        contact_email: body.contact_email.clone(),
+        contact_email: config.contact_email.clone(),
         created_at: Instant::now(),
         certificate_id: body.certificate_id.clone(),
     };
@@ -476,7 +484,7 @@ pub async fn provision_dns_manual_confirm(
         .certificate_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let cert = super::issued_certificate(
+    let mut cert = super::issued_certificate(
         cert_id.clone(),
         domains,
         issued.cert_pem,
@@ -485,14 +493,10 @@ pub async fn provision_dns_manual_confirm(
         None,
         false,
     );
+    cert.acme_contact_email = pending.contact_email.clone();
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
-        let stored = if is_renewal {
-            store.update_certificate(&cert)
-        } else {
-            store.create_certificate(&cert)
-        };
-        stored.map_err(|e| ApiError::Internal(format!("failed to store certificate: {e}")))?;
+        super::store_issued_certificate(store, &mut cert, is_renewal)?;
         let snapshot = crate::cert_export::snapshot_export_inputs(store);
         Ok::<_, ApiError>((cert, snapshot))
     })

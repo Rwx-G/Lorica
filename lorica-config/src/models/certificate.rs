@@ -65,6 +65,13 @@ pub struct Certificate {
     /// The request identifier the authority assigned.
     #[serde(default)]
     pub adcs_request_id: Option<String>,
+    /// The contact address of the ACME account an issuance orders with,
+    /// as the operator gave it; `None` for no contact and for every
+    /// other source. Kept because every order creates a fresh account:
+    /// without it a renewal ordered with no contact, and the CA had no
+    /// one to write to about the certificate.
+    #[serde(default)]
+    pub acme_contact_email: Option<String>,
 }
 
 /// Where a certificate comes from and what renews it (PRD D14).
@@ -279,6 +286,7 @@ mod tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 
