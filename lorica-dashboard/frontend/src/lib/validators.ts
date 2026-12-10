@@ -655,28 +655,30 @@ export function validateExtraSd(value: string): string | null {
   return null;
 }
 
-/** An inclusive integer range a settings field accepts. */
+/** An inclusive integer range a settings field accepts; `max: null` is no ceiling. */
 export interface SettingsBound {
   min: number;
-  max: number;
+  max: number | null;
 }
 
 /**
  * The bounds of a global-settings field, read from the server's
- * `GET /settings/schema` answer (Story 8.10 AC #7) and falling back to
- * the supplied UI defaults for whatever the schema does not state:
- * before it loads, or for a field whose validator sets no ceiling.
+ * `GET /settings/schema` answer (Story 8.10 AC #7). The fallbacks hold
+ * only until the schema lists the field: once it does, a `max` it
+ * leaves out means the server has no ceiling, and the form has none
+ * either rather than one of its own invention.
  */
 export function settingsBound(
   schema: Record<string, { min?: number; max?: number } | undefined>,
   field: string,
   fallbackMin: number,
-  fallbackMax: number,
+  fallbackMax: number | null,
 ): SettingsBound {
   const f = schema[field];
+  if (f === undefined) return { min: fallbackMin, max: fallbackMax };
   return {
-    min: typeof f?.min === 'number' ? f.min : fallbackMin,
-    max: typeof f?.max === 'number' ? f.max : fallbackMax,
+    min: typeof f.min === 'number' ? f.min : fallbackMin,
+    max: typeof f.max === 'number' ? f.max : null,
   };
 }
 
@@ -688,7 +690,9 @@ export function integerInRange(raw: number | string, bound: SettingsBound): stri
   const str = String(raw).trim();
   if (str === '') return null;
   const n = Number(str);
-  if (!Number.isInteger(n) || n < bound.min || n > bound.max) {
+  if (bound.max === null) {
+    if (!Number.isInteger(n) || n < bound.min) return `value must be an integer of at least ${bound.min}`;
+  } else if (!Number.isInteger(n) || n < bound.min || n > bound.max) {
     return `value must be an integer in ${bound.min}..${bound.max}`;
   }
   return null;

@@ -71,29 +71,29 @@
     onSave,
   }: Props = $props();
 
-  // The fallbacks are UI-only caps, used before the schema loads and
-  // for fields whose validator sets no ceiling (the schema omits `max`).
-  const bound = (field: string, fallbackMin: number, fallbackMax: number): SettingsBound =>
+  // The fallbacks apply only until the schema loads; `null` is a field
+  // the server sets no ceiling on.
+  const bound = (field: string, fallbackMin: number, fallbackMax: number | null): SettingsBound =>
     settingsBound(schema, field, fallbackMin, fallbackMax);
 
   const c = $derived({
     hcInterval: bound('default_health_check_interval_s', 1, 3600),
     healthProbes: bound('health_max_concurrent_probes', 1, 512),
-    certWarn: bound('cert_warning_days', 1, 365),
-    certCrit: bound('cert_critical_days', 1, 365),
-    maxGlobal: bound('max_global_connections', 0, 1_000_000),
-    flood: bound('flood_threshold_rps', 0, 1_000_000),
+    certWarn: bound('cert_warning_days', 1, null),
+    certCrit: bound('cert_critical_days', 1, null),
+    maxGlobal: bound('max_global_connections', 0, null),
+    flood: bound('flood_threshold_rps', 0, null),
     floodStrict: bound('flood_strict_rps', 0, 10_000_000),
     headerTimeout: bound('header_timeout_s', 1, 3600),
     idleTimeout: bound('downstream_idle_timeout_s', 1, 3600),
     drainTimeout: bound('worker_drain_timeout_s', 1, 3600),
     streamSocketCap: bound('stream_listen_socket_cap', 1, 16_384),
-    wafBanThreshold: bound('waf_ban_threshold', 0, 1000),
+    wafBanThreshold: bound('waf_ban_threshold', 0, null),
     wafBanDur: bound('waf_ban_duration_s', 0, 2_592_000),
     wafScanBudget: bound('waf_body_scan_max_inflight_bytes', 1_048_576, 17_179_869_184),
-    logRet: bound('access_log_retention', 0, 100_000_000),
-    wafRet: bound('waf_event_retention', 0, 100_000_000),
-    streamLogRet: bound('stream_access_log_retention', 0, 100_000_000),
+    logRet: bound('access_log_retention', 0, null),
+    wafRet: bound('waf_event_retention', 0, null),
+    streamLogRet: bound('stream_access_log_retention', 0, null),
     slaPurge: bound('sla_purge_retention_days', 1, 3650),
     activeProbes: bound('max_active_probes', 1, 10_000),
     loadConcurrency: bound('loadtest_max_concurrency', 1, 10_000),
@@ -317,7 +317,7 @@
         </div>
         <input id="waf-ban-duration" type="number" bind:value={settingsForm.waf_ban_duration_s} min={c.wafBanDur.min} max={c.wafBanDur.max} />
         {#if wafBanDurErr}<span class="field-error" role="alert">{wafBanDurErr}</span>{/if}
-        <span class="hint">How long to ban (default 3600 = 1 hour, max {Math.floor(c.wafBanDur.max / 86_400)} days).</span>
+        <span class="hint">How long to ban (default 3600 = 1 hour{#if c.wafBanDur.max !== null}, max {Math.floor(c.wafBanDur.max / 86_400)} days{/if}).</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -373,7 +373,7 @@
         </div>
         <input id="worker-drain-timeout" type="number" bind:value={settingsForm.worker_drain_timeout_s} min={c.drainTimeout.min} max={c.drainTimeout.max} />
         {#if drainTimeoutErr}<span class="field-error" role="alert">{drainTimeoutErr}</span>{/if}
-        <span class="hint">How long a stop, or a stream that is removed, disabled or moved, gives established connections and in-flight requests to finish before closing what is left (default 30, at most {c.drainTimeout.max}). A stop ends as soon as the traffic is gone; under systemd it extends the unit's stop timeout while it drains.</span>
+        <span class="hint">How long a stop, or a stream that is removed, disabled or moved, gives established connections and in-flight requests to finish before closing what is left (default 30{#if c.drainTimeout.max !== null}, at most {c.drainTimeout.max}{/if}). A stop ends as soon as the traffic is gone; under systemd it extends the unit's stop timeout while it drains.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">

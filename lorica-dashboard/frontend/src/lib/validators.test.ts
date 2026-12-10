@@ -331,9 +331,15 @@ describe('settingsBound', () => {
     expect(settingsBound({ f: { min: 3, max: 8 } }, 'f', 0, 100)).toEqual({ min: 3, max: 8 });
   });
 
-  it('falls back for what the schema does not state', () => {
+  it('falls back only until the schema lists the field', () => {
     expect(settingsBound({}, 'f', 0, 100)).toEqual({ min: 0, max: 100 });
-    expect(settingsBound({ f: { min: 1 } }, 'f', 0, 100)).toEqual({ min: 1, max: 100 });
+    expect(settingsBound({}, 'f', 0, null)).toEqual({ min: 0, max: null });
+  });
+
+  it('has no ceiling where the schema states none, whatever the fallback', () => {
+    // The server's own validator has no upper bound there: a UI cap
+    // would refuse a value the API stores and block every later save.
+    expect(settingsBound({ f: { min: 1 } }, 'f', 0, 100)).toEqual({ min: 1, max: null });
   });
 });
 
@@ -350,5 +356,12 @@ describe('integerInRange', () => {
     for (const raw of [0, 11, '2.5', 'abc']) {
       expect(integerInRange(raw, bound)).toBe('value must be an integer in 1..10');
     }
+  });
+
+  it('holds only the floor when there is no ceiling', () => {
+    const open = { min: 1, max: null };
+    expect(integerInRange('2000000000', open)).toBeNull();
+    expect(integerInRange(0, open)).toBe('value must be an integer of at least 1');
+    expect(integerInRange('2.5', open)).toBe('value must be an integer of at least 1');
   });
 });

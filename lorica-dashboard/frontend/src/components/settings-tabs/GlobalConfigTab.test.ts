@@ -213,6 +213,36 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     expect(settingsForm.worker_drain_timeout_s).toBe(90);
   });
 
+  // Fields whose server validator has no ceiling: a value the API
+  // stores, above any cap the form used to invent, must not block a save.
+  it.each([
+    ['Certificate warning threshold (days)', 'cert_warning_days', 400],
+    ['Max global connections', 'max_global_connections', 2_000_000],
+    ['Flood detection threshold (RPS)', 'flood_threshold_rps', 2_000_000],
+    ['WAF auto-ban threshold', 'waf_ban_threshold', 5000],
+    ['Access log retention (entries)', 'access_log_retention', 200_000_000],
+    ['WAF event retention (entries)', 'waf_event_retention', 200_000_000],
+    ['Stream access log retention (entries)', 'stream_access_log_retention', 200_000_000],
+  ])('accepts %s at %i when the schema states no ceiling', async (label, key, value) => {
+    const schema = { [key]: { type: 'integer' as const, min: 0 } };
+    for (const s of [schema, {}]) {
+      const { unmount } = render(GlobalConfigTab, { props: props({ schema: s }) });
+      const field = screen.getByLabelText(label) as HTMLInputElement;
+      expect(field.max, label).toBe('');
+      await fireEvent.input(field, { target: { value: String(value) } });
+      expect((field.parentElement as HTMLElement).querySelector('[role="alert"]'), label).toBeNull();
+      unmount();
+    }
+  });
+
+  it('still holds a ceiling the schema publishes', async () => {
+    const schema = { cert_warning_days: { type: 'integer' as const, min: 1, max: 90 } };
+    render(GlobalConfigTab, { props: props({ schema }) });
+    const field = screen.getByLabelText('Certificate warning threshold (days)') as HTMLInputElement;
+    await fireEvent.input(field, { target: { value: '91' } });
+    expect((field.parentElement as HTMLElement).querySelector('[role="alert"]')?.textContent).toContain('1..90');
+  });
+
   it('states the WAF ban ceiling the schema publishes', () => {
     const schema = { waf_ban_duration_s: { type: 'integer' as const, min: 0, max: 2_592_000 } };
     render(GlobalConfigTab, { props: props({ schema }) });

@@ -88,6 +88,29 @@ describe('SecurityPresetsTab preset form', () => {
     expect(within(dialog).getByRole('alert')).toHaveTextContent('a preset named api-strict already exists');
   });
 
+  it('lets a stored custom preset that overrides a built-in be edited under its name', async () => {
+    // Stored through the API or an import; the runtime lets it override
+    // the built-in of that name, so the form must not lock it out.
+    const update = vi.spyOn(api, 'updateSettings').mockResolvedValue({ data: settingsDocument() });
+    render(SecurityPresetsTab, {
+      props: props({ customPresets: reactive([{ name: 'strict', headers: { 'X-Frame-Options': 'DENY' } }]) }),
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit strict' }));
+    const dialog = screen.getByRole('dialog');
+    const name = within(dialog).getByLabelText(/^Preset name/);
+    // Renaming it onto another built-in is still refused.
+    await fireEvent.input(name, { target: { value: 'none' } });
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('a preset named none already exists');
+    await fireEvent.input(name, { target: { value: 'strict' } });
+    await fireEvent.input(within(dialog).getByLabelText(/^Headers/), { target: { value: 'X-Frame-Options=SAMEORIGIN' } });
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Update' }));
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][0]).toEqual({
+      custom_security_presets: [{ name: 'strict', headers: { 'X-Frame-Options': 'SAMEORIGIN' } }],
+    });
+  });
+
   it('saves a valid preset and hands the answer to the page', async () => {
     const answer = settingsDocument({
       custom_security_presets: [

@@ -59,8 +59,12 @@
     }
     // A route names its preset, so two presets of one name are one too
     // many: the server stores the list as sent and does not check it.
+    // A custom preset already stored under a built-in's name (through
+    // the API or an import) overrides that built-in at runtime; editing
+    // it under the same name stays possible.
+    const keepsStoredName = presetEditing !== null && customPresets[presetEditing]?.name === s;
     const taken =
-      (builtinPresets ?? []).some((p) => p.name === s) ||
+      (!keepsStoredName && (builtinPresets ?? []).some((p) => p.name === s)) ||
       customPresets.some((p, i) => p.name === s && i !== presetEditing);
     if (taken) { presetNameError = `a preset named ${s} already exists`; return; }
     presetNameError = null;
