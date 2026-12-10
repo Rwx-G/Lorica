@@ -11,6 +11,7 @@
  */
 
 import type {
+  CaptureHeaderMatch,
   CaptureRuleRequest,
   CaptureRuleResponse,
   CaptureStatusMatch,
@@ -33,6 +34,13 @@ export interface CaptureFormState {
   methods: string;
   pathPrefix: string;
   pathRegex: string;
+  /**
+   * Header predicates. The form has no editor for them (only the API
+   * and MCP can set them), so they are carried through unchanged: the
+   * update is a full replace, and dropping them would silently widen
+   * what the rule records.
+   */
+  headers: CaptureHeaderMatch[];
   statusServerError: boolean;
   statusClientError: boolean;
   statusClientAborted: boolean;
@@ -69,6 +77,7 @@ export function emptyCaptureForm(routeId = ''): CaptureFormState {
     methods: '',
     pathPrefix: '',
     pathRegex: '',
+    headers: [],
     statusServerError: true,
     statusClientError: false,
     statusClientAborted: false,
@@ -110,6 +119,7 @@ export function captureFormFromRule(rule: CaptureRuleResponse): CaptureFormState
     methods: rule.match.methods.join(', '),
     pathPrefix: rule.match.path_prefix ?? '',
     pathRegex: rule.match.path_regex ?? '',
+    headers: rule.match.headers.map((h) => ({ ...h })),
     statusServerError: serverError,
     statusClientError: clientError,
     statusClientAborted: clientAborted,
@@ -237,7 +247,7 @@ export function toCaptureRuleRequest(f: CaptureFormState): CaptureRuleRequest {
       methods: tokens(f.methods).map((m) => m.toUpperCase()),
       path_prefix: f.pathPrefix.trim() === '' ? null : f.pathPrefix.trim(),
       path_regex: f.pathRegex.trim() === '' ? null : f.pathRegex.trim(),
-      headers: [],
+      headers: f.headers.map((h) => ({ ...h })),
     },
     emit: {
       always: f.always,

@@ -12,6 +12,7 @@
     toCaptureRuleRequest,
     validateCaptureForm,
   } from '../../lib/capture';
+  import { numberInputText } from '../../lib/route-form';
   import { showToast } from '../../lib/toast';
   import Modal from '../Modal.svelte';
 
@@ -114,6 +115,19 @@
       <input id="cap-regex" type="text" bind:value={form.pathRegex} placeholder="^/api/v[0-9]+/orders" />
     </div>
   </div>
+  {#if form.headers.length > 0}
+    <div class="form-group" data-testid="cap-header-predicates">
+      <span class="field-label">Header predicates (set through the API, kept as they are)</span>
+      <ul class="header-predicates">
+        {#each form.headers as h, i (i)}
+          <li><code>{h.name}</code> {h.match_type} <code>{h.value}</code></li>
+        {/each}
+      </ul>
+      <p class="hint">
+        This form cannot edit them; saving keeps every one. Change them through the API.
+      </p>
+    </div>
+  {/if}
 
   <h3 class="section-title">When the exchange is written out</h3>
   <p class="hint">
@@ -145,7 +159,7 @@
     </div>
     <div class="form-group">
       <label for="cap-latency">Minimum latency (ms)</label>
-      <input id="cap-latency" type="number" min="0" bind:value={form.minLatencyMs} disabled={form.always} />
+      <input id="cap-latency" type="number" min="0" bind:value={() => form.minLatencyMs, (v) => { form.minLatencyMs = numberInputText(v); }} disabled={form.always} />
     </div>
   </div>
   <div class="form-group always-block" class:always-armed={form.always}>
@@ -215,7 +229,7 @@
     </div>
     <div class="form-group">
       <label for="cap-dir-bytes">Directory size budget (bytes, optional)</label>
-      <input id="cap-dir-bytes" type="number" min="1" bind:value={form.maxDirBytes} />
+      <input id="cap-dir-bytes" type="number" min="1" bind:value={() => form.maxDirBytes, (v) => { form.maxDirBytes = numberInputText(v); }} />
     </div>
   </div>
   <div class="form-row">
@@ -256,4 +270,6 @@
   .always-armed { border-color: var(--color-orange); }
   .expires-preview { margin-top: var(--space-1); }
   textarea { width: 100%; font-family: var(--mono); font-size: var(--text-sm); }
+  .field-label { font-weight: 500; }
+  .header-predicates { margin: var(--space-1) 0; padding-left: var(--space-4); font-size: var(--text-sm); }
 </style>
