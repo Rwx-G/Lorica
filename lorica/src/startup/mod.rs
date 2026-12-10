@@ -459,7 +459,7 @@ pub(crate) fn spawn_retention_loop(
     let retention_config_store = config_store;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
-        let mut last_sla_purge_day: u32 = 0;
+        let mut last_sla_purge: Option<chrono::NaiveDate> = None;
         while lorica_api::shutdown::tick_on(&mut interval, &shutdown).await {
             let retention_log_store = log_store.store();
             let (retention, waf_retention, audit_retention_days, stream_retention) = {
@@ -772,7 +772,7 @@ pub(crate) fn spawn_retention_loop(
                     }
                 }
             }
-            last_sla_purge_day = run_sla_purge(&retention_config_store, last_sla_purge_day).await;
+            last_sla_purge = run_sla_purge(&retention_config_store, last_sla_purge).await;
         }
     })
 }
@@ -1003,28 +1003,43 @@ pub(crate) fn init_geo_resolver_handles(
     }
 }
 
-/// Run the SLA data purge if enabled and the schedule matches today.
-/// Returns the day-of-month on which the last purge ran (used as guard to run once per day).
-async fn run_sla_purge(store: &Arc<Mutex<ConfigStore>>, last_purge_day: u32) -> u32 {
-    let today = chrono::Utc::now().day();
-    if today == last_purge_day {
-        return last_purge_day;
+/// Whether the SLA purge on `schedule` is due `today`, the last purge
+/// having run on `last` (`None`: not yet in this process).
+///
+/// Due on a day the schedule names (`daily`, `first_of_month`, or a day
+/// of the month as a number) and at most once that day. The guard is
+/// the whole date, not the day of the month: a day number alone reads
+/// the next month's matching day as the day already purged, which left
+/// a monthly schedule purging once per process lifetime.
+pub(crate) fn sla_purge_due(
+    schedule: &str,
+    last: Option<chrono::NaiveDate>,
+    today: chrono::NaiveDate,
+) -> bool {
+    if last == Some(today) {
+        return false;
     }
+    match schedule {
+        "daily" => true,
+        "first_of_month" => today.day() == 1,
+        other => other.parse::<u32>().is_ok_and(|d| d == today.day()),
+    }
+}
+
+/// Run the SLA data purge if enabled and [`sla_purge_due`] today.
+/// Returns the date of the last purge, the guard for the next call.
+async fn run_sla_purge(
+    store: &Arc<Mutex<ConfigStore>>,
+    last_purge: Option<chrono::NaiveDate>,
+) -> Option<chrono::NaiveDate> {
+    let today = chrono::Utc::now().date_naive();
     let s = store.lock().await;
     let gs = match s.get_global_settings() {
         Ok(gs) => gs,
-        Err(_) => return last_purge_day,
+        Err(_) => return last_purge,
     };
-    if !gs.sla_purge_enabled {
-        return last_purge_day;
-    }
-    let should_run = match gs.sla_purge_schedule.as_str() {
-        "daily" => true,
-        "first_of_month" => today == 1,
-        other => other.parse::<u32>().is_ok_and(|d| d == today),
-    };
-    if !should_run {
-        return last_purge_day;
+    if !gs.sla_purge_enabled || !sla_purge_due(&gs.sla_purge_schedule, last_purge, today) {
+        return last_purge;
     }
     let cutoff = chrono::Utc::now() - chrono::Duration::days(gs.sla_purge_retention_days as i64);
     match s.prune_sla_buckets(&cutoff) {
@@ -1040,7 +1055,7 @@ async fn run_sla_purge(store: &Arc<Mutex<ConfigStore>>, last_purge_day: u32) -> 
         }
         _ => {}
     }
-    today
+    Some(today)
 }
 
 /// Spawn alert dispatcher that also persists events to the log store
@@ -1819,6 +1834,51 @@ mod tests {
             Arc::ptr_eq(&history_at_boot, &d.history()),
             "the boot-time history alias still points at the live ring"
         );
+    }
+
+    fn date(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, d).expect("a calendar date")
+    }
+
+    #[test]
+    fn a_monthly_sla_purge_runs_every_month_across_a_year_boundary() {
+        use super::sla_purge_due;
+        // The purge of the last first of the month must not read as
+        // today's, which a day-of-month guard did.
+        let last = Some(date(2025, 12, 1));
+        assert!(sla_purge_due("first_of_month", last, date(2026, 1, 1)));
+        assert!(sla_purge_due("first_of_month", None, date(2026, 1, 1)));
+        assert!(!sla_purge_due("first_of_month", last, date(2026, 1, 2)));
+        assert!(
+            !sla_purge_due("first_of_month", Some(date(2026, 1, 1)), date(2026, 1, 1)),
+            "once a day"
+        );
+
+        let last = Some(date(2026, 1, 15));
+        assert!(sla_purge_due("15", last, date(2026, 2, 15)));
+        assert!(!sla_purge_due("15", last, date(2026, 2, 14)));
+        assert!(!sla_purge_due(
+            "15",
+            Some(date(2026, 2, 15)),
+            date(2026, 2, 15)
+        ));
+    }
+
+    #[test]
+    fn a_daily_sla_purge_runs_once_each_day_and_an_unknown_schedule_never() {
+        use super::sla_purge_due;
+        assert!(sla_purge_due(
+            "daily",
+            Some(date(2025, 12, 31)),
+            date(2026, 1, 1)
+        ));
+        assert!(sla_purge_due("daily", None, date(2026, 1, 1)));
+        assert!(!sla_purge_due(
+            "daily",
+            Some(date(2026, 1, 1)),
+            date(2026, 1, 1)
+        ));
+        assert!(!sla_purge_due("weekly", None, date(2026, 1, 1)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
