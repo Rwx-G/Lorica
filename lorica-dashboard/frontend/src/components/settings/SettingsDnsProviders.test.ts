@@ -65,6 +65,25 @@ describe('SettingsDnsProviders OVH endpoint on edit', () => {
   });
 });
 
+describe('SettingsDnsProviders provider type', () => {
+  it('is fixed on edit, since the certificates renewing through it name that type', async () => {
+    render(SettingsDnsProviders, { props: props() });
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
+    const dialog = screen.getByRole('dialog');
+    const type = within(dialog).getByLabelText('Provider type') as HTMLSelectElement;
+    expect(type.value).toBe('ovh');
+    expect(type).toBeDisabled();
+    expect(within(dialog).getByText(/Create a new provider to use another one/)).toBeInTheDocument();
+  });
+
+  it('is chosen freely on create', async () => {
+    render(SettingsDnsProviders, { props: props() });
+    await fireEvent.click(screen.getByRole('button', { name: /New Provider/ }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByLabelText('Provider type')).toBeEnabled();
+  });
+});
+
 describe('SettingsDnsProviders on a follower', () => {
   it('keeps the probe the follower serves, and hides the writes it refuses', () => {
     clusterStatus.set({ role: 'follower', break_glass_until: null } as ClusterStatus);

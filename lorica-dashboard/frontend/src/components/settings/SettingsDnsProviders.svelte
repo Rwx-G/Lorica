@@ -238,12 +238,15 @@
 
     <div class="settings-form-row">
       <label for="dp-type">Provider type</label>
-      <select id="dp-type" bind:value={dnsProviderType}>
+      <select id="dp-type" bind:value={dnsProviderType} disabled={dnsProviderEditing !== null} aria-describedby={dnsProviderEditing ? 'dp-type-hint' : undefined}>
         <option value="ovh">OVH</option>
         <option value="cloudflare">Cloudflare</option>
         <option value="route53">AWS Route53</option>
         <option value="aliyun">Alibaba Cloud DNS</option>
       </select>
+      {#if dnsProviderEditing}
+        <p id="dp-type-hint" class="settings-hint">The type of a provider is fixed: certificates renew through it under that type. Create a new provider to use another one.</p>
+      {/if}
     </div>
 
     {#if dnsProviderType === 'ovh'}
