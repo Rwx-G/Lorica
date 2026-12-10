@@ -427,8 +427,13 @@
       preset</strong> which ships curated defaults.
     </p>
     <p>
-      A header listed here wins over the same header from the
-      security-header preset or the CORS subsection.
+      Lorica writes the response headers in layers, in this order: the
+      security-header preset, then the CORS subsection, then the headers
+      listed here, then the <code>X-RateLimit-*</code> headers of a
+      rate-limited route. A later layer replaces a header of the same
+      name (in any case) set by an earlier one, so a header listed here
+      wins over the preset and CORS, and the rate-limit headers win over
+      it.
     </p>
     <p>
       Do NOT set <code>Access-Control-*</code> headers here - the CORS

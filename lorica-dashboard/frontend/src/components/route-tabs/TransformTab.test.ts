@@ -25,6 +25,16 @@ describe('TransformTab response header precedence', () => {
     expect(text).toContain('The headers listed here win over the ones CORS computes');
     expect(text).not.toContain('last-write-wins');
   });
+
+  it('gives the whole layer order in the help, rate-limit headers last', async () => {
+    render(TransformTab, { props: { form: routeForm() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Help on Response headers' }));
+    const text = (screen.getByRole('dialog').textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).toContain(
+      'the security-header preset, then the CORS subsection, then the headers listed here, then the X-RateLimit-* headers',
+    );
+    expect(text).toContain('the rate-limit headers win over it');
+  });
 });
 
 describe('TransformTab compression', () => {
