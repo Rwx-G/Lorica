@@ -9,6 +9,7 @@
   } from '../../lib/validators';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import { HEALTH_PROBE_MIN_INTERVAL_S } from '../../lib/health-probe';
   import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   interface SettingsFormShape {
@@ -223,6 +224,7 @@
           <option value="warn">warn</option>
           <option value="error">error</option>
         </select>
+        <span class="hint">When the service runs with <code>RUST_LOG</code> set, that variable pins the log filter: the level saved here is stored, and applies only once <code>RUST_LOG</code> is unset.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -231,6 +233,7 @@
         </div>
         <input id="hc-interval" type="number" bind:value={settingsForm.default_health_check_interval_s} min={c.hcInterval.min} max={c.hcInterval.max} />
         {#if hcIntervalErr}<span class="field-error" role="alert">{hcIntervalErr}</span>{/if}
+        <span class="hint">A backend is never probed more often than every {HEALTH_PROBE_MIN_INTERVAL_S} seconds; a shorter interval is stored and probes at that pace.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -263,7 +266,7 @@
         </div>
         <input id="max-global-conn" type="number" bind:value={settingsForm.max_global_connections} min={c.maxGlobal.min} max={c.maxGlobal.max} />
         {#if maxGlobalErr}<span class="field-error" role="alert">{maxGlobalErr}</span>{/if}
-        <span class="hint">0 = unlimited. New requests get 503 when limit is reached.</span>
+        <span class="hint">0 = unlimited. New requests get 503 once the limit is reached. Counted per process: with workers, each worker allows this many, so the node allows up to the worker count times this value.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -308,7 +311,7 @@
         </div>
         <input id="waf-ban-threshold" type="number" bind:value={settingsForm.waf_ban_threshold} min={c.wafBanThreshold.min} max={c.wafBanThreshold.max} />
         {#if wafBanThresholdErr}<span class="field-error" role="alert">{wafBanThresholdErr}</span>{/if}
-        <span class="hint">Ban IP after this many WAF blocks per worker (0 = disabled, default 3). With N workers, up to N x threshold requests may pass before the ban triggers.</span>
+        <span class="hint">Ban an IP after this many WAF blocks (0 = disabled, default 3). With workers, the blocks are counted across all of them, and the ban applies on every worker.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">

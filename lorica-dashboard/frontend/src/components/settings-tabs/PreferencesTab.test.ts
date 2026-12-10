@@ -92,6 +92,13 @@ describe('PreferencesTab toggles', () => {
   });
 });
 
+describe('PreferencesTab browser-local preferences', () => {
+  it('says the two toggles are stored in this browser only', () => {
+    render(PreferencesTab, { props: props([]) });
+    expect(screen.getAllByText(/Stored in this browser only\./)).toHaveLength(2);
+  });
+});
+
 describe('PreferencesTab without browser storage', () => {
   it('renders and toggles when storage is refused', async () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {

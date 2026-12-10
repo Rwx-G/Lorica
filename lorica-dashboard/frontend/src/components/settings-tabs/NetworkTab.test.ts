@@ -272,4 +272,10 @@ describe('NetworkTab defense-in-depth bounds', () => {
     expect(screen.queryAllByRole('alert')).toHaveLength(0);
     expect(field.parentElement?.textContent).toContain('0 = kept forever');
   });
+
+  it('says the audit retention applies at the hourly sweep, not on save', () => {
+    render(NetworkTab, { props: props() });
+    const text = screen.getByLabelText('Audit log retention (days)').parentElement?.textContent ?? '';
+    expect(text).toContain('purged by an hourly sweep');
+  });
 });

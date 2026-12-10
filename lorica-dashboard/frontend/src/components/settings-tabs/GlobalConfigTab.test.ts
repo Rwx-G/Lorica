@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { ComponentProps } from 'svelte';
 
 import GlobalConfigTab from './GlobalConfigTab.svelte';
+import { HEALTH_PROBE_MIN_INTERVAL_S } from '../../lib/health-probe';
 import { auth } from '../../lib/auth';
 import { reactive } from '../../test-reactive.svelte';
 
@@ -248,6 +249,37 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     render(GlobalConfigTab, { props: props({ schema }) });
     const row = screen.getByLabelText('WAF ban duration (seconds)').parentElement as HTMLElement;
     expect(row.textContent).toContain('max 30 days');
+  });
+});
+
+describe('GlobalConfigTab, what the runtime does with each value', () => {
+  function rowText(label: string | RegExp): string {
+    const row = screen.getByLabelText(label).closest('.settings-form-row') as HTMLElement;
+    return (row.textContent ?? '').replace(/\s+/g, ' ');
+  }
+
+  it('says the global connection limit is counted per process', () => {
+    render(GlobalConfigTab, { props: props() });
+    expect(rowText('Max global connections')).toContain('Counted per process: with workers, each worker allows this many');
+  });
+
+  it('says WAF auto-ban blocks are counted across workers, not per worker', () => {
+    render(GlobalConfigTab, { props: props() });
+    const text = rowText('WAF auto-ban threshold');
+    expect(text).toContain('counted across all of them');
+    expect(text).not.toContain('per worker');
+  });
+
+  it('says RUST_LOG pins the log filter', () => {
+    render(GlobalConfigTab, { props: props() });
+    expect(rowText(/^Log level/)).toContain('applies only once RUST_LOG is unset');
+  });
+
+  it('names the health checker floor on the probe interval', () => {
+    render(GlobalConfigTab, { props: props() });
+    expect(rowText('Default health check interval (seconds)')).toContain(
+      `never probed more often than every ${HEALTH_PROBE_MIN_INTERVAL_S} seconds`,
+    );
   });
 });
 

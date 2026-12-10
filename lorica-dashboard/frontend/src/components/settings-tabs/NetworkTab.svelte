@@ -395,7 +395,8 @@
       <p class="settings-hint">
         Data-plane hardening bounds. Caps on connection fan-out,
         bot-challenge memory, request-mirroring concurrency, and
-        audit-log retention. All hot-reload on save.
+        audit-log retention. All hot-reload on save; the audit retention
+        is applied by the hourly purge.
       </p>
 
       <div class="settings-form-row">
@@ -411,7 +412,7 @@
           bind:value={settingsForm.audit_log_retention_days}
         />
         {#if auditRetentionErr}<span class="field-error" role="alert">{auditRetentionErr}</span>{/if}
-        <span class="hint">Operator audit records older than this are purged. 0 = kept forever. Default 90.</span>
+        <span class="hint">Operator audit records older than this are purged by an hourly sweep, so a lower value takes effect within the hour, not on save. 0 = kept forever. Default 90.</span>
       </div>
 
       <div class="settings-form-row">
