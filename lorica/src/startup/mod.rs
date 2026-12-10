@@ -1179,35 +1179,56 @@ pub(crate) async fn reload_notify_dispatcher(
     register_notify_channels(&mut dispatcher, configs);
 }
 
+/// Add each stored channel to `dispatcher`. A channel whose stored
+/// config does not deserialise for its kind is left out with a warning
+/// naming it: silently, its alerts would never be sent and nothing would
+/// say why.
 fn register_notify_channels(
     dispatcher: &mut lorica_notify::NotifyDispatcher,
     configs: Vec<lorica_config::models::NotificationConfig>,
 ) {
+    use lorica_config::models::NotificationChannel;
+    use lorica_notify::channels::{EmailConfig, WebhookConfig};
     for nc in configs {
         let config_json = &nc.config;
-        match nc.channel {
-            lorica_config::models::NotificationChannel::Email => {
-                if let Ok(email_cfg) =
-                    serde_json::from_str::<lorica_notify::channels::EmailConfig>(config_json)
-                {
-                    dispatcher.add_email_channel(nc.id, email_cfg, nc.alert_types, nc.enabled);
+        let refused = match nc.channel {
+            NotificationChannel::Email => match serde_json::from_str::<EmailConfig>(config_json) {
+                Ok(cfg) => {
+                    dispatcher.add_email_channel(nc.id, cfg, nc.alert_types, nc.enabled);
+                    continue;
+                }
+                Err(e) => e,
+            },
+            NotificationChannel::Webhook => {
+                match serde_json::from_str::<WebhookConfig>(config_json) {
+                    Ok(cfg) => {
+                        dispatcher.add_webhook_channel(nc.id, cfg, nc.alert_types, nc.enabled);
+                        continue;
+                    }
+                    Err(e) => e,
                 }
             }
-            lorica_config::models::NotificationChannel::Webhook => {
-                if let Ok(webhook_cfg) =
-                    serde_json::from_str::<lorica_notify::channels::WebhookConfig>(config_json)
-                {
-                    dispatcher.add_webhook_channel(nc.id, webhook_cfg, nc.alert_types, nc.enabled);
+            NotificationChannel::Slack => {
+                match serde_json::from_str::<WebhookConfig>(config_json) {
+                    Ok(cfg) => {
+                        dispatcher.add_slack_channel(nc.id, cfg, nc.alert_types, nc.enabled);
+                        continue;
+                    }
+                    Err(e) => e,
                 }
             }
-            lorica_config::models::NotificationChannel::Slack => {
-                if let Ok(slack_cfg) =
-                    serde_json::from_str::<lorica_notify::channels::WebhookConfig>(config_json)
-                {
-                    dispatcher.add_slack_channel(nc.id, slack_cfg, nc.alert_types, nc.enabled);
-                }
-            }
-        }
+        };
+        // The error's class and position, not its message: serde quotes
+        // the offending value in it, and a channel config holds secrets
+        // (an SMTP password, a webhook token in a URL).
+        warn!(
+            channel_id = %nc.id,
+            channel = ?nc.channel,
+            error_class = ?refused.classify(),
+            line = refused.line(),
+            column = refused.column(),
+            "notification channel left out: its stored config does not parse, no alert goes to it"
+        );
     }
 }
 
@@ -1834,6 +1855,18 @@ mod tests {
             Arc::ptr_eq(&history_at_boot, &d.history()),
             "the boot-time history alias still points at the live ring"
         );
+    }
+
+    #[test]
+    fn a_channel_whose_config_does_not_parse_is_left_out_and_the_rest_registered() {
+        let mut broken = webhook_config("nc-broken", true);
+        broken.config = r#"{"endpoint":"https://hooks.example.com/alerts"}"#.to_string();
+        let mut dispatcher = lorica_notify::NotifyDispatcher::new();
+        super::register_notify_channels(
+            &mut dispatcher,
+            vec![broken, webhook_config("nc-good", true)],
+        );
+        assert_eq!(dispatcher.channel_count(), 1);
     }
 
     fn date(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
