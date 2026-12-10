@@ -692,21 +692,33 @@ pub fn apply_waf_state(
     }
     match store.load_waf_custom_rules() {
         Ok(rows) => {
-            let rules = rows
-                .into_iter()
-                .map(|(id, description, category, pattern, severity, enabled)| {
-                    lorica_waf::CustomRule {
-                        id,
-                        description,
-                        category: category
-                            .parse()
-                            .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation),
-                        pattern,
-                        severity,
-                        enabled,
-                    }
-                })
-                .collect();
+            // A row whose category this build does not know is left out
+            // rather than filed under another category, which would put
+            // its hits in the wrong place on every surface that counts
+            // them.
+            let rules =
+                rows.into_iter()
+                    .filter_map(|(id, description, category, pattern, severity, enabled)| {
+                        match category.parse() {
+                            Ok(category) => Some(lorica_waf::CustomRule {
+                                id,
+                                description,
+                                category,
+                                pattern,
+                                severity,
+                                enabled,
+                            }),
+                            Err(_) => {
+                                tracing::warn!(
+                                    rule_id = id,
+                                    %category,
+                                    "WAF state: custom rule left out, unknown category"
+                                );
+                                None
+                            }
+                        }
+                    })
+                    .collect();
             for (id, reason) in engine.replace_custom_rules(rules) {
                 tracing::warn!(rule_id = id, %reason, "WAF state: custom rule left out");
             }
@@ -1087,5 +1099,32 @@ mod tests {
                 "severity {severity}"
             );
         }
+    }
+
+    /// A stored row whose category this build cannot read used to load
+    /// as a protocol-violation rule; it is left out, and the rest load.
+    #[tokio::test]
+    async fn a_stored_custom_rule_with_an_unknown_category_is_left_out() {
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+        let engine = lorica_waf::WafEngine::new();
+        assert!("nope".parse::<lorica_waf::RuleCategory>().is_err());
+        store
+            .save_waf_custom_rule(7, "unknown", "nope", "evil-probe", 4, true)
+            .expect("save");
+        store
+            .save_waf_custom_rule(
+                8,
+                "known",
+                lorica_waf::RuleCategory::Xss.as_str(),
+                "evil-probe",
+                4,
+                true,
+            )
+            .expect("save");
+
+        apply_waf_state(&store, &engine);
+
+        let ids: Vec<u32> = engine.list_custom_rules().iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![8]);
     }
 }
