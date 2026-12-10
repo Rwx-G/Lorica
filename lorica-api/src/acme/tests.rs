@@ -1042,6 +1042,64 @@ fn a_renewal_orders_from_the_directory_the_certificate_came_from() {
     }
 }
 
+/// The dashboard's renewal form starts its staging checkbox from the
+/// certificate's issuer, in TypeScript, where [`renewal_acme_config`]
+/// cannot be asked. So the two share a vector set: this test renders
+/// what the API reads off each issuer into `acme-staging.generated.ts`
+/// and compares the committed bytes, and the dashboard's Vitest suite
+/// replays every vector against its predicate. The issuers include the
+/// non-ASCII letters a Unicode case fold turns into `S` or `I`, which
+/// the API's ASCII fold does not.
+///
+/// Nothing writes the file: a generator someone has to remember to rerun
+/// is a delayed transcription, not a guard.
+///
+/// [`renewal_acme_config`]: super::renewal::renewal_acme_config
+#[test]
+fn the_dashboard_staging_vectors_are_what_a_renewal_reads() {
+    const GENERATED: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lorica-dashboard/frontend/src/components/certificates/acme-staging.generated.ts"
+    ));
+    const HEADER: &str = "\
+/**
+ * Certificate issuers, each with whether the API reads it as the ACME
+ * staging directory's, which a renewal of the certificate orders from.
+ *
+ * Rendered by `the_dashboard_staging_vectors_are_what_a_renewal_reads`
+ * in `lorica-api/src/acme/tests.rs` from `renewal_acme_config` and
+ * compared byte for byte on every `cargo test` run. Nothing writes it
+ * automatically: when that test goes red, replace this file with the one
+ * it prints. `acme-staging.test.ts` replays every vector against
+ * `isStagingIssuer`.
+ */
+export const ACME_STAGING_ISSUER_VECTORS: readonly (readonly [string, boolean])[] = [
+";
+    let mut cert = renewal_cert_fixture(chrono::Utc::now(), 5, true, true, Some("http01"));
+    let mut expected = HEADER.to_string();
+    for issuer in [
+        "CN=(STAGING) Pretend Pear X1,O=(STAGING) Internet Security Research Group",
+        "CN=(staging) Private CA",
+        "CN=Staging Root",
+        "CN=R11,O=Let's Encrypt,C=US",
+        "CN=(\u{17f}taging) Long S",
+        "CN=(STAG\u{131}NG) Dotless I",
+        "",
+    ] {
+        cert.issuer = issuer.into();
+        let staging = super::renewal::renewal_acme_config(&cert).staging;
+        let literal = serde_json::to_string(issuer).expect("a string serialises");
+        expected.push_str(&format!("  [{literal}, {staging}],\n"));
+    }
+    expected.push_str("];\n");
+    let committed = GENERATED.replace("\r\n", "\n");
+    assert!(
+        committed == expected,
+        "\nacme-staging.generated.ts is not what a renewal reads off each issuer.\n\
+         Replace its content with exactly:\n\n{expected}"
+    );
+}
+
 /// Inline DNS-01 credentials become a provider renewal can use: the
 /// certificate that names it plans a DNS-01 renewal instead of failing
 /// for want of a provider while its badge said it would renew.
