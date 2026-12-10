@@ -71,11 +71,11 @@ pub fn builtin_security_presets() -> Vec<SecurityHeaderPreset> {
     ]
 }
 
-/// Resolve a preset name against the given presets list.
-///
-/// Searches builtin presets first, then custom presets. Returns `None` when the
-/// name does not match any known preset (the caller should skip header injection
-/// in that case, matching the previous "none or anything else" fallback).
+/// Find the preset named `name` in `custom_presets`, and only there: a
+/// caller that also accepts the builtin presets checks
+/// [`builtin_security_presets`] itself. Returns `None` when no preset of
+/// the slice has that name (the caller should skip header injection in
+/// that case, matching the previous "none or anything else" fallback).
 pub fn resolve_security_preset<'a>(
     name: &str,
     custom_presets: &'a [SecurityHeaderPreset],
@@ -324,9 +324,12 @@ pub struct GlobalSettings {
     #[serde(default)]
     pub asn_auto_update_enabled: bool,
     /// Enable the filesystem certificate export (v1.4.1). When true,
-    /// every time an ACME cert is issued or renewed (and at startup
-    /// for already-issued certs) Lorica writes the PEM + key under
-    /// `cert_export_dir/<hostname>/` so external tools (Ansible, a
+    /// every time a certificate is stored (ACME or AD CS issuance and
+    /// renewal, an upload or update by hand, a cluster follower
+    /// installing one) Lorica writes the PEM + key under
+    /// `cert_export_dir/<hostname>/`. Nothing is written at startup:
+    /// certificates stored before the export was enabled are written by
+    /// `POST /api/v1/cert-export/reapply`. External tools (Ansible, a
     /// HAProxy sidecar, a backup job) can read the live bundle
     /// directly from disk. Requires `cert_export_dir` to be set; the
     /// dashboard surfaces a warning banner before the operator turns
