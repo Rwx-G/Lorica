@@ -2668,13 +2668,17 @@ impl ProxyHttp for LoricaProxy {
         // (if the cache stored rewritten bytes) or silently break
         // the stream framing (the cache relies on the
         // upstream-reported Content-Length we would strip). The
-        // cache wins: a response the cache handles is not rewritten,
-        // with a warning, so cached bytes never drift from the rules.
+        // cache wins: a response the cache handles is not rewritten, so
+        // cached bytes never drift from the rules. A request the cache
+        // does not take (not GET or HEAD, a Cookie or Authorization, a
+        // client no-cache) is still rewritten. Logged at debug, as the
+        // other per-request decisions here: it fires on every cached
+        // response of the route, so a warn would flood the log.
         let cache_active = session.cache.enabled();
         if cache_active && route.response_rewrite.is_some() {
-            tracing::warn!(
+            tracing::debug!(
                 route_id = %route.id,
-                "response_rewrite disabled for this response because the route also has cache_enabled; caching + rewriting are mutually exclusive in v1"
+                "response_rewrite skipped for this response because the cache handles it"
             );
         }
         if let Some(ref rr_cfg) = route.response_rewrite {

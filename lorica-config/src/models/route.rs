@@ -199,24 +199,24 @@ pub struct ResponseRewriteRule {
 /// Responses whose body exceeds `max_body_bytes` stream through
 /// verbatim (no partial rewrite) - a half-rewritten body would be
 /// worse than none. Matches the mirror-body-overflow stance.
-/// # Mutual exclusion with caching
 ///
-/// Response rewriting and cache (`cache_enabled = true`) are mutually
-/// exclusive on the same route in v1. When both are configured, the
-/// rewrite step is skipped and a warn log is emitted at response-
-/// filter time (origin body passes through verbatim). The constraint
-/// is a scope decision for v1, not a bug:
+/// # Caching wins over rewriting
+///
+/// On a route with both a rewrite and the cache (`cache_enabled =
+/// true`), a response the cache handles is not rewritten: the origin
+/// body passes through verbatim, with a debug log. A request the cache
+/// does not take (a method other than GET or HEAD, a `Cookie` or
+/// `Authorization` header, a client `no-cache` or `no-store`) is still
+/// rewritten. The cache does not hold rewritten bytes because:
 /// - Caching rewritten bytes risks serving stale rewrites after a
 ///   rule edit without an explicit purge.
 /// - Stripping `Content-Length` on rewrite breaks the cache writer's
 ///   framing expectations.
 ///
-/// Pick one per route; rewriting wins over caching with a warning
-/// because rewriting is typically the stricter correctness / security
-/// requirement (e.g. stripping internal hostnames from the origin
-/// body). To serve cached rewritten content, put Lorica behind a
-/// cache (or in front of a cache) - don't try to do both on the same
-/// route.
+/// A route whose every response must be rewritten (e.g. stripping
+/// internal hostnames from the origin body) leaves the cache off. To
+/// serve cached rewritten content, put Lorica behind a cache (or in
+/// front of a cache).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseRewriteConfig {
@@ -330,9 +330,10 @@ fn default_mirror_max_body_bytes() -> u32 {
 ///   header named in [`response_headers`] is copied from the auth
 ///   response into the upstream request (common: `Remote-User`,
 ///   `Remote-Groups`, `Remote-Email`).
-/// - 401 / 403: denial is surfaced verbatim to the client, body and
-///   headers included. Critical for Authelia's login-redirect flow.
-/// - Timeout / connection error / unexpected status: fail closed with
+/// - 3xx, 401 and 403: the verdict is forwarded verbatim to the client,
+///   status, body and headers (hop-by-hop ones aside). Critical for
+///   Authelia's login redirect, a 302 with a `Location`.
+/// - Timeout, connection error or any other status: fail closed with
 ///   503.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
