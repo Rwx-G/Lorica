@@ -29,17 +29,30 @@ pub struct SlaConfig {
 }
 
 impl SlaConfig {
-    /// Build the default SLA target for a route: 99.9 % success at
-    /// `<= 500 ms` for status codes 200-499. Used by
-    /// `ConfigStore::get_sla_config` when no row exists yet.
+    /// The shipped [`SlaConfig::target_pct`].
+    pub const DEFAULT_TARGET_PCT: f64 = 99.9;
+
+    /// The shipped [`SlaConfig::max_latency_ms`].
+    pub const DEFAULT_MAX_LATENCY_MS: i64 = 500;
+
+    /// The shipped [`SlaConfig::success_status_min`].
+    pub const DEFAULT_SUCCESS_STATUS_MIN: i32 = 200;
+
+    /// The shipped [`SlaConfig::success_status_max`]. A 4xx is the
+    /// client's doing, not the route's, so it counts as served.
+    pub const DEFAULT_SUCCESS_STATUS_MAX: i32 = 499;
+
+    /// Build the default SLA target for a route, from the `DEFAULT_*`
+    /// constants. Used by `ConfigStore::get_sla_config` when no row
+    /// exists yet.
     pub fn default_for_route(route_id: &str) -> Self {
         let now = Utc::now();
         Self {
             route_id: route_id.to_string(),
-            target_pct: 99.9,
-            max_latency_ms: 500,
-            success_status_min: 200,
-            success_status_max: 499,
+            target_pct: Self::DEFAULT_TARGET_PCT,
+            max_latency_ms: Self::DEFAULT_MAX_LATENCY_MS,
+            success_status_min: Self::DEFAULT_SUCCESS_STATUS_MIN,
+            success_status_max: Self::DEFAULT_SUCCESS_STATUS_MAX,
             created_at: now,
             updated_at: now,
         }
@@ -90,6 +103,8 @@ pub struct SlaBucket {
     pub source: String,
     /// Snapshot of SLA config active when this bucket was recorded.
     /// Ensures historical reporting stays consistent after config changes.
+    /// A bucket serialised without the snapshot reads the route defaults
+    /// ([`SlaConfig::default_for_route`]).
     #[serde(default = "default_cfg_max_latency")]
     pub cfg_max_latency_ms: i64,
     /// Snapshot of `success_status_min`.
@@ -104,16 +119,16 @@ pub struct SlaBucket {
 }
 
 fn default_cfg_max_latency() -> i64 {
-    500
+    SlaConfig::DEFAULT_MAX_LATENCY_MS
 }
 fn default_cfg_status_min() -> i32 {
-    200
+    SlaConfig::DEFAULT_SUCCESS_STATUS_MIN
 }
 fn default_cfg_status_max() -> i32 {
-    399
+    SlaConfig::DEFAULT_SUCCESS_STATUS_MAX
 }
 fn default_cfg_target_pct() -> f64 {
-    99.9
+    SlaConfig::DEFAULT_TARGET_PCT
 }
 
 /// Roll-up over a window of [`SlaBucket`]s for one route. Returned by
@@ -311,4 +326,37 @@ pub struct StreamSlaSummary {
     pub target_pct: f64,
     /// `true` when `sla_pct >= target_pct`.
     pub meets_target: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bucket without the config snapshot read a status ceiling of 399
+    /// while every route's default was 499, so its 4xx answers counted
+    /// as failures.
+    #[test]
+    fn a_bucket_without_a_config_snapshot_reads_the_route_defaults() {
+        let bucket: SlaBucket = serde_json::from_value(serde_json::json!({
+            "id": null,
+            "route_id": "r1",
+            "bucket_start": "2026-01-01T00:00:00Z",
+            "request_count": 0,
+            "success_count": 0,
+            "error_count": 0,
+            "latency_sum_ms": 0,
+            "latency_min_ms": 0,
+            "latency_max_ms": 0,
+            "latency_p50_ms": 0,
+            "latency_p95_ms": 0,
+            "latency_p99_ms": 0,
+            "source": "worker",
+        }))
+        .expect("a bucket without its snapshot decodes");
+        let defaults = SlaConfig::default_for_route("r1");
+        assert_eq!(bucket.cfg_max_latency_ms, defaults.max_latency_ms);
+        assert_eq!(bucket.cfg_status_min, defaults.success_status_min);
+        assert_eq!(bucket.cfg_status_max, defaults.success_status_max);
+        assert_eq!(bucket.cfg_target_pct, defaults.target_pct);
+    }
 }
