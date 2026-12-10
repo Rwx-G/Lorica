@@ -88,8 +88,25 @@
   let deletingNotif: NotificationConfigResponse | null = $state(null);
   let testingNotif = $state('');
 
-  function openNotifCreate() {
-    notifEditing = null;
+  // The API answers a read with every stored secret replaced by this
+  // mask, and on a write restores the stored value for a key that
+  // carries it. It refuses the mask for a key the stored config does
+  // not hold, so the form sends it only for a secret the channel has.
+  const SECRET_MASK = '********';
+  type SecretField = 'smtp_password' | 'url' | 'auth_header';
+  let storedChannel = $state<string | null>(null);
+  let storedSecrets = $state<Record<SecretField, boolean>>({ smtp_password: false, url: false, auth_header: false });
+  // Omitting a secret key on a write clears it; these say so on purpose.
+  let clearSmtpPassword = $state(false);
+  let clearAuthHeader = $state(false);
+
+  /** Whether leaving `field` empty keeps the secret the channel holds. */
+  function keepsSecret(field: SecretField): boolean {
+    return notifEditing !== null && storedChannel === notifChannel && storedSecrets[field];
+  }
+
+  /** Every field back to a new channel's value, so nothing of the channel opened before survives. */
+  function resetForm() {
     notifChannel = 'email';
     notifEnabled = true;
     notifConfig = '';
@@ -102,22 +119,39 @@
     notifToAddress = '';
     notifUrl = '';
     notifAuthHeader = '';
+    notifUrlError = null;
+    notifAuthHeaderError = null;
+    storedChannel = null;
+    storedSecrets = { smtp_password: false, url: false, auth_header: false };
+    clearSmtpPassword = false;
+    clearAuthHeader = false;
     notifStoredAlertTypes = [];
     notifAllAlerts = true;
     setAllAlerts(false);
     notifError = '';
+  }
+
+  function openNotifCreate() {
+    notifEditing = null;
+    resetForm();
     showNotifForm = true;
   }
 
   function openNotifEdit(nc: NotificationConfigResponse) {
     notifEditing = nc;
+    resetForm();
     notifChannel = nc.channel;
     notifEnabled = nc.enabled;
     notifConfig = nc.config;
+    storedChannel = nc.channel;
 
-    // Parse config JSON into individual fields
     try {
       const cfg = JSON.parse(nc.config);
+      storedSecrets = {
+        smtp_password: cfg.smtp_password === SECRET_MASK,
+        url: cfg.url === SECRET_MASK,
+        auth_header: cfg.auth_header === SECRET_MASK,
+      };
       if (nc.channel === 'email') {
         notifSmtpHost = cfg.smtp_host || '';
         notifSmtpPort = cfg.smtp_port || 587;
@@ -127,28 +161,11 @@
           ? cfg.smtp_encryption
           : 'starttls';
         notifSmtpUsername = cfg.smtp_username || '';
-        notifSmtpPassword = ''; // masked, don't populate
         notifFromAddress = cfg.from_address || '';
         notifToAddress = cfg.to_address || '';
-        notifUrl = '';
-        notifAuthHeader = '';
-      } else {
-        // Server scrubs `url` + `auth_header` to "********" on read
-        // (audit M-1) ; never paint the mask into the form, mirror
-        // the smtp_password convention. Operator types a new value
-        // or leaves empty + we send "********" on save to preserve.
-        notifUrl = '';
-        notifAuthHeader = '';
-        notifSmtpHost = '';
-        notifSmtpPort = 587;
-        notifSmtpEncryption = 'starttls';
-        notifSmtpUsername = '';
-        notifSmtpPassword = '';
-        notifFromAddress = '';
-        notifToAddress = '';
       }
     } catch {
-      // ignore parse errors, fields stay at defaults
+      notifError = 'The stored configuration could not be read: enter the channel settings again.';
     }
 
     // Populate alert type checkboxes
@@ -158,7 +175,6 @@
       ALERT_TYPE_CHOICES.map((choice) => [choice.label, choiceSelected(choice, notifStoredAlertTypes)]),
     );
 
-    notifError = '';
     showNotifForm = true;
   }
 
@@ -176,8 +192,35 @@
     return merged.length === 0 ? null : merged;
   }
 
+  /**
+   * Why the channel settings cannot be saved, or `''`. The dialog has
+   * no `<form>`, so the inputs' own `required`, `min` and `max` never
+   * run: the checks live here. Addresses are only checked for an `@`;
+   * the server parses them, display names included.
+   */
+  function configError(): string {
+    if (notifChannel === 'email') {
+      if (notifSmtpHost.trim() === '') return 'SMTP host is required';
+      if (!Number.isInteger(notifSmtpPort) || notifSmtpPort < 1 || notifSmtpPort > 65535) {
+        return 'SMTP port must be a whole number from 1 to 65535';
+      }
+      if (!notifFromAddress.includes('@')) return 'From must be an email address';
+      if (!notifToAddress.includes('@')) return 'To must be an email address';
+      return '';
+    }
+    if (notifUrl.trim() === '') return keepsSecret('url') ? '' : 'URL is required';
+    checkNotifUrl();
+    if (notifUrlError) return `URL ${notifUrlError}`;
+    if (notifChannel === 'webhook') {
+      checkNotifAuthHeader();
+      if (notifAuthHeaderError) return `Authorization header ${notifAuthHeaderError}`;
+    }
+    return '';
+  }
+
   async function saveNotification() {
-    notifError = '';
+    notifError = configError();
+    if (notifError) return;
     const alertArr = alertTypesToSave();
     if (alertArr === null) {
       notifError = 'Tick at least one alert type, or choose "All alert types". To receive nothing, untick Enabled.';
@@ -185,7 +228,9 @@
     }
     notifSaving = true;
 
-    // Build config JSON from individual fields
+    // An empty secret field keeps the stored secret only when there is
+    // one; otherwise, or when the operator asked to remove it, the key
+    // is left out, which the API stores as "no secret".
     let configObj: Record<string, unknown>;
     if (notifChannel === 'email') {
       configObj = {
@@ -196,16 +241,13 @@
         to_address: notifToAddress,
       };
       if (notifSmtpUsername) configObj.smtp_username = notifSmtpUsername;
-      if (notifSmtpPassword) configObj.smtp_password = notifSmtpPassword;
-      else if (notifEditing) configObj.smtp_password = '********'; // preserve existing
+      if (notifSmtpPassword && !clearSmtpPassword) configObj.smtp_password = notifSmtpPassword;
+      else if (keepsSecret('smtp_password') && !clearSmtpPassword) configObj.smtp_password = SECRET_MASK;
     } else {
-      // Match the smtp_password convention : empty form field on
-      // edit means "keep stored secret". The server side accepts
-      // the literal "********" sentinel and restores from the DB.
-      configObj = { url: notifUrl || (notifEditing ? '********' : '') };
+      configObj = { url: notifUrl.trim() || SECRET_MASK };
       if (notifChannel === 'webhook') {
-        if (notifAuthHeader) configObj.auth_header = notifAuthHeader;
-        else if (notifEditing) configObj.auth_header = '********';
+        if (notifAuthHeader && !clearAuthHeader) configObj.auth_header = notifAuthHeader;
+        else if (keepsSecret('auth_header') && !clearAuthHeader) configObj.auth_header = SECRET_MASK;
       }
     }
     const configStr = JSON.stringify(configObj);
@@ -366,7 +408,13 @@
         </div>
         <div class="settings-form-row">
           <label for="notif-smtp-pass">Password</label>
-          <input id="notif-smtp-pass" type="password" bind:value={notifSmtpPassword} placeholder={notifEditing ? 'Leave empty to keep current' : ''} />
+          <input id="notif-smtp-pass" type="password" bind:value={notifSmtpPassword} placeholder={keepsSecret('smtp_password') ? 'Leave empty to keep current' : ''} disabled={clearSmtpPassword} />
+          {#if keepsSecret('smtp_password')}
+            <label>
+              <input type="checkbox" bind:checked={clearSmtpPassword} onchange={() => { notifSmtpPassword = ''; }} />
+              Remove the stored password
+            </label>
+          {/if}
         </div>
       </fieldset>
       <fieldset class="settings-fieldset">
@@ -383,14 +431,20 @@
     {:else}
       <div class="settings-form-row">
         <label for="notif-url">URL <span class="settings-required">*</span></label>
-        <input id="notif-url" type="url" bind:value={notifUrl} placeholder={notifEditing ? 'Leave empty to keep current' : (notifChannel === 'slack' ? 'https://hooks.slack.com/services/T.../B.../xxx' : 'https://example.com/webhook')} required={!notifEditing} onblur={checkNotifUrl} oninput={checkNotifUrl} />
+        <input id="notif-url" type="url" bind:value={notifUrl} placeholder={keepsSecret('url') ? 'Leave empty to keep current' : (notifChannel === 'slack' ? 'https://hooks.slack.com/services/T.../B.../xxx' : 'https://example.com/webhook')} required={!keepsSecret('url')} onblur={checkNotifUrl} oninput={checkNotifUrl} />
         {#if notifUrlError}<span class="field-error" role="alert">{notifUrlError}</span>{/if}
       </div>
       {#if notifChannel === 'webhook'}
         <div class="settings-form-row">
           <label for="notif-auth">Authorization header</label>
-          <input id="notif-auth" type="text" bind:value={notifAuthHeader} placeholder={notifEditing ? 'Leave empty to keep current' : 'Bearer your-token'} onblur={checkNotifAuthHeader} oninput={checkNotifAuthHeader} />
+          <input id="notif-auth" type="text" bind:value={notifAuthHeader} placeholder={keepsSecret('auth_header') ? 'Leave empty to keep current' : 'Bearer your-token'} disabled={clearAuthHeader} onblur={checkNotifAuthHeader} oninput={checkNotifAuthHeader} />
           {#if notifAuthHeaderError}<span class="field-error" role="alert">{notifAuthHeaderError}</span>{/if}
+          {#if keepsSecret('auth_header')}
+            <label>
+              <input type="checkbox" bind:checked={clearAuthHeader} onchange={() => { notifAuthHeader = ''; notifAuthHeaderError = null; }} />
+              Remove the stored Authorization header
+            </label>
+          {/if}
           <span class="settings-form-hint">Optional - sent as Authorization header</span>
         </div>
       {/if}

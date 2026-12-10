@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
+import { cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../../lib/auth';
@@ -187,6 +187,128 @@ describe('SettingsNotifications "all alert types" (an empty list)', () => {
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     expect(update.mock.calls[0][1].alert_types).toEqual(['waf_alert', 'future_alert']);
+  });
+});
+
+/** A stored channel as the API reads it back, secrets masked. */
+function stored(kind: string, config: Record<string, unknown>, id = 'nc-1'): NotificationConfigResponse {
+  return { id, channel: kind, enabled: true, config: JSON.stringify(config), alert_types: ['backend_down'] };
+}
+
+const RELAY = {
+  smtp_host: 'relay.example.com',
+  smtp_port: 25,
+  smtp_encryption: 'none',
+  from_address: 'lorica@example.com',
+  to_address: 'ops@example.com',
+};
+
+async function editAndSave(nc: NotificationConfigResponse, before?: () => Promise<void>) {
+  const update = vi.spyOn(api, 'updateNotification').mockResolvedValue({ data: nc });
+  render(SettingsNotifications, { props: props([nc]) });
+  await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
+  if (before) await before();
+  await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  return { body: update.mock.calls[0][1], config: JSON.parse(update.mock.calls[0][1].config) };
+}
+
+describe('SettingsNotifications stored secrets', () => {
+  // The API restores the mask only for a key the stored config holds
+  // and answers 400 for one it lacks, so a channel without a secret
+  // could not even be disabled.
+  it('disables an email channel that has no password without sending the mask', async () => {
+    const { body, config } = await editAndSave(stored('email', RELAY), async () => {
+      expect(screen.queryByLabelText('Remove the stored password')).toBeNull();
+      await fireEvent.click(screen.getByLabelText('Enabled'));
+    });
+    expect(body.enabled).toBe(false);
+    expect(config).not.toHaveProperty('smtp_password');
+  });
+
+  it('keeps a stored password', async () => {
+    const nc = stored('email', { ...RELAY, smtp_username: 'lorica', smtp_password: '********' });
+    const kept = await editAndSave(nc);
+    expect(kept.config.smtp_password).toBe('********');
+  });
+
+  it('removes a stored password when asked', async () => {
+    const nc = stored('email', { ...RELAY, smtp_username: 'lorica', smtp_password: '********' });
+    const { config } = await editAndSave(nc, async () => {
+      await fireEvent.click(screen.getByLabelText('Remove the stored password'));
+    });
+    expect(config).not.toHaveProperty('smtp_password');
+  });
+
+  it('saves a webhook that has no auth header without sending the mask for it', async () => {
+    const { config } = await editAndSave(stored('webhook', { url: '********' }), async () => {
+      expect(screen.queryByLabelText('Remove the stored Authorization header')).toBeNull();
+    });
+    expect(config).toEqual({ url: '********' });
+  });
+
+  it('keeps a stored auth header, and removes it when asked', async () => {
+    const nc = stored('webhook', { url: '********', auth_header: '********' });
+    const kept = await editAndSave(nc);
+    expect(kept.config).toEqual({ url: '********', auth_header: '********' });
+    cleanup();
+    vi.restoreAllMocks();
+    const removed = await editAndSave(nc, async () => {
+      await fireEvent.click(screen.getByLabelText('Remove the stored Authorization header'));
+    });
+    expect(removed.config).toEqual({ url: '********' });
+  });
+
+  it('asks for a URL when the channel type changes, since the stored one is not kept', async () => {
+    const update = vi.spyOn(api, 'updateNotification');
+    render(SettingsNotifications, { props: props([stored('webhook', { url: '********' })]) });
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
+    await fireEvent.change(screen.getByLabelText('Channel'), { target: { value: 'slack' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('URL is required');
+    expect(update).not.toHaveBeenCalled();
+  });
+});
+
+describe('SettingsNotifications checks before saving', () => {
+  it.each([
+    ['SMTP host', 'SMTP host is required'],
+    ['From', 'From must be an email address'],
+    ['To', 'To must be an email address'],
+  ])('refuses a new email channel with %s left empty', async (label, message) => {
+    const create = vi.spyOn(api, 'createNotification');
+    render(SettingsNotifications, { props: props([]) });
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
+    const values: Record<string, string> = { 'SMTP host': 'relay.example.com', From: 'a@example.com', To: 'b@example.com' };
+    for (const [field, value] of Object.entries(values)) {
+      if (field !== label) await fireEvent.input(screen.getByLabelText(new RegExp(`^${field}`)), { target: { value } });
+    }
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent(message);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('refuses a new webhook without a URL', async () => {
+    const create = vi.spyOn(api, 'createNotification');
+    render(SettingsNotifications, { props: props([]) });
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
+    await fireEvent.change(screen.getByLabelText('Channel'), { target: { value: 'webhook' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('URL is required');
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('does not carry the previous channel into one whose config cannot be read', async () => {
+    const readable = stored('email', RELAY, 'nc-1');
+    const corrupt: NotificationConfigResponse = { ...stored('email', {}, 'nc-2'), config: '{not json' };
+    render(SettingsNotifications, { props: props([readable, corrupt]) });
+    const edits = screen.getAllByRole('button', { name: /^Edit / });
+    await fireEvent.click(edits[0]);
+    expect(screen.getByLabelText(/^SMTP host/)).toHaveValue('relay.example.com');
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await fireEvent.click(edits[1]);
+    expect(screen.getByLabelText(/^SMTP host/)).toHaveValue('');
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('could not be read');
   });
 });
 
