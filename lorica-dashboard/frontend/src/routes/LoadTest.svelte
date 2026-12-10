@@ -67,6 +67,7 @@
   let formDuration = $state(30);
   let formErrorThreshold = $state(10.0);
   let formCron = $state('');
+  let formEnabled = $state(true);
   let formError = $state('');
   let formSubmitting = $state(false);
 
@@ -217,6 +218,7 @@
     formDuration = 30;
     formErrorThreshold = 10.0;
     formCron = '';
+    formEnabled = true;
     formError = '';
     showForm = true;
   }
@@ -235,6 +237,7 @@
     formDuration = config.duration_s;
     formErrorThreshold = config.error_threshold_pct;
     formCron = config.schedule_cron ?? '';
+    formEnabled = config.enabled;
     formError = '';
     showForm = true;
   }
@@ -273,23 +276,25 @@
     // The load test engine resolves the hostname to 127.0.0.1 internally,
     // ensuring correct SNI for TLS while keeping traffic local.
     const targetUrl = targetUrlFor(selectedRoute, formPathSuffix);
-    const headers: Record<string, string> = {};
 
     formSubmitting = true;
     formError = '';
 
     if (editingConfig) {
+      // No `headers`: the form has no control for them, and the server
+      // keeps the stored map when the field is absent, so headers set
+      // through the API survive an edit made here.
       const body: UpdateLoadTestRequest = {
         name: formName,
         target_url: targetUrl,
         method: formMethod,
-        headers,
         concurrency: formConcurrency,
         requests_per_second: formRps,
         duration_s: formDuration,
         error_threshold_pct: formErrorThreshold,
         // Sent even when empty: the empty string clears a schedule.
         schedule_cron: formCron.trim(),
+        ...(formEnabled !== editingConfig.enabled ? { enabled: formEnabled } : {}),
       };
       const res = await api.updateLoadTestConfig(editingConfig.id, body);
       formSubmitting = false;
@@ -300,7 +305,7 @@
         name: formName,
         target_url: targetUrl,
         method: formMethod,
-        headers,
+        headers: {},
         concurrency: formConcurrency,
         requests_per_second: formRps,
         duration_s: formDuration,
@@ -503,7 +508,7 @@
               <td>{c.concurrency}</td>
               <td>{c.requests_per_second}</td>
               <td>{c.duration_s}s</td>
-              <td class="mono small">{c.schedule_cron ? `${c.schedule_cron} (UTC)` : 'Manual'}</td>
+              <td class="mono small">{c.schedule_cron ? `${c.schedule_cron} (UTC)${c.enabled ? '' : ', paused'}` : 'Manual'}</td>
               <td class="col-actions">
                 <div class="row-actions">
                   {#if $canWriteRole}
@@ -710,6 +715,16 @@
           nobody is there to confirm it. Empty for manual runs only.
         </span>
       </div>
+
+      {#if editingConfig}
+        <div class="form-group">
+          <label class="checkbox-item">
+            <input type="checkbox" bind:checked={formEnabled} />
+            Enable scheduled runs
+          </label>
+          <span class="hint">Off pauses the schedule and keeps it; a manual run still works.</span>
+        </div>
+      {/if}
 
       <div class="form-actions">
         <button class="btn btn-cancel" onclick={() => { showForm = false; editingConfig = null; }}>Cancel</button>
