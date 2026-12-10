@@ -347,6 +347,17 @@ pub async fn clear_waf_events(
     if let Some(ref store) = state.log_store {
         // Drain queued WAF events before the wipe so in-flight rows
         // cannot land right after the DELETE (backlog #24 barrier).
+        // Under `--workers` the rows are queued in each worker's log
+        // writer, the one queue that carries its access-log and WAF
+        // rows alike, so the access-log flush drains them too.
+        crate::workers::clear_worker_telemetry(
+            &state,
+            crate::workers::WorkerTelemetryClear {
+                access_logs: true,
+                ..Default::default()
+            },
+        )
+        .await;
         if let Some(ref writer) = state.log_writer {
             let _ = writer.flush().await;
         }
