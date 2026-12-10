@@ -12,113 +12,14 @@ use crate::server::AppState;
 
 // ---- Settings field bounds (single source of truth) ----
 //
-// Story 8.10 AC #7. These constants are the ONLY place the numeric
-// ranges and enum choice sets for the operator-tunable global settings
-// are declared. Both `update_settings` (the validator) and
-// `settings_schema` (the `GET /api/v1/settings/schema` payload) read
-// them, so the enforced bound and the advertised bound cannot drift.
-// Defaults are read from `GlobalSettings::default()` for the same
-// reason.
-
-const HEALTH_MAX_CONCURRENT_PROBES_MIN: i32 = 1;
-const HEALTH_MAX_CONCURRENT_PROBES_MAX: i32 = 512;
-const DEFAULT_HEALTH_CHECK_INTERVAL_S_MIN: i32 = 1;
-// The dashboard's own form cap. Above it a stored value slept the
-// health loop, which also completes drains, for as long as it said:
-// `i32::MAX` stopped failover for decades.
-const DEFAULT_HEALTH_CHECK_INTERVAL_S_MAX: i32 = 3600;
-const CERT_WARNING_DAYS_MIN: i32 = 1;
-const CERT_CRITICAL_DAYS_MIN: i32 = 1;
-const MAX_GLOBAL_CONNECTIONS_MIN: i32 = 0;
-const FLOOD_THRESHOLD_RPS_MIN: i32 = 0;
-const FLOOD_STRICT_RPS_MIN: u32 = 0;
-const FLOOD_STRICT_RPS_MAX: u32 = 10_000_000;
-// No 0, for the reason `downstream_idle_timeout_s` has none: with the
-// global bound off, a client trickling its header is cut by nothing, since
-// the per-route threshold is judged only once the header is complete.
-const HEADER_TIMEOUT_S_MIN: u32 = 1;
-const HEADER_TIMEOUT_S_MAX: u32 = lorica_config::models::MAX_HEADER_TIMEOUT_S;
-// Backlog #82. No 0: an idle connection the proxy never closes is the
-// defect the setting exists to remove, so "no limit" is not a value.
-// The ceiling matches the header timeout's: past an hour an idle
-// keepalive saves no handshake anyone notices.
-const DOWNSTREAM_IDLE_TIMEOUT_S_MIN: u32 = 1;
-const DOWNSTREAM_IDLE_TIMEOUT_S_MAX: u32 = 3600;
-// Story 12.2. No 0 for either: a drain of 0 cuts every connection at
-// once, and a cap of 0 refuses every stream on every node, which a node
-// selector says better. The ceilings and their reasons live with the
-// settings in `lorica-config`.
-const WORKER_DRAIN_TIMEOUT_S_MIN: u32 = 1;
-const WORKER_DRAIN_TIMEOUT_S_MAX: u32 =
-    lorica_config::models::GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S;
-const STREAM_LISTEN_SOCKET_CAP_MIN: u32 = 1;
-const STREAM_LISTEN_SOCKET_CAP_MAX: u32 =
-    lorica_config::models::GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX;
-const WAF_BAN_THRESHOLD_MIN: i32 = 0;
-const WAF_BAN_DURATION_S_MIN: i32 = 0;
-// Thirty days. Each ban copies the duration when it is issued, so
-// reverting the setting shortens no ban already standing: without a
-// ceiling one WAF false positive banned an address for 68 years.
-const WAF_BAN_DURATION_S_MAX: i32 = 2_592_000;
-const ACCESS_LOG_RETENTION_MIN: i64 = 0;
-// Story 12.9 D-b. `0` keeps every row, as for the HTTP access log.
-const STREAM_ACCESS_LOG_RETENTION_MIN: i64 = 0;
-const WAF_EVENT_RETENTION_MIN: i64 = 0;
-// Story 10.6 AC #7. The budget is a byte ceiling over every in-flight
-// WAF body buffer in one process. The floor is the crate's own
-// 1 MiB default scan window: below it no default-configured route
-// could ever buffer a body, so the setting would silently disable WAF
-// body inspection fleet-wide rather than bound it, which is not what
-// an operator lowering a memory budget is asking for. The ceiling is
-// 16 GiB, far above any sane buffer allowance and far below the point
-// where the running total could overflow the `u64` accounting.
-const WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MIN: u64 = 1_048_576;
-const WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MAX: u64 = 17_179_869_184;
-const SLA_PURGE_RETENTION_DAYS_MIN: i32 = 1;
-const SLA_PURGE_RETENTION_DAYS_MAX: i32 = 3650;
-// Backlog #89. The probe cap bounds how many synthetic probes run at
-// once; below 1 every probe would silently stop. The load-test ceilings
-// are not hard limits: a run above one asks for confirmation, so the
-// bounds only keep the numbers meaningful (a day-long run, a million
-// requests a second).
-const MAX_ACTIVE_PROBES_MIN: i32 = 1;
-const MAX_ACTIVE_PROBES_MAX: i32 = 10_000;
-const LOADTEST_MAX_CONCURRENCY_MIN: i32 = 1;
-const LOADTEST_MAX_CONCURRENCY_MAX: i32 = 10_000;
-const LOADTEST_MAX_DURATION_S_MIN: i32 = 1;
-const LOADTEST_MAX_DURATION_S_MAX: i32 = 86_400;
-const LOADTEST_MAX_RPS_MIN: i32 = 1;
-const LOADTEST_MAX_RPS_MAX: i32 = 1_000_000;
-// Story 8.9's defense-in-depth bounds. The dashboard's Network tab has
-// shown them since 1.6.0 while no request field carried them, so a save
-// there changed nothing. `0` keeps the audit trail forever and lifts the
-// per-IP connection cap; the stash and mirror caps have no "off".
-const AUDIT_LOG_RETENTION_DAYS_MIN: u32 = 0;
-const AUDIT_LOG_RETENTION_DAYS_MAX: u32 = 3650;
-const CONNECTION_LIMITS_PER_IP_MIN: u32 = 0;
-const CONNECTION_LIMITS_PER_IP_MAX: u32 = 1_000_000;
-const BOT_STASH_MAX_ENTRIES_MIN: u32 = 1;
-const BOT_STASH_MAX_ENTRIES_MAX: u32 = 10_000_000;
-const BOT_STASH_PER_PREFIX_MAX_MIN: u32 = 1;
-const BOT_STASH_PER_PREFIX_MAX_MAX: u32 = 1_000_000;
-const MIRROR_MAX_CONCURRENT_MIN: u32 = 1;
-const MIRROR_MAX_CONCURRENT_MAX: u32 = 1_000_000;
-// Review B11. The floor and the ceiling and their reasons live with the
-// setting in `lorica-config`, where the import checks the same bounds.
-const PASSWORD_MIN_LENGTH_MIN: u32 =
-    lorica_config::models::GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR;
-const PASSWORD_MIN_LENGTH_MAX: u32 = lorica_config::models::GlobalSettings::PASSWORD_MAX_LENGTH;
-const OTLP_SAMPLING_RATIO_MIN: f64 = 0.0;
-const OTLP_SAMPLING_RATIO_MAX: f64 = 1.0;
-const CERT_EXPORT_MODE_MAX: u32 = 0o777;
-const MANAGEMENT_PORT_MAX: u16 = u16::MAX;
-
-const LOG_LEVEL_CHOICES: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
-const OTLP_PROTOCOL_CHOICES: [&str; 3] = ["grpc", "http-proto", "http-json"];
-const SPOOFED_FALLBACK_CHOICES: [&str; 3] = ["deny", "log", "allow"];
-const SYSLOG_TRANSPORT_CHOICES: [&str; 3] = ["udp", "tcp", "tcp-tls"];
-const SYSLOG_FACILITY_MAX: u32 = 23;
-const SYSLOG_SEVERITY_MAX: u32 = 7;
+// Story 8.10 AC #7. The numeric ranges and enum choice sets of the
+// operator-tunable settings live in
+// `lorica_config::validation::settings::bounds`, read by
+// `update_settings` (the validator), by `settings_schema` (the
+// `GET /api/v1/settings/schema` payload) and by the TOML import, which
+// holds a whole settings document to them. Defaults are read from
+// `GlobalSettings::default()`.
+use lorica_config::validation::settings::bounds::*;
 
 /// Build the machine-readable settings schema (Story 8.10 AC #7).
 ///
@@ -127,9 +28,9 @@ const SYSLOG_SEVERITY_MAX: u32 = 7;
 /// `"enum"`), optional numeric `min` / `max`, a `default`, and, for
 /// enum fields, the `choices` array. Numeric bounds come from the
 /// shared `*_MIN` / `*_MAX` constants that `update_settings` enforces;
-/// defaults come from [`GlobalSettings::default`]. Fields whose
-/// validator only enforces a lower bound omit `max` (the server sets
-/// no ceiling; the dashboard supplies a UI-only cap).
+/// defaults come from [`GlobalSettings::default`]. Every integer field
+/// carries both bounds, and a test holds them to
+/// [`SETTING_BOUNDS`](lorica_config::validation::settings::SETTING_BOUNDS).
 ///
 /// Two more keys describe the document rather than a field:
 /// [`BUILTIN_SECURITY_PRESETS_KEY`], the built-in presets with their
@@ -171,21 +72,25 @@ pub fn settings_schema() -> serde_json::Value {
         "cert_warning_days": {
             "type": "integer",
             "min": CERT_WARNING_DAYS_MIN,
+            "max": CERT_WARNING_DAYS_MAX,
             "default": d.cert_warning_days,
         },
         "cert_critical_days": {
             "type": "integer",
             "min": CERT_CRITICAL_DAYS_MIN,
+            "max": CERT_CRITICAL_DAYS_MAX,
             "default": d.cert_critical_days,
         },
         "max_global_connections": {
             "type": "integer",
             "min": MAX_GLOBAL_CONNECTIONS_MIN,
+            "max": MAX_GLOBAL_CONNECTIONS_MAX,
             "default": d.max_global_connections,
         },
         "flood_threshold_rps": {
             "type": "integer",
             "min": FLOOD_THRESHOLD_RPS_MIN,
+            "max": FLOOD_THRESHOLD_RPS_MAX,
             "default": d.flood_threshold_rps,
         },
         "flood_strict_rps": {
@@ -281,6 +186,7 @@ pub fn settings_schema() -> serde_json::Value {
         "waf_ban_threshold": {
             "type": "integer",
             "min": WAF_BAN_THRESHOLD_MIN,
+            "max": WAF_BAN_THRESHOLD_MAX,
             "default": d.waf_ban_threshold,
         },
         "waf_ban_duration_s": {
@@ -292,16 +198,19 @@ pub fn settings_schema() -> serde_json::Value {
         "access_log_retention": {
             "type": "integer",
             "min": ACCESS_LOG_RETENTION_MIN,
+            "max": ACCESS_LOG_RETENTION_MAX,
             "default": d.access_log_retention,
         },
         "waf_event_retention": {
             "type": "integer",
             "min": WAF_EVENT_RETENTION_MIN,
+            "max": WAF_EVENT_RETENTION_MAX,
             "default": d.waf_event_retention,
         },
         "stream_access_log_retention": {
             "type": "integer",
             "min": STREAM_ACCESS_LOG_RETENTION_MIN,
+            "max": STREAM_ACCESS_LOG_RETENTION_MAX,
             "default": d.stream_access_log_retention,
         },
         "waf_body_scan_max_inflight_bytes": {
@@ -923,31 +832,30 @@ pub(crate) async fn update_settings_as(
                 "health_max_concurrent_probes must be in {HEALTH_MAX_CONCURRENT_PROBES_MIN}..={HEALTH_MAX_CONCURRENT_PROBES_MAX}"
             ),
         )?;
-        // NOTE: bound drift - cert thresholds have no upper bound. The
-        // warning > critical rule is `validate_cross_fields`'.
-        apply_min_i32(
+        // The warning > critical rule is `validate_cross_fields`'.
+        apply_ranged_i32(
             body.cert_warning_days,
             &mut settings.cert_warning_days,
-            CERT_WARNING_DAYS_MIN,
-            "cert_warning_days",
+            CERT_WARNING_DAYS_MIN..=CERT_WARNING_DAYS_MAX,
+            &format!("cert_warning_days must be in {CERT_WARNING_DAYS_MIN}..={CERT_WARNING_DAYS_MAX}"),
         )?;
-        apply_min_i32(
+        apply_ranged_i32(
             body.cert_critical_days,
             &mut settings.cert_critical_days,
-            CERT_CRITICAL_DAYS_MIN,
-            "cert_critical_days",
+            CERT_CRITICAL_DAYS_MIN..=CERT_CRITICAL_DAYS_MAX,
+            &format!("cert_critical_days must be in {CERT_CRITICAL_DAYS_MIN}..={CERT_CRITICAL_DAYS_MAX}"),
         )?;
-        apply_min_i32(
+        apply_ranged_i32(
             body.max_global_connections,
             &mut settings.max_global_connections,
-            MAX_GLOBAL_CONNECTIONS_MIN,
-            "max_global_connections",
+            MAX_GLOBAL_CONNECTIONS_MIN..=MAX_GLOBAL_CONNECTIONS_MAX,
+            &format!("max_global_connections must be in {MAX_GLOBAL_CONNECTIONS_MIN}..={MAX_GLOBAL_CONNECTIONS_MAX}"),
         )?;
-        apply_min_i32(
+        apply_ranged_i32(
             body.flood_threshold_rps,
             &mut settings.flood_threshold_rps,
-            FLOOD_THRESHOLD_RPS_MIN,
-            "flood_threshold_rps",
+            FLOOD_THRESHOLD_RPS_MIN..=FLOOD_THRESHOLD_RPS_MAX,
+            &format!("flood_threshold_rps must be in {FLOOD_THRESHOLD_RPS_MIN}..={FLOOD_THRESHOLD_RPS_MAX}"),
         )?;
         // Story 8.10 AC #2. `0` is accepted and means "auto"
         // (`flood_threshold_rps / 2`), resolved at enforcement time.
@@ -1046,11 +954,11 @@ pub(crate) async fn update_settings_as(
             MIRROR_MAX_CONCURRENT_MIN..=MIRROR_MAX_CONCURRENT_MAX,
             "mirror_max_concurrent_global",
         )?;
-        apply_min_i32(
+        apply_ranged_i32(
             body.waf_ban_threshold,
             &mut settings.waf_ban_threshold,
-            WAF_BAN_THRESHOLD_MIN,
-            "waf_ban_threshold",
+            WAF_BAN_THRESHOLD_MIN..=WAF_BAN_THRESHOLD_MAX,
+            &format!("waf_ban_threshold must be in {WAF_BAN_THRESHOLD_MIN}..={WAF_BAN_THRESHOLD_MAX}"),
         )?;
         // NOTE: bound drift - 0 accepted (zero-duration ban), while the
         // interval fields above require >= 1.
@@ -1062,23 +970,23 @@ pub(crate) async fn update_settings_as(
                 "waf_ban_duration_s must be in {WAF_BAN_DURATION_S_MIN}..={WAF_BAN_DURATION_S_MAX} (30 days)"
             ),
         )?;
-        apply_min_i64(
+        apply_ranged_i64(
             body.access_log_retention,
             &mut settings.access_log_retention,
-            ACCESS_LOG_RETENTION_MIN,
-            "access_log_retention",
+            ACCESS_LOG_RETENTION_MIN..=ACCESS_LOG_RETENTION_MAX,
+            &format!("access_log_retention must be in {ACCESS_LOG_RETENTION_MIN}..={ACCESS_LOG_RETENTION_MAX}"),
         )?;
-        apply_min_i64(
+        apply_ranged_i64(
             body.waf_event_retention,
             &mut settings.waf_event_retention,
-            WAF_EVENT_RETENTION_MIN,
-            "waf_event_retention",
+            WAF_EVENT_RETENTION_MIN..=WAF_EVENT_RETENTION_MAX,
+            &format!("waf_event_retention must be in {WAF_EVENT_RETENTION_MIN}..={WAF_EVENT_RETENTION_MAX}"),
         )?;
-        apply_min_i64(
+        apply_ranged_i64(
             body.stream_access_log_retention,
             &mut settings.stream_access_log_retention,
-            STREAM_ACCESS_LOG_RETENTION_MIN,
-            "stream_access_log_retention",
+            STREAM_ACCESS_LOG_RETENTION_MIN..=STREAM_ACCESS_LOG_RETENTION_MAX,
+            &format!("stream_access_log_retention must be in {STREAM_ACCESS_LOG_RETENTION_MIN}..={STREAM_ACCESS_LOG_RETENTION_MAX}"),
         )?;
         // Story 10.6 AC #7. Not a secret and not masked: the budget is
         // a capacity figure an operator has to be able to read back to
@@ -1323,6 +1231,26 @@ pub(crate) async fn update_settings_as(
         settings
             .validate_proxy_protocol()
             .map_err(ApiError::BadRequest)?;
+        // Refused whether or not log export is on, so a stored config
+        // cannot hold a combination that breaks the day it is enabled.
+        lorica_config::validation::settings::validate_otlp_logs_transport(&settings).map_err(ApiError::BadRequest)?;
+        // A custom preset removed or renamed while a route still names
+        // it would strip that route's security headers without a word.
+        if settings.custom_security_presets != before.custom_security_presets {
+            let routes = store.list_routes()?;
+            let stranded = lorica_config::validation::route::routes_losing_their_preset(
+                &routes,
+                &before.custom_security_presets,
+                &settings.custom_security_presets,
+            );
+            if let Some(route) = stranded.first() {
+                return Err(ApiError::Conflict(format!(
+                    "custom_security_presets: route {} ({}) uses the security header preset \
+                     `{}`; point it at another preset first",
+                    route.hostname, route.id, route.security_headers
+                )));
+            }
+        }
         // Story 9.8 QA: validate syslog TLS material by building the
         // exact connector the sink will use, so a bad pasted PEM is a
         // 400 here instead of a permanently dead sink discovered one
@@ -1429,33 +1357,17 @@ fn apply_plain<T>(value: Option<T>, target: &mut T) {
     }
 }
 
-/// Assign an `i32` field when present, rejecting values below `min`
-/// with `400 "<label> must be >= <min>"`.
-fn apply_min_i32(
-    value: Option<i32>,
-    target: &mut i32,
-    min: i32,
-    label: &str,
-) -> Result<(), ApiError> {
-    if let Some(v) = value {
-        if v < min {
-            return Err(ApiError::BadRequest(format!("{label} must be >= {min}")));
-        }
-        *target = v;
-    }
-    Ok(())
-}
-
-/// `i64` variant of [`apply_min_i32`].
-fn apply_min_i64(
+/// `i64` variant of [`apply_ranged_i32`]. Used by the row-count
+/// retentions, which are `i64` on `GlobalSettings`.
+fn apply_ranged_i64(
     value: Option<i64>,
     target: &mut i64,
-    min: i64,
-    label: &str,
+    range: std::ops::RangeInclusive<i64>,
+    error_msg: &str,
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
-        if v < min {
-            return Err(ApiError::BadRequest(format!("{label} must be >= {min}")));
+        if !range.contains(&v) {
+            return Err(ApiError::BadRequest(error_msg.to_string()));
         }
         *target = v;
     }
@@ -1538,11 +1450,8 @@ fn apply_string_choice(
     label: &str,
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
-        if !valid.contains(&v.as_str()) {
-            return Err(ApiError::BadRequest(format!(
-                "invalid {label}: {v}. Must be one of: {valid:?}"
-            )));
-        }
+        lorica_config::validation::settings::validate_choice(&v, valid, label)
+            .map_err(ApiError::BadRequest)?;
         *target = v;
     }
     Ok(())
@@ -1665,11 +1574,8 @@ fn apply_optional_pem(
         *target = None;
         return Ok(());
     }
-    if !trimmed.contains(&format!("-----BEGIN {block}")) {
-        return Err(ApiError::BadRequest(format!(
-            "{label} must be PEM ({block} block)"
-        )));
-    }
+    lorica_config::validation::settings::validate_pem_marker(trimmed, block, label)
+        .map_err(ApiError::BadRequest)?;
     *target = Some(trimmed.to_string());
     Ok(())
 }
@@ -1690,36 +1596,8 @@ fn apply_syslog_extra_sd(
         *target = None;
         return Ok(());
     }
-    if trimmed.len() > 512 {
-        return Err(ApiError::BadRequest(
-            "syslog_extra_sd too long (max 512 chars)".to_string(),
-        ));
-    }
-    for pair in trimmed.split(',') {
-        let Some((key, val)) = pair.split_once('=') else {
-            return Err(ApiError::BadRequest(format!(
-                "syslog_extra_sd entries must be key=value (got {pair:?})"
-            )));
-        };
-        let key = key.trim();
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_graphic() && c != '=' && c != ']' && c != '"')
-        {
-            return Err(ApiError::BadRequest(format!(
-                "syslog_extra_sd key {key:?} must be printable ASCII without '=', ']' or '\"'"
-            )));
-        }
-        // Control characters in a value would split the message on
-        // LF-framed collectors (the encoder also sanitizes them, but
-        // rejecting here surfaces the mistake to the operator).
-        if val.chars().any(char::is_control) {
-            return Err(ApiError::BadRequest(format!(
-                "syslog_extra_sd value for key {key:?} must not contain control characters"
-            )));
-        }
-    }
+    lorica_config::validation::settings::validate_syslog_extra_sd(trimmed)
+        .map_err(ApiError::BadRequest)?;
     *target = Some(trimmed.to_string());
     Ok(())
 }
@@ -1729,11 +1607,8 @@ fn apply_syslog_extra_sd(
 /// (<= 0o777)"`.
 fn apply_mode_u32(value: Option<u32>, target: &mut u32, label: &str) -> Result<(), ApiError> {
     if let Some(mode) = value {
-        if mode > 0o777 {
-            return Err(ApiError::BadRequest(format!(
-                "{label} must fit in 9 permission bits (<= 0o777)"
-            )));
-        }
+        lorica_config::validation::settings::validate_mode(mode, label)
+            .map_err(ApiError::BadRequest)?;
         *target = mode;
     }
     Ok(())
@@ -1756,24 +1631,8 @@ fn apply_optional_abs_path(
         *target = None;
         return Ok(());
     }
-    if !trimmed.starts_with('/') {
-        return Err(ApiError::BadRequest(format!(
-            "{label} must be an absolute path (starting with '/')"
-        )));
-    }
-    if trimmed.len() > 4096 {
-        return Err(ApiError::BadRequest(format!(
-            "{label} too long (> 4096 chars)"
-        )));
-    }
-    // Reject path traversal components. The path is operator-
-    // supplied via the authenticated API, but defence-in-depth
-    // prevents accidentally writing outside /var/lib/lorica.
-    if trimmed.contains("/../") || trimmed.ends_with("/..") {
-        return Err(ApiError::BadRequest(format!(
-            "{label} must not contain path traversal (../)"
-        )));
-    }
+    lorica_config::validation::settings::validate_abs_path(trimmed, label)
+        .map_err(ApiError::BadRequest)?;
     *target = Some(trimmed.to_string());
     Ok(())
 }
@@ -1784,13 +1643,8 @@ fn apply_sla_purge_schedule(value: Option<String>, target: &mut String) -> Resul
     let Some(schedule) = value else {
         return Ok(());
     };
-    let valid = matches!(schedule.as_str(), "first_of_month" | "daily")
-        || schedule.parse::<i32>().is_ok_and(|d| (1..=28).contains(&d));
-    if !valid {
-        return Err(ApiError::BadRequest(
-            "sla_purge_schedule must be 'first_of_month', 'daily', or a day number (1-28)".into(),
-        ));
-    }
+    lorica_config::validation::settings::validate_sla_purge_schedule(&schedule)
+        .map_err(ApiError::BadRequest)?;
     *target = schedule;
     Ok(())
 }
@@ -1809,33 +1663,12 @@ fn apply_otlp_endpoint(value: Option<String>, target: &mut Option<String>) -> Re
         *target = None;
         return Ok(());
     }
-    // Validate scheme + host to reject malformed input.
-    // RFC-1918 / loopback targets are NOT blocked because
-    // internal collectors (docker-compose, k8s sidecar) are
-    // the primary deployment pattern and the API is auth-gated.
-    let is_https = trimmed.starts_with("https://");
-    let is_http = trimmed.starts_with("http://");
-    if !is_http && !is_https {
-        return Err(ApiError::BadRequest(
-            "otlp_endpoint must start with http:// or https://".into(),
-        ));
-    }
-    let after_scheme = if is_https {
-        &trimmed[8..]
-    } else {
-        &trimmed[7..]
-    };
-    if after_scheme.is_empty() || after_scheme.starts_with('/') || after_scheme.starts_with(':') {
-        return Err(ApiError::BadRequest(
-            "otlp_endpoint must contain a hostname after the scheme".into(),
-        ));
-    }
-    if trimmed.len() > 2048 {
-        return Err(ApiError::BadRequest(
-            "otlp_endpoint too long (> 2048 chars)".into(),
-        ));
-    }
-    if is_http {
+    // RFC-1918 and loopback targets are not blocked: internal collectors
+    // (docker-compose, a k8s sidecar) are the primary deployment pattern
+    // and the API is auth-gated.
+    lorica_config::validation::settings::validate_otlp_endpoint(trimmed)
+        .map_err(ApiError::BadRequest)?;
+    if trimmed.starts_with("http://") {
         tracing::warn!(
             endpoint = %trimmed,
             "OTLP endpoint uses plaintext HTTP; trace data \
@@ -1854,16 +1687,8 @@ fn apply_otlp_service_name(value: Option<String>, target: &mut String) -> Result
         return Ok(());
     };
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 {
-        return Err(ApiError::BadRequest(
-            "otlp_service_name must be 1-256 characters".into(),
-        ));
-    }
-    if trimmed.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
-        return Err(ApiError::BadRequest(
-            "otlp_service_name must not contain control characters".into(),
-        ));
-    }
+    lorica_config::validation::settings::validate_otlp_service_name(trimmed)
+        .map_err(ApiError::BadRequest)?;
     *target = trimmed.to_string();
     Ok(())
 }
@@ -1874,11 +1699,8 @@ fn apply_otlp_sampling_ratio(value: Option<f64>, target: &mut f64) -> Result<(),
     let Some(ratio) = value else {
         return Ok(());
     };
-    if !(0.0..=1.0).contains(&ratio) || !ratio.is_finite() {
-        return Err(ApiError::BadRequest(
-            "otlp_sampling_ratio must be a finite number in 0.0..=1.0".into(),
-        ));
-    }
+    lorica_config::validation::settings::validate_otlp_sampling_ratio(ratio)
+        .map_err(ApiError::BadRequest)?;
     *target = ratio;
     Ok(())
 }
@@ -3264,5 +3086,192 @@ mod tests {
         )
         .await;
         assert_eq!(listed["preferences"], serde_json::json!([]));
+    }
+
+    /// `exported` with the setting `key` written as `value` in its
+    /// `[global_settings]` table, and without the `[[users]]` tables,
+    /// whose redacted hashes the import refuses (a file listing no user
+    /// leaves the accounts as they are).
+    fn with_setting(exported: &str, key: &str, value: i64) -> String {
+        let mut file = String::new();
+        let mut section = String::new();
+        for line in exported.lines() {
+            if line.starts_with('[') {
+                section = line.trim_matches(|c| c == '[' || c == ']').to_string();
+            }
+            let replaced = section == "global_settings" && line.starts_with(&format!("{key} = "));
+            if section != "users" && !replaced {
+                file.push_str(line);
+                file.push('\n');
+            }
+            if line == "[global_settings]" {
+                file.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+        file
+    }
+
+    #[tokio::test]
+    async fn the_schema_the_api_and_the_import_hold_every_setting_to_the_same_bounds() {
+        use crate::middleware::rate_limit::RateLimiter;
+        use lorica_config::validation::settings::{SettingBound, SETTING_BOUNDS};
+
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let exported =
+            lorica_config::export::export_to_toml(&*state.store.lock().await).expect("export");
+        let accepted = send(
+            &state,
+            &sessions,
+            &RateLimiter::new(),
+            "POST",
+            "/api/v1/config/import",
+            &admin,
+            Some(serde_json::json!({
+                "toml_content": with_setting(&exported, SETTING_BOUNDS[0].key, SETTING_BOUNDS[0].min),
+            })),
+        )
+        .await;
+        assert_eq!(
+            accepted.status(),
+            StatusCode::OK,
+            "the file as exported imports"
+        );
+        let schema = super::settings_schema();
+        for SettingBound { key, min, max } in SETTING_BOUNDS {
+            assert_eq!(schema[key]["min"].as_i64(), Some(*min), "{key}");
+            assert_eq!(schema[key]["max"].as_i64(), Some(*max), "{key}");
+
+            let mut refused = vec![max + 1];
+            if *min > 0 {
+                refused.push(min - 1);
+            }
+            for value in refused {
+                // Each write on a budget of its own: the sweep would
+                // exhaust the settings and import rate limits.
+                let written = send(
+                    &state,
+                    &sessions,
+                    &RateLimiter::new(),
+                    "PUT",
+                    "/api/v1/settings",
+                    &admin,
+                    Some(serde_json::json!({ *key: value })),
+                )
+                .await;
+                assert!(written.status().is_client_error(), "PUT {key}={value}");
+                let imported = send(
+                    &state,
+                    &sessions,
+                    &RateLimiter::new(),
+                    "POST",
+                    "/api/v1/config/import",
+                    &admin,
+                    Some(serde_json::json!({
+                        "toml_content": with_setting(&exported, key, value),
+                    })),
+                )
+                .await;
+                assert_eq!(
+                    imported.status(),
+                    StatusCode::BAD_REQUEST,
+                    "import {key}={value}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_otlp_logs_header_over_grpc_is_refused_whether_or_not_export_is_on() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        for enabled in [false, true] {
+            let answer = send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(serde_json::json!({
+                    "otlp_protocol": "grpc",
+                    "otlp_logs_auth_header": "Bearer t",
+                    "otlp_logs_enabled": enabled,
+                })),
+            )
+            .await;
+            assert_eq!(
+                answer.status(),
+                StatusCode::BAD_REQUEST,
+                "enabled={enabled}"
+            );
+        }
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            "/api/v1/settings",
+            &admin,
+            Some(serde_json::json!({
+                "otlp_protocol": "http-proto",
+                "otlp_logs_auth_header": "Bearer t",
+            })),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_custom_preset_a_route_uses_cannot_be_removed_or_renamed() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let presets = |name: &str| {
+            serde_json::json!({
+                "custom_security_presets": [{ "name": name, "headers": { "X-House": "1" } }],
+            })
+        };
+        let put = |body: serde_json::Value| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move {
+                send(
+                    state,
+                    sessions,
+                    limiter,
+                    "PUT",
+                    "/api/v1/settings",
+                    admin,
+                    Some(body),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(put(presets("house")).await, StatusCode::OK);
+        let created = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/routes",
+            &admin,
+            Some(serde_json::json!({
+                "hostname": "app.example.com",
+                "security_headers": "house",
+            })),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        assert_eq!(put(presets("renamed")).await, StatusCode::CONFLICT);
+        assert_eq!(
+            put(serde_json::json!({ "custom_security_presets": [] })).await,
+            StatusCode::CONFLICT
+        );
+        // Editing the headers of the preset a route uses is not a removal.
+        let edited = serde_json::json!({
+            "custom_security_presets": [{ "name": "house", "headers": { "X-House": "2" } }],
+        });
+        assert_eq!(put(edited).await, StatusCode::OK);
     }
 }

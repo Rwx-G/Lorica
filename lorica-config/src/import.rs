@@ -146,10 +146,18 @@ fn validate_structure(data: &ImportData) -> Result<()> {
         route.validate_compression().map_err(refused)?;
     }
 
+    validate_settings(data)?;
     validate_routes(data)?;
     validate_backend_health_checks(data)?;
     validate_users(data)?;
     validate_streams(data)
+}
+
+/// The settings document held to the rules `PUT /api/v1/settings`
+/// applies ([`crate::validation::settings::validate_settings`]).
+fn validate_settings(data: &ImportData) -> Result<()> {
+    crate::validation::settings::validate_settings(&data.global_settings)
+        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))
 }
 
 /// Refuse a file whose users hold no enabled super admin, the rule the
@@ -336,26 +344,8 @@ fn validate(data: &ImportData) -> Result<()> {
         ));
     }
 
-    // Refuse a malformed address entry before it reaches the store.
-    // The management API has always refused one; an import wrote
-    // `global_settings` verbatim, so a typo in `connection_allow_cidrs`
-    // parsed to an EMPTY allow list at reload, which the connection
-    // filter reads as default-allow: the TCP allowlist silently stopped
-    // filtering, with one WARN as the only trace (backlog #88).
-    data.global_settings
-        .validate_cidr_lists()
-        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))?;
-    // Story 12.8: the PROXY protocol trust list and the listener modes
-    // are refused here on the same terms as at the management API.
-    data.global_settings
-        .validate_proxy_protocol()
-        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))?;
-    // The password policy is refused here on the bounds the management
-    // API publishes, so a hand-edited file cannot set a minimum no
-    // password can meet, or none worth the name.
-    data.global_settings
-        .validate_password_policy()
-        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))?;
+    // The settings document (address lists included, backlog #88) is
+    // held to the API's rules by `validate_structure`.
 
     // Validate certificate references in routes
     for route in &data.routes {
@@ -402,10 +392,12 @@ fn validate(data: &ImportData) -> Result<()> {
 /// Backends, links and streams are written through the store's
 /// unchecked writers (Story 12.1, D-6): the attachment rule is checked
 /// once on the whole file. [`parse_toml`] already checked it, the
-/// routes' write rules, the users and the backends' health checks; all
-/// are checked again here, before any write, so a caller holding an
-/// [`ImportData`] built any other way cannot skip them.
+/// settings' and routes' write rules, the users and the backends'
+/// health checks; all are checked again here, before any write, so a
+/// caller holding an [`ImportData`] built any other way cannot skip
+/// them.
 pub fn import_to_store(store: &ConfigStore, data: &ImportData) -> Result<Vec<String>> {
+    validate_settings(data)?;
     validate_routes(data)?;
     validate_backend_health_checks(data)?;
     validate_users(data)?;

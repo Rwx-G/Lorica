@@ -5,3 +5,4 @@
 //! the field.
 
 pub mod route;
+pub mod settings;
