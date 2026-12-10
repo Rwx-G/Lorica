@@ -261,6 +261,34 @@ describe('RoutingTab AD CS template (D17)', () => {
   });
 });
 
+describe('RoutingTab evaluation order wording', () => {
+  // The proxy lets a matching path rule's backends replace the pool a
+  // header rule picked, and runs the splits when a matching header rule
+  // lists no backend (`proxy_wiring/filters.rs`).
+  it('does not claim a header rule overrides every later routing step', async () => {
+    await rendered(routeForm());
+    const text = document.body.textContent ?? '';
+    for (const claim of ['short-circuits everything else', 'overrides every other', 'always win']) {
+      expect(text, claim).not.toContain(claim);
+    }
+    expect(screen.getByTestId('canary-intro')).toHaveTextContent('one that lists none leaves it to them');
+  });
+
+  it('says Save refuses splits over 100% rather than clamping them', async () => {
+    await rendered(
+      routeForm({
+        traffic_splits: [
+          { name: 'a', weight_percent: 60, backend_ids: ['b1'] },
+          { name: 'b', weight_percent: 50, backend_ids: ['b1'] },
+        ],
+      }),
+    );
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('Save refuses it');
+    expect(text).not.toContain('clamped');
+  });
+});
+
 describe('RoutingTab header rules', () => {
   it('flags a rule with a value but no header name, which Save refuses', async () => {
     served();

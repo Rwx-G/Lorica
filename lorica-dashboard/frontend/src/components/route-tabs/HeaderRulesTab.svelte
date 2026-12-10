@@ -128,7 +128,8 @@
     <div class="empty-state">
       No header rules configured. Header rules route traffic to specific backend groups
       based on a request header value (e.g. X-Version: beta for A/B testing, X-Tenant for
-      multi-tenant isolation). Evaluated before path rules; first match wins.
+      multi-tenant isolation). Evaluated before traffic splits and path rules; the
+      first matching rule decides, and a path rule's own backends still replace its pool.
     </div>
   {:else}
     {#each form.header_rules as rule, index (index)}

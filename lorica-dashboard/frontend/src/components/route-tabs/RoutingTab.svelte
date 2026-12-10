@@ -329,10 +329,10 @@
   <section class="subsection">
     <SubsectionHeader
       title="Header-based routes"
-      description="Route by request header value (exact / prefix / regex) to alternate backend pools. First to evaluate; overrides every other routing decision below."
+      description="Route by request header value (exact / prefix / regex) to alternate backend pools. A matching rule's backends skip the traffic splits; a path rule's own backends still replace them."
       accent="purple"
       order={1}
-      orderLabel="Evaluated 1st. First match wins and short-circuits everything else."
+      orderLabel="Evaluated 1st. The first matching rule decides; one with no backend leaves the request to the traffic splits."
       onhelp={() => { activeHelp = 'section:header_rules'; }}
     />
     <div class="subsection-body subsection-body-panel">
@@ -438,8 +438,12 @@
   <HelpModal title="Header-based routes" onclose={() => { activeHelp = null; }}>
     <p>
       Route a request to an alternate backend pool when a specific header
-      matches a rule. First match wins; evaluated <strong>before</strong>
-      traffic splits and path-based overrides.
+      matches a rule. Rules are evaluated <strong>before</strong> traffic
+      splits and path-based overrides, and the first matching rule decides.
+      A rule with backends sets the pool and the traffic splits are
+      skipped; a rule with no backend leaves the request to the splits. A
+      matching path rule with its own backends replaces the pool either
+      way.
     </p>
     <p>Match types:</p>
     <ul>
@@ -461,8 +465,8 @@
     <p>
       Per-path overrides that apply after the backend pool is selected
       (by default / header-rule / traffic-split) and before the upstream
-      call. Each rule declares a path match (prefix or exact) and any
-      subset of these overrides:
+      call; a rule's own backends replace that pool. Each rule declares a
+      path match (prefix or exact) and any subset of these overrides:
     </p>
     <ul>
       <li><strong>Backend override</strong> - send matching requests to a

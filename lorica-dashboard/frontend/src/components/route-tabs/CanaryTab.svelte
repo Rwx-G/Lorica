@@ -120,11 +120,13 @@
     {#if isImported('traffic_splits')}<span class="imported-badge">imported</span>{/if}
   </div>
 
-  <div class="intro">
+  <div class="intro" data-testid="canary-intro">
     Divert a percentage of traffic to alternate backend groups. Assignment is
     sticky by client IP (per-route), so the same user stays on the same
-    version across requests. Header rules always win over splits; path rules
-    still override after splits. Cumulative weight must not exceed 100%.
+    version across requests. A matching header rule that lists backends
+    takes the request out of the splits; one that lists none leaves it to
+    them. A matching path rule with its own backends replaces the pool a
+    split picked. Cumulative weight must not exceed 100%.
   </div>
 
   {#if form.traffic_splits.length === 0}
@@ -138,7 +140,7 @@
       <span class="dot"></span>
       <span>Default backends: <strong>{defaultWeight}%</strong></span>
       {#if totalWeight > 100}
-        <span class="warn">(&gt; 100% - the last splits will be clamped)</span>
+        <span class="warn">(over 100%: Save refuses it, lower a weight)</span>
       {/if}
     </div>
 
