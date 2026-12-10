@@ -4469,7 +4469,7 @@ async fn test_notification_crud() {
     let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
     let body = serde_json::json!({
         "channel": "email",
-        "config": "{\"smtp_host\": \"mail.example.com\"}",
+        "config": "{\"smtp_host\": \"mail.example.com\", \"from_address\": \"lorica@example.com\", \"to_address\": \"ops@example.com\"}",
         "alert_types": ["backend_down", "cert_expiring"]
     });
 
@@ -4523,7 +4523,7 @@ async fn test_notification_crud() {
         "channel": "webhook",
         "enabled": false,
         "config": "{\"url\": \"https://hooks.example.com\"}",
-        "alert_types": ["health_change"]
+        "alert_types": ["backend_down"]
     });
 
     let req = Request::builder()
@@ -5869,31 +5869,21 @@ async fn test_test_notification_email_missing_smtp_host_returns_400() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
-    // Create a notification without smtp_host
-    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
-    let body = serde_json::json!({
-        "channel": "email",
-        "config": r#"{"recipient":"test@test.com"}"#,
-        "alert_types": ["cert_expiry"]
-    });
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/notifications")
-        .header("Content-Type", "application/json")
-        .header("Cookie", &cookie)
-        .body(Body::from(
-            serde_json::to_string(&body).expect("test setup"),
-        ))
-        .expect("test setup");
-
-    let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let resp_body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("test setup");
-    let json: serde_json::Value = serde_json::from_slice(&resp_body).expect("test setup");
-    let notif_id = json["data"]["id"].as_str().expect("test setup").to_string();
+    // A row stored before channel configs were validated at save: the
+    // API now refuses to create it, so it is seeded through the store.
+    let notif_id = lorica_config::store::new_id();
+    {
+        let store = state.store.lock().await;
+        store
+            .create_notification_config(&lorica_config::models::NotificationConfig {
+                id: notif_id.clone(),
+                channel: lorica_config::models::NotificationChannel::Email,
+                enabled: true,
+                config: r#"{"recipient":"test@test.com"}"#.to_string(),
+                alert_types: vec!["cert_expiring".to_string()],
+            })
+            .expect("test setup");
+    }
 
     // Test it - should fail
     let router = app(state, session_store, rate_limiter);
@@ -5913,30 +5903,21 @@ async fn test_test_notification_webhook_missing_url_returns_400() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
-    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
-    let body = serde_json::json!({
-        "channel": "webhook",
-        "config": r#"{"method":"POST"}"#,
-        "alert_types": ["backend_down"]
-    });
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/notifications")
-        .header("Content-Type", "application/json")
-        .header("Cookie", &cookie)
-        .body(Body::from(
-            serde_json::to_string(&body).expect("test setup"),
-        ))
-        .expect("test setup");
-
-    let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let resp_body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("test setup");
-    let json: serde_json::Value = serde_json::from_slice(&resp_body).expect("test setup");
-    let notif_id = json["data"]["id"].as_str().expect("test setup").to_string();
+    // A row stored before channel configs were validated at save: the
+    // API now refuses to create it, so it is seeded through the store.
+    let notif_id = lorica_config::store::new_id();
+    {
+        let store = state.store.lock().await;
+        store
+            .create_notification_config(&lorica_config::models::NotificationConfig {
+                id: notif_id.clone(),
+                channel: lorica_config::models::NotificationChannel::Webhook,
+                enabled: true,
+                config: r#"{"method":"POST"}"#.to_string(),
+                alert_types: vec!["backend_down".to_string()],
+            })
+            .expect("test setup");
+    }
 
     let router = app(state, session_store, rate_limiter);
     let req = Request::builder()
@@ -8232,9 +8213,9 @@ async fn test_settings_schema_endpoint_shape() {
     assert_eq!(schema["header_timeout_s"]["max"], 3600);
     assert_eq!(schema["header_timeout_s"]["default"], 10);
 
-    // Min-only field: no `max` key (server enforces no ceiling).
+    // The ceiling the API enforces is the one the schema publishes.
     assert_eq!(schema["cert_warning_days"]["min"], 1);
-    assert!(schema["cert_warning_days"].get("max").is_none());
+    assert_eq!(schema["cert_warning_days"]["max"], 3650);
 
     // Enum sourced from the SpoofedFallback model (lowercase serde).
     assert_eq!(
