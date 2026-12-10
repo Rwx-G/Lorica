@@ -104,12 +104,12 @@ impl ConfigStore {
                     })?;
                 }
                 "flood_strict_rps" => {
-                    settings.flood_strict_rps = value.parse().unwrap_or(0);
+                    settings.flood_strict_rps =
+                        parsed_or_default(&key, &value, settings.flood_strict_rps);
                 }
                 "header_timeout_s" => {
-                    settings.header_timeout_s = value
-                        .parse()
-                        .unwrap_or(crate::models::DEFAULT_HEADER_TIMEOUT_S);
+                    settings.header_timeout_s =
+                        parsed_or_default(&key, &value, settings.header_timeout_s);
                 }
                 "downstream_idle_timeout_s" => {
                     settings.downstream_idle_timeout_s = value.parse().map_err(|e| {
@@ -305,38 +305,41 @@ impl ConfigStore {
                     settings.cert_export_owner_uid = if value.is_empty() {
                         None
                     } else {
-                        value.parse().ok()
+                        parsed_or_unset(&key, &value)
                     };
                 }
                 "cert_export_group_gid" => {
                     settings.cert_export_group_gid = if value.is_empty() {
                         None
                     } else {
-                        value.parse().ok()
+                        parsed_or_unset(&key, &value)
                     };
                 }
                 "cert_export_file_mode" => {
-                    settings.cert_export_file_mode = value.parse().unwrap_or(0o640);
+                    settings.cert_export_file_mode =
+                        parsed_or_default(&key, &value, settings.cert_export_file_mode);
                 }
                 "cert_export_dir_mode" => {
-                    settings.cert_export_dir_mode = value.parse().unwrap_or(0o750);
+                    settings.cert_export_dir_mode =
+                        parsed_or_default(&key, &value, settings.cert_export_dir_mode);
                 }
                 "health_max_concurrent_probes" => {
-                    settings.health_max_concurrent_probes = value.parse().unwrap_or(32);
+                    settings.health_max_concurrent_probes =
+                        parsed_or_default(&key, &value, settings.health_max_concurrent_probes);
                 }
                 "ai_bot_treat_spoofed_as" => {
                     // Story 8.2 AC #3. Lowercase serde tag matching
-                    // SpoofedFallback's `rename_all = "lowercase"`.
-                    // Unrecognised value silently degrades to the
-                    // default (Deny) - the API boundary already
-                    // validates via serde-derive parsing on
-                    // update_settings, so a foreign value at this
-                    // point indicates a hand-edited DB row.
+                    // SpoofedFallback's `rename_all = "lowercase"`. The
+                    // API refuses any other value, so a foreign one is a
+                    // hand-edited row: it reads as the default (Deny).
                     settings.ai_bot_treat_spoofed_as = match value.as_str() {
                         "deny" => SpoofedFallback::Deny,
                         "log" => SpoofedFallback::Log,
                         "allow" => SpoofedFallback::Allow,
-                        _ => SpoofedFallback::default(),
+                        _ => {
+                            unparsed_setting(&key, &value);
+                            SpoofedFallback::default()
+                        }
                     };
                 }
                 "ai_bot_inject_headers" => {
@@ -347,32 +350,38 @@ impl ConfigStore {
                         if value.is_empty() { None } else { Some(value) };
                 }
                 "password_min_length" => {
-                    settings.password_min_length = value.parse().unwrap_or(14);
+                    settings.password_min_length =
+                        parsed_or_default(&key, &value, settings.password_min_length);
                 }
                 "password_require_complexity" => {
                     settings.password_require_complexity = value == "true" || value == "1";
                 }
                 "audit_log_retention_days" => {
-                    settings.audit_log_retention_days = value.parse().unwrap_or(90);
+                    settings.audit_log_retention_days =
+                        parsed_or_default(&key, &value, settings.audit_log_retention_days);
                 }
                 "connection_limits_per_ip" => {
                     settings.connection_limits_per_ip = if value.is_empty() {
                         None
                     } else {
-                        value.parse().ok().filter(|v| *v > 0)
+                        parsed_or_unset(&key, &value).filter(|v| *v > 0)
                     };
                 }
                 "bot_stash_max_entries" => {
-                    settings.bot_stash_max_entries = value.parse().unwrap_or(10_000);
+                    settings.bot_stash_max_entries =
+                        parsed_or_default(&key, &value, settings.bot_stash_max_entries);
                 }
                 "bot_stash_per_prefix_max" => {
-                    settings.bot_stash_per_prefix_max = value.parse().unwrap_or(100);
+                    settings.bot_stash_per_prefix_max =
+                        parsed_or_default(&key, &value, settings.bot_stash_per_prefix_max);
                 }
                 "mirror_max_concurrent_per_route" => {
-                    settings.mirror_max_concurrent_per_route = value.parse().unwrap_or(32);
+                    settings.mirror_max_concurrent_per_route =
+                        parsed_or_default(&key, &value, settings.mirror_max_concurrent_per_route);
                 }
                 "mirror_max_concurrent_global" => {
-                    settings.mirror_max_concurrent_global = value.parse().unwrap_or(4096);
+                    settings.mirror_max_concurrent_global =
+                        parsed_or_default(&key, &value, settings.mirror_max_concurrent_global);
                 }
                 "metrics_require_auth" => {
                     settings.metrics_require_auth = value == "true" || value == "1";
@@ -394,16 +403,20 @@ impl ConfigStore {
                 }
                 "syslog_transport" => settings.syslog_transport = value,
                 "syslog_facility" => {
-                    settings.syslog_facility = value.parse().unwrap_or(16);
+                    settings.syslog_facility =
+                        parsed_or_default(&key, &value, settings.syslog_facility);
                 }
                 "syslog_severity_access" => {
-                    settings.syslog_severity_access = value.parse().unwrap_or(6);
+                    settings.syslog_severity_access =
+                        parsed_or_default(&key, &value, settings.syslog_severity_access);
                 }
                 "syslog_severity_waf" => {
-                    settings.syslog_severity_waf = value.parse().unwrap_or(4);
+                    settings.syslog_severity_waf =
+                        parsed_or_default(&key, &value, settings.syslog_severity_waf);
                 }
                 "syslog_severity_audit" => {
-                    settings.syslog_severity_audit = value.parse().unwrap_or(5);
+                    settings.syslog_severity_audit =
+                        parsed_or_default(&key, &value, settings.syslog_severity_audit);
                 }
                 "syslog_access_enabled" => {
                     settings.syslog_access_enabled = value == "true" || value == "1";
@@ -470,13 +483,8 @@ impl ConfigStore {
                     settings.otlp_logs_stream_enabled = value == "true" || value == "1";
                 }
                 "waf_body_scan_max_inflight_bytes" => {
-                    // A stored value that no longer parses (hand-edited
-                    // database, downgrade) falls back to the shipped
-                    // default rather than to 0, which would read as
-                    // "budget exhausted" and skip every body scan.
-                    settings.waf_body_scan_max_inflight_bytes = value
-                        .parse()
-                        .unwrap_or(settings.waf_body_scan_max_inflight_bytes);
+                    settings.waf_body_scan_max_inflight_bytes =
+                        parsed_or_default(&key, &value, settings.waf_body_scan_max_inflight_bytes);
                 }
                 _ => {}
             }
@@ -914,6 +922,36 @@ impl ConfigStore {
     }
 }
 
+/// `value` parsed, or `default` when it does not parse, with a warning
+/// naming the key: a stored row the API would never have written
+/// (hand-edited database, downgrade) reads as the setting's default
+/// rather than as a value of the code's choosing, and the operator learns
+/// which row to fix.
+fn parsed_or_default<T: std::str::FromStr>(key: &str, value: &str, default: T) -> T {
+    value.parse().unwrap_or_else(|_| {
+        unparsed_setting(key, value);
+        default
+    })
+}
+
+/// `value` parsed, or `None` with the same warning: for an optional
+/// setting, whose default is unset.
+fn parsed_or_unset<T: std::str::FromStr>(key: &str, value: &str) -> Option<T> {
+    value
+        .parse()
+        .inspect_err(|_| unparsed_setting(key, value))
+        .ok()
+}
+
+/// The warning [`parsed_or_default`] and [`parsed_or_unset`] write.
+fn unparsed_setting(key: &str, value: &str) {
+    tracing::warn!(
+        key,
+        value,
+        "stored setting does not parse; it reads as its default"
+    );
+}
+
 #[cfg(test)]
 mod read_only_tests {
     use super::*;
@@ -1109,5 +1147,61 @@ mod stream_settings_tests {
                 "{key}: {err}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod unparsed_value_tests {
+    use super::*;
+
+    /// Every setting that reads from a number, stored as something that
+    /// is not one, reads as its model default or refuses the whole read
+    /// as corrupt; never as a value of the reader's own choosing.
+    #[test]
+    fn a_stored_setting_that_does_not_parse_reads_as_its_default_or_is_refused() {
+        let defaults = serde_json::to_value(GlobalSettings::default()).expect("serialises");
+        let defaults = defaults.as_object().expect("an object");
+        let numeric = defaults
+            .iter()
+            .filter(|(_, value)| value.is_number())
+            .map(|(key, _)| key);
+        let mut checked = 0;
+        for key in numeric {
+            let store = ConfigStore::open_in_memory().expect("in-memory store");
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO global_settings (key, value) VALUES (?1, 'not-a-number')",
+                    params![key],
+                )
+                .expect("raw row");
+            match store.get_global_settings() {
+                Err(ConfigError::Corrupt(_)) => {}
+                Err(other) => panic!("{key}: {other}"),
+                Ok(read) => {
+                    let read = serde_json::to_value(read).expect("serialises");
+                    assert_eq!(read[key], defaults[key], "{key}");
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "the defaults carry numeric settings");
+    }
+
+    #[test]
+    fn an_unparsed_optional_number_reads_as_unset() {
+        let store = ConfigStore::open_in_memory().expect("in-memory store");
+        for key in ["cert_export_owner_uid", "connection_limits_per_ip"] {
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO global_settings (key, value) VALUES (?1, 'x')",
+                    params![key],
+                )
+                .expect("raw row");
+        }
+        let read = store.get_global_settings().expect("settings");
+        assert_eq!(read.cert_export_owner_uid, None);
+        assert_eq!(read.connection_limits_per_ip, None);
     }
 }
