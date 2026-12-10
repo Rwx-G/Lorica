@@ -1,5 +1,6 @@
 import { render, screen, fireEvent, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { HEALTH_PROBE_MIN_INTERVAL_S } from '../lib/health-probe';
 
 import { auth } from '../lib/auth';
 import { api, type BackendResponse, type RouteResponse } from '../lib/api';
@@ -150,6 +151,24 @@ describe('Backends page: the typed health check (Story 12.1 AC #3)', () => {
     expect(screen.getByLabelText('Health Check Interval (s)')).toHaveValue(45);
     await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
     expect(update.mock.calls[0][1].health_check_interval_s).toBe(45);
+  });
+
+  it('says an emptied interval on edit keeps the current one, and that probes have a floor', async () => {
+    // The update leaves an absent interval as stored, so "Default
+    // (Settings)" would promise a reset the server does not make.
+    const slow = backend({ id: 'backend-5', name: 'slow-01', health_check_interval_s: 45 });
+    vi.spyOn(api, 'listBackends').mockResolvedValue({ data: { backends: [slow] } });
+    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: slow });
+    render(Backends);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit slow-01' }));
+    const interval = screen.getByLabelText('Health Check Interval (s)');
+    await fireEvent.input(interval, { target: { value: '' } });
+    expect(interval).toHaveAttribute('placeholder', 'Current value kept');
+    const hint = (interval.parentElement?.textContent ?? '').replace(/\s+/g, ' ');
+    expect(hint).toContain('Empty keeps the current interval.');
+    expect(hint).toContain(`at most every ${HEALTH_PROBE_MIN_INTERVAL_S} s`);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(JSON.parse(JSON.stringify(update.mock.calls[0][1]))).not.toHaveProperty('health_check_interval_s');
   });
 
   it('creates a backend with an HTTP check of the path entered', async () => {

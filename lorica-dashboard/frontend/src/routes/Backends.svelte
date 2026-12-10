@@ -34,6 +34,7 @@
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import AutomationBadge from '../components/AutomationBadge.svelte';
   import { managedDeleteHint, managedEditHint } from '../lib/managed-by';
+  import { HEALTH_PROBE_MIN_INTERVAL_S } from '../lib/health-probe';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
@@ -784,8 +785,12 @@
         </div>
         <div class="form-group">
           <label for="backend-healthcheck-interval">Health Check Interval (s)</label>
-          <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder="Default (Settings)" onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
+          <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder={editingBackend ? 'Current value kept' : 'Default (Settings)'} onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
           {#if hcIntervalError}<span class="field-error">{hcIntervalError}</span>{/if}
+          <span class="hint">
+            {editingBackend ? 'Empty keeps the current interval.' : 'Empty takes the default from Settings.'}
+            Probes run at most every {HEALTH_PROBE_MIN_INTERVAL_S} s, whatever a shorter interval says.
+          </span>
         </div>
       </div>
 

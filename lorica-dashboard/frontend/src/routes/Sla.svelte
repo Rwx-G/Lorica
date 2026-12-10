@@ -57,7 +57,9 @@
   let cfgTargetPct = $state(99.9);
   let cfgMaxLatency = $state(500);
   let cfgStatusMin = $state(200);
-  let cfgStatusMax = $state(399);
+  // Overwritten from the stored config before the dialog opens; 499 is
+  // `SlaConfig::default_for_route`, so the two never read differently.
+  let cfgStatusMax = $state(499);
   let cfgSaving = $state(false);
   let cfgError = $state('');
 
