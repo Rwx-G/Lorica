@@ -205,18 +205,81 @@ pub async fn rebuild_merged_crawlers(store: &Arc<Mutex<ConfigStore>>) {
 /// (audit M-18 - was previously skipping this sequence, so a
 /// fallback-from-two-phase reload left GeoIP / OTel / ASN / bot-secret
 /// state frozen even though the proxy config swap completed).
+///
+/// The members are [`ReloadMember::ALL`], applied in that order. A
+/// process boot that cannot run the whole bundle (a worker's, see
+/// `startup::worker`) decides per member how it installs it, so a new
+/// member does not compile until each boot has made that decision.
 pub async fn apply_per_process_reload_state(store: &Arc<Mutex<ConfigStore>>) {
-    apply_log_level_from_store(store).await;
-    apply_otel_settings_from_store(store).await;
-    apply_geoip_settings_from_store(store).await;
-    apply_asn_settings_from_store(store).await;
-    apply_bot_secret_from_store(store).await;
-    rebuild_merged_crawlers(store).await;
-    apply_log_sinks_from_store(store).await;
-    apply_automation_allowlist_from_store(store).await;
-    apply_route_sla_configs_from_store(store).await;
-    apply_stream_sla_configs_from_store(store).await;
-    apply_waf_state_from_store(store).await;
+    for member in ReloadMember::ALL {
+        member.apply(store).await;
+    }
+}
+
+/// Declares [`ReloadMember`] and its `ALL` from one list, so a variant
+/// cannot exist without being applied by the bundle.
+macro_rules! reload_members {
+    ($($(#[$doc:meta])* $variant:ident,)+) => {
+        /// One piece of per-process state derived from the store,
+        /// re-applied by [`apply_per_process_reload_state`] on every
+        /// reload.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ReloadMember {
+            $($(#[$doc])* $variant,)+
+        }
+
+        impl ReloadMember {
+            /// Every member, in the order the bundle applies them.
+            pub const ALL: &'static [ReloadMember] = &[$(ReloadMember::$variant,)+];
+        }
+    };
+}
+
+reload_members! {
+    /// `GlobalSettings.log_level` on this process's log filter.
+    LogLevel,
+    /// The OTel exporter.
+    Otel,
+    /// The GeoIP database and its updater task.
+    GeoIp,
+    /// The ASN database and its updater task.
+    Asn,
+    /// The bot-protection HMAC secret.
+    BotSecret,
+    /// The merged AI-crawler registry.
+    MergedCrawlers,
+    /// The log-export sinks.
+    LogSinks,
+    /// The automation listener's source allowlist.
+    AutomationAllowlist,
+    /// The registered route SLA collector's targets.
+    RouteSlaConfigs,
+    /// The registered stream SLA collector's targets.
+    StreamSlaConfigs,
+    /// The registered WAF engine's rule toggles, custom rules and
+    /// blocklist flag.
+    WafState,
+}
+
+impl ReloadMember {
+    /// Re-derive this member from the store and install it in this
+    /// process. Idempotent: each member dedups against what it last
+    /// installed.
+    pub async fn apply(self, store: &Arc<Mutex<ConfigStore>>) {
+        match self {
+            ReloadMember::LogLevel => apply_log_level_from_store(store).await,
+            ReloadMember::Otel => apply_otel_settings_from_store(store).await,
+            ReloadMember::GeoIp => apply_geoip_settings_from_store(store).await,
+            ReloadMember::Asn => apply_asn_settings_from_store(store).await,
+            ReloadMember::BotSecret => apply_bot_secret_from_store(store).await,
+            ReloadMember::MergedCrawlers => rebuild_merged_crawlers(store).await,
+            ReloadMember::LogSinks => apply_log_sinks_from_store(store).await,
+            ReloadMember::AutomationAllowlist => apply_automation_allowlist_from_store(store).await,
+            ReloadMember::RouteSlaConfigs => apply_route_sla_configs_from_store(store).await,
+            ReloadMember::StreamSlaConfigs => apply_stream_sla_configs_from_store(store).await,
+            ReloadMember::WafState => apply_waf_state_from_store(store).await,
+        }
+    }
 }
 
 /// The WAF engine of this process, registered by its startup

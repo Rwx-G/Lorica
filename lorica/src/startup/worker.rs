@@ -170,23 +170,6 @@ pub(crate) fn run_worker(
             error!(error = %e, "worker failed to load proxy configuration");
             std::process::exit(1);
         }
-        // Story 8.2 AC #8 / Epic-8.1 mode parity. A freshly forked,
-        // respawned, or hot-upgraded worker lazy-inits the process-wide
-        // merged AI-crawler registry with the BUILT-INS ONLY, and
-        // `reload_proxy_config` above does not touch that registry. Without
-        // this rebuild, operator-defined custom AI-crawler deny rows are
-        // silently unenforced on this worker until the next config
-        // mutation reaches it. Rebuild once here from the store so the
-        // worker enforces existing custom rows from its first request -
-        // single-process boot already gets the same rebuild via
-        // `apply_supervisor_settings_from_store`. Idempotent and lenient:
-        // a malformed custom row is dropped, logged, and counted, never
-        // blanking the live registry. Scoped to the registry (rather than
-        // the full `apply_per_process_reload_state` bundle) because worker
-        // boot applies OTel and GeoIP/ASN below through
-        // mode-specific code; routing the whole bundle here would re-init
-        // OTel and race the not-yet-registered resolver handles.
-        lorica::reload::rebuild_merged_crawlers(&store).await;
     });
 
     // Create shared WAF engine for worker (must be before command channel setup)
@@ -308,12 +291,13 @@ pub(crate) fn run_worker(
     // supervisor has its own init (for API / health spans).
     rt.block_on(try_init_otel_from_settings(&store, "worker"));
 
-    // Story 9.8: install this worker's log-export sinks at boot
-    // (access logs and WAF events are produced in the worker
-    // process). Reloads refresh them via
-    // apply_per_process_reload_state in the two-phase commit handler
-    // and the legacy fallback.
-    rt.block_on(lorica::reload::apply_log_sinks_from_store(&store));
+    // The reload bundle's members this boot installs through the
+    // bundle's own functions ([`boot_install`]): the log level, the bot
+    // HMAC secret, the merged AI-crawler registry and the log-export
+    // sinks. Before the HTTP server starts, so the first request is
+    // judged with the custom crawler rows and a challenge solve finds
+    // the secret, instead of both waiting for the next reload.
+    rt.block_on(install_bundle_members_at_boot(&store));
 
     // Pre-create metric Arcs so the command thread can read them
     let worker_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1174,6 +1158,60 @@ pub(crate) fn apply_ban_ip(
     true
 }
 
+/// How a worker's boot installs one member of the reload bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootInstall {
+    /// Applied at boot through the bundle's own function, by
+    /// [`install_bundle_members_at_boot`].
+    FromBundle,
+    /// Installed at boot by worker code of its own, named in
+    /// [`boot_install`].
+    WorkerSpecific,
+    /// Nothing to install: no worker holds it.
+    NotInWorkers,
+}
+
+/// How this boot installs `member`. An exhaustive match: a member added
+/// to the reload bundle does not compile until worker boot has decided
+/// how it gets it, which is how the bot HMAC secret went missing on a
+/// respawned worker (only a later reload installed it).
+///
+/// The whole bundle is not run at boot because its OTel member re-inits
+/// the exporter and its GeoIP and ASN members drive updater tasks
+/// through resolver handles registered later in the boot.
+fn boot_install(member: lorica::reload::ReloadMember) -> BootInstall {
+    use lorica::reload::ReloadMember;
+    match member {
+        ReloadMember::LogLevel
+        | ReloadMember::BotSecret
+        | ReloadMember::MergedCrawlers
+        | ReloadMember::LogSinks => BootInstall::FromBundle,
+        // `try_init_otel_from_settings` inside the worker's runtime.
+        ReloadMember::Otel => BootInstall::WorkerSpecific,
+        // `worker_load_geoip`, the ASN load, then
+        // `init_geo_resolver_handles`.
+        ReloadMember::GeoIp | ReloadMember::Asn => BootInstall::WorkerSpecific,
+        // Each collector's `load_configs`, then its registration.
+        ReloadMember::RouteSlaConfigs | ReloadMember::StreamSlaConfigs => {
+            BootInstall::WorkerSpecific
+        }
+        // `worker_restore_waf_state`.
+        ReloadMember::WafState => BootInstall::WorkerSpecific,
+        // The automation listener runs in the supervisor only.
+        ReloadMember::AutomationAllowlist => BootInstall::NotInWorkers,
+    }
+}
+
+/// Apply every reload-bundle member [`boot_install`] marks
+/// [`BootInstall::FromBundle`].
+async fn install_bundle_members_at_boot(store: &Arc<Mutex<ConfigStore>>) {
+    for member in lorica::reload::ReloadMember::ALL {
+        if boot_install(*member) == BootInstall::FromBundle {
+            member.apply(store).await;
+        }
+    }
+}
+
 /// Load the GeoIP database `GlobalSettings.geoip_db_path` names into
 /// `resolver`; a failure is logged and leaves every lookup unknown.
 /// Synchronous - called outside a runtime, so it takes the store's
@@ -1197,10 +1235,10 @@ fn worker_load_geoip(store: &Arc<Mutex<ConfigStore>>, resolver: &Arc<lorica_geoi
 }
 
 /// Restore WAF runtime state for a worker from persisted settings: the IP
-/// blocklist enable flag (workers inherit the flag only; single-process /
-/// supervisor owns the Data-Shield fetch), the disabled-rule set, and any
-/// custom rules. Synchronous - called outside a runtime, so it takes the
-/// store's blocking lock.
+/// blocklist enable flag (the worker then fetches its own copy of the
+/// list, at start and on refresh, when the flag is on), the
+/// disabled-rule set, and any custom rules. Synchronous - called outside
+/// a runtime, so it takes the store's blocking lock.
 fn worker_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
@@ -1212,4 +1250,38 @@ fn worker_restore_waf_state(
     // ConfigReload) re-read the WAF state through the per-process
     // bundle; the two-phase path used to skip it entirely.
     lorica::reload::register_waf_engine(Arc::clone(waf_engine));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A respawned worker on a node whose secret is not stored yet:
+    /// the boot both installs one in the process and stores it, as the
+    /// reload bundle would, instead of answering every challenge solve
+    /// 503 until the next reload.
+    #[tokio::test]
+    async fn the_boot_installs_the_bot_secret_without_waiting_for_a_reload() {
+        let store = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup: config store"),
+        ));
+        assert!(store
+            .lock()
+            .await
+            .get_global_settings()
+            .expect("settings")
+            .bot_hmac_secret_hex
+            .is_empty());
+
+        install_bundle_members_at_boot(&store).await;
+
+        let stored = store
+            .lock()
+            .await
+            .get_global_settings()
+            .expect("settings")
+            .bot_hmac_secret_hex;
+        assert_eq!(stored.len(), 2 * lorica_challenge::secret::SECRET_LEN);
+        assert!(lorica_challenge::secret::handle().is_some());
+    }
 }
