@@ -54,21 +54,72 @@ export function validateCidr(input: string): string | null {
 }
 
 /**
- * Validate a regex pattern by compiling it. Catches operator typos
- * (unterminated groups, bad escapes, lookahead where unsupported).
- * Uses the JS engine which is close enough to Rust's `regex` crate
- * for the typos that matter at this layer; a pattern accepted here
- * that fails server-side still falls back to the API error path.
+ * The structure of a pattern in the Rust `regex` crate's syntax, the
+ * one the proxy compiles: its capturing groups, or the first
+ * structural mistake. Only structure is checked (groups, classes,
+ * escapes); the JS engine is not asked, since it refuses valid Rust
+ * syntax such as `(?i)` and `(?P<name>...)` and accepts constructs Rust
+ * refuses. Anything subtler is the API's answer, a readable 400 the
+ * form shows.
+ */
+function scanRegex(pattern: string): { error: string } | { groups: number } {
+  let groups = 0;
+  let openGroups = 0;
+  let classDepth = 0;
+  let i = 0;
+  // Steps past the `[` (and `^`) opening a class at `i`. A `]` right
+  // after the opening bracket is a literal, not the close.
+  const openClass = () => {
+    classDepth++;
+    i += pattern[i + 1] === '^' ? 2 : 1;
+    if (pattern[i] === ']') i++;
+  };
+  while (i < pattern.length) {
+    const c = pattern[i];
+    if (c === '\\') {
+      if (i + 1 >= pattern.length) return { error: 'trailing backslash escapes nothing' };
+      i += 2;
+      continue;
+    }
+    if (c === '[') {
+      // Rust nests classes (`[a-z[0-9]]`, `[[:alpha:]]`).
+      openClass();
+      continue;
+    }
+    if (classDepth > 0) {
+      if (c === ']') classDepth--;
+      i++;
+      continue;
+    }
+    if (c === '(') {
+      openGroups++;
+      // `(?P<name>` and `(?<name>` capture; every other `(?` form
+      // (flags, `(?:`, lookarounds Rust refuses anyway) does not.
+      if (pattern[i + 1] !== '?') groups++;
+      else if (pattern.startsWith('(?P<', i)) groups++;
+      else if (pattern[i + 2] === '<' && pattern[i + 3] !== '=' && pattern[i + 3] !== '!') groups++;
+    } else if (c === ')') {
+      if (openGroups === 0) return { error: 'unopened group: `)` without a matching `(`' };
+      openGroups--;
+    }
+    i++;
+  }
+  if (classDepth > 0) return { error: 'unclosed character class: `[` without a matching `]`' };
+  if (openGroups > 0) return { error: 'unclosed group: `(` without a matching `)`' };
+  return { groups };
+}
+
+/**
+ * Validate a regex pattern written for the Rust `regex` crate. A
+ * lenient structural pre-check (unbalanced groups or classes, a
+ * trailing backslash): it never refuses valid Rust syntax, and what it
+ * lets through that Rust refuses comes back as the API's error.
  */
 export function validateRegex(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return null;
-  try {
-    new RegExp(s);
-    return null;
-  } catch (e) {
-    return e instanceof Error ? e.message.replace(/^Invalid regular expression:\s*/, '') : 'invalid regex';
-  }
+  const scan = scanRegex(s);
+  return 'error' in scan ? scan.error : null;
 }
 
 /**
@@ -412,32 +463,10 @@ export function validateRewriteReplacement(replacement: string, pattern: string)
   if (replacement.length > 2048) return 'replacement longer than 2048 characters';
   const p = pattern.trim();
   if (p === '') return null;
-  let groupCount = 0;
-  try {
-    // Compile check mirrors validateRegex; we swallow failures here
-    // because the pattern-level validator will surface them.
-    new RegExp(p);
-    // Walk the pattern to count capturing groups. JavaScript does not
-    // expose `RegExp.prototype.captureLength`, so we replicate the
-    // rule the regex crate uses: `(` opens a group unless it is
-    // preceded by `\` or introduces a non-capturing construct
-    // (`(?:`, `(?=`, `(?!`) or a lookbehind without a name
-    // (`(?<=`, `(?<!`). Named groups (`(?<name>...)`) count.
-    let i = 0;
-    while (i < p.length) {
-      if (p[i] === '\\') { i += 2; continue; }
-      if (p[i] === '(') {
-        if (p[i + 1] === '?') {
-          if (p[i + 2] === ':' || p[i + 2] === '=' || p[i + 2] === '!') { i++; continue; }
-          if (p[i + 2] === '<' && (p[i + 3] === '=' || p[i + 3] === '!')) { i++; continue; }
-        }
-        groupCount++;
-      }
-      i++;
-    }
-  } catch {
-    return null;
-  }
+  const scanned = scanRegex(p);
+  // A malformed pattern is the pattern validator's to report.
+  if ('error' in scanned) return null;
+  const groupCount = scanned.groups;
   const scan = replacement.replace(/\$\$/g, '');
   const refRe = /\$(\d+)/g;
   let m: RegExpExecArray | null;

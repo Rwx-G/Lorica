@@ -16,6 +16,7 @@ import {
   validateCidr,
   validateAsn,
 } from './validators';
+import { hostShape } from './cert-san-match';
 import {
   COMPRESSION_ENCODINGS,
   DEFAULT_COMPRESSION_LEVEL,
@@ -1262,9 +1263,16 @@ function validateIpList(text: string): string {
 }
 
 export function validateHostname(value: string): string {
-  if (!value.trim()) return 'Hostname is required';
-  if (value.trim() === '_') return ''; // catch-all hostname
-  if (!HOSTNAME_PATTERN.test(value.trim())) return 'Invalid hostname';
+  const trimmed = value.trim();
+  if (!trimmed) return 'Hostname is required';
+  if (trimmed === '_') return ''; // catch-all hostname
+  // A bracketed name is an IPv6 literal or nothing, as the API's
+  // `ROUTE_HOSTNAME_SHAPE` takes it; `hostShape` is held to the API's
+  // own reading by the vectors of `ip-literal.generated.ts`.
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return hostShape(trimmed).kind === 'ipv6' ? '' : 'Invalid hostname: a bracketed literal must be an IPv6 address';
+  }
+  if (!HOSTNAME_PATTERN.test(trimmed)) return 'Invalid hostname';
   return '';
 }
 
@@ -1507,11 +1515,9 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
         return r(`Response rewrite rule ${i + 1}: replacement must be <= 4096 characters`, 'transform', `rr-replacement-${i}`);
       }
       if (rule.is_regex) {
-        try {
-
-          new RegExp(rule.pattern);
-        } catch (e) {
-          return r(`Response rewrite rule ${i + 1}: invalid regex (${(e as Error).message})`, 'transform', `rr-pattern-${i}`);
+        const patternErr = validateRegex(rule.pattern);
+        if (patternErr !== null) {
+          return r(`Response rewrite rule ${i + 1}: invalid regex (${patternErr})`, 'transform', `rr-pattern-${i}`);
         }
         const replErr = validateRewriteReplacement(rule.replacement, rule.pattern);
         if (replErr) {

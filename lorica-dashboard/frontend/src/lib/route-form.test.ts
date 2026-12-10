@@ -46,6 +46,7 @@ import {
   validateGroupName,
 } from './validators';
 import { COMPRESSION_ENCODINGS, DEFAULT_COMPRESSION_LEVEL } from './compression.generated';
+import { HOST_SHAPE_VECTORS } from './ip-literal.generated';
 
 // ---------------------------------------------------------------------------
 // validateHostname
@@ -77,6 +78,28 @@ describe('validateHostname', () => {
     expect(validateHostname('-example.com')).toBe('Invalid hostname');
     // Note: example-.com is accepted by the regex (trailing hyphen in label)
     // This is a minor deviation from strict RFC but not a security concern
+  });
+});
+
+describe('validateHostname, bracketed IPv6 literals', () => {
+  // Every bracketed vector the API rendered from `host_shape`: an IPv6
+  // literal is a valid route hostname, anything else in brackets is not.
+  const bracketed = HOST_SHAPE_VECTORS.filter((v) => v.input.startsWith('[') && v.input.endsWith(']'));
+
+  it('has bracketed vectors of both kinds to replay', () => {
+    expect(bracketed.some((v) => v.kind === 'ipv6')).toBe(true);
+    expect(bracketed.some((v) => v.kind !== 'ipv6')).toBe(true);
+  });
+
+  for (const v of bracketed) {
+    it(`${v.kind === 'ipv6' ? 'accepts' : 'refuses'} ${v.input}`, () => {
+      if (v.kind === 'ipv6') expect(validateHostname(v.input)).toBe('');
+      else expect(validateHostname(v.input)).toMatch(/IPv6/);
+    });
+  }
+
+  it('lets a route on an IPv6 literal save', () => {
+    expect(validateRouteForm({ ...ROUTE_DEFAULTS, hostname: '[2001:db8::1]' })).toBe('');
   });
 });
 
@@ -185,6 +208,30 @@ describe('validateRegex (shared validator)', () => {
   it('rejects invalid regex', () => {
     expect(validateRegex('(unclosed')).not.toBeNull();
   });
+
+  // The proxy compiles with the Rust `regex` crate; the browser engine
+  // refuses part of its syntax, so the form must not ask it.
+  it.each([
+    ['inline flags', '(?i)^/api/(.*)'],
+    ['scoped flags', '(?i:foo)bar'],
+    ['Python-style named group', '(?P<id>[0-9]+)'],
+    ['nested class', '[a-z[0-9]]+'],
+    ['POSIX class', '[[:alpha:]]+'],
+    ['literal bracket first in a class', '[]a]'],
+    ['escaped parenthesis', String.raw`\(literal\)`],
+    ['parenthesis inside a class', '[(]'],
+  ])('accepts Rust syntax: %s', (_label, pattern) => {
+    expect(validateRegex(pattern)).toBeNull();
+  });
+
+  it.each([
+    ['unclosed group', '(abc', /unclosed group/],
+    ['unopened group', 'abc)', /unopened group/],
+    ['unclosed class', '[abc', /unclosed character class/],
+    ['trailing backslash', 'abc\\', /trailing backslash/],
+  ])('refuses %s', (_label, pattern, message) => {
+    expect(validateRegex(pattern)).toMatch(message);
+  });
 });
 
 describe('validateRewriteReplacement', () => {
@@ -216,6 +263,14 @@ describe('validateRewriteReplacement', () => {
 
   it('enforces 2048-char replacement cap', () => {
     expect(validateRewriteReplacement('a'.repeat(3000), '')).toMatch(/2048/);
+  });
+
+  it('counts Rust capture groups and skips flag groups', () => {
+    expect(validateRewriteReplacement('/$1', '(?i)^/api/(.*)')).toBeNull();
+    expect(validateRewriteReplacement('/$2', '(?i)^/api/(.*)')).toMatch(/\$2/);
+    expect(validateRewriteReplacement('/$1', '(?P<id>[0-9]+)')).toBeNull();
+    expect(validateRewriteReplacement('/$1', '[(](x)')).toBeNull();
+    expect(validateRewriteReplacement('/$2', '[(](x)')).toMatch(/\$2/);
   });
 
   it('handles named groups without double-counting', () => {

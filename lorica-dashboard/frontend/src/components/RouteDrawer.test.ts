@@ -192,6 +192,22 @@ describe('RouteDrawer validation banner', () => {
   });
 });
 
+describe('RouteDrawer regex fields (Rust syntax)', () => {
+  it('sends a Rust-only pattern the browser engine refuses, and shows the API answer', async () => {
+    const update = vi.spyOn(api, 'updateRoute').mockResolvedValue({
+      error: { code: 'bad_request', message: 'path_rewrite_pattern: regex parse error: look-around is not supported' },
+    });
+    drawer({
+      editing: route({ path_rewrite_pattern: '(?i)^/api/(?P<rest>.*)', path_rewrite_replacement: '/v2/$1' }),
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][1].path_rewrite_pattern).toBe('(?i)^/api/(?P<rest>.*)');
+    expect(await screen.findByText(/look-around is not supported/)).toBeInTheDocument();
+  });
+});
+
 describe('RouteDrawer header chips', () => {
   it('shows Basic auth only when a password is stored or entered', () => {
     drawer({ editing: route({ basic_auth_username: 'alice' }) });
