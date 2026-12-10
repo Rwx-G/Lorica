@@ -207,6 +207,33 @@ describe('StreamSlaSection', () => {
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('must be positive');
   });
 
+  it('refuses an emptied field instead of sending a body that changes nothing', async () => {
+    const update = vi.spyOn(api, 'updateStreamSlaConfig');
+    render(StreamSlaSection, { props: { initialStreamId: 'pg-id' } });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+    const dialog = screen.getByRole('dialog');
+    await fireEvent.input(screen.getByLabelText('Target availability (%)'), { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Enter a target availability');
+    await fireEvent.input(screen.getByLabelText('Target availability (%)'), { target: { value: '99' } });
+    await fireEvent.input(screen.getByLabelText('Max connect latency (ms)'), { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Enter a max connect latency');
+    await fireEvent.input(screen.getByLabelText('Max connect latency (ms)'), { target: { value: '2.5' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('whole number');
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('closes without a request when nothing changed', async () => {
+    const update = vi.spyOn(api, 'updateStreamSlaConfig');
+    render(StreamSlaSection, { props: { initialStreamId: 'pg-id' } });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it('offers Configure and Clear to an Operator only', async () => {
     signIn('viewer');
     render(StreamSlaSection, { props: { initialStreamId: 'pg-id' } });
