@@ -65,7 +65,7 @@ impl ConfigStore {
         // column a row-by-row update could trip on when the file swaps
         // two values. Children before parents: a stream before the
         // backends its links name, a route before its certificate.
-        let tables: [(&str, Option<&str>, HashSet<&str>); 7] = [
+        let mut tables: Vec<(&str, Option<&str>, HashSet<&str>)> = vec![
             ("streams", Some("name"), ids(rows.streams, |r| &r.id)),
             ("routes", None, ids(rows.routes, |r| &r.id)),
             (
@@ -78,10 +78,15 @@ impl ConfigStore {
                 Some("preference_key"),
                 ids(rows.user_preferences, |r| &r.id),
             ),
-            ("users", Some("username"), ids(rows.users, |r| &r.id)),
             ("certificates", None, ids(rows.certificates, |r| &r.id)),
             ("backends", None, ids(rows.backends, |r| &r.id)),
         ];
+        // A file listing no user does not carry the users table: taken
+        // as "no user is kept" it would delete every account, the
+        // importer's included, and leave a node nobody can sign in to.
+        if !rows.users.is_empty() {
+            tables.push(("users", Some("username"), ids(rows.users, |r| &r.id)));
+        }
         let mut stored: HashMap<&str, HashSet<String>> = HashMap::new();
         for (table, unique, kept) in &tables {
             let present = self.ids_in(table)?;

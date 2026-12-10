@@ -11,7 +11,7 @@ use lorica_config::export::export_to_toml;
 use lorica_config::import::{import_to_store, parse_toml, ImportData};
 use lorica_config::models::{
     AutomationEnvironment, CaptureRule, DnsProvider, ProbeConfig, Route, SlaConfig, Stream,
-    StreamProtocol, StreamSlaConfig,
+    StreamProtocol, StreamSlaConfig, User,
 };
 use lorica_config::store::new_id;
 use lorica_config::ConfigStore;
@@ -286,4 +286,30 @@ fn a_file_swapping_two_unique_names_imports() {
             .hostname,
         "gone.example.com"
     );
+}
+
+fn user(id: &str, role: &str) -> User {
+    serde_json::from_value(json!({
+        "id": id, "username": id, "password_hash": format!("$argon2id$hash-of-{id}"),
+        "role": role, "must_change_password": false, "created_at": "2026-01-01T00:00:00Z",
+    }))
+    .expect("test setup: a user decodes")
+}
+
+#[test]
+fn a_file_listing_no_user_leaves_the_accounts_and_one_without_an_admin_is_refused() {
+    let (store, _) = seeded();
+    let no_users = exported(&store);
+    let mut no_admin = exported(&store);
+    no_admin.users = vec![user("operator", "operator")];
+    store
+        .create_user(&user("admin", "super_admin"))
+        .expect("test setup: admin");
+
+    import_to_store(&store, &no_users).expect("imports");
+    assert_eq!(store.list_users().expect("users").len(), 1);
+
+    let err = import_to_store(&store, &no_admin).expect_err("nobody could administer");
+    assert!(err.to_string().contains("super_admin"), "{err}");
+    assert_eq!(store.list_users().expect("users")[0].id, "admin");
 }

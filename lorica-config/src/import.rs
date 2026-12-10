@@ -147,7 +147,28 @@ fn validate_structure(data: &ImportData) -> Result<()> {
     }
 
     validate_backend_health_checks(data)?;
+    validate_users(data)?;
     validate_streams(data)
+}
+
+/// Refuse a file whose users hold no enabled super admin, the rule the
+/// users handlers apply to a delete, a demotion or a disable: imported,
+/// it would leave nobody able to administer the node. A file listing no
+/// user at all does not carry the users table and leaves it as it is
+/// (see [`import_to_store`]).
+fn validate_users(data: &ImportData) -> Result<()> {
+    let administered = data
+        .users
+        .iter()
+        .any(|user| user.role == Role::SuperAdmin && user.disabled_at.is_none());
+    if data.users.is_empty() || administered {
+        return Ok(());
+    }
+    Err(ConfigError::Validation(
+        "the file's users hold no enabled super_admin; importing it would leave nobody able \
+         to administer this node"
+            .into(),
+    ))
 }
 
 /// Every backend's health check as the store writers check it (Story
@@ -345,8 +366,11 @@ fn validate(data: &ImportData) -> Result<()> {
 /// keeps its probes, SLA target, capture rules and automation
 /// environment, and a stream its SLA target. What the format does not
 /// carry is left as it is: DNS providers, the WAF disabled-rule list and
-/// custom rules, and every other table the export omits. A refusal at
-/// any step leaves the store exactly as it was.
+/// custom rules, and every other table the export omits. A file listing
+/// no user leaves the users as they are, since deleting every account
+/// would leave a node nobody can sign in to; one listing users must
+/// keep an enabled super admin. A refusal at any step leaves the store
+/// exactly as it was.
 ///
 /// Returns the warnings the operator should see: the import succeeded,
 /// but something in it was not taken as written, or names something
@@ -369,6 +393,7 @@ fn validate(data: &ImportData) -> Result<()> {
 /// cannot skip them.
 pub fn import_to_store(store: &ConfigStore, data: &ImportData) -> Result<Vec<String>> {
     validate_backend_health_checks(data)?;
+    validate_users(data)?;
     validate_streams(data)?;
     let local_authority_id = store.get_adcs_authority()?.map(|authority| authority.id);
     let local_dns_providers = store.ids_in("dns_providers")?;
