@@ -308,8 +308,8 @@
       {#if $clusterStatus?.role === 'follower'}
         This node{$clusterStatus.node_name ? ` (${$clusterStatus.node_name})` : ''} is a follower. Its
         fleet-wide settings are replicated from the control plane{isReadOnlyNode($clusterStatus)
-          ? ' and are read-only here outside a break-glass window'
-          : ', which replaces a change made here at its next replication'}; its node-local settings are its own.
+          ? "; its node-local settings are this node's own. Both are read-only here outside a break-glass window, the only way to change them on a follower."
+          : ", which replaces a change made here at its next replication; its node-local settings are this node's own, and a change made to them in this break-glass window stays."}
       {:else}
         This node{$clusterStatus?.node_name ? ` (${$clusterStatus.node_name})` : ''} is the control plane. A
         fleet-wide setting saved here replicates to every follower; a node-local one applies to this node

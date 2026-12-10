@@ -152,6 +152,11 @@ describe('Settings access', () => {
     expect(within(observability).getAllByRole('note').some((n) => /this node is a follower/i.test(n.textContent ?? ''))).toBe(true);
     expect(within(observability).getByRole('button', { name: 'Test connection' })).toBeEnabled();
     expect(screen.getByTestId('settings-node-banner')).toHaveTextContent(/edge-2.*is a follower/);
+    // Node-local fields are never replicated, so the control plane does
+    // not change them: break-glass is the only way to edit them here.
+    const reason = within(observability).getAllByRole('note').map((n) => n.textContent ?? '').join(' ');
+    expect(reason).toContain("its node-local ones are this node's own and are changed here only inside a break-glass window");
+    expect(screen.getByTestId('settings-node-banner')).toHaveTextContent('Both are read-only here outside a break-glass window');
   });
 
   it('labels each field node-local or fleet-wide from the list the schema publishes', async () => {

@@ -12,7 +12,7 @@ type WriteFloor = 'super_admin' | 'operator';
 function readOnlyReason(a: AuthState, cluster: ClusterStatus | null, floor: WriteFloor): string | null {
   if (a.status !== 'authenticated') return 'Read-only: you are not signed in.';
   if (isReadOnlyNode(cluster)) {
-    return 'Read-only: this node is a follower. Its settings are changed on the control plane, or here inside a break-glass window.';
+    return "Read-only: this node is a follower. Its fleet-wide settings come from the control plane; its node-local ones are this node's own and are changed here only inside a break-glass window.";
   }
   if (floor === 'super_admin' && a.role !== 'super_admin') {
     return 'Read-only: only a super admin can change these settings.';
