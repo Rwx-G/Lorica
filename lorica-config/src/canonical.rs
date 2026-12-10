@@ -1888,6 +1888,41 @@ mod tests {
         }
     }
 
+    /// The contact rides the blob, and a blob a 1.11.1 control plane
+    /// sends, which has no such field, decodes to no contact.
+    #[test]
+    fn a_1_11_1_blob_without_the_acme_contact_decodes_to_no_contact() {
+        let mut cfg = fleet_config();
+        cfg.certificates[0].acme_contact_email = Some("admin@example.com".to_string());
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let carried = decode_canonical(&bytes).expect("the current blob decodes");
+        assert_eq!(
+            carried.certificates[0].acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        for cert in root["certificates"]
+            .as_array_mut()
+            .expect("test setup: certificates is an array")
+        {
+            let object = cert
+                .as_object_mut()
+                .expect("test setup: a certificate is an object");
+            assert!(
+                object.remove("acme_contact_email").is_some(),
+                "the contact is on the wire"
+            );
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 1.11.1-shaped blob still decodes");
+        assert!(decoded
+            .certificates
+            .iter()
+            .all(|cert| cert.acme_contact_email.is_none()));
+    }
+
     #[test]
     fn a_1_10_2_blob_without_case_insensitive_paths_decodes_to_case_sensitive_routes() {
         let mut cfg = fleet_config();
@@ -2407,8 +2442,18 @@ mod tests {
     /// 81) at the handshake. A blob without them decodes to routes
     /// compressing as before. Pinned by
     /// `route_compression_settings_ride_the_blob_and_decode_to_their_defaults_when_absent`.
+    ///
+    /// 1.11.2 moved it, on the 1.10.3 argument: `Certificate` gained
+    /// `acme_contact_email`, an `Option` with a serde default. Version 3
+    /// has shipped (1.11.0, 1.11.1) and stays: a 1.11.2 follower decodes
+    /// the 1.11.1 blob its control plane sends until that control plane
+    /// is upgraded last, and reads every certificate as having no
+    /// contact, which is what 1.11.1 renewed with; a 1.11.1 follower
+    /// never receives the new shape, because migration 82 puts it behind
+    /// on schema and the handshake refuses it first. Pinned by
+    /// `a_1_11_1_blob_without_the_acme_contact_decodes_to_no_contact`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "b6b0b57c6fda14d09f27860a2bbc08d21115d6f1fa151245c195fa342f93666d";
+        "d7babc90d68fb006b7737a836c1bcebe54be0e3e8b45cf016703a1a932e9c0e3";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3172,6 +3217,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 

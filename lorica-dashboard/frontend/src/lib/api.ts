@@ -918,6 +918,8 @@ export interface CertificateResponse {
   created_at: string;
   acme_method?: string;
   acme_dns_provider_id?: string;
+  /** The ACME account contact its orders and renewals use; absent for none. */
+  acme_contact_email?: string;
   /**
    * Where the certificate comes from, derived by the API (Epic 13 D14);
    * the dashboard reads it and never re-derives it.
@@ -956,6 +958,8 @@ export interface UpdateCertificateRequest {
   acme_method?: string;
   acme_dns_provider_id?: string;
   acme_auto_renew?: boolean;
+  /** ACME certificates only; an empty string removes the contact. */
+  acme_contact_email?: string;
 }
 
 export interface GenerateSelfSignedRequest {
@@ -1653,7 +1657,6 @@ export interface DnsProviderConfig {
   // Route53
   aws_access_key_id?: string;
   aws_secret_access_key?: string;
-  aws_region?: string;
   hosted_zone_id?: string;
   // Aliyun
   aliyun_access_key_id?: string;

@@ -205,6 +205,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     // Cert expiring in 2 days (critical level)
@@ -228,6 +229,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     // Cert expiring in 30 days (no alert)
@@ -251,6 +253,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     store
@@ -527,6 +530,7 @@ fn renewal_cert_fixture(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     }
 }
 
@@ -593,6 +597,7 @@ fn should_auto_renew_accepts_exactly_at_threshold() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
     assert!(
         should_auto_renew(&cert, now, 30),
@@ -785,6 +790,7 @@ fn orphan_cert_fixture(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     }
 }
 
@@ -1039,6 +1045,149 @@ fn a_renewal_orders_from_the_directory_the_certificate_came_from() {
         let config = super::renewal::renewal_acme_config(&cert);
         assert_eq!(config.staging, staging, "{issuer}");
         assert_eq!(config.contact_email, None, "{issuer}");
+    }
+}
+
+/// The dashboard's renewal form starts its staging checkbox from the
+/// certificate's issuer, in TypeScript, where [`renewal_acme_config`]
+/// cannot be asked. So the two share a vector set: this test renders
+/// what the API reads off each issuer into `acme-staging.generated.ts`
+/// and compares the committed bytes, and the dashboard's Vitest suite
+/// replays every vector against its predicate. The issuers include the
+/// non-ASCII letters a Unicode case fold turns into `S` or `I`, which
+/// the API's ASCII fold does not.
+///
+/// Nothing writes the file: a generator someone has to remember to rerun
+/// is a delayed transcription, not a guard.
+///
+/// [`renewal_acme_config`]: super::renewal::renewal_acme_config
+#[test]
+fn the_dashboard_staging_vectors_are_what_a_renewal_reads() {
+    const GENERATED: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lorica-dashboard/frontend/src/components/certificates/acme-staging.generated.ts"
+    ));
+    const HEADER: &str = "\
+/**
+ * Certificate issuers, each with whether the API reads it as the ACME
+ * staging directory's, which a renewal of the certificate orders from.
+ *
+ * Rendered by `the_dashboard_staging_vectors_are_what_a_renewal_reads`
+ * in `lorica-api/src/acme/tests.rs` from `renewal_acme_config` and
+ * compared byte for byte on every `cargo test` run. Nothing writes it
+ * automatically: when that test goes red, replace this file with the one
+ * it prints. `acme-staging.test.ts` replays every vector against
+ * `isStagingIssuer`.
+ */
+export const ACME_STAGING_ISSUER_VECTORS: readonly (readonly [string, boolean])[] = [
+";
+    let mut cert = renewal_cert_fixture(chrono::Utc::now(), 5, true, true, Some("http01"));
+    let mut expected = HEADER.to_string();
+    for issuer in [
+        "CN=(STAGING) Pretend Pear X1,O=(STAGING) Internet Security Research Group",
+        "CN=(staging) Private CA",
+        "CN=Staging Root",
+        "CN=R11,O=Let's Encrypt,C=US",
+        "CN=(\u{17f}taging) Long S",
+        "CN=(STAG\u{131}NG) Dotless I",
+        "",
+    ] {
+        cert.issuer = issuer.into();
+        let staging = super::renewal::renewal_acme_config(&cert).staging;
+        let literal = serde_json::to_string(issuer).expect("a string serialises");
+        expected.push_str(&format!("  [{literal}, {staging}],\n"));
+    }
+    expected.push_str("];\n");
+    let committed = GENERATED.replace("\r\n", "\n");
+    assert!(
+        committed == expected,
+        "\nacme-staging.generated.ts is not what a renewal reads off each issuer.\n\
+         Replace its content with exactly:\n\n{expected}"
+    );
+}
+
+/// An issuance stores its contact, a renewal orders with it,
+/// and storing the renewed leaf keeps it: an order that carried none
+/// does not erase it, one that carried another replaces it.
+#[test]
+fn a_renewal_orders_with_and_keeps_the_stored_acme_contact() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: store");
+    let now = chrono::Utc::now();
+    let mut row = renewal_cert_fixture(now, 5, true, true, Some("http01"));
+    row.acme_contact_email = Some("admin@example.com".into());
+    super::store_issued_certificate(&store, &mut row, false).expect("issuance stored");
+    let issued = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        issued.acme_contact_email.as_deref(),
+        Some("admin@example.com"),
+        "an issuance stores its contact"
+    );
+
+    let config = super::renewal::renewal_acme_config(&row);
+    assert_eq!(config.contact_email.as_deref(), Some("admin@example.com"));
+
+    let mut renewed = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    renewed.id = row.id.clone();
+    super::store_issued_certificate(&store, &mut renewed, true).expect("renewal stored");
+    let stored = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        stored.acme_contact_email.as_deref(),
+        Some("admin@example.com"),
+        "an order without a contact keeps the stored one"
+    );
+    assert_eq!(renewed.acme_contact_email, stored.acme_contact_email);
+
+    let mut renewed = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    renewed.id = row.id.clone();
+    renewed.acme_contact_email = Some("ops@example.com".into());
+    super::store_issued_certificate(&store, &mut renewed, true).expect("renewal stored");
+    let stored = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        stored.acme_contact_email.as_deref(),
+        Some("ops@example.com")
+    );
+}
+
+/// The contact an issuance orders with is one address or none, the
+/// value a `mailto:` contact reads back as.
+#[test]
+fn an_acme_contact_is_one_address_or_none() {
+    for (raw, kept) in [
+        (None, None),
+        (Some(""), None),
+        (Some("   "), None),
+        (Some(" admin@example.com "), Some("admin@example.com")),
+        (
+            Some("first.last+tag@sub.example.org"),
+            Some("first.last+tag@sub.example.org"),
+        ),
+    ] {
+        assert_eq!(
+            super::acme_contact(raw, "contact_email")
+                .expect("accepted")
+                .as_deref(),
+            kept,
+            "{raw:?}"
+        );
+    }
+    for raw in [
+        "admin",
+        "@example.com",
+        "admin@",
+        "admin@example",
+        "admin@.com",
+        "admin@example.",
+        "admin@a@example.com",
+        "admin @example.com",
+        "admin@example.com,other@example.com",
+        "admin@example.com?subject=x",
+        "admin@example.com\nBcc:x@example.com",
+    ] {
+        let refused = super::acme_contact(Some(raw), "contact_email");
+        assert!(
+            matches!(&refused, Err(crate::error::ApiError::BadRequest(m)) if m.contains("contact_email")),
+            "{raw:?}: {refused:?}"
+        );
     }
 }
 

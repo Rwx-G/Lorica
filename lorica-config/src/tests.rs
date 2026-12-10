@@ -142,6 +142,7 @@ mod tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 
@@ -1579,6 +1580,46 @@ created_at = "2026-01-01T00:00:00Z"
         assert_eq!(fetched.proxy_protocol_http, ProxyProtocolMode::Optional);
         assert_eq!(fetched.proxy_protocol_https, ProxyProtocolMode::Required);
         assert_eq!(fetched.proxy_protocol_trusted_cidrs, ["192.0.2.0/28"]);
+    }
+
+    /// A certificate's ACME contact survives an export and an import,
+    /// and an export written before the field existed imports with no
+    /// contact.
+    #[test]
+    fn test_a_certificate_s_acme_contact_survives_export_and_import() {
+        let store1 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut cert = make_certificate();
+        cert.is_acme = true;
+        cert.acme_method = Some("http01".into());
+        cert.acme_contact_email = Some("admin@example.com".into());
+        store1
+            .create_certificate(&cert)
+            .expect("test setup: certificate");
+        // The export redacts the key; the operator puts it back.
+        let toml_str = export_to_toml(&store1)
+            .expect("test setup: toml export succeeds")
+            .replace("**REDACTED**", &cert.key_pem.replace('\n', "\\n"));
+
+        let data = parse_toml(&toml_str).expect("the export parses");
+        let store2 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        import_to_store(&store2, &data).expect("test setup: import succeeds");
+        let imported = store2
+            .get_certificate(&cert.id)
+            .expect("reads")
+            .expect("imported");
+        assert_eq!(
+            imported.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
+
+        let older: String = toml_str
+            .lines()
+            .filter(|line| !line.starts_with("acme_contact_email"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(older, toml_str, "test setup: the field was in the export");
+        let data = parse_toml(&older).expect("an export without the field parses");
+        assert_eq!(data.certificates[0].acme_contact_email, None);
     }
 
     #[test]

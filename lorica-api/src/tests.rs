@@ -2128,12 +2128,17 @@ async fn test_certificate_update_validates_and_rotates_only_on_a_new_pair() {
     };
     let (status, _) = put(&manual_id, serde_json::json!({"domain": "   "})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = put(&manual_id, serde_json::json!({"acme_method": "http01"})).await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "ACME settings on a manual cert"
-    );
+    for acme_setting in [
+        serde_json::json!({"acme_method": "http01"}),
+        serde_json::json!({"acme_contact_email": "admin@example.com"}),
+    ] {
+        let (status, _) = put(&manual_id, acme_setting.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "ACME settings on a manual cert: {acme_setting}"
+        );
+    }
 
     let acme_id = {
         let store = state.store.lock().await;
@@ -2173,6 +2178,30 @@ async fn test_certificate_update_validates_and_rotates_only_on_a_new_pair() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+
+    // The ACME contact is one address, shown back, and cleared by "".
+    let (status, _) = put(
+        &acme_id,
+        serde_json::json!({"acme_contact_email": "a@example.com,b@example.com"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "two addresses");
+    let (status, updated) = put(
+        &acme_id,
+        serde_json::json!({"acme_contact_email": " admin@example.com "}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["data"]["acme_contact_email"], "admin@example.com");
+    let (status, updated) = put(&acme_id, serde_json::json!({"acme_auto_renew": true})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        updated["data"]["acme_contact_email"], "admin@example.com",
+        "a request without the field keeps it"
+    );
+    let (status, updated) = put(&acme_id, serde_json::json!({"acme_contact_email": ""})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(updated["data"].get("acme_contact_email").is_none());
 
     let secret = |state: &AppState| {
         let store = Arc::clone(&state.store);

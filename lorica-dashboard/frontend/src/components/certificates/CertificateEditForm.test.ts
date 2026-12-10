@@ -102,6 +102,34 @@ describe('CertificateEditForm on other certificates', () => {
     expect(update.mock.calls[0][1]).toEqual({ acme_method: 'dns01-manual' });
   });
 
+  it('shows the ACME contact and sends a change of it, an emptied field included', async () => {
+    const acme = testCertificate('acme.example.com', [], {
+      source: 'acme',
+      is_acme: true,
+      acme_method: 'http01',
+      acme_contact_email: 'admin@example.com',
+    });
+    const update = vi.spyOn(api, 'updateCertificate').mockResolvedValue({ data: acme });
+    rendered(acme);
+    const contact = screen.getByLabelText('ACME Contact Email');
+    expect(contact).toHaveValue('admin@example.com');
+
+    await fireEvent.input(contact, { target: { value: ' ops@example.com ' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][1]).toEqual({ acme_contact_email: 'ops@example.com' });
+
+    await fireEvent.input(contact, { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls[1][1]).toEqual({ acme_contact_email: '' });
+  });
+
+  it('offers no ACME contact on a certificate ACME does not issue', () => {
+    rendered(testCertificate('legacy.corp.example.org'));
+    expect(screen.queryByLabelText('ACME Contact Email')).not.toBeInTheDocument();
+  });
+
   it('moves focus into the dialog', () => {
     rendered(testCertificate('legacy.corp.example.org'));
     expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true);

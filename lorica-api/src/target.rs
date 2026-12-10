@@ -407,6 +407,7 @@ mod tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         };
         assert!(matches!(
             refused.check(&certificate),

@@ -1185,6 +1185,7 @@ async fn store_issued(
         adcs_template: Some(attempt.template.clone()),
         adcs_template_oid: facts.template_oid,
         adcs_request_id: issued.request_id.clone(),
+        acme_contact_email: None,
     };
 
     let authority_id: String = authority.id.clone();

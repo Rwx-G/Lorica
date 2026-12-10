@@ -635,6 +635,7 @@ fn adcs_row(
         adcs_template: Some(template.to_string()),
         adcs_template_oid: oid.map(str::to_string),
         adcs_request_id: request_id.map(str::to_string),
+        acme_contact_email: None,
     }
 }
 
