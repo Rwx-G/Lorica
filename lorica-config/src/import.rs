@@ -9,7 +9,7 @@ use crate::route_selection::{
     canonical_hostname, validate_hostname_syntax, ROUTE_ALIAS_SHAPE, ROUTE_HOSTNAME_SHAPE,
     ROUTE_REDIRECT_HOSTNAME_SHAPE,
 };
-use crate::store::ConfigStore;
+use crate::store::{ConfigStore, ImportRows};
 
 /// Deserialized counterpart of [`crate::export::ExportData`]. Each
 /// collection defaults to empty on missing keys so partial imports
@@ -151,8 +151,8 @@ fn validate_structure(data: &ImportData) -> Result<()> {
 }
 
 /// Every backend's health check as the store writers check it (Story
-/// 12.7, D-6), so a refusal names the backend and comes before
-/// `clear_all` rather than half way through an import.
+/// 12.7, D-6), so a refusal names the backend and comes before the
+/// import writes anything.
 fn validate_backend_health_checks(data: &ImportData) -> Result<()> {
     for backend in &data.backends {
         backend.validate_health_check().map_err(|reason| {
@@ -166,11 +166,10 @@ fn validate_backend_health_checks(data: &ImportData) -> Result<()> {
 /// each stream's own rules, unique names, links naming an imported
 /// stream and backend, and the attachment rule once on the whole file.
 ///
-/// Checked here, before `clear_all`, because [`import_to_store`] writes
+/// Checked here, before any write, because [`import_to_store`] writes
 /// through the store's unchecked writers: a consistent file written row
 /// by row can pass through a transient violation the checked writers
-/// would refuse, and a refusal half way through an import would leave
-/// the store cleared.
+/// would refuse.
 fn validate_streams(data: &ImportData) -> Result<()> {
     let mut names: HashSet<&str> = HashSet::new();
     for stream in &data.streams {
@@ -338,75 +337,85 @@ fn validate(data: &ImportData) -> Result<()> {
     Ok(())
 }
 
-/// Import data into the store, replacing all existing data.
+/// Import data into the store: the file replaces what it carries, and
+/// only that, in one transaction.
+///
+/// Every table the export format carries is upserted by id and loses
+/// only the rows the file no longer lists, so a route the file keeps
+/// keeps its probes, SLA target, capture rules and automation
+/// environment, and a stream its SLA target. What the format does not
+/// carry is left as it is: DNS providers, the WAF disabled-rule list and
+/// custom rules, and every other table the export omits. A refusal at
+/// any step leaves the store exactly as it was.
 ///
 /// Returns the warnings the operator should see: the import succeeded,
-/// but something in it was not taken as written.
+/// but something in it was not taken as written, or names something
+/// this node does not hold.
 ///
 /// The AD CS authority is not part of the export (Epic 13 PRD D14) and
 /// survives the import. A certificate naming an authority this node
 /// does not hold is imported as a manual certificate, with its
 /// `adcs_authority_id` cleared and a warning: kept as written, it would
-/// be an AD CS certificate whose renewals no authority can serve.
+/// be an AD CS certificate whose renewals no authority can serve. A
+/// certificate naming a DNS provider this node does not hold is
+/// imported as written, with a warning, since its next DNS-01 renewal
+/// will fail until the provider exists.
 ///
 /// Backends, links and streams are written through the store's
 /// unchecked writers (Story 12.1, D-6): the attachment rule is checked
 /// once on the whole file. [`parse_toml`] already checked it and the
-/// backends' health checks; both are checked again here, before
-/// `clear_all`, so a caller holding an [`ImportData`] built any other
-/// way cannot skip them.
+/// backends' health checks; both are checked again here, before any
+/// write, so a caller holding an [`ImportData`] built any other way
+/// cannot skip them.
 pub fn import_to_store(store: &ConfigStore, data: &ImportData) -> Result<Vec<String>> {
     validate_backend_health_checks(data)?;
     validate_streams(data)?;
     let local_authority_id = store.get_adcs_authority()?.map(|authority| authority.id);
+    let local_dns_providers = store.ids_in("dns_providers")?;
     let mut warnings = Vec::new();
 
-    store.clear_all()?;
-
-    store.update_global_settings(&data.global_settings)?;
-
+    let mut certificates = Vec::with_capacity(data.certificates.len());
     for cert in &data.certificates {
-        match cert.adcs_authority_id.as_deref() {
-            Some(authority_id) if Some(authority_id) != local_authority_id.as_deref() => {
-                let warning = format!(
+        let mut stored = cert.clone();
+        if let Some(authority_id) = cert.adcs_authority_id.as_deref() {
+            if Some(authority_id) != local_authority_id.as_deref() {
+                warnings.push(format!(
                     "certificate {} ({}) references AD CS authority {authority_id}, which this \
                      node does not hold; imported as a manual certificate",
                     cert.id, cert.domain
-                );
-                tracing::warn!("{warning}");
-                warnings.push(warning);
-                let mut manual = cert.clone();
-                manual.adcs_authority_id = None;
-                store.create_certificate(&manual)?;
+                ));
+                stored.adcs_authority_id = None;
             }
-            _ => store.create_certificate(cert)?,
         }
+        if let Some(provider_id) = cert.acme_dns_provider_id.as_deref() {
+            if !local_dns_providers.contains(provider_id) {
+                warnings.push(format!(
+                    "certificate {} ({}) references DNS provider {provider_id}, which this node \
+                     does not hold; its DNS-01 renewal will fail until the provider exists",
+                    cert.id, cert.domain
+                ));
+            }
+        }
+        certificates.push(stored);
     }
-    for backend in &data.backends {
-        store.create_backend_unchecked(backend)?;
-    }
-    for route in &data.routes {
-        store.create_route(route)?;
-    }
-    for rb in &data.route_backends {
-        store.link_route_backend_unchecked(&rb.route_id, &rb.backend_id)?;
-    }
-    for stream in &data.streams {
-        store.create_stream_unchecked(stream)?;
-    }
-    for link in &data.stream_backends {
-        store.link_stream_backend_unchecked(link)?;
-    }
-    for nc in &data.notification_configs {
-        store.create_notification_config(nc)?;
-    }
-    for pref in &data.user_preferences {
-        store.create_user_preference(pref)?;
-    }
-    for user in &data.users {
-        store.create_user(user)?;
+    for warning in &warnings {
+        tracing::warn!("{warning}");
     }
 
+    store.in_transaction(|store| {
+        store.apply_import(&ImportRows {
+            settings: &data.global_settings,
+            certificates: &certificates,
+            backends: &data.backends,
+            routes: &data.routes,
+            route_backends: &data.route_backends,
+            streams: &data.streams,
+            stream_backends: &data.stream_backends,
+            notification_configs: &data.notification_configs,
+            user_preferences: &data.user_preferences,
+            users: &data.users,
+        })
+    })?;
     Ok(warnings)
 }
 
@@ -843,7 +852,7 @@ mod tests {
         // nothing was cleared.
         let target = store_with_streams();
         let data: ImportData = toml::from_str(&edited).expect("test setup: raw decode");
-        let err = import_to_store(&target, &data).expect_err("refused before clear_all");
+        let err = import_to_store(&target, &data).expect_err("refused before any write");
         assert!(err.to_string().contains("`game`"), "{err}");
         assert_eq!(target.list_streams().expect("streams").len(), 2);
     }

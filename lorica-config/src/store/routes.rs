@@ -20,6 +20,20 @@ pub struct HostnameClaim {
     pub as_alias: bool,
 }
 
+/// The refusal of a write whose name `claim` says another route holds.
+pub(super) fn claim_refusal(claim: HostnameClaim) -> ConfigError {
+    let HostnameClaim {
+        hostname,
+        route_id,
+        as_alias,
+    } = claim;
+    ConfigError::Validation(if as_alias {
+        format!("hostname '{hostname}' already used as alias on route {route_id}")
+    } else {
+        format!("hostname '{hostname}' already used by route {route_id}")
+    })
+}
+
 impl ConfigStore {
     /// The first of `hostname` and `aliases` another route than
     /// `route_id` already answers to, as its hostname or an alias: the
@@ -153,20 +167,7 @@ impl ConfigStore {
         let (written, claim) = self.route_as_written(route)?;
         match claim {
             None => Ok(written),
-            Some(HostnameClaim {
-                hostname,
-                route_id,
-                as_alias: false,
-            }) => Err(ConfigError::Validation(format!(
-                "hostname '{hostname}' already used by route {route_id}"
-            ))),
-            Some(HostnameClaim {
-                hostname,
-                route_id,
-                as_alias: true,
-            }) => Err(ConfigError::Validation(format!(
-                "hostname '{hostname}' already used as alias on route {route_id}"
-            ))),
+            Some(claim) => Err(claim_refusal(claim)),
         }
     }
 

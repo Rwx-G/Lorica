@@ -455,7 +455,12 @@ mod tests {
         store
             .create_route_protection_record(&record("rec-1", "kept.example.com", 1_700_000_000))
             .expect("insert");
-        store.clear_all().expect("the import's wipe");
+        let empty = crate::import::parse_toml(
+            &crate::export::export_to_toml(&ConfigStore::open_in_memory().expect("store"))
+                .expect("export"),
+        )
+        .expect("parses");
+        crate::import::import_to_store(&store, &empty).expect("imports");
         assert_eq!(
             store.list_route_protection_records().expect("list").len(),
             1

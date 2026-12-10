@@ -42,6 +42,8 @@ mod cluster_replica;
 mod cluster_tokens;
 pub use cluster_nodes::LiveNodeFacts;
 mod dns_providers;
+mod import_apply;
+pub(crate) use import_apply::ImportRows;
 mod loadtest;
 mod notifications;
 mod oidc_issuer;
@@ -2768,49 +2770,13 @@ impl ConfigStore {
         }
     }
 
-    /// Clear all importable data before applying a TOML import.
-    ///
-    /// "Importable" here means : every table whose rows are part of
-    /// the `ExportData` shape that `import_to_store` round-trips. The
-    /// import contract is "wipe + replace" against the imported set ;
-    /// that's why this function exists.
-    ///
-    /// **Tables NOT in the delete set, by intent** (audit M-25
-    /// closure - the previous absence of this list was the bug) :
-    ///
-    /// - `sessions` : operator stays logged in across an import.
-    ///   Wiping would drop the active session that just triggered
-    ///   the import, breaking the redirect-to-dashboard flow.
-    /// - `bot_pending_challenges` : ephemeral, expires on its own
-    ///   via `prune_expired` ; wiping would invalidate in-flight
-    ///   browser challenges and force every visitor to re-solve.
-    /// - `probe_configs` + `probe_results` : observability data.
-    ///   Probes are operator-local infra config (intentionally NOT
-    ///   in the TOML export shape - operators run different probe
-    ///   sets per environment) ; results are historical telemetry
-    ///   the operator pays for collecting.
-    /// - `sla_buckets` + `load_test_configs` + `load_test_results` :
-    ///   same shape as probes - environment-local config + historical
-    ///   telemetry, not part of the portable TOML.
-    /// - `cert_export_acls` : operator-local filesystem ACL
-    ///   configuration (target uid / gid live on the destination
-    ///   host, not in source-of-truth config). NOT in the TOML
-    ///   export today by design.
-    /// - `adcs_authority` : a control-plane object holding a service
-    ///   account credential, absent from the export (Epic 13 PRD
-    ///   D14). An import keeps the node's authority, and a certificate
-    ///   naming another one is imported as manual.
-    /// - `route_protection_records` : what routes deleted through the
-    ///   automation plane served (backlog #93), a bound on this node's
-    ///   automation tokens rather than configuration, absent from the
-    ///   export like the tokens it bounds. An import keeps them; an
-    ///   operator clears one in the dashboard.
-    ///
-    /// `dns_providers` IS in the delete set because the TOML export
-    /// carries DNS-provider credentials (in scrubbed form per audit
-    /// L-5) ; an operator importing a previously-exported config
-    /// expects the provider list to round-trip.
-    pub fn clear_all(&self) -> Result<()> {
+    /// Delete every row of the tables the TOML export carries, for a
+    /// test that needs them empty. The import does not call it: it
+    /// replaces only what the file carries
+    /// (`crate::import::import_to_store`), so a route it keeps keeps
+    /// the rows that cascade from it.
+    #[cfg(test)]
+    pub(crate) fn clear_all(&self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM stream_backends;
              DELETE FROM streams;
@@ -2819,10 +2785,8 @@ impl ConfigStore {
              DELETE FROM backends;
              DELETE FROM certificates;
              DELETE FROM notification_configs;
-             DELETE FROM dns_providers;
              DELETE FROM user_preferences;
-             DELETE FROM users;
-             DELETE FROM global_settings;",
+             DELETE FROM users;",
         )?;
         Ok(())
     }

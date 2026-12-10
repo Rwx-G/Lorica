@@ -227,7 +227,8 @@ fn same_but_timestamps(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     without(a) == without(b)
 }
 
-/// POST /api/v1/config/import - replace the entire configuration from a TOML payload (max 1 MB).
+/// POST /api/v1/config/import - replace what a TOML payload carries (max 1 MB), in one
+/// transaction; see [`lorica_config::import::import_to_store`].
 pub async fn import_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -273,9 +274,9 @@ pub async fn import_config(
     // node (Epic 13 D14), and the nodes whose fd budget it could not
     // check. The caller learns it here or not at all.
     let (warnings, stream_changes) = db_blocking(&state.store, move |store| {
-        // Before `import_to_store`, which clears the store first, and in
-        // the same closure, so no stream write lands between the check
-        // and the import, nor between either view and the import.
+        // Before `import_to_store`, and in the same closure, so no stream
+        // write lands between the check and the import, nor between
+        // either view and the import.
         let mut warnings = check_imported_streams(store, &role, &budget, &import_data)?;
         let before = crate::streams::stream_views(store)?;
         warnings.extend(
