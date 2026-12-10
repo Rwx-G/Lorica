@@ -29,7 +29,9 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
 }
 
 async function submitNewUser(password: string): Promise<void> {
-  await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+  if (screen.queryByLabelText('Username') === null) {
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+  }
   await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'jdoe' } });
   await fireEvent.input(screen.getByLabelText('Initial password'), { target: { value: password } });
   await fireEvent.submit(screen.getByRole('button', { name: 'Create' }).closest('form') as HTMLFormElement);
@@ -103,6 +105,32 @@ describe('UsersAccessTab password policy', () => {
     await fireEvent.input(field, { target: { value: '16' } });
     expect(settingsForm.password_min_length).toBe(16);
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+});
+
+describe('UsersAccessTab first sign-in password change', () => {
+  it('asks a new account to change its password by default', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: false } }) });
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+    expect(screen.getByLabelText('Require a password change at first sign-in')).toBeChecked();
+
+    await submitNewUser('onlylowercaseletters');
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ must_change_password: true })),
+    );
+  });
+
+  it('sends false when the box is cleared', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: false } }) });
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+    await fireEvent.click(screen.getByLabelText('Require a password change at first sign-in'));
+
+    await submitNewUser('onlylowercaseletters');
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ must_change_password: false })),
+    );
   });
 });
 

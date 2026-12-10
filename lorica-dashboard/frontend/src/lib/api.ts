@@ -361,6 +361,8 @@ export interface CreateUserRequest {
   username: string;
   password: string;
   role: Role;
+  /** Force a change at the first sign-in; the server defaults it to true. */
+  must_change_password?: boolean;
 }
 
 export interface UpdateUserRequest {

@@ -80,6 +80,7 @@
   let newUsername = $state('');
   let newPassword = $state('');
   let newRole: Role = $state('viewer');
+  let newMustChangePassword = $state(true);
   let createError = $state('');
   let submitting = $state(false);
 
@@ -147,6 +148,7 @@
       username: newUsername,
       password: newPassword,
       role: newRole,
+      must_change_password: newMustChangePassword,
     });
     submitting = false;
     if (res.error) {
@@ -158,6 +160,7 @@
     newUsername = '';
     newPassword = '';
     newRole = 'viewer';
+    newMustChangePassword = true;
     createError = '';
     await load();
   }
@@ -356,6 +359,16 @@
                 <option value="operator">Operator</option>
                 <option value="super_admin">Super admin</option>
               </select>
+            </div>
+            <div class="settings-form-row">
+              <label class="settings-toggle" for="new-user-must-change">
+                <input id="new-user-must-change" type="checkbox" bind:checked={newMustChangePassword} />
+                Require a password change at first sign-in
+              </label>
+              <span class="hint">
+                You know the password you set here. Leave this on unless the
+                password is already the account's own.
+              </span>
             </div>
             {#if createError}
               <div class="settings-form-error">{createError}</div>

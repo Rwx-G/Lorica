@@ -68,6 +68,16 @@ pub struct CreateUserRequest {
     pub password: String,
     /// Role of the new account.
     pub role: Role,
+    /// Whether the account must change its password at its first
+    /// sign-in. Defaults to `true`: the administrator chose the
+    /// password and knows it, the same reason a reset forces a change.
+    /// Automation that sets a final password sends `false`.
+    #[serde(default = "first_sign_in_changes_password")]
+    pub must_change_password: bool,
+}
+
+fn first_sign_in_changes_password() -> bool {
+    true
 }
 
 /// JSON body for `PUT /api/v1/users/{id}`. Every field is optional;
@@ -162,7 +172,7 @@ pub async fn create_user(
             username: body.username.clone(),
             password_hash: hash_password(&body.password)?,
             role: body.role,
-            must_change_password: false,
+            must_change_password: body.must_change_password,
             created_at: Utc::now(),
             last_login_at: None,
             disabled_at: None,
@@ -361,5 +371,88 @@ mod tests {
         assert!(validate_username(".dot-first").is_err());
         assert!(validate_username("has space").is_err());
         assert!(validate_username(&"x".repeat(33)).is_err());
+    }
+
+    /// M-2: an account an administrator creates owes a password change
+    /// at its first sign-in unless the request says otherwise, and its
+    /// first session is then held to the change.
+    #[tokio::test]
+    async fn a_created_account_changes_its_password_at_first_sign_in() {
+        let (state, sessions, limiter) = crate::tests::test_state().await;
+        let admin = crate::tests::setup_admin_and_login(&state, &sessions, &limiter).await;
+        let password = "Created-pass-42!";
+        let create = |username: &'static str, must_change: Option<bool>| {
+            let mut body = serde_json::json!({
+                "username": username,
+                "password": password,
+                "role": "operator",
+            });
+            if let Some(flag) = must_change {
+                body["must_change_password"] = serde_json::json!(flag);
+            }
+            crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/users",
+                &admin,
+                Some(body),
+            )
+        };
+
+        for (username, must_change, expected) in [
+            ("default01", None, true),
+            ("forced01", Some(true), true),
+            ("final01", Some(false), false),
+        ] {
+            let resp = create(username, must_change).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{username}");
+            let body = crate::tests::body_json(resp).await;
+            assert_eq!(body["data"]["must_change_password"], expected, "{username}");
+        }
+
+        let login = |username: &'static str| {
+            let body = serde_json::json!({ "username": username, "password": password });
+            crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/auth/login",
+                "",
+                Some(body),
+            )
+        };
+        let session_of = |resp: axum::response::Response| {
+            let prefix = format!("{}=", crate::middleware::auth::SESSION_COOKIE_NAME);
+            resp.headers()
+                .get_all(http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter_map(|v| v.split(';').next())
+                .find(|pair| pair.starts_with(&prefix) && pair.len() > prefix.len())
+                .expect("a session cookie")
+                .to_string()
+        };
+        for (username, expected) in [
+            ("default01", StatusCode::FORBIDDEN),
+            ("final01", StatusCode::OK),
+        ] {
+            let resp = login(username).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{username} signs in");
+            let cookie = session_of(resp);
+            let resp = crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/routes",
+                &cookie,
+                None,
+            )
+            .await;
+            assert_eq!(resp.status(), expected, "{username}");
+        }
     }
 }
