@@ -175,7 +175,7 @@
   }
   let wafBodyScanError = $state<string | null>(null);
   function checkWafBodyScan() { wafBodyScanError = validateWafBodyScanMb(form.waf_body_scan_max_mb); }
-  function checkAutoBanThreshold() { autoBanThresholdError = rangeErr(form.auto_ban_threshold, 1, 10_000, 'value'); }
+  function checkAutoBanThreshold() { autoBanThresholdError = rangeErr(form.auto_ban_threshold, 0, 10_000, 'value'); }
   function checkAutoBanDuration() { autoBanDurationError = rangeErr(form.auto_ban_duration_s, 1, 31_536_000, 'value', true); }
   function checkBotCookieTtl() { botCookieTtlError = rangeErr(form.bot_cookie_ttl_s, 1, 604_800, 'value', true); }
 </script>
@@ -287,7 +287,7 @@
         <div class="form-group" class:modified={isModified('auto_ban_threshold')}>
           <label for="auto-ban-threshold">Threshold (refusals per second)</label>
           {#if isImported('auto_ban_threshold')}<span class="imported-badge">imported</span>{/if}
-          <input id="auto-ban-threshold" type="number" min="1" max="10000" bind:value={() => form.auto_ban_threshold, (v) => { form.auto_ban_threshold = numberInputText(v); }} placeholder="Disabled" onblur={checkAutoBanThreshold} oninput={checkAutoBanThreshold} />
+          <input id="auto-ban-threshold" type="number" min="0" max="10000" bind:value={() => form.auto_ban_threshold, (v) => { form.auto_ban_threshold = numberInputText(v); }} placeholder="Disabled" onblur={checkAutoBanThreshold} oninput={checkAutoBanThreshold} />
           {#if autoBanThresholdError}<span class="field-error" role="alert">{autoBanThresholdError}</span>{/if}
           <span class="hint">Bans a client refused by the rate limit faster than this, averaged over a minute. Empty or 0 = auto-ban disabled.</span>
         </div>
@@ -457,6 +457,7 @@
           <label for="bot-bypass-asns">Bypass - ASNs</label>
           {#if isImported('bot_bypass_asns')}<span class="imported-badge">imported</span>{/if}
           <ChipListInput
+            id="bot-bypass-asns"
             bind:value={form.bot_bypass_asns}
             separator="csv"
             validator={validateAsn}

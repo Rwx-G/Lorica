@@ -14,6 +14,7 @@ import {
   validateErrorPageHtml,
   validateGroupName,
   validateCidr,
+  validateAsn,
 } from './validators';
 import {
   COMPRESSION_ENCODINGS,
@@ -1084,12 +1085,9 @@ function botProtectionFormToRequest(
   } = {};
   const ip_cidrs = csv(form.bot_bypass_ip_cidrs);
   if (ip_cidrs.length > 0) bypass.ip_cidrs = ip_cidrs;
-  // ASN entries parse to integers. We keep only well-formed
-  // positive values so a stray `AS15169` or empty row does not
-  // poison the list (the API validator also rejects zero).
-  const asns = csv(form.bot_bypass_asns)
-    .map((v) => Number(v.replace(/^AS/i, '')))
-    .filter((n) => Number.isFinite(n) && n > 0);
+  // `validateRouteFormWithTab` refuses a malformed token before a
+  // save gets here, so every entry parses.
+  const asns = csv(form.bot_bypass_asns).map((v) => Number(v.replace(/^AS/i, '')));
   if (asns.length > 0) bypass.asns = asns;
   const countries = csv(form.bot_bypass_countries);
   if (countries.length > 0) bypass.countries = countries;
@@ -1392,7 +1390,12 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (intOutside(form.connect_timeout_s, 1, 3600)) return r('Connect timeout must be between 1 and 3600', 'upstream', 'connect-timeout');
   if (intOutside(form.read_timeout_s, 1, 3600)) return r('Read timeout must be between 1 and 3600', 'upstream', 'read-timeout');
   if (intOutside(form.send_timeout_s, 1, 3600)) return r('Send timeout must be between 1 and 3600', 'upstream', 'send-timeout');
-  if (form.max_body_mb && Number(form.max_body_mb) <= 0) return r('Max body size must be greater than 0', 'protection', 'max-body');
+  if (form.max_body_mb.trim() !== '') {
+    const n = Number(form.max_body_mb);
+    if (!Number.isInteger(n) || n < 0 || n > 131_072) {
+      return r('Max body size must be an integer in 0..131072 MB (0 = no limit)', 'protection', 'max-body');
+    }
+  }
   const wafBodyScanErr = validateWafBodyScanMb(form.waf_body_scan_max_mb);
   if (wafBodyScanErr) return r(wafBodyScanErr, 'protection', 'waf-body-scan-max');
   const compressionErr = validateCompressionSettings(form);
@@ -1411,9 +1414,9 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (intOutside(form.slowloris_threshold_ms, 100, 600_000)) {
     return r('Slowloris threshold must be between 100 and 600000 ms', 'protection', 'slowloris-threshold');
   }
-  if (form.auto_ban_threshold) {
+  if (form.auto_ban_threshold.trim() !== '') {
     const n = Number(form.auto_ban_threshold);
-    if (!Number.isInteger(n) || n < 1 || n > 10_000) return r('Auto-ban threshold must be between 1 and 10000', 'protection', 'auto-ban-threshold');
+    if (!Number.isInteger(n) || n < 0 || n > 10_000) return r('Auto-ban threshold must be between 0 and 10000 (0 = disabled)', 'protection', 'auto-ban-threshold');
   }
   if (intOutside(form.auto_ban_duration_s, 1, 31_536_000)) {
     return r('Auto-ban duration must be between 1 and 31536000 (1 year)', 'protection', 'auto-ban-duration');
@@ -1426,14 +1429,23 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     const n = Number(form.return_status);
     if (!Number.isInteger(n) || n < 100 || n > 599) return r('Return status must be an HTTP code in 100..599', 'general', 'return-status');
   }
-  if (form.cors_max_age_s) {
+  if (form.cors_max_age_s.trim() !== '') {
     const n = Number(form.cors_max_age_s);
-    if (!Number.isInteger(n) || n < 0) return r('CORS max age must be a non-negative integer', 'transform', 'cors-max-age');
+    if (!Number.isInteger(n) || n < 0 || n > 86_400) return r('CORS max age must be an integer in 0..86400 (1 day)', 'transform', 'cors-max-age');
   }
   const allowErr = validateIpList(form.ip_allowlist);
   if (allowErr) return r(`IP allowlist: ${allowErr}`, 'security', 'ip-allow');
   const denyErr = validateIpList(form.ip_denylist);
   if (denyErr) return r(`IP denylist: ${denyErr}`, 'security', 'ip-deny');
+  if (form.bot_enabled) {
+    if (intOutside(form.bot_cookie_ttl_s, 1, 604_800)) {
+      return r('Bot protection cookie TTL must be between 1 and 604800 (7 days)', 'protection', 'bot-cookie-ttl');
+    }
+    for (const token of form.bot_bypass_asns.split(/[,\s]+/).filter((t) => t !== '')) {
+      const asnErr = validateAsn(token);
+      if (asnErr !== null) return r(`Bot bypass ASN "${token}": ${asnErr}`, 'protection', 'bot-bypass-asns');
+    }
+  }
   if (form.basic_auth_username.trim() !== '' && form.basic_auth_password === '' && !form.basic_auth_has_password) {
     return r('Basic auth needs a password; clear the username to turn it off', 'security', 'basic-auth-pass');
   }
@@ -1467,16 +1479,13 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   }
   // Mirror (absorbed into Routing tab in the v1.4.0 UX refactor)
   if (form.mirror_backend_ids.length > 0) {
-    const pct = Number(form.mirror_sample_percent);
-    if (!Number.isInteger(pct) || pct < 0 || pct > 100) {
+    if (intOutside(form.mirror_sample_percent, 0, 100)) {
       return r('Mirror sample percent must be 0..100', 'routing', 'mirror-sample');
     }
-    const mt = Number(form.mirror_timeout_ms);
-    if (!Number.isInteger(mt) || mt < 1 || mt > 60000) {
+    if (intOutside(form.mirror_timeout_ms, 1, 60_000)) {
       return r('Mirror timeout must be 1..60000 ms', 'routing', 'mirror-timeout');
     }
-    const mb = Number(form.mirror_max_body_bytes);
-    if (!Number.isInteger(mb) || mb < 0 || mb > 128 * 1048576) {
+    if (intOutside(form.mirror_max_body_bytes, 0, 128 * 1048576)) {
       return r('Mirror max body bytes must be 0..134217728 (128 MiB; 0 = headers only)', 'routing', 'mirror-max-body');
     }
   }

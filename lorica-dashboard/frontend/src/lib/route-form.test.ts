@@ -534,6 +534,10 @@ describe('validateRouteForm', () => {
     expect(validateRouteForm(makeForm({ max_body_mb: '-1' }))).toContain('Max body size');
   });
 
+  it('accepts a 0 max body size, which the hint and the API read as no limit', () => {
+    expect(validateRouteForm(makeForm({ max_body_mb: '0' }))).toBe('');
+  });
+
   it('refuses a Basic auth username with no password, new or stored', () => {
     expect(validateRouteForm(makeForm({ basic_auth_username: 'alice' }))).toContain('Basic auth needs a password');
     expect(validateRouteForm(makeForm({ basic_auth_username: 'alice', basic_auth_password: 's3cret' }))).toBe('');
@@ -1994,6 +1998,60 @@ describe('validateRouteFormWithTab', () => {
 // Plus the "no match" fallback so an unknown message keeps the drawer
 // on its current tab instead of jumping arbitrarily.
 // ---------------------------------------------------------------------------
+
+describe('route form bounds held to the API', () => {
+  function base(overrides: Partial<RouteFormState> = {}): RouteFormState {
+    return { ...ROUTE_DEFAULTS, hostname: 'a.com', ...overrides };
+  }
+
+  // [field overrides, accepted?] per bound the API states
+  // (`validate_route_numeric_bounds` and the sub-resource builders).
+  const cases: [string, Partial<RouteFormState>, boolean][] = [
+    ['max body 0 = no limit', { max_body_mb: '0' }, true],
+    ['max body at the API ceiling', { max_body_mb: '131072' }, true],
+    ['max body past the API ceiling', { max_body_mb: '131073' }, false],
+    ['max body fraction, refused inline too', { max_body_mb: '0.5' }, false],
+    ['max body negative', { max_body_mb: '-1' }, false],
+    ['auto-ban 0 = disabled', { auto_ban_threshold: '0' }, true],
+    ['auto-ban at the ceiling', { auto_ban_threshold: '10000' }, true],
+    ['auto-ban past the ceiling', { auto_ban_threshold: '10001' }, false],
+    ['CORS max age at one day', { cors_max_age_s: '86400' }, true],
+    ['CORS max age past one day', { cors_max_age_s: '90000' }, false],
+    ['CORS max age 0', { cors_max_age_s: '0' }, true],
+    ['bot cookie TTL cleared', { bot_enabled: true, bot_cookie_ttl_s: null as unknown as number }, false],
+    ['bot cookie TTL past 7 days', { bot_enabled: true, bot_cookie_ttl_s: 604_801 }, false],
+    ['bot cookie TTL cleared with bot protection off', { bot_enabled: false, bot_cookie_ttl_s: null as unknown as number }, true],
+    ['bypass ASNs, prefixed and bare', { bot_enabled: true, bot_bypass_asns: 'AS15169, 13335' }, true],
+    ['bypass ASN with a typo', { bot_enabled: true, bot_bypass_asns: 'AS15169, foo' }, false],
+    ['bypass ASN 0', { bot_enabled: true, bot_bypass_asns: '0' }, false],
+    ['bypass ASN fraction', { bot_enabled: true, bot_bypass_asns: '1.5' }, false],
+    ['mirror sample cleared', { mirror_backend_ids: ['b1'], mirror_sample_percent: null as unknown as number }, false],
+    ['mirror max body cleared', { mirror_backend_ids: ['b1'], mirror_max_body_bytes: null as unknown as number }, false],
+    ['mirror timeout cleared', { mirror_backend_ids: ['b1'], mirror_timeout_ms: null as unknown as number }, false],
+    ['mirror fields ignored without a mirror backend', { mirror_sample_percent: null as unknown as number }, true],
+  ];
+
+  for (const [label, overrides, accepted] of cases) {
+    it(`${accepted ? 'accepts' : 'refuses'} ${label}`, () => {
+      const message = validateRouteFormWithTab(base(overrides)).message;
+      if (accepted) expect(message).toBe('');
+      else expect(message).not.toBe('');
+    });
+  }
+
+  it('names the malformed ASN and puts the operator on its field', () => {
+    const r = validateRouteFormWithTab(base({ bot_enabled: true, bot_bypass_asns: 'AS15169, AS1516x' }));
+    expect(r.message).toContain('AS1516x');
+    expect(r.tab).toBe('protection');
+    expect(r.field).toBe('bot-bypass-asns');
+  });
+
+  it('sends a 0 max body and a 0 auto-ban, which the API reads as unset', () => {
+    const req = formStateToCreateRequest(base({ max_body_mb: '0', auto_ban_threshold: '0' }));
+    expect(req.max_request_body_bytes).toBe(0);
+    expect(req.auto_ban_threshold).toBe(0);
+  });
+});
 
 describe('inferTabFromBackendError', () => {
   it('maps max_connections to protection', () => {
