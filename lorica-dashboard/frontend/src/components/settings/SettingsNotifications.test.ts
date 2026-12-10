@@ -6,6 +6,7 @@ import { clusterStatus } from '../../lib/cluster';
 import { get } from 'svelte/store';
 
 import { api, type NotificationConfigResponse } from '../../lib/api';
+import { SMTP_DEFAULT_PORT } from '../../lib/smtp';
 import { toasts } from '../../lib/toast';
 import SettingsNotifications from './SettingsNotifications.svelte';
 
@@ -267,6 +268,47 @@ describe('SettingsNotifications stored secrets', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
     expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('URL is required');
     expect(update).not.toHaveBeenCalled();
+  });
+});
+
+describe('SettingsNotifications SMTP port', () => {
+  async function newEmail(encryption: string, port?: string) {
+    const create = vi.spyOn(api, 'createNotification').mockResolvedValue({ data: stored('email', RELAY) });
+    render(SettingsNotifications, { props: props([]) });
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
+    await fireEvent.input(screen.getByLabelText(/^SMTP host/), { target: { value: 'relay.example.com' } });
+    await fireEvent.input(screen.getByLabelText(/^From/), { target: { value: 'a@example.com' } });
+    await fireEvent.input(screen.getByLabelText(/^To/), { target: { value: 'b@example.com' } });
+    await fireEvent.change(screen.getByLabelText('Encryption'), { target: { value: encryption } });
+    if (port !== undefined) await fireEvent.input(screen.getByLabelText('SMTP port'), { target: { value: port } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    return JSON.parse(create.mock.calls[0][0].config);
+  }
+
+  // The notifier picks the port that goes with the encryption when the
+  // config has none (`default_port_for`); sending one would override it.
+  it.each(Object.entries(SMTP_DEFAULT_PORT))('sends no port for %s left untouched, and shows %i', async (encryption, port) => {
+    const config = await newEmail(encryption);
+    expect(config).not.toHaveProperty('smtp_port');
+    expect(config.smtp_encryption).toBe(encryption);
+    expect(screen.queryByLabelText('SMTP port')).toBeNull();
+    cleanup();
+    render(SettingsNotifications, { props: props([]) });
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
+    await fireEvent.change(screen.getByLabelText('Encryption'), { target: { value: encryption } });
+    expect(screen.getByLabelText('SMTP port')).toHaveAttribute('placeholder', String(port));
+  });
+
+  it('sends a port the operator typed', async () => {
+    expect((await newEmail('tls', '2525')).smtp_port).toBe(2525);
+  });
+
+  it('keeps a stored config without a port without one', async () => {
+    const withoutPort: Record<string, unknown> = { ...RELAY };
+    delete withoutPort.smtp_port;
+    const { config } = await editAndSave(stored('email', withoutPort));
+    expect(config).not.toHaveProperty('smtp_port');
   });
 });
 

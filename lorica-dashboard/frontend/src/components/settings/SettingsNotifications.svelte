@@ -6,6 +6,7 @@
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
   import { validateUrl } from '../../lib/validators';
+  import { SMTP_DEFAULT_PORT, type SmtpEncryption } from '../../lib/smtp';
   import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
   import {
     ALERT_TYPE_CHOICES,
@@ -40,8 +41,10 @@
   let notifConfig = $state('');
   // Email fields
   let notifSmtpHost = $state('');
-  let notifSmtpPort = $state(587);
-  let notifSmtpEncryption = $state<'starttls' | 'tls' | 'none'>('starttls');
+  // `null` sends no port, so the notifier picks the one that goes with
+  // the encryption; a fixed default here would override that.
+  let notifSmtpPort = $state<number | null>(null);
+  let notifSmtpEncryption = $state<SmtpEncryption>('starttls');
   let notifSmtpUsername = $state('');
   let notifSmtpPassword = $state('');
   let notifFromAddress = $state('');
@@ -111,7 +114,7 @@
     notifEnabled = true;
     notifConfig = '';
     notifSmtpHost = '';
-    notifSmtpPort = 587;
+    notifSmtpPort = null;
     notifSmtpEncryption = 'starttls';
     notifSmtpUsername = '';
     notifSmtpPassword = '';
@@ -154,7 +157,7 @@
       };
       if (nc.channel === 'email') {
         notifSmtpHost = cfg.smtp_host || '';
-        notifSmtpPort = cfg.smtp_port || 587;
+        notifSmtpPort = typeof cfg.smtp_port === 'number' ? cfg.smtp_port : null;
         // Pre-v1.5.2 configs omit this field : default to starttls
         // so the drawer reflects the real transport behaviour.
         notifSmtpEncryption = (cfg.smtp_encryption === 'tls' || cfg.smtp_encryption === 'none')
@@ -201,7 +204,8 @@
   function configError(): string {
     if (notifChannel === 'email') {
       if (notifSmtpHost.trim() === '') return 'SMTP host is required';
-      if (!Number.isInteger(notifSmtpPort) || notifSmtpPort < 1 || notifSmtpPort > 65535) {
+      const port = notifSmtpPort;
+      if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
         return 'SMTP port must be a whole number from 1 to 65535';
       }
       if (!notifFromAddress.includes('@')) return 'From must be an email address';
@@ -235,11 +239,11 @@
     if (notifChannel === 'email') {
       configObj = {
         smtp_host: notifSmtpHost,
-        smtp_port: notifSmtpPort,
         smtp_encryption: notifSmtpEncryption,
         from_address: notifFromAddress,
         to_address: notifToAddress,
       };
+      if (notifSmtpPort !== null) configObj.smtp_port = notifSmtpPort;
       if (notifSmtpUsername) configObj.smtp_username = notifSmtpUsername;
       if (notifSmtpPassword && !clearSmtpPassword) configObj.smtp_password = notifSmtpPassword;
       else if (keepsSecret('smtp_password') && !clearSmtpPassword) configObj.smtp_password = SECRET_MASK;
@@ -383,9 +387,9 @@
         <div class="settings-form-row">
           <label for="notif-smtp-encryption">Encryption</label>
           <select id="notif-smtp-encryption" bind:value={notifSmtpEncryption}>
-            <option value="starttls">STARTTLS (port 587)</option>
-            <option value="tls">Implicit TLS / SMTPS (port 465)</option>
-            <option value="none">None (plaintext, port 25)</option>
+            <option value="starttls">STARTTLS (port {SMTP_DEFAULT_PORT.starttls})</option>
+            <option value="tls">Implicit TLS / SMTPS (port {SMTP_DEFAULT_PORT.tls})</option>
+            <option value="none">None (plaintext, port {SMTP_DEFAULT_PORT.none})</option>
           </select>
           <span class="settings-form-hint">
             {#if notifSmtpEncryption === 'none'}
@@ -399,8 +403,8 @@
         </div>
         <div class="settings-form-row">
           <label for="notif-smtp-port">SMTP port</label>
-          <input id="notif-smtp-port" type="number" bind:value={notifSmtpPort} placeholder="587" min="1" max="65535" />
-          <span class="settings-form-hint">Leave at the default for the selected encryption (587 / 465 / 25) unless your relay uses a custom port.</span>
+          <input id="notif-smtp-port" type="number" bind:value={notifSmtpPort} placeholder={String(SMTP_DEFAULT_PORT[notifSmtpEncryption])} min="1" max="65535" />
+          <span class="settings-form-hint">Leave empty to use port {SMTP_DEFAULT_PORT[notifSmtpEncryption]}, the default for the selected encryption; set one only when your relay listens elsewhere.</span>
         </div>
         <div class="settings-form-row">
           <label for="notif-smtp-user">Username</label>
