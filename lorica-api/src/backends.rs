@@ -763,6 +763,25 @@ pub(crate) async fn delete_backend_as(
                 "Delete the environment, or update it through the pipeline, instead.",
             ));
         }
+        // The store's cascade reaches the route and stream link tables,
+        // not the ids a route's rules, splits and mirror carry. Removing
+        // an id from those silently changes what the route does (an
+        // emptied header rule falls back to the default pool), so the
+        // operator edits the route first. Same reading as the fleet
+        // cut's, so the two cannot disagree on what a route needs.
+        let naming_routes: Vec<String> = store
+            .list_routes()?
+            .into_iter()
+            .filter(|route| route.backend_references().contains(&id_db.as_str()))
+            .map(|route| route.hostname)
+            .collect();
+        if !naming_routes.is_empty() {
+            return Err(ApiError::Conflict(format!(
+                "backend {id_db} is named by a path rule, header rule, traffic split or \
+                 mirror of route(s) {}; remove it there first",
+                naming_routes.join(", ")
+            )));
+        }
         // A backend already closing or closed goes at once; one in
         // normal service is marked closing and drained first.
         let force_deleted =
@@ -1617,5 +1636,85 @@ mod tests {
             .update(&id, json!({ "health_check_enabled": true }))
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    }
+
+    /// The delete removed the backend and left its id in the route's
+    /// rule, split or mirror: a header rule fell back to the default
+    /// pool, a path rule served an empty one. Each backend here is
+    /// named by one sub-resource of the route and linked nowhere else.
+    #[tokio::test]
+    async fn a_backend_a_route_still_names_is_not_deleted() {
+        let node = Node::new().await;
+        let mut ids = Vec::new();
+        for octet in 20..25 {
+            let (status, answer) = node
+                .create(json!({
+                    "address": format!("192.0.2.{octet}:8080"),
+                    "health_check_enabled": false,
+                }))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            ids.push(answer["data"]["id"].as_str().expect("an id").to_string());
+        }
+        let unnamed = ids.pop().expect("one backend no route names");
+        let (status, answer) = node
+            .call(
+                "POST",
+                "/api/v1/routes",
+                json!({ "hostname": "app.example.com" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let route_id = answer["data"]["id"].as_str().expect("an id").to_string();
+        let named = {
+            let store = node.state.store.lock().await;
+            let mut route = store
+                .get_route(&route_id)
+                .expect("store read")
+                .expect("the route is stored");
+            route.path_rules = vec![lorica_config::models::PathRule {
+                path: "/api".to_string(),
+                backend_ids: Some(vec![ids[0].clone()]),
+                ..lorica_config::models::PathRule::default()
+            }];
+            route.header_rules = vec![lorica_config::models::HeaderRule {
+                header_name: "X-Tenant".to_string(),
+                backend_ids: vec![ids[1].clone()],
+                ..lorica_config::models::HeaderRule::default()
+            }];
+            route.traffic_splits = vec![lorica_config::models::TrafficSplit {
+                weight_percent: 10,
+                backend_ids: vec![ids[2].clone()],
+                ..lorica_config::models::TrafficSplit::default()
+            }];
+            route.mirror = Some(
+                serde_json::from_value(json!({ "backend_ids": [ids[3].clone()] }))
+                    .expect("test setup: a mirror block"),
+            );
+            store.update_route(&route).expect("store write");
+            route
+                .backend_references()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named, ids, "each backend is named by one sub-resource");
+
+        for id in &named {
+            let (status, answer) = node
+                .call("DELETE", &format!("/api/v1/backends/{id}"), Value::Null)
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert!(answer.to_string().contains("app.example.com"), "{answer}");
+            node.stored(id).await;
+        }
+        let (status, answer) = node
+            .call(
+                "DELETE",
+                &format!("/api/v1/backends/{unnamed}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
     }
 }
