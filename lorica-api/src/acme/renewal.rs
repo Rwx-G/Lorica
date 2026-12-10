@@ -456,18 +456,8 @@ pub(crate) async fn renewal_tick(
             continue;
         }
 
-        let config = AcmeConfig {
-            staging: cert.issuer.contains("STAGING"),
-            contact_email: None,
-        };
-
-        // Renew with all domains (primary + SANs), deduplicated
-        let mut all_domains = vec![cert.domain.clone()];
-        for d in &cert.san_domains {
-            if !all_domains.contains(d) {
-                all_domains.push(d.clone());
-            }
-        }
+        let config = renewal_acme_config(cert);
+        let all_domains = renewal_domains(cert);
         // One order per certificate at a time, across this loop
         // and the manual path: a manual renewal of this id that
         // is still open is left to finish.
@@ -683,15 +673,10 @@ pub(crate) async fn renew_certificate_as(
         (None, RenewalBudget::Unbounded) => None,
     };
 
-    let config = AcmeConfig {
-        staging: cert.issuer.contains("STAGING") || cert.issuer.contains("(staging)"),
-        contact_email: None,
-    };
-
     // In-place renewal : same id, route bindings untouched (AC1).
     let ordered = execute_renewal(
         state,
-        &config,
+        &renewal_acme_config(&cert),
         &renewal_domains(&cert),
         plan,
         Some(&cert.id),
@@ -796,6 +781,21 @@ fn seconds_until(now: DateTime<Utc>, until: DateTime<Utc>) -> u64 {
     u64::try_from((until - now).num_seconds())
         .unwrap_or(0)
         .max(1)
+}
+
+/// The ACME account a renewal of `cert` orders with, for both renewal
+/// paths, the background loop and the manual renewal.
+///
+/// The directory is the one the certificate came from, read off its
+/// issuer: a staging CA names itself `(STAGING) ...`. The contact is
+/// none: the address typed at issuance is not kept anywhere (no column
+/// holds it, and every order creates a fresh account), so a renewal
+/// cannot repeat it.
+pub(super) fn renewal_acme_config(cert: &lorica_config::models::Certificate) -> AcmeConfig {
+    AcmeConfig {
+        staging: cert.issuer.to_ascii_uppercase().contains("STAGING"),
+        contact_email: None,
+    }
 }
 
 /// Every name a renewal orders: the primary and the SANs, deduplicated.

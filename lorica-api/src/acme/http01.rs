@@ -56,7 +56,10 @@ impl Http01ChallengeSolver for NoopHttp01Solver {
 pub struct AcmeProvisionRequest {
     /// Domain to provision certificate for.
     pub domain: String,
-    /// Whether to use staging environment.
+    /// Order from the Let's Encrypt staging directory. `true` when the
+    /// field is omitted, a deliberate fail-safe: a script that forgets it
+    /// gets an untrusted certificate rather than spending the production
+    /// rate limit for the domain. The dashboard always sends it.
     #[serde(default = "default_true")]
     pub staging: bool,
     /// Contact email for Let's Encrypt.

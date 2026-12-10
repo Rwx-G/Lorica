@@ -936,6 +936,28 @@ fn a_renewal_keeps_the_stored_auto_renew_setting() {
     );
 }
 
+/// Both renewal paths order from the directory the certificate came
+/// from, read off its issuer the one way. The loop and the manual path
+/// used to carry two copies of the predicate that had drifted (C-6).
+#[test]
+fn a_renewal_orders_from_the_directory_the_certificate_came_from() {
+    let now = chrono::Utc::now();
+    let mut cert = renewal_cert_fixture(now, 5, true, true, Some("http01"));
+    for (issuer, staging) in [
+        (
+            "CN=(STAGING) Pretend Pear X1,O=(STAGING) Internet Security Research Group",
+            true,
+        ),
+        ("CN=(staging) Private CA", true),
+        ("CN=R11,O=Let's Encrypt,C=US", false),
+    ] {
+        cert.issuer = issuer.into();
+        let config = super::renewal::renewal_acme_config(&cert);
+        assert_eq!(config.staging, staging, "{issuer}");
+        assert_eq!(config.contact_email, None, "{issuer}");
+    }
+}
+
 /// Inline DNS-01 credentials become a provider renewal can use: the
 /// certificate that names it plans a DNS-01 renewal instead of failing
 /// for want of a provider while its badge said it would renew.

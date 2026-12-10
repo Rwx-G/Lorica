@@ -38,7 +38,10 @@ pub(super) const PENDING_DNS_MAX_AGE: std::time::Duration = std::time::Duration:
 pub struct AcmeDnsManualRequest {
     /// Domain to provision a certificate for.
     pub domain: String,
-    /// Whether to use the staging environment.
+    /// Order from the Let's Encrypt staging directory. `true` when the
+    /// field is omitted, a deliberate fail-safe: a script that forgets it
+    /// gets an untrusted certificate rather than spending the production
+    /// rate limit for the domain. The dashboard always sends it.
     #[serde(default = "default_true")]
     pub staging: bool,
     /// Contact email for the Let's Encrypt account.
