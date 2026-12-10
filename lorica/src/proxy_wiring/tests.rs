@@ -5683,4 +5683,60 @@ mod route_stage_hooks {
             assert_eq!(e.retry(), connect_retried, "{retries:?} retries, {method}");
         }
     }
+
+    /// The backend ids `request_filter` picked for `request` on a route
+    /// with a header rule sending `X-Version: beta` to `b-header` and a
+    /// path rule sending `/api` to `b-path`.
+    async fn selected_backends(request: &str) -> Option<Vec<String>> {
+        let mut route = make_route("r-select", "select.example.com", "/", true);
+        route.header_rules = vec![HeaderRule {
+            header_name: "X-Version".into(),
+            value: "beta".into(),
+            backend_ids: vec!["b-header".into()],
+            ..HeaderRule::default()
+        }];
+        route.path_rules = vec![PathRule {
+            path: "/api".into(),
+            backend_ids: Some(vec!["b-path".into()]),
+            ..PathRule::default()
+        }];
+        let backends = vec![
+            make_backend("b-default", "127.0.0.1:1"),
+            make_backend("b-header", "127.0.0.1:2"),
+            make_backend("b-path", "127.0.0.1:3"),
+        ];
+        let proxy = proxy(vec![route], backends);
+        let (mut session, _client) = open_session(request).await;
+        let mut ctx = proxy.new_ctx();
+        let answered = proxy
+            .request_filter(&mut session, &mut ctx)
+            .await
+            .expect("the filter runs");
+        assert!(!answered, "the request is proxied");
+        ctx.matched_backends
+            .map(|backends| backends.into_iter().map(|b| b.id).collect())
+    }
+
+    #[tokio::test]
+    async fn a_path_rule_with_backends_replaces_the_pool_a_header_rule_chose() {
+        let header_and_path =
+            "GET /api/x HTTP/1.1\r\nHost: select.example.com\r\nX-Version: beta\r\n\r\n";
+        assert_eq!(
+            selected_backends(header_and_path).await,
+            Some(vec!["b-path".to_string()])
+        );
+        // Controls: each rule on its own picks its pool, so the answer
+        // above is the order, not a rule that never matched.
+        let header_only =
+            "GET /other HTTP/1.1\r\nHost: select.example.com\r\nX-Version: beta\r\n\r\n";
+        assert_eq!(
+            selected_backends(header_only).await,
+            Some(vec!["b-header".to_string()])
+        );
+        let path_only = "GET /api/x HTTP/1.1\r\nHost: select.example.com\r\n\r\n";
+        assert_eq!(
+            selected_backends(path_only).await,
+            Some(vec!["b-path".to_string()])
+        );
+    }
 }
