@@ -361,6 +361,15 @@ pub async fn change_password(
 
         verify_password(&body.current_password, &user.password_hash)
             .map_err(|_| ApiError::BadRequest("current password is incorrect".into()))?;
+        // The current password has just been verified against the
+        // stored hash, so equal text is the stored password. Accepting
+        // it would let a user "rotate" a password an administrator set
+        // (and therefore knows) by typing it again.
+        if body.new_password == body.current_password {
+            return Err(ApiError::BadRequest(
+                "new password must differ from the current password".into(),
+            ));
+        }
 
         let settings = store
             .get_global_settings()
@@ -559,5 +568,70 @@ mod tests {
         );
         verify_password("correct horse", &hash).expect("the hash verifies its password");
         verify_password("wrong horse", &hash).expect_err("and no other");
+    }
+
+    /// M-1: the new password must differ from the current one. The
+    /// refusal is a 400 that leaves the stored hash untouched, and the
+    /// same request with a different new password then succeeds.
+    #[tokio::test]
+    async fn a_new_password_equal_to_the_current_one_is_refused() {
+        let (state, sessions, limiter) = crate::tests::test_state().await;
+        let _admin = crate::tests::setup_admin_and_login(&state, &sessions, &limiter).await;
+        let cookie = crate::tests::create_user_and_login(
+            &state,
+            &sessions,
+            &limiter,
+            "rotator",
+            lorica_config::models::Role::Operator,
+        )
+        .await;
+        let current = "Rbac-test-pass-42!";
+        let stored_hash = |state: AppState| async move {
+            state
+                .store
+                .lock()
+                .await
+                .get_user_by_username("rotator")
+                .expect("read")
+                .expect("user")
+                .password_hash
+        };
+        let before = stored_hash(state.clone()).await;
+        verify_password(current, &before).expect("test setup: the login password");
+
+        let resp = crate::tests::send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            "/api/v1/auth/password",
+            &cookie,
+            Some(serde_json::json!({ "current_password": current, "new_password": current })),
+        )
+        .await;
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        let body = crate::tests::body_json(resp).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("must differ")),
+            "{body}"
+        );
+        assert_eq!(stored_hash(state.clone()).await, before);
+
+        let resp = crate::tests::send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            "/api/v1/auth/password",
+            &cookie,
+            Some(serde_json::json!({
+                "current_password": current,
+                "new_password": "Rotated-pass-43!"
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
     }
 }
