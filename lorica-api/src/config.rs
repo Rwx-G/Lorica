@@ -152,11 +152,12 @@ fn check_imported_streams(
 }
 
 /// Refuse an import holding a route or custom security preset header the
-/// proxy could not send, with the checks the route and settings
+/// proxy could not send, or a notification channel the dispatcher could
+/// not use, with the checks the route, settings and notification
 /// handlers apply: the import writes rows past those handlers, and such
-/// a header would be saved, then skipped on every request or response.
-/// One function for the import and its preview, so a preview that comes
-/// back clean is an import that will not be refused for a header.
+/// a row would be saved, then skipped at runtime. One function for the
+/// import and its preview, so a preview that comes back clean is an
+/// import that will not be refused for either.
 fn check_imported_headers(import: &ImportData) -> Result<(), ApiError> {
     for route in &import.routes {
         crate::routes::crud::validate_route_headers(
@@ -164,7 +165,21 @@ fn check_imported_headers(import: &ImportData) -> Result<(), ApiError> {
             &format!("route {} ({}) ", route.hostname, route.id),
         )?;
     }
-    crate::settings::validate_security_presets(&import.global_settings.custom_security_presets)
+    crate::settings::validate_security_presets(&import.global_settings.custom_security_presets)?;
+    for channel in &import.notification_configs {
+        crate::settings::validate_notification_config(
+            &channel.channel,
+            &channel.config,
+            &channel.alert_types,
+        )
+        .map_err(|e| match e {
+            ApiError::BadRequest(reason) => {
+                ApiError::BadRequest(format!("notification {}: {reason}", channel.id))
+            }
+            other => other,
+        })?;
+    }
+    Ok(())
 }
 
 /// One stream an import created, changed or removed, as the audit row
@@ -698,6 +713,65 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "import: {patch}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_import_refuses_a_notification_channel_the_handlers_refuse() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let exported = {
+            let store = state.store.lock().await;
+            lorica_config::export::export_to_toml(&store).expect("export")
+        };
+        let file = without_tables(&exported, &["users", "notification_configs"]);
+        let import = |config: &str, alert_types: &str| {
+            let content = format!(
+                "{file}\n[[notification_configs]]\nid = \"n1\"\nchannel = \"webhook\"\n\
+                 enabled = true\nconfig = {}\nalert_types = {alert_types}\n",
+                serde_json::json!(config)
+            );
+            serde_json::json!({ "toml_content": content })
+        };
+        for (uri, status) in [
+            ("/api/v1/config/import/preview", StatusCode::OK),
+            ("/api/v1/config/import", StatusCode::OK),
+        ] {
+            let answer = send(
+                &state,
+                &sessions,
+                &RateLimiter::new(),
+                "POST",
+                uri,
+                &admin,
+                Some(import(
+                    r#"{"url":"https://hooks.example.com/x"}"#,
+                    r#"["*"]"#,
+                )),
+            )
+            .await;
+            assert_eq!(answer.status(), status, "{uri}: a usable channel");
+        }
+        for (config, alert_types) in [
+            (r#"{"method":"POST"}"#, r#"["*"]"#),
+            (
+                r#"{"url":"https://hooks.example.com/x"}"#,
+                r#"["no_such_alert"]"#,
+            ),
+        ] {
+            for uri in ["/api/v1/config/import/preview", "/api/v1/config/import"] {
+                let answer = send(
+                    &state,
+                    &sessions,
+                    &RateLimiter::new(),
+                    "POST",
+                    uri,
+                    &admin,
+                    Some(import(config, alert_types)),
+                )
+                .await;
+                assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{uri}: {config}");
+            }
         }
     }
 }

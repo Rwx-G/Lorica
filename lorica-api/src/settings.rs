@@ -2005,7 +2005,7 @@ pub async fn create_notification(
         .parse()
         .map_err(|e: strum::ParseError| ApiError::BadRequest(e.to_string()))?;
 
-    validate_notification_config(&body.config)?;
+    validate_notification_config(&channel, &body.config, &body.alert_types)?;
 
     let nc = lorica_config::models::NotificationConfig {
         id: lorica_config::store::new_id(),
@@ -2189,12 +2189,56 @@ fn mask_sensitive_config(
     serde_json::to_string(&val).unwrap_or_else(|_| config.to_string())
 }
 
-fn validate_notification_config(config: &str) -> Result<(), ApiError> {
-    if config.is_empty() {
-        return Err(ApiError::BadRequest("config must not be empty".into()));
+/// Refuse a notification channel the dispatcher could not register or
+/// would never fire: a `config` that does not deserialise into the
+/// channel's `lorica_notify` config type (Slack is a webhook), a
+/// required address left blank, or an alert type that is neither one
+/// of [`AlertType::ALL`](lorica_notify::events::AlertType::ALL) nor the
+/// `"*"` wildcard. Run on the merged config of an update, so a masked
+/// secret the update restores is checked as it will be stored, and on
+/// every channel of an import.
+pub(crate) fn validate_notification_config(
+    channel: &lorica_config::models::NotificationChannel,
+    config: &str,
+    alert_types: &[String],
+) -> Result<(), ApiError> {
+    use lorica_config::models::NotificationChannel;
+    use lorica_notify::channels::{EmailConfig, WebhookConfig};
+
+    let name: &'static str = channel.into();
+    let refused = |reason: String| ApiError::BadRequest(format!("{name} config: {reason}"));
+    let blank = |field: &str, value: &str| {
+        if value.trim().is_empty() {
+            Err(refused(format!("{field} must not be empty")))
+        } else {
+            Ok(())
+        }
+    };
+    match channel {
+        NotificationChannel::Email => {
+            let email: EmailConfig =
+                serde_json::from_str(config).map_err(|e| refused(e.to_string()))?;
+            blank("smtp_host", &email.smtp_host)?;
+            blank("from_address", &email.from_address)?;
+            blank("to_address", &email.to_address)?;
+        }
+        NotificationChannel::Webhook | NotificationChannel::Slack => {
+            let webhook: WebhookConfig =
+                serde_json::from_str(config).map_err(|e| refused(e.to_string()))?;
+            blank("url", &webhook.url)?;
+        }
     }
-    serde_json::from_str::<serde_json::Value>(config)
-        .map_err(|e| ApiError::BadRequest(format!("config must be valid JSON: {e}")))?;
+    let known = |alert: &str| {
+        alert == "*"
+            || lorica_notify::events::AlertType::ALL
+                .iter()
+                .any(|known| known.as_str() == alert)
+    };
+    if let Some(unknown) = alert_types.iter().find(|alert| !known(alert)) {
+        return Err(ApiError::BadRequest(format!(
+            "alert_types: unknown alert type `{unknown}`"
+        )));
+    }
     Ok(())
 }
 
@@ -2212,7 +2256,9 @@ pub async fn update_notification(
         .parse()
         .map_err(|e: strum::ParseError| ApiError::BadRequest(e.to_string()))?;
 
-    validate_notification_config(&body.config)?;
+    if body.config.is_empty() {
+        return Err(ApiError::BadRequest("config must not be empty".into()));
+    }
 
     // If the submitted config carries the `"********"` sentinel for
     // any secret field, restore the previously stored value for that
@@ -2273,6 +2319,8 @@ pub async fn update_notification(
             }
         }
     }
+
+    validate_notification_config(&channel, &config, &body.alert_types)?;
 
     let nc = lorica_config::models::NotificationConfig {
         id,
@@ -3273,5 +3321,145 @@ mod tests {
             "custom_security_presets": [{ "name": "house", "headers": { "X-House": "2" } }],
         });
         assert_eq!(put(edited).await, StatusCode::OK);
+    }
+
+    /// A body for `POST /api/v1/notifications`.
+    fn channel(
+        channel: &str,
+        config: serde_json::Value,
+        alert_types: &[&str],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "channel": channel,
+            "config": config.to_string(),
+            "alert_types": alert_types,
+        })
+    }
+
+    fn email() -> serde_json::Value {
+        serde_json::json!({
+            "smtp_host": "smtp.example.com",
+            "from_address": "lorica@example.com",
+            "to_address": "ops@example.com",
+        })
+    }
+
+    #[tokio::test]
+    async fn a_notification_channel_the_dispatcher_could_not_use_is_refused() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let every_alert: Vec<&str> = lorica_notify::events::AlertType::ALL
+            .iter()
+            .map(|alert| alert.as_str())
+            .chain(std::iter::once("*"))
+            .collect();
+        let webhook = serde_json::json!({ "url": "https://hooks.example.com/x" });
+        let accepted = [
+            channel("email", email(), &every_alert),
+            channel("webhook", webhook.clone(), &[]),
+            channel("slack", webhook.clone(), &["*"]),
+        ];
+        let mut without_recipient = email();
+        without_recipient["to_address"] = serde_json::json!(" ");
+        let refused = [
+            channel(
+                "email",
+                serde_json::json!({ "smtp_host": "smtp.example.com" }),
+                &[],
+            ),
+            channel("email", without_recipient, &[]),
+            channel("webhook", serde_json::json!({ "method": "POST" }), &[]),
+            channel("slack", serde_json::json!({ "url": "" }), &[]),
+            channel("webhook", webhook, &["no_such_alert"]),
+        ];
+        let create = |body: serde_json::Value| {
+            let (state, sessions, admin) = (&state, &sessions, &admin);
+            async move {
+                send(
+                    state,
+                    sessions,
+                    &crate::middleware::rate_limit::RateLimiter::new(),
+                    "POST",
+                    "/api/v1/notifications",
+                    admin,
+                    Some(body),
+                )
+                .await
+                .status()
+            }
+        };
+        for body in accepted {
+            assert_eq!(create(body.clone()).await, StatusCode::CREATED, "{body}");
+        }
+        for body in refused {
+            assert_eq!(
+                create(body.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_is_checked_after_its_masked_secrets_are_restored() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let created = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/notifications",
+            &admin,
+            Some(channel(
+                "webhook",
+                serde_json::json!({ "url": "https://hooks.example.com/x" }),
+                &["backend_down"],
+            )),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = parse_data(created).await["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let update = |config: serde_json::Value, alert_types: &[&str]| {
+            channel("webhook", config, alert_types)
+        };
+        let uri = format!("/api/v1/notifications/{id}");
+        let masked = serde_json::json!({ "url": "********" });
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &uri,
+            &admin,
+            Some(update(masked.clone(), &["backend_down"])),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK, "the stored url is kept");
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &uri,
+            &admin,
+            Some(update(masked, &["no_such_alert"])),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &uri,
+            &admin,
+            Some(update(serde_json::json!({ "url": "" }), &[])),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
     }
 }
