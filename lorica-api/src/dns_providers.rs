@@ -54,6 +54,11 @@ pub struct CreateDnsProviderRequest {
 }
 
 /// Provider-specific credential fields (flattened).
+///
+/// Unknown fields are ignored rather than refused, so a client that
+/// still sends the `aws_region` this type used to declare keeps
+/// working: Route53 is a global service, signed in `us-east-1` whatever
+/// the zone, and the field never reached the challenger.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DnsProviderConfig {
     // OVH
@@ -75,8 +80,6 @@ pub struct DnsProviderConfig {
     pub aws_access_key_id: Option<String>,
     /// AWS secret access key for Route53.
     pub aws_secret_access_key: Option<String>,
-    /// AWS region for Route53 client (default `us-east-1`).
-    pub aws_region: Option<String>,
     /// Route53 hosted zone id.
     pub hosted_zone_id: Option<String>,
     // Aliyun
@@ -449,6 +452,26 @@ mod tests {
         let store = store_with_provider(true);
         let updated = replace(&store, "cloudflare", &cloudflare_config()).expect("same type");
         assert_eq!(updated.provider_type, "cloudflare");
+    }
+
+    /// A body carrying the retired `aws_region` is still accepted, and
+    /// the stored configuration holds only what the challenger reads.
+    #[test]
+    fn a_route53_body_with_the_retired_region_is_accepted() {
+        let config: DnsProviderConfig = serde_json::from_value(serde_json::json!({
+            "aws_access_key_id": "key-id",
+            "aws_secret_access_key": "secret",
+            "hosted_zone_id": "zone",
+            "aws_region": "eu-west-3",
+        }))
+        .expect("an old client's body still parses");
+        let stored = config
+            .to_dns_challenge_json("route53")
+            .expect("route53 config");
+        assert!(!stored.contains("eu-west-3"), "{stored}");
+        let parsed: lorica_acme::DnsChallengeConfig =
+            serde_json::from_str(&stored).expect("the challenger reads it");
+        assert_eq!(parsed.provider, "route53");
     }
 
     #[test]
