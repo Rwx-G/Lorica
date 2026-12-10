@@ -680,6 +680,16 @@ impl GlobalSettings {
     /// hasher against DoS-sized inputs.
     pub const PASSWORD_MAX_LENGTH: u32 = 128;
 
+    /// The fields that carry a credential. The export writes a
+    /// placeholder in their place and the import preview never renders
+    /// their values; a test holds the export to this list.
+    pub const SECRET_FIELDS: [&'static str; 4] = [
+        "bot_hmac_secret_hex",
+        "prometheus_scrape_token",
+        "syslog_tls_client_key_pem",
+        "otlp_logs_auth_header",
+    ];
+
     /// Refuse a password policy no account could satisfy, or one that
     /// is no policy at all.
     ///

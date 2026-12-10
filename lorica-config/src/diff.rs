@@ -91,7 +91,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         &store.list_routes()?,
         &incoming.routes,
         |r| r.id.clone(),
-        route_eq,
+        |a, b| unchanged(&with_canonical_names(a), &with_canonical_names(b), &[]),
         |r| format!("{} ({})", r.hostname, r.id),
     );
 
@@ -99,7 +99,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         &store.list_backends()?,
         &incoming.backends,
         |b| b.id.clone(),
-        backend_eq,
+        |a, b| unchanged(a, b, BACKEND_OBSERVED_FIELDS),
         |b| format!("{} ({})", b.address, b.id),
     );
 
@@ -107,7 +107,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         &store.list_certificates()?,
         &incoming.certificates,
         |c| c.id.clone(),
-        cert_eq,
+        |a, b| unchanged(a, b, &[]),
         |c| format!("{} ({})", c.domain, c.id),
     );
 
@@ -121,7 +121,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         &store.list_streams()?,
         &incoming.streams,
         |s| s.id.clone(),
-        stream_eq,
+        |a, b| unchanged(a, b, &[]),
         |s| format!("{} ({})", s.name, s.id),
     );
 
@@ -132,7 +132,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         &store.list_notification_configs()?,
         &incoming.notification_configs,
         |n| n.id.clone(),
-        notif_eq,
+        notification_unchanged,
         |n| format!("{} ({})", n.channel.as_str(), n.id),
     );
 
@@ -140,7 +140,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         &store.list_user_preferences()?,
         &incoming.user_preferences,
         |p| p.id.clone(),
-        pref_eq,
+        |a, b| unchanged(a, b, &[]),
         |p| format!("{} ({})", p.preference_key, p.id),
     );
 
@@ -148,7 +148,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
         &store.list_users()?,
         &incoming.users,
         |u| u.id.clone(),
-        user_eq,
+        |a, b| unchanged(a, b, USER_OBSERVED_FIELDS),
         |u| format!("{} ({})", u.username, u.id),
     );
 
@@ -256,182 +256,139 @@ fn diff_stream_links(current: &[StreamBackend], incoming: &[StreamBackend]) -> E
     diff
 }
 
+// ---- What a preview compares ----
+//
+// Every serialised field of every entity is compared, so a field added
+// to a model is previewed the day it lands. The exclusions are the
+// constants below and nothing else.
+
+/// Fields no entity's preview compares: an export round trip carries
+/// them and an edit moves them, and neither changes what the row does.
+const TIMESTAMP_FIELDS: &[&str] = &["created_at", "updated_at"];
+
+/// What this node observes about a backend rather than what an
+/// operator configured: the last probe outcome and the live connection
+/// count.
+const BACKEND_OBSERVED_FIELDS: &[&str] = &["health_status", "active_connections"];
+
+/// What this node observes about a user: when they last signed in.
+const USER_OBSERVED_FIELDS: &[&str] = &["last_login_at"];
+
+/// The value the export writes in place of a secret. An incoming
+/// placeholder reads as unchanged: the import refuses it, so it can
+/// never be what lands.
+const REDACTED: &str = crate::export::REDACTED;
+
+/// The settings diff: every key of the serialised document whose value
+/// differs. A secret ([`GlobalSettings::SECRET_FIELDS`]) is compared
+/// but its value is never rendered.
 fn diff_settings(current: &GlobalSettings, incoming: &GlobalSettings) -> SettingsDiff {
-    let mut changes = Vec::new();
-    if current.management_port != incoming.management_port {
-        changes.push(SettingChange {
-            key: "management_port".to_string(),
-            old_value: current.management_port.to_string(),
-            new_value: incoming.management_port.to_string(),
-        });
-    }
-    if current.log_level != incoming.log_level {
-        changes.push(SettingChange {
-            key: "log_level".to_string(),
-            old_value: current.log_level.clone(),
-            new_value: incoming.log_level.clone(),
-        });
-    }
-    // Story 8.8 AC #4. The bool toggle is safe to surface in the reload
-    // diff; the paired `prometheus_scrape_token` is a secret and is
-    // deliberately never diffed (same policy as `bot_hmac_secret_hex`).
-    if current.metrics_require_auth != incoming.metrics_require_auth {
-        changes.push(SettingChange {
-            key: "metrics_require_auth".to_string(),
-            old_value: current.metrics_require_auth.to_string(),
-            new_value: incoming.metrics_require_auth.to_string(),
-        });
-    }
-    if current.default_health_check_interval_s != incoming.default_health_check_interval_s {
-        changes.push(SettingChange {
-            key: "default_health_check_interval_s".to_string(),
-            old_value: current.default_health_check_interval_s.to_string(),
-            new_value: incoming.default_health_check_interval_s.to_string(),
-        });
-    }
-    if current.cert_warning_days != incoming.cert_warning_days {
-        changes.push(SettingChange {
-            key: "cert_warning_days".to_string(),
-            old_value: current.cert_warning_days.to_string(),
-            new_value: incoming.cert_warning_days.to_string(),
-        });
-    }
-    if current.cert_critical_days != incoming.cert_critical_days {
-        changes.push(SettingChange {
-            key: "cert_critical_days".to_string(),
-            old_value: current.cert_critical_days.to_string(),
-            new_value: incoming.cert_critical_days.to_string(),
-        });
-    }
-    if current.ip_blocklist_enabled != incoming.ip_blocklist_enabled {
-        changes.push(SettingChange {
-            key: "ip_blocklist_enabled".to_string(),
-            old_value: current.ip_blocklist_enabled.to_string(),
-            new_value: incoming.ip_blocklist_enabled.to_string(),
-        });
-    }
-    if current.max_global_connections != incoming.max_global_connections {
-        changes.push(SettingChange {
-            key: "max_global_connections".to_string(),
-            old_value: current.max_global_connections.to_string(),
-            new_value: incoming.max_global_connections.to_string(),
-        });
-    }
-    if current.flood_threshold_rps != incoming.flood_threshold_rps {
-        changes.push(SettingChange {
-            key: "flood_threshold_rps".to_string(),
-            old_value: current.flood_threshold_rps.to_string(),
-            new_value: incoming.flood_threshold_rps.to_string(),
-        });
-    }
-    if current.flood_strict_rps != incoming.flood_strict_rps {
-        changes.push(SettingChange {
-            key: "flood_strict_rps".to_string(),
-            old_value: current.flood_strict_rps.to_string(),
-            new_value: incoming.flood_strict_rps.to_string(),
-        });
-    }
-    if current.header_timeout_s != incoming.header_timeout_s {
-        changes.push(SettingChange {
-            key: "header_timeout_s".to_string(),
-            old_value: current.header_timeout_s.to_string(),
-            new_value: incoming.header_timeout_s.to_string(),
-        });
-    }
-    if current.downstream_idle_timeout_s != incoming.downstream_idle_timeout_s {
-        changes.push(SettingChange {
-            key: "downstream_idle_timeout_s".to_string(),
-            old_value: current.downstream_idle_timeout_s.to_string(),
-            new_value: incoming.downstream_idle_timeout_s.to_string(),
-        });
-    }
-    if current.worker_drain_timeout_s != incoming.worker_drain_timeout_s {
-        changes.push(SettingChange {
-            key: "worker_drain_timeout_s".to_string(),
-            old_value: current.worker_drain_timeout_s.to_string(),
-            new_value: incoming.worker_drain_timeout_s.to_string(),
-        });
-    }
-    if current.stream_listen_socket_cap != incoming.stream_listen_socket_cap {
-        changes.push(SettingChange {
-            key: "stream_listen_socket_cap".to_string(),
-            old_value: current.stream_listen_socket_cap.to_string(),
-            new_value: incoming.stream_listen_socket_cap.to_string(),
-        });
-    }
+    let (current, incoming) = (as_value(current), as_value(incoming));
+    let changes = changed_keys(&current, &incoming, &[])
+        .into_iter()
+        .map(|key| {
+            let secret = GlobalSettings::SECRET_FIELDS.contains(&key.as_str());
+            let render = |document: &serde_json::Value| {
+                if secret {
+                    REDACTED.to_string()
+                } else {
+                    rendered(&document[key.as_str()])
+                }
+            };
+            SettingChange {
+                old_value: render(&current),
+                new_value: render(&incoming),
+                key,
+            }
+        })
+        .collect();
     SettingsDiff { changes }
 }
 
-/// Whether an import would leave `a` as `b`; names as the store keeps
-/// them, so a spelling it would store canonical is no change.
-fn route_eq(a: &Route, b: &Route) -> bool {
-    crate::route_selection::same_name(&a.hostname, &b.hostname)
-        && a.path_prefix == b.path_prefix
-        && a.certificate_id == b.certificate_id
-        && a.load_balancing == b.load_balancing
-        && a.waf_enabled == b.waf_enabled
-        && a.waf_mode == b.waf_mode
-        && a.enabled == b.enabled
-        && a.redirect_to == b.redirect_to
-        && a.path_rewrite_pattern == b.path_rewrite_pattern
-        && a.path_rewrite_replacement == b.path_rewrite_replacement
-        && a.path_rules.len() == b.path_rules.len()
-        && a.return_status == b.return_status
-        && a.group_name == b.group_name
-        && a.node_selector == b.node_selector
-        && a.managed_by == b.managed_by
-        && a.compression_enabled == b.compression_enabled
-        && a.compression_encodings == b.compression_encodings
-        && a.compression_gzip_level == b.compression_gzip_level
-        && a.compression_brotli_level == b.compression_brotli_level
-        && a.compression_zstd_level == b.compression_zstd_level
+/// A value as the preview shows it: a string bare, anything else as
+/// JSON.
+fn rendered(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
-fn backend_eq(a: &Backend, b: &Backend) -> bool {
-    a.address == b.address
-        && a.name == b.name
-        && a.group_name == b.group_name
-        && a.weight == b.weight
-        && a.health_check_enabled == b.health_check_enabled
-        && a.health_check_interval_s == b.health_check_interval_s
-        && a.tls_upstream == b.tls_upstream
-        && a.h2_upstream == b.h2_upstream
-        && a.managed_by == b.managed_by
+fn as_value<T: Serialize>(item: &T) -> serde_json::Value {
+    serde_json::to_value(item).unwrap_or_default()
 }
 
-/// Whether an import would leave `a` as `b`: every field but the
-/// timestamps, which an export round trip carries and an edit moves.
-fn stream_eq(a: &Stream, b: &Stream) -> bool {
-    Stream {
-        created_at: b.created_at,
-        updated_at: b.updated_at,
-        ..a.clone()
-    } == *b
+/// The top-level keys of two serialised documents whose values differ,
+/// in the incoming document's order, leaving out [`TIMESTAMP_FIELDS`]
+/// and `ignored`.
+fn changed_keys(
+    current: &serde_json::Value,
+    incoming: &serde_json::Value,
+    ignored: &[&str],
+) -> Vec<String> {
+    let empty = serde_json::Map::new();
+    let current = current.as_object().unwrap_or(&empty);
+    let incoming = incoming.as_object().unwrap_or(&empty);
+    let null = serde_json::Value::Null;
+    let mut keys: Vec<&String> = incoming.keys().collect();
+    keys.extend(current.keys().filter(|key| !incoming.contains_key(*key)));
+    keys.into_iter()
+        .filter(|key| !TIMESTAMP_FIELDS.contains(&key.as_str()))
+        .filter(|key| !ignored.contains(&key.as_str()))
+        .filter(|key| {
+            !same(
+                current.get(*key).unwrap_or(&null),
+                incoming.get(*key).unwrap_or(&null),
+            )
+        })
+        .cloned()
+        .collect()
 }
 
-fn cert_eq(a: &Certificate, b: &Certificate) -> bool {
-    a.domain == b.domain
-        && a.san_domains == b.san_domains
-        && a.cert_pem == b.cert_pem
-        && a.issuer == b.issuer
+/// Whether an import would leave `stored` as `incoming`, an incoming
+/// [`REDACTED`] placeholder reading as unchanged at any depth.
+fn same(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (stored, incoming) {
+        (_, Value::String(text)) if text == REDACTED => true,
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && b.iter()
+                    .all(|(key, value)| a.get(key).is_some_and(|kept| same(kept, value)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
+        }
+        _ => stored == incoming,
+    }
 }
 
-fn notif_eq(a: &NotificationConfig, b: &NotificationConfig) -> bool {
-    a.channel == b.channel
-        && a.enabled == b.enabled
-        && a.config == b.config
-        && a.alert_types == b.alert_types
+/// Whether an import would leave `stored` as `incoming`: every
+/// serialised field compared but the timestamps and `ignored`.
+fn unchanged<T: Serialize>(stored: &T, incoming: &T, ignored: &[&str]) -> bool {
+    changed_keys(&as_value(stored), &as_value(incoming), ignored).is_empty()
 }
 
-fn pref_eq(a: &UserPreference, b: &UserPreference) -> bool {
-    a.preference_key == b.preference_key && a.value == b.value
+/// `route` with its names as the store keeps them, so a spelling it
+/// would store canonical is no change.
+fn with_canonical_names(route: &Route) -> Route {
+    let mut route = route.clone();
+    route.canonicalise_names();
+    route
 }
 
-fn user_eq(a: &User, b: &User) -> bool {
-    a.username == b.username
-        && a.password_hash == b.password_hash
-        && a.role == b.role
-        && a.disabled_at.is_some() == b.disabled_at.is_some()
+/// [`unchanged`] for a notification channel, its JSON `config` compared
+/// as the document it holds, so the secrets the export redacts inside
+/// it read as unchanged.
+fn notification_unchanged(stored: &NotificationConfig, incoming: &NotificationConfig) -> bool {
+    let document = |config: &NotificationConfig| {
+        let mut value = as_value(config);
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&config.config) {
+            value["config"] = parsed;
+        }
+        value
+    };
+    changed_keys(&document(stored), &document(incoming), &[]).is_empty()
 }
 
 #[cfg(test)]
@@ -536,11 +493,12 @@ mod tests {
             .collect();
         let drain_default = GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S.to_string();
         let cap_default = GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP.to_string();
+        // In the serialised document's order.
         assert_eq!(
             changed,
             vec![
-                ("worker_drain_timeout_s", drain_default.as_str(), "120"),
                 ("stream_listen_socket_cap", cap_default.as_str(), "64"),
+                ("worker_drain_timeout_s", drain_default.as_str(), "120"),
             ]
         );
     }
@@ -653,8 +611,126 @@ mod tests {
         let a = sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25);
         let mut b = a.clone();
         b.updated_at = chrono::Utc::now();
-        assert!(stream_eq(&a, &b));
+        assert!(unchanged(&a, &b, &[]));
         b.port_last = 26;
-        assert!(!stream_eq(&a, &b));
+        assert!(!unchanged(&a, &b, &[]));
+    }
+
+    /// `value` changed into another value of the same JSON shape.
+    fn mutated(value: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::Null => Value::String("x".into()),
+            Value::Bool(flag) => Value::Bool(!flag),
+            Value::Number(n) => serde_json::json!(n.as_f64().unwrap_or(0.0) + 1.0),
+            Value::String(text) => Value::String(format!("{text}x")),
+            Value::Array(items) => {
+                let mut items = items.clone();
+                items.push(Value::Null);
+                Value::Array(items)
+            }
+            Value::Object(fields) => {
+                let mut fields = fields.clone();
+                fields.insert("x".into(), Value::Null);
+                Value::Object(fields)
+            }
+        }
+    }
+
+    /// Each serialised key of `document`, mutated in turn, is reported
+    /// by [`changed_keys`], unless it is one of the named exclusions.
+    fn assert_every_key_is_compared(document: &serde_json::Value, ignored: &[&str]) {
+        for key in document.as_object().expect("an object").keys() {
+            let mut incoming = document.clone();
+            incoming[key.as_str()] = mutated(&document[key.as_str()]);
+            let changed = changed_keys(document, &incoming, ignored);
+            let excluded =
+                TIMESTAMP_FIELDS.contains(&key.as_str()) || ignored.contains(&key.as_str());
+            if excluded {
+                assert!(changed.is_empty(), "{key} is excluded: {changed:?}");
+            } else {
+                assert_eq!(changed, vec![key.clone()], "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_diff_sees_every_serialised_field() {
+        assert_every_key_is_compared(&as_value(&GlobalSettings::default()), &[]);
+    }
+
+    #[test]
+    fn the_route_diff_sees_every_serialised_field() {
+        let route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "hostname": "app.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "round_robin",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a minimal route");
+        assert_every_key_is_compared(&as_value(&route), &[]);
+    }
+
+    #[test]
+    fn the_backend_and_stream_diffs_see_every_field_but_the_named_exclusions() {
+        let backend = sample_stream_backend("b-1", "192.0.2.10:25");
+        assert_every_key_is_compared(&as_value(&backend), BACKEND_OBSERVED_FIELDS);
+        let stream = sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25);
+        assert_every_key_is_compared(&as_value(&stream), &[]);
+    }
+
+    #[test]
+    fn a_changed_secret_setting_is_reported_without_its_value_and_a_placeholder_is_no_change() {
+        let stored = GlobalSettings::default();
+        let mut incoming = stored.clone();
+        incoming.prometheus_scrape_token = Some("new-token".into());
+        let diff = diff_settings(&stored, &incoming);
+        assert_eq!(diff.changes.len(), 1);
+        assert_eq!(diff.changes[0].key, "prometheus_scrape_token");
+        assert_eq!(diff.changes[0].new_value, REDACTED);
+
+        let mut stored = incoming.clone();
+        stored.prometheus_scrape_token = Some("live-token".into());
+        incoming.prometheus_scrape_token = Some(REDACTED.into());
+        assert!(diff_settings(&stored, &incoming).changes.is_empty());
+    }
+
+    #[test]
+    fn a_setting_the_old_hand_list_missed_is_previewed() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        incoming.global_settings.trusted_proxies = vec!["192.0.2.0/24".into()];
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        let keys: Vec<&str> = diff
+            .global_settings
+            .changes
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["trusted_proxies"]);
+        assert!(!diff.is_empty());
+    }
+
+    #[test]
+    fn a_route_field_the_old_hand_list_missed_is_previewed() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "hostname": "app.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "round_robin",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a minimal route");
+        store.create_route(&route).expect("test setup: route");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(compute_diff(&store, &incoming).expect("diff").is_empty());
+        incoming.routes[0].ip_denylist = vec!["192.0.2.66".into()];
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(
+            diff.routes.modified,
+            vec!["app.example.com (r1)".to_string()]
+        );
     }
 }

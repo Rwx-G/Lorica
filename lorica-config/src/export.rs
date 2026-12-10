@@ -6,7 +6,9 @@ use crate::error::{ConfigError, Result};
 use crate::models::*;
 use crate::store::ConfigStore;
 
-const REDACTED: &str = "**REDACTED**";
+/// The placeholder the export writes in place of a secret, which the
+/// import refuses.
+pub const REDACTED: &str = "**REDACTED**";
 
 const EXPORT_FORMAT_VERSION: u32 = 1;
 
@@ -183,5 +185,33 @@ fn scrub_secret_field(val: &mut serde_json::Value, field: &str) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_secret_setting_is_redacted_and_no_other() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut document = serde_json::to_value(GlobalSettings::default()).expect("serialises");
+        for field in GlobalSettings::SECRET_FIELDS {
+            document[field] = serde_json::json!("s3cret");
+        }
+        let settings: GlobalSettings = serde_json::from_value(document).expect("deserialises");
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: settings");
+
+        let exported: toml::Value =
+            toml::from_str(&export_to_toml(&store).expect("export")).expect("TOML");
+        let table = exported["global_settings"]
+            .as_table()
+            .expect("the settings table");
+        for (key, value) in table {
+            let secret = GlobalSettings::SECRET_FIELDS.contains(&key.as_str());
+            assert_eq!(value.as_str() == Some(REDACTED), secret, "{key}");
+        }
     }
 }
