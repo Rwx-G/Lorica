@@ -267,7 +267,7 @@ pub async fn update_user(
     // Immediate effect: a demoted / disabled / password-reset account
     // is logged out everywhere (Story 8.3 Dev Notes decision).
     if sessions_stale {
-        session_store.remove_all_for_user(&updated.id).await;
+        session_store.remove_all_for_user(&updated.id).await?;
     }
 
     let response = UserResponse::from(updated);
@@ -329,7 +329,7 @@ pub async fn delete_user(
     })
     .await?;
 
-    session_store.remove_all_for_user(&id).await;
+    session_store.remove_all_for_user(&id).await?;
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // `before` uses the hash-free response view, never the stored model

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
-use crate::middleware::auth::Session;
+use crate::middleware::auth::{Session, SessionStore};
 use crate::server::AppState;
 
 /// JSON body wrapping a TOML configuration document.
@@ -227,12 +227,43 @@ fn same_but_timestamps(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     without(a) == without(b)
 }
 
+/// The users whose sessions an import must end: every stored user the
+/// file drops, or whose role, disabled mark or password hash it
+/// changes. A session carries the role it was opened with and no request
+/// reads the user row again, so without this a user the import revokes
+/// keeps their access until the session expires. The users handlers end
+/// sessions on the same changes.
+fn users_revoked_by_import(
+    before: &[lorica_config::models::User],
+    after: &[lorica_config::models::User],
+) -> Vec<String> {
+    before
+        .iter()
+        .filter(|stored| {
+            after
+                .iter()
+                .find(|user| user.id == stored.id)
+                .is_none_or(|user| {
+                    user.role != stored.role
+                        || user.disabled_at != stored.disabled_at
+                        || user.password_hash != stored.password_hash
+                })
+        })
+        .map(|stored| stored.id.clone())
+        .collect()
+}
+
 /// POST /api/v1/config/import - replace what a TOML payload carries (max 1 MB), in one
 /// transaction; see [`lorica_config::import::import_to_store`].
+///
+/// Once the transaction has committed, the sessions of every user the
+/// import revoked ([`users_revoked_by_import`]) are ended, the
+/// importer's own included when the file changes their account.
 pub async fn import_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
+    Extension(session_store): Extension<SessionStore>,
     Extension(session): Extension<Session>,
     Json(body): Json<ImportRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -273,21 +304,27 @@ pub async fn import_config(
     // certificate made manual because its authority is not on this
     // node (Epic 13 D14), and the nodes whose fd budget it could not
     // check. The caller learns it here or not at all.
-    let (warnings, stream_changes) = db_blocking(&state.store, move |store| {
+    let (warnings, stream_changes, revoked) = db_blocking(&state.store, move |store| {
         // Before `import_to_store`, and in the same closure, so no stream
         // write lands between the check and the import, nor between
         // either view and the import.
         let mut warnings = check_imported_streams(store, &role, &budget, &import_data)?;
         let before = crate::streams::stream_views(store)?;
+        let users_before = store.list_users()?;
         warnings.extend(
             lorica_config::import::import_to_store(&*store, &import_data)
                 .map_err(|e| ApiError::Internal(e.to_string()))?,
         );
         let after = crate::streams::stream_views(store)?;
-        Ok::<_, ApiError>((warnings, imported_stream_changes(&before, &after)))
+        let revoked = users_revoked_by_import(&users_before, &store.list_users()?);
+        Ok::<_, ApiError>((warnings, imported_stream_changes(&before, &after), revoked))
     })
     .await?;
     state.notify_config_changed();
+    // After the commit, never before: a refused import revokes nobody.
+    for user_id in &revoked {
+        session_store.remove_all_for_user(user_id).await?;
+    }
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // The import body carries private keys and credentials: not even a
@@ -365,4 +402,141 @@ struct PreviewResponse {
     diff: lorica_config::diff::ConfigDiff,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use lorica_config::models::{Role, User};
+
+    use crate::tests::{send, setup_admin_and_login, test_state};
+
+    /// A user of `role` with a password hash of its own.
+    fn user(id: &str, role: Role) -> User {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "username": id,
+            "password_hash": format!("$argon2id$hash-of-{id}"),
+            "role": role,
+            "must_change_password": false,
+            "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a user")
+    }
+
+    /// An export with its `[[users]]` tables taken out.
+    fn without_users(exported: &str) -> String {
+        let mut kept = String::new();
+        let mut in_users = false;
+        for line in exported.lines() {
+            if line.starts_with('[') {
+                in_users = line.trim() == "[[users]]";
+            }
+            if !in_users {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        kept
+    }
+
+    /// `user` as a `[[users]]` table. A JSON string literal is a valid
+    /// TOML basic string, so each scalar is written as its JSON form.
+    fn users_table(user: &User) -> String {
+        let mut table = String::from("\n[[users]]\n");
+        let fields = serde_json::to_value(user).expect("serialises");
+        for (key, value) in fields.as_object().expect("an object") {
+            if !value.is_null() {
+                table.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+        table
+    }
+
+    #[tokio::test]
+    async fn an_import_ends_the_sessions_of_the_users_it_revokes_and_only_theirs() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let accounts = ["demoted", "disabled", "removed", "rehashed", "untouched"];
+        {
+            let store = state.store.lock().await;
+            for id in accounts {
+                store
+                    .create_user(&user(id, Role::Operator))
+                    .expect("test setup: user");
+            }
+        }
+        let mut opened = Vec::new();
+        for id in accounts {
+            let sid = sessions.create(id.into(), id.into(), Role::Operator).await;
+            opened.push((id, sid));
+        }
+
+        // The file this node would export, with the stored hashes in
+        // place of the placeholders and the revocations applied.
+        let mut users = state.store.lock().await.list_users().expect("users");
+        users.retain(|u| u.id != "removed");
+        for u in &mut users {
+            match u.id.as_str() {
+                "demoted" => u.role = Role::Viewer,
+                "disabled" => u.disabled_at = Some(chrono::Utc::now()),
+                "rehashed" => u.password_hash = "$argon2id$another-hash".into(),
+                _ => {}
+            }
+        }
+        let exported =
+            lorica_config::export::export_to_toml(&*state.store.lock().await).expect("export");
+        let mut content = without_users(&exported);
+        for u in &users {
+            content.push_str(&users_table(u));
+        }
+        let body = serde_json::json!({ "toml_content": content });
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/config/import",
+            &admin,
+            Some(body),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+
+        for (id, sid) in &opened {
+            let alive = sessions.get(sid).await.is_some();
+            assert_eq!(alive, *id == "untouched", "{id}");
+        }
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "GET",
+            "/api/v1/settings",
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(
+            answer.status(),
+            StatusCode::OK,
+            "the importer's account is unchanged, so is their session"
+        );
+    }
+
+    #[test]
+    fn the_importers_own_account_follows_the_same_rule() {
+        let admin = user("admin", Role::SuperAdmin);
+        let mut demoted = admin.clone();
+        demoted.role = Role::Operator;
+        assert_eq!(
+            super::users_revoked_by_import(std::slice::from_ref(&admin), &[demoted]),
+            vec!["admin".to_string()]
+        );
+        assert!(super::users_revoked_by_import(
+            std::slice::from_ref(&admin),
+            std::slice::from_ref(&admin)
+        )
+        .is_empty());
+    }
 }

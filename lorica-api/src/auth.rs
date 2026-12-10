@@ -384,7 +384,7 @@ pub async fn change_password(
     // session_store calls take `self.db.lock()` internally ; doing
     // this AFTER dropping the store guard above avoids the
     // classic lock-ordering deadlock.
-    session_store.remove_all_for_user(&session.user_id).await;
+    session_store.remove_all_for_user(&session.user_id).await?;
     let new_session_id = session_store
         .create(
             session.user_id.clone(),
