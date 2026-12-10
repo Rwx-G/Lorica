@@ -2878,6 +2878,7 @@ dependencies = [
  "dashmap",
  "ed25519-dalek",
  "futures-util",
+ "hickory-resolver",
  "http",
  "hyper",
  "hyper-util",

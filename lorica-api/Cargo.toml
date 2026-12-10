@@ -147,6 +147,11 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # (e.g. `metrics::record_request` for the `status_code` Prometheus
 # label - audit M-15) instead of `to_string()`.
 itoa = "1"
+# The manual DNS-01 propagation check's TXT lookups, in process: the
+# check used to run `dig`, which no package installs. Same version and
+# features as the `lorica` crate's, so no package enters the lockfile;
+# approved by the maintainer for the 1.11.2 cycle.
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
 
 [features]
 # Route53 is opt-in because the AWS SDK is a large dep graph that

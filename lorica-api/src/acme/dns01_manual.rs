@@ -14,10 +14,18 @@
 
 //! Two-step manual DNS-01 challenge flow (init, check, confirm).
 
-use std::time::Instant;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use axum::extract::Extension;
+use axum::http::StatusCode;
 use axum::Json;
+use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::lookup::Lookup;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::NetError;
+use hickory_resolver::proto::rr::RData;
+use hickory_resolver::{Resolver, TokioResolver};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -235,14 +243,19 @@ pub async fn provision_dns_manual(
 /// POST /api/v1/acme/provision-dns-manual/check - Check TXT record propagation.
 ///
 /// Verifies that the TXT records are resolvable before confirming.
-/// Returns which records are found and which are still missing.
+/// Returns which records are found and which are still missing. A
+/// lookup that fails, rather than finding no record, is a 502
+/// `dns_lookup_failed`: it says nothing about the record, and
+/// reading it as "not found yet" sent the operator waiting for a
+/// propagation that had already happened.
 pub async fn check_dns_manual(
     Extension(state): Extension<AppState>,
     Json(body): Json<AcmeDnsManualConfirmRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let pending = state
+    let txt_records = state
         .pending_dns_challenges
         .get(&body.domain)
+        .map(|pending| pending.txt_records.clone())
         .ok_or_else(|| {
             ApiError::NotFound(format!(
                 "no pending DNS challenge for domain '{}'",
@@ -253,9 +266,11 @@ pub async fn check_dns_manual(
     let mut results: Vec<serde_json::Value> = Vec::new();
     let mut all_found = true;
 
-    let dns_server = body.dns_server.as_deref();
-    for (record_name, expected_value, domain) in &pending.txt_records {
-        let found = check_txt_record(record_name, expected_value, dns_server).await;
+    let resolver = propagation_resolver(body.dns_server.as_deref()).await?;
+    for (record_name, expected_value, domain) in &txt_records {
+        let answer = resolver.txt_lookup(fully_qualified(record_name)).await;
+        let found = txt_answer_holds(answer, expected_value)
+            .map_err(|e| lookup_failed(format!("the DNS lookup of {record_name} failed: {e}")))?;
         results.push(serde_json::json!({
             "domain": domain,
             "record_name": record_name,
@@ -275,12 +290,12 @@ pub async fn check_dns_manual(
     })))
 }
 
-/// Validate that a DNS server string is a safe IP address or hostname.
-/// Rejects values containing shell metacharacters, spaces, semicolons, etc.
+/// Validate that a DNS server string is an IP address (IPv6 possibly
+/// in brackets) or a hostname, in the characters those are written
+/// with.
 ///
 /// `pub(super)` so `acme::tests` can unit-test the full alphabet
-/// without going through the `check_txt_record` wrapper (which
-/// spawns `dig` and is integration-only).
+/// without a DNS round trip.
 pub(super) fn is_valid_dns_server(server: &str) -> bool {
     if server.is_empty() || server.len() > 253 {
         return false;
@@ -291,37 +306,111 @@ pub(super) fn is_valid_dns_server(server: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
 }
 
-/// Check if a TXT record contains the expected value.
-/// If dns_server is provided, queries that specific server (e.g. the authoritative NS).
-async fn check_txt_record(
-    record_name: &str,
-    expected_value: &str,
-    dns_server: Option<&str>,
-) -> bool {
-    let mut args = vec![
-        "+short".to_string(),
-        "TXT".to_string(),
-        record_name.to_string(),
-    ];
-    if let Some(server) = dns_server {
-        if !is_valid_dns_server(server) {
-            tracing::warn!(server, "rejecting invalid DNS server parameter");
-            return false;
-        }
-        args.push(format!("@{server}"));
-    }
-    let expected = expected_value.to_string();
-    let result = tokio::task::spawn_blocking(move || {
-        match std::process::Command::new("dig").args(&args).output() {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                stdout.contains(&expected)
+/// The error code of a propagation check whose DNS lookup failed.
+const DNS_LOOKUP_FAILED: &str = "dns_lookup_failed";
+
+/// How long one query of the propagation check waits for an answer,
+/// per try: what `dig`, which the check used to run, waited by default.
+const TXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The resolver a propagation check asks: the node's own, as
+/// `/etc/resolv.conf` configures it, or the one server the operator
+/// named (typically the zone's authoritative server, which sees a new
+/// record before any cache), and that server alone.
+///
+/// Built per check, so a check repeated a minute later asks again
+/// rather than answering from what the last one cached.
+///
+/// # Errors
+///
+/// `BadRequest` for a server that is not an address or a hostname,
+/// [`DNS_LOOKUP_FAILED`] when the node's DNS configuration cannot be
+/// read or the server's name does not resolve.
+async fn propagation_resolver(dns_server: Option<&str>) -> Result<TokioResolver, ApiError> {
+    let (config, mut opts) = match dns_server {
+        None => hickory_resolver::system_conf::read_system_conf().map_err(|e| {
+            lookup_failed(format!("the node's DNS configuration cannot be read: {e}"))
+        })?,
+        Some(server) => {
+            let mut config = ResolverConfig::from_parts(None, vec![], vec![]);
+            for ip in dns_server_addresses(server).await? {
+                config.add_name_server(NameServerConfig::udp_and_tcp(ip));
             }
-            Err(_) => false,
+            (config, ResolverOpts::default())
         }
-    })
-    .await;
-    result.unwrap_or(false)
+    };
+    opts.timeout = TXT_LOOKUP_TIMEOUT;
+    Resolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .with_options(opts)
+        .build()
+        .map_err(|e| ApiError::Internal(format!("DNS resolver: {e}")))
+}
+
+/// The addresses of the DNS server the operator named: the address
+/// itself, or what its name resolves to through the node's resolver.
+async fn dns_server_addresses(server: &str) -> Result<Vec<IpAddr>, ApiError> {
+    if !is_valid_dns_server(server) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid DNS server '{server}': give an IP address or a hostname"
+        )));
+    }
+    let unbracketed = server.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let system = TokioResolver::builder_tokio()
+        .and_then(|builder| builder.build())
+        .map_err(|e| lookup_failed(format!("the node's DNS configuration cannot be read: {e}")))?;
+    let addresses: Vec<IpAddr> = system
+        .lookup_ip(fully_qualified(server))
+        .await
+        .map_err(|e| {
+            lookup_failed(format!(
+                "the DNS server name {server} does not resolve: {e}"
+            ))
+        })?
+        .into_iter()
+        .collect();
+    Ok(addresses)
+}
+
+/// `name` as an absolute name, so the resolver's search domains are
+/// never appended to it.
+fn fully_qualified(name: &str) -> String {
+    if name.ends_with('.') {
+        name.to_string()
+    } else {
+        format!("{name}.")
+    }
+}
+
+/// The 502 [`DNS_LOOKUP_FAILED`] carrying `message`.
+fn lookup_failed(message: String) -> ApiError {
+    ApiError::coded(StatusCode::BAD_GATEWAY, DNS_LOOKUP_FAILED, message)
+}
+
+/// Whether `answer`, the outcome of a TXT query, holds a record whose
+/// value is `expected`.
+///
+/// No such name and no TXT record at it are both "not yet": that is
+/// what a record still propagating looks like. Any other failure, a
+/// timeout, a refusal, a server failure, is returned: it says nothing
+/// about the record either way.
+pub(super) fn txt_answer_holds(
+    answer: Result<Lookup, NetError>,
+    expected: &str,
+) -> Result<bool, NetError> {
+    let lookup = match answer {
+        Ok(lookup) => lookup,
+        Err(e) if e.is_no_records_found() => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(lookup.answers().iter().any(|record| match &record.data {
+        // A TXT value longer than 255 bytes is split into several
+        // character-strings; the CA reads their concatenation.
+        RData::TXT(txt) => txt.txt_data.concat() == expected.as_bytes(),
+        _ => false,
+    }))
 }
 
 /// POST /api/v1/acme/provision-dns-manual/confirm - Step 2 of manual DNS-01 flow.

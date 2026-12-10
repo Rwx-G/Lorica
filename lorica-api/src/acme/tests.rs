@@ -346,11 +346,12 @@ async fn test_check_cert_expiry_dispatches_alerts() {
 
 // --- is_valid_dns_server ---
 //
-// The predicate guards the `@server` argument passed to `dig`
-// inside `check_txt_record`. A lax whitelist here would turn into
-// a shell-injection pivot, so the filter has to reject every
-// meta-character we could imagine. Tests are split per intent so
-// a regression pinpoints the exact bypass.
+// The predicate guards the DNS server an operator names for the
+// propagation check. It was first written for a `dig` argument, where
+// a lax whitelist was a shell-injection pivot; the lookup is in
+// process now, and the filter still refuses anything that is not
+// written like an address or a hostname. Tests are split per intent
+// so a regression pinpoints the exact bypass.
 
 use super::dns01_manual::is_valid_dns_server;
 
@@ -406,6 +407,89 @@ fn is_valid_dns_server_rejects_quotes_and_slashes() {
     assert!(!is_valid_dns_server("\"8.8.8.8\""));
     assert!(!is_valid_dns_server("8.8.8.8/24"));
     assert!(!is_valid_dns_server("8.8.8.8\\n"));
+}
+
+// --- txt_answer_holds (C-10) ---
+//
+// The propagation check's reading of a TXT answer. A missing record is
+// "not yet"; a failed lookup is an error, never "not yet": `dig`
+// failing to start used to read as a record that never propagated.
+
+use hickory_resolver::lookup::Lookup;
+use hickory_resolver::net::{DnsError, NetError, NoRecords};
+use hickory_resolver::proto::op::{Query, ResponseCode};
+use hickory_resolver::proto::rr::rdata::TXT;
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+
+use super::dns01_manual::txt_answer_holds;
+
+const CHALLENGE_NAME: &str = "_acme-challenge.shop.example.com.";
+
+fn txt_query() -> Query {
+    Query::query(
+        Name::from_ascii(CHALLENGE_NAME).expect("test setup: name"),
+        RecordType::TXT,
+    )
+}
+
+/// An answer holding one TXT record per entry, each made of the given
+/// character-strings.
+fn txt_answer(records: &[&[&str]]) -> Result<Lookup, NetError> {
+    let name = Name::from_ascii(CHALLENGE_NAME).expect("test setup: name");
+    let records = records.iter().map(|strings| {
+        let txt =
+            TXT::try_new(strings.iter().map(|s| s.as_bytes().to_vec())).expect("test setup: txt");
+        Record::from_rdata(name.clone(), 60, RData::TXT(txt))
+    });
+    Ok(Lookup::new_with_max_ttl(txt_query(), records))
+}
+
+fn no_records(code: ResponseCode) -> Result<Lookup, NetError> {
+    Err(NetError::Dns(DnsError::NoRecordsFound(NoRecords::new(
+        txt_query(),
+        code,
+    ))))
+}
+
+#[test]
+fn a_published_value_is_found_among_other_txt_records() {
+    let answer = txt_answer(&[&["v=spf1 -all"], &["expected-token"]]);
+    assert!(txt_answer_holds(answer, "expected-token").expect("an answer"));
+}
+
+#[test]
+fn a_value_split_into_character_strings_is_read_whole() {
+    let answer = txt_answer(&[&["expected-", "token"]]);
+    assert!(txt_answer_holds(answer, "expected-token").expect("an answer"));
+}
+
+#[test]
+fn another_value_is_not_the_published_one() {
+    let answer = txt_answer(&[&["stale-token"]]);
+    assert!(!txt_answer_holds(answer, "expected-token").expect("an answer"));
+}
+
+#[test]
+fn no_record_yet_is_not_found_rather_than_an_error() {
+    for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+        let found = txt_answer_holds(no_records(code), "expected-token");
+        assert!(!found.expect("no record is an answer"), "{code:?}");
+    }
+}
+
+#[test]
+fn a_failed_lookup_is_an_error_not_a_missing_record() {
+    for failure in [
+        NetError::Timeout,
+        NetError::Dns(DnsError::ResponseCode(ResponseCode::ServFail)),
+        NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused)),
+    ] {
+        let label = failure.to_string();
+        assert!(
+            txt_answer_holds(Err(failure), "expected-token").is_err(),
+            "{label}"
+        );
+    }
 }
 
 // --- should_auto_renew ---
