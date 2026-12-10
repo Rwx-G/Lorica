@@ -604,8 +604,9 @@ mod imp {
                 // gRPC ships without the header rather than pulling tonic
                 // types in here. The constraint is that an authenticated
                 // collector is reached over http-proto or http-json: the
-                // settings validation in lorica-api refuses a gRPC
-                // endpoint combined with `otlp_logs_auth_header`. A
+                // settings validation refuses a gRPC endpoint combined
+                // with `otlp_logs_auth_header`
+                // (`lorica_config::validation::settings::validate_otlp_logs_transport`). A
                 // stored pair that predates that check still lands here,
                 // hence the warning.
                 if cfg.auth_header.is_some() {

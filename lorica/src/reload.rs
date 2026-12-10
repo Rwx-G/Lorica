@@ -1305,14 +1305,12 @@ async fn build_proxy_config_inner(
         .map(|s| s.downstream_idle_timeout_s)
         .filter(|s| *s > 0)
         .unwrap_or(lorica_config::models::DEFAULT_DOWNSTREAM_IDLE_TIMEOUT_S);
-    let waf_ban_threshold = settings
-        .as_ref()
-        .map(|s| s.waf_ban_threshold.max(0) as u32)
-        .unwrap_or(5);
-    let waf_ban_duration_s = settings
-        .as_ref()
-        .map(|s| s.waf_ban_duration_s.max(0) as u32)
-        .unwrap_or(3600);
+    // An unreadable settings row falls back to the model's defaults, the
+    // values a fresh install stores, so the ban policy cannot differ from
+    // the one the dashboard shows for an untouched node.
+    let ban_settings = settings.clone().unwrap_or_default();
+    let waf_ban_threshold = ban_settings.waf_ban_threshold.max(0) as u32;
+    let waf_ban_duration_s = ban_settings.waf_ban_duration_s.max(0) as u32;
     let trusted_proxies = settings
         .as_ref()
         .map(|s| s.trusted_proxies.clone())
