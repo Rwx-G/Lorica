@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { RouteFormState, PathRuleFormState } from '../../lib/route-form';
-  import { numberInputText } from '../../lib/route-form';
+  import { numberInputText, pathRuleRateLimitError, PATH_RULE_RATE_LIMIT_MAX } from '../../lib/route-form';
   import type { BackendResponse } from '../../lib/api';
   import BackendCheckboxList from '../BackendCheckboxList.svelte';
   import {
@@ -31,20 +31,8 @@
       })(),
       respHeaders: validateHeadersMapText(rule.response_headers),
       respHeadersRemove: validateHttpHeaderNameList(rule.response_headers_remove),
-      rps: (() => {
-        const raw = rule.rate_limit_rps.trim();
-        if (raw === '') return null;
-        const n = Number(raw);
-        if (!Number.isInteger(n) || n < 1) return 'must be a positive integer';
-        return null;
-      })(),
-      burst: (() => {
-        const raw = rule.rate_limit_burst.trim();
-        if (raw === '') return null;
-        const n = Number(raw);
-        if (!Number.isInteger(n) || n < 1) return 'must be a positive integer';
-        return null;
-      })(),
+      rps: pathRuleRateLimitError(rule.rate_limit_rps),
+      burst: pathRuleRateLimitError(rule.rate_limit_burst),
     };
   }
 
@@ -184,7 +172,7 @@
             {#if rule.backend_ids.length > 0}<span class="override-pill">backends</span>{/if}
             {#if rule.cache_enabled != null}<span class="override-pill">cache</span>{/if}
             {#if rule.response_headers}<span class="override-pill">headers</span>{/if}
-            {#if rule.rate_limit_rps}<span class="override-pill">rate limit</span>{/if}
+            {#if rule.rate_limit_rps.trim() === '0'}<span class="override-pill">no rate limit</span>{:else if rule.rate_limit_rps}<span class="override-pill">rate limit</span>{/if}
             {#if rule.redirect_to}<span class="override-pill">redirect</span>{/if}
             {#if rule.return_status}<span class="override-pill">return {rule.return_status}</span>{/if}
           </div>
@@ -290,24 +278,28 @@
                   <input
                     id="pr-rps-{index}"
                     type="number"
-                    min="1"
+                    min="0"
+                    max={PATH_RULE_RATE_LIMIT_MAX}
                     bind:value={() => rule.rate_limit_rps, (v) => { rule.rate_limit_rps = numberInputText(v); }}
                     placeholder="Inherit"
                     onchange={() => { form.path_rules = [...form.path_rules]; }}
                   />
                   {#if errs.rps}<span class="field-error" role="alert">{errs.rps}</span>{/if}
+                  <span class="hint">Empty inherits the route's limit; 0 lifts it on these paths.</span>
                 </div>
                 <div class="inline-field">
                   <label for="pr-burst-{index}">Burst</label>
                   <input
                     id="pr-burst-{index}"
                     type="number"
-                    min="1"
+                    min="0"
+                    max={PATH_RULE_RATE_LIMIT_MAX}
                     bind:value={() => rule.rate_limit_burst, (v) => { rule.rate_limit_burst = numberInputText(v); }}
                     placeholder="Inherit"
                     onchange={() => { form.path_rules = [...form.path_rules]; }}
                   />
                   {#if errs.burst}<span class="field-error" role="alert">{errs.burst}</span>{/if}
+                  <span class="hint">0 sizes the bucket to the RPS, with no burst above the rate.</span>
                 </div>
               </div>
             </div>

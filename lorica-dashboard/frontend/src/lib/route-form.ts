@@ -1259,6 +1259,31 @@ export const FORWARD_AUTH_VERDICT_CACHE_MAX_MS = 60_000;
 export const FORWARD_AUTH_TIMEOUT_MAX_MS = 60_000;
 
 /**
+ * Upper bound of a path rule's `rate_limit_rps` and `rate_limit_burst`.
+ * The API refuses more (`LEGACY_RATE_LIMIT_MAX` in
+ * `lorica-config/src/validation/route.rs`); `path-rule-bounds.test.ts`
+ * reads that file to hold the two equal. The floor is 0, which the
+ * runtime reads as a value, not as "unset": an RPS of 0 lifts the
+ * route's limit on the rule's paths, a burst of 0 sizes the bucket to
+ * the RPS.
+ */
+export const PATH_RULE_RATE_LIMIT_MAX = 1_000_000;
+
+/**
+ * The refusal of a path rule's RPS or burst text, or null when it is
+ * empty (inherit) or an integer in 0..=[`PATH_RULE_RATE_LIMIT_MAX`].
+ */
+export function pathRuleRateLimitError(raw: string): string | null {
+  const text = raw.trim();
+  if (text === '') return null;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 0 || n > PATH_RULE_RATE_LIMIT_MAX) {
+    return `must be an integer in 0..${PATH_RULE_RATE_LIMIT_MAX}`;
+  }
+  return null;
+}
+
+/**
  * Whether a number-typed form field is out of `min..=max` or not an
  * integer. A cleared `type="number"` input binds to `null`, which is
  * not a value either.
@@ -1387,6 +1412,10 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
         return r(`Path rule #${i + 1} return status must be in 100..599`, 'routing');
       }
     }
+    const rpsErr = pathRuleRateLimitError(pr.rate_limit_rps);
+    if (rpsErr !== null) return r(`Path rule #${i + 1} RPS ${rpsErr}`, 'routing');
+    const burstErr = pathRuleRateLimitError(pr.rate_limit_burst);
+    if (burstErr !== null) return r(`Path rule #${i + 1} burst ${burstErr}`, 'routing');
   }
   const pathPrefixErr = validateRoutePath(form.path_prefix);
   if (pathPrefixErr !== null) return r(`Path prefix: ${pathPrefixErr}`, 'general', 'path');
