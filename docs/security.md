@@ -173,7 +173,13 @@ Story 8.9 hardening knobs, all live-reloadable via settings:
   default 32, `mirror_max_concurrent_global` default 4096): shadow /
   mirror sub-requests use a per-route semaphore plus a coarse global
   net, so one slow shadow target cannot starve every other route's
-  mirrors. Since v1.11.0 a mirror copy is set up only after every
+  mirrors. Both are sized from the settings and resized on reload: a
+  change applies to the next mirror without a restart, and a mirror
+  already in flight keeps its slot, so a lower value takes full effect
+  within one mirror timeout. Both are held per process, so under
+  `--workers` each worker has its own. Before v1.11.2 the global net
+  was fixed at 4096 whatever `mirror_max_concurrent_global` said.
+  Since v1.11.0 a mirror copy is set up only after every
   stage that can refuse the request on security grounds, the WAF
   included, so a shadow backend never sees a request the primary was
   protected from. Before v1.11.0 it was set up right after backend
