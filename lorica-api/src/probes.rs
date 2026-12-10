@@ -96,13 +96,21 @@ pub struct CreateProbe {
     pub method: Option<String>,
     /// Request path. Default `/`.
     pub path: Option<String>,
-    /// HTTP status that counts as success. Default 200.
+    /// HTTP status that counts as success. Default
+    /// [`DEFAULT_PROBE_EXPECTED_STATUS`].
     pub expected_status: Option<i32>,
-    /// Interval between runs (s). Default 60.
+    /// Interval between runs (s). Default [`DEFAULT_PROBE_INTERVAL_S`].
     pub interval_s: Option<i32>,
-    /// Per-run timeout (ms). Default 5000.
+    /// Per-run timeout (ms). Default [`DEFAULT_PROBE_TIMEOUT_MS`].
     pub timeout_ms: Option<i32>,
 }
+
+/// The status a probe created without `expected_status` counts as success.
+pub const DEFAULT_PROBE_EXPECTED_STATUS: i32 = 200;
+/// The interval (s) of a probe created without `interval_s`.
+pub const DEFAULT_PROBE_INTERVAL_S: i32 = 30;
+/// The per-run timeout (ms) of a probe created without `timeout_ms`.
+pub const DEFAULT_PROBE_TIMEOUT_MS: i32 = 5000;
 
 /// POST /api/v1/probes - create a new active probe attached to a route.
 ///
@@ -130,9 +138,11 @@ pub async fn create_probe(
                 .as_deref()
                 .map_or_else(|| "GET".to_string(), stored_method),
             path: body.path.unwrap_or_else(|| "/".to_string()),
-            expected_status: body.expected_status.unwrap_or(200),
-            interval_s: body.interval_s.unwrap_or(30),
-            timeout_ms: body.timeout_ms.unwrap_or(5000),
+            expected_status: body
+                .expected_status
+                .unwrap_or(DEFAULT_PROBE_EXPECTED_STATUS),
+            interval_s: body.interval_s.unwrap_or(DEFAULT_PROBE_INTERVAL_S),
+            timeout_ms: body.timeout_ms.unwrap_or(DEFAULT_PROBE_TIMEOUT_MS),
             enabled: true,
             created_at: now,
             updated_at: now,

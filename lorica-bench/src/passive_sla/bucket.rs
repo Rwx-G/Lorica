@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
-use lorica_config::models::SlaBucket;
+use lorica_config::models::{SlaBucket, SlaConfig};
 
 use super::helpers::compute_percentiles;
 
@@ -117,10 +117,12 @@ impl RouteBucket {
             latency_p95_ms: p95,
             latency_p99_ms: p99,
             source: "passive".to_string(),
-            cfg_max_latency_ms: 500,
-            cfg_status_min: 200,
-            cfg_status_max: 399,
-            cfg_target_pct: 99.9,
+            // The shipped target, which the flush replaces with the
+            // route's own when the collector holds one.
+            cfg_max_latency_ms: SlaConfig::DEFAULT_MAX_LATENCY_MS,
+            cfg_status_min: SlaConfig::DEFAULT_SUCCESS_STATUS_MIN,
+            cfg_status_max: SlaConfig::DEFAULT_SUCCESS_STATUS_MAX,
+            cfg_target_pct: SlaConfig::DEFAULT_TARGET_PCT,
         }
     }
 }

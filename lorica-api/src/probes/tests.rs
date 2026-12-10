@@ -198,3 +198,20 @@ async fn a_delete_is_audited_with_the_probe_it_removed() {
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].before_payload_hash.is_empty(), "a before snapshot");
 }
+
+/// A probe created naming none of its optional fields takes the
+/// defaults its request doc links to. The interval doc used to say 60
+/// while the handler used 30.
+#[tokio::test]
+async fn an_omitted_field_takes_its_documented_default() {
+    let node = Node::new().await;
+    let (status, created) = node.create(json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let probe = &created["data"];
+    assert_eq!(
+        probe["expected_status"],
+        super::DEFAULT_PROBE_EXPECTED_STATUS
+    );
+    assert_eq!(probe["interval_s"], super::DEFAULT_PROBE_INTERVAL_S);
+    assert_eq!(probe["timeout_ms"], super::DEFAULT_PROBE_TIMEOUT_MS);
+}
