@@ -41,6 +41,10 @@
     initialMtlsCaCertPem = '',
   }: Props = $props();
 
+  // An attribute renders `\n` as two characters; the newline has to
+  // come from a JS string.
+  const MTLS_ORGS_PLACEHOLDER = 'Example Corp\nExample, Inc.';
+
   // True only when the operator is editing an already-configured
   // mtls route and changed the CA PEM bytes. Required + org
   // allowlist edits hot-reload, so they don't trigger this hint.
@@ -491,18 +495,19 @@
     </div>
     <div class="form-group" class:modified={form.mtls_allowed_organizations !== ''}>
       <label for="mtls-orgs">Allowed organizations</label>
-      <input
+      <textarea
         id="mtls-orgs"
-        type="text"
+        rows="3"
         bind:value={form.mtls_allowed_organizations}
-        placeholder="Acme Corp, Beta Inc"
+        placeholder={MTLS_ORGS_PLACEHOLDER}
         disabled={form.mtls_ca_cert_pem.trim() === ''}
         title={form.mtls_ca_cert_pem.trim() === '' ? 'Paste a client CA bundle above to enable this option' : ''}
         onblur={checkMtlsOrgs} oninput={checkMtlsOrgs}
-      />
+      ></textarea>
       {#if mtlsOrgsError}<span class="field-error" role="alert">{mtlsOrgsError}</span>{/if}
       <span class="hint">
-        Comma or newline-separated exact matches against each
+        One organization per line, a comma included (<code>Example, Inc.</code>
+        is one entry). Exact, case-sensitive matches against each
         <code>O=</code> value of the cert subject, checked once the cert
         chains to this route's bundle. Empty = accept any cert that does.
         With <em>Required</em> off, it restricts only clients that present

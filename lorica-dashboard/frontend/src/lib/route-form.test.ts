@@ -433,15 +433,20 @@ describe('validateMtlsOrganization(List)', () => {
   });
 
   it('list validator caps at 100 entries', () => {
-    const many = Array.from({ length: 101 }, (_, i) => `Org${i}`).join(',');
+    const many = Array.from({ length: 101 }, (_, i) => `Org${i}`).join('\n');
     expect(validateMtlsOrganizationList(many)).toMatch(/100/);
-    const ok = Array.from({ length: 50 }, (_, i) => `Org${i}`).join(',');
+    const ok = Array.from({ length: 50 }, (_, i) => `Org${i}`).join('\n');
     expect(validateMtlsOrganizationList(ok)).toBeNull();
   });
 
-  it('list validator tolerates trailing commas and blank lines', () => {
-    expect(validateMtlsOrganizationList('Acme, Beta,')).toBeNull();
-    expect(validateMtlsOrganizationList('\nAcme\nBeta\n')).toBeNull();
+  it('list validator tolerates blank lines', () => {
+    expect(validateMtlsOrganizationList('\nAcme\n\nBeta\n')).toBeNull();
+  });
+
+  it('list validator counts a comma as part of the organization', () => {
+    // 100 entries that each hold a comma are 100, not 200.
+    const commas = Array.from({ length: 100 }, (_, i) => `Org${i}, Inc.`).join('\n');
+    expect(validateMtlsOrganizationList(commas)).toBeNull();
   });
 });
 
@@ -729,6 +734,20 @@ describe('routeToFormState', () => {
     expect(
       routeToFormState({ ...mockRoute, case_insensitive_paths: true }).case_insensitive_paths,
     ).toBe(true);
+  });
+
+  it('round-trips a stored mTLS organization holding a comma unchanged', () => {
+    // A drawer save of an unrelated field must not split `Example,
+    // Inc.` into `Example` and `Inc.`: that would refuse the real
+    // clients and admit any certificate whose O= is either half.
+    const stored = ['Example, Inc.', 'Acme Corp'];
+    const pem = '-----BEGIN CERTIFICATE-----\nMIIBdummy\n-----END CERTIFICATE-----\n';
+    const form = routeToFormState({
+      ...mockRoute,
+      mtls: { ca_cert_pem: pem, required: true, allowed_organizations: stored },
+    });
+    expect(validateRouteForm(form)).toBe('');
+    expect(formStateToUpdateRequest(form).mtls?.allowed_organizations).toEqual(stored);
   });
 
   it('reads the compression encodings in order and each level, and sends them back', () => {
@@ -1735,7 +1754,7 @@ describe('mtls', () => {
       mt({
         mtls_ca_cert_pem: `  ${DUMMY_PEM}  `,
         mtls_required: true,
-        mtls_allowed_organizations: 'Acme,  Beta , ',
+        mtls_allowed_organizations: '  Acme \r\n\n Beta \n',
       }),
     );
     expect(req.mtls?.ca_cert_pem).toBe(DUMMY_PEM.trim());
@@ -1743,28 +1762,14 @@ describe('mtls', () => {
     expect(req.mtls?.allowed_organizations).toEqual(['Acme', 'Beta']);
   });
 
-  it('accepts newline-separated organizations as well as commas', () => {
-    // F-04: the field advertises CSV but users pasting from a docs
-    // table / kubectl output often paste one-per-line. Both must work.
+  it('keeps an organization holding a comma whole, one per line', () => {
     const req = formStateToCreateRequest(
       mt({
         mtls_ca_cert_pem: DUMMY_PEM,
-        mtls_required: false,
-        mtls_allowed_organizations: 'Acme\nBeta\nGamma',
+        mtls_allowed_organizations: 'Example, Inc.\nAcme\nGamma,Delta',
       }),
     );
-    expect(req.mtls?.allowed_organizations).toEqual(['Acme', 'Beta', 'Gamma']);
-  });
-
-  it('accepts mixed comma and newline separators for organizations', () => {
-    const req = formStateToCreateRequest(
-      mt({
-        mtls_ca_cert_pem: DUMMY_PEM,
-        mtls_required: false,
-        mtls_allowed_organizations: 'Acme, Beta\nGamma,Delta',
-      }),
-    );
-    expect(req.mtls?.allowed_organizations).toEqual(['Acme', 'Beta', 'Gamma', 'Delta']);
+    expect(req.mtls?.allowed_organizations).toEqual(['Example, Inc.', 'Acme', 'Gamma,Delta']);
   });
 
   it('validateRouteForm rejects PEM without a CERTIFICATE block', () => {
@@ -1779,32 +1784,14 @@ describe('mtls', () => {
     ).toMatch(/1 MiB/);
   });
 
-  it('validateRouteForm tolerates empty slots in the comma-separated org list', () => {
-    // Trailing, leading, and doubled commas are a common accidental
-    // keystroke. The backend validator already filters empties via
-    // `tokenListToArray` before calling the API, so the server never
-    // sees them - mirror that here instead of failing save on typos.
+  it('validateRouteForm tolerates blank lines in the org list', () => {
+    // Blank lines are an accidental keystroke; the request drops them,
+    // so the server never sees them.
     expect(
       validateRouteForm(
         mt({
           mtls_ca_cert_pem: DUMMY_PEM,
-          mtls_allowed_organizations: 'Acme,,Beta',
-        }),
-      ),
-    ).toBe('');
-    expect(
-      validateRouteForm(
-        mt({
-          mtls_ca_cert_pem: DUMMY_PEM,
-          mtls_allowed_organizations: 'Acme,',
-        }),
-      ),
-    ).toBe('');
-    expect(
-      validateRouteForm(
-        mt({
-          mtls_ca_cert_pem: DUMMY_PEM,
-          mtls_allowed_organizations: ',Acme',
+          mtls_allowed_organizations: 'Acme\n\nBeta\n',
         }),
       ),
     ).toBe('');
@@ -1824,7 +1811,7 @@ describe('mtls', () => {
         mt({
           mtls_ca_cert_pem: DUMMY_PEM,
           mtls_required: true,
-          mtls_allowed_organizations: 'Acme, Beta',
+          mtls_allowed_organizations: 'Acme\nBeta',
         }),
       ),
     ).toBe('');

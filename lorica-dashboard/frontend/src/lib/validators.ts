@@ -341,13 +341,15 @@ export function validateMtlsOrganization(input: string): string | null {
 }
 
 /**
- * Validate the comma-or-newline separated textarea `mtls_allowed_organizations`.
- * Caps the entry count at 100, matches `build_mtls_config` in lorica-api.
+ * Validate the one-per-line textarea `mtls_allowed_organizations`. A
+ * comma belongs to the organization (`Example, Inc.`), never separates
+ * two. Caps the entry count at 100, matches `build_mtls_config` in
+ * lorica-api.
  */
 export function validateMtlsOrganizationList(input: string): string | null {
   const raw = input.trim();
   if (raw === '') return null;
-  const parts = raw.split(/[,\n]/).map((s) => s.trim()).filter((s) => s.length > 0);
+  const parts = raw.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0);
   if (parts.length > 100) return 'at most 100 organizations allowed';
   const seen = new Set<string>();
   for (let i = 0; i < parts.length; i++) {

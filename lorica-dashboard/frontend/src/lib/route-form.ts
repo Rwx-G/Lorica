@@ -255,7 +255,11 @@ export interface RouteFormState {
   response_rewrite_content_type_prefixes: string; // CSV
   mtls_ca_cert_pem: string;              // empty = feature off
   mtls_required: boolean;
-  mtls_allowed_organizations: string;    // CSV
+  /**
+   * One organization per line. Never split on commas: an `O=` value
+   * such as `Example, Inc.` is one entry, matched whole.
+   */
+  mtls_allowed_organizations: string;
   // Per-route token-bucket rate limit (cross-worker under `--workers`).
   // Empty / 0 capacity = feature off.
   rate_limit_capacity: number | '';
@@ -726,7 +730,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     response_rewrite_content_type_prefixes: (route.response_rewrite?.content_type_prefixes ?? []).join(', '),
     mtls_ca_cert_pem: route.mtls?.ca_cert_pem ?? '',
     mtls_required: route.mtls?.required ?? false,
-    mtls_allowed_organizations: (route.mtls?.allowed_organizations ?? []).join(', '),
+    mtls_allowed_organizations: (route.mtls?.allowed_organizations ?? []).join('\n'),
     ...rateLimitFormFields(route),
     geoip_mode: route.geoip?.mode ?? 'denylist',
     geoip_countries: (route.geoip?.countries ?? []).join(', '),
@@ -1151,7 +1155,7 @@ function mtlsFormToRequest(
   return {
     ca_cert_pem: pem,
     required: form.mtls_required,
-    allowed_organizations: tokenListToArray(form.mtls_allowed_organizations),
+    allowed_organizations: linesToArray(form.mtls_allowed_organizations),
   };
 }
 
