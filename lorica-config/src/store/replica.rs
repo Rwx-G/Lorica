@@ -44,10 +44,13 @@
 //! so an apply refreshes every other column and leaves them where the
 //! local process put them.
 //!
-//! Never written: `users`, `user_preferences`, `sessions`,
-//! `notification_configs`, `dns_providers`, every `cluster_*` table,
-//! load tests and all telemetry (`sla_buckets`, `stream_sla_buckets`,
-//! `probe_results`, access and WAF logs).
+//! Never written: every table the list above does not name. A delete
+//! cascades only into tables that list names. That is the node's own
+//! state: its operators and their sessions and preferences, its
+//! notification channels and DNS providers, its bot challenge stash
+//! (`bot_pending_challenges`), every `cluster_*` table, load tests and
+//! all telemetry (`sla_buckets`, `stream_sla_buckets`, `probe_results`,
+//! access and WAF logs).
 //!
 //! Telemetry is genuinely untouched since 1.7.1. It was not before:
 //! `sla_buckets.route_id` was `REFERENCES routes(id) ON DELETE CASCADE`
@@ -58,12 +61,15 @@
 //! rebuilt the table without the constraint, so SLA history now follows
 //! the rule `probe_results` always did: retained by time, removed by
 //! `prune_sla_buckets` and by nothing else (backlog #67).
-//! Notification channels and DNS providers DO
-//! ride the blob (their secret payload as a digest) because fleet
-//! drift detection must notice a changed credential, but they are
-//! control-plane concerns and are not applied here: a fleet that
-//! configures them centrally therefore reports drift until each node
-//! carries its own, which is the documented trade-off.
+//!
+//! Notification channels and DNS providers DO ride the blob (their
+//! secret payload as a digest), so a changed credential on the control
+//! plane moves the fleet hash, but they are
+//! control-plane concerns and are not applied here. That costs no
+//! drift: a follower records the hash of the blob it applied, the one
+//! [`ConfigStore::prepare_replica`] checked, and reports that, never a
+//! hash recomputed from its own tables, so channels it does not hold
+//! never make it read as diverging.
 //!
 //! # Certificates are metadata in this story (D3)
 //!
@@ -1301,6 +1307,82 @@ mod tests {
         let users = target.list_users().expect("users");
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].username, "edge-operator");
+    }
+
+    fn make_notification(id: &str, smtp_host: &str) -> crate::models::NotificationConfig {
+        crate::models::NotificationConfig {
+            id: id.to_string(),
+            channel: crate::models::NotificationChannel::Email,
+            enabled: true,
+            config: format!(r#"{{"smtp_host":"{smtp_host}","smtp_password":"replica-secret"}}"#),
+            alert_types: vec!["backend_down".into()],
+        }
+    }
+
+    /// A follower and a control plane that each carry their own
+    /// notification channel, which is what a break-glass window or a
+    /// pre-enrollment setup leaves on a follower.
+    fn seed_channels(source: &ConfigStore, target: &ConfigStore) {
+        source
+            .create_notification_config(&make_notification("n-control", "mail.example.com"))
+            .expect("test setup: control-plane channel");
+        target
+            .create_notification_config(&make_notification("n-edge", "mail.edge.example.org"))
+            .expect("test setup: follower channel");
+    }
+
+    #[test]
+    fn a_follower_keeps_its_own_notification_channels_through_an_apply() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        seed_channels(&source, &target);
+
+        let config = prepared(&source).expect("prepare");
+        assert!(
+            !config.notification_configs.is_empty(),
+            "the blob carries the control plane's channel"
+        );
+        target
+            .apply_replica(&config, "edge-1", 1, "h1")
+            .expect("apply");
+
+        let ids: Vec<String> = target
+            .list_notification_configs()
+            .expect("channels")
+            .into_iter()
+            .map(|channel| channel.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["n-edge"],
+            "the follower's channel survives, the blob's never lands"
+        );
+    }
+
+    #[test]
+    fn a_follower_records_the_hash_of_the_blob_it_applied() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        seed_channels(&source, &target);
+        target
+            .create_certificate(&make_certificate("cert-1", CERT_KEY))
+            .expect("target holds the key");
+
+        let blob_hash = canonical_hash(&source).expect("hash");
+        let config = prepared(&source).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 7, &blob_hash)
+            .expect("apply");
+
+        // Re-encoding the follower would not give the blob's hash back,
+        // since the channels differ; what it reports is the blob's.
+        assert_ne!(canonical_hash(&target).expect("target hash"), blob_hash);
+        assert_eq!(
+            target.cluster_applied_config().expect("marker"),
+            (7, blob_hash)
+        );
     }
 
     #[test]
