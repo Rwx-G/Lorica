@@ -5,7 +5,7 @@
   import NodeFilter from '../components/NodeFilter.svelte';
   import { showToast } from '../lib/toast';
   import { canReadFleet, canWrite, canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
-  import { ALL_AUDIT_CHAINS, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
+  import { ALL_AUDIT_CHAINS, FLEET_BAN_MAX_MINUTES, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
   import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
   import Modal from '../components/Modal.svelte';
@@ -409,7 +409,9 @@
   }
 
   function openCustomForm() {
-    crId = 10000 + customRules.length;
+    // One past the highest custom id, so a deleted rule's gap is never
+    // offered again as a fresh id that collides with a survivor.
+    crId = Math.max(10000, ...customRules.map((r) => r.id + 1));
     crDescription = '';
     crCategory = customCategories[0] ?? '';
     crPattern = '';
@@ -421,6 +423,22 @@
   async function handleCreateCustomRule() {
     if (!crDescription.trim() || !crPattern.trim()) {
       crError = 'Description and pattern are required';
+      return;
+    }
+    if (!Number.isInteger(crId) || crId < 0 || crId > 4_294_967_295) {
+      crError = 'Rule ID must be a whole number';
+      return;
+    }
+    if (rules.some((r) => r.id === crId)) {
+      crError = `Rule ID ${crId} is a built-in rule; pick another`;
+      return;
+    }
+    if (customRules.some((r) => r.id === crId)) {
+      crError = `Rule ID ${crId} is already a custom rule`;
+      return;
+    }
+    if (!Number.isInteger(crSeverity) || crSeverity < 1 || crSeverity > 5) {
+      crError = 'Severity must be a whole number from 1 to 5, the built-in scale';
       return;
     }
     crSubmitting = true;
@@ -938,8 +956,8 @@
           <label for="fleet-ban-ip">Ban across the fleet</label>
           <input id="fleet-ban-ip" type="text" placeholder="192.0.2.10" bind:value={fleetBanIp} />
           <label for="fleet-ban-minutes">for (minutes)</label>
-          <input id="fleet-ban-minutes" type="number" min="1" bind:value={fleetBanMinutes} />
-          <button class="btn btn-danger btn-sm" type="submit" disabled={fleetBanning || !fleetBanIp.trim() || fleetBanMinutes < 1}>
+          <input id="fleet-ban-minutes" type="number" min="1" max={FLEET_BAN_MAX_MINUTES} bind:value={fleetBanMinutes} />
+          <button class="btn btn-danger btn-sm" type="submit" disabled={fleetBanning || !fleetBanIp.trim() || !(fleetBanMinutes >= 1 && fleetBanMinutes <= FLEET_BAN_MAX_MINUTES)}>
             {fleetBanning ? 'Banning...' : 'Ban on every node'}
           </button>
         </form>

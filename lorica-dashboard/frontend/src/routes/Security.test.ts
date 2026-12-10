@@ -8,6 +8,7 @@ import { api, type NodeVerifyResult, type WafEvent } from '../lib/api';
 import {
   ALL_FOLLOWERS,
   clusterStatus,
+  FLEET_BAN_MAX_MINUTES,
   type ClusterNodeResponse,
   type ClusterStatus,
   type FleetWafRow,
@@ -453,6 +454,84 @@ describe('Security page, categories come from the server (G6)', () => {
     const category = screen.getByLabelText('Category') as HTMLSelectElement;
     expect(Array.from(category.options).map((o) => o.value)).toEqual(['sql_injection', 'SSRF', 'XXE']);
     expect(Array.from(category.options).map((o) => o.textContent)).toContain('XXE');
+  });
+});
+
+describe('Security page, custom rule form checks (X-6)', () => {
+  async function openForm(storedRuleText?: string): Promise<void> {
+    render(Security);
+    (screen.getByText('Custom Rules') as HTMLElement).click();
+    if (storedRuleText) await screen.findByText(storedRuleText);
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Rule' }));
+    await fireEvent.input(screen.getByLabelText(/^Description/), { target: { value: 'probe' } });
+    await fireEvent.input(screen.getByLabelText(/^Regex Pattern/), { target: { value: '(?i)probe' } });
+  }
+
+  it('refuses a severity off the built-in scale before any call', async () => {
+    const create = vi.spyOn(api, 'createCustomRule');
+    await openForm();
+    for (const severity of ['0', '6']) {
+      await fireEvent.input(screen.getByLabelText(/^Severity/), { target: { value: severity } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+      expect(await screen.findByText(/Severity must be a whole number from 1 to 5/)).toBeInTheDocument();
+    }
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('refuses the id of a built-in rule before any call', async () => {
+    vi.mocked(api.getWafRules).mockResolvedValue({
+      data: {
+        rules: [{ id: 942100, description: 'SQLi', category: 'sql_injection', severity: 5, enabled: true }],
+        total: 1,
+        enabled: 1,
+        categories: ['sql_injection'],
+      },
+    });
+    const create = vi.spyOn(api, 'createCustomRule');
+    await openForm();
+    await fireEvent.input(screen.getByLabelText('Rule ID'), { target: { value: '942100' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText(/942100 is a built-in rule/)).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('offers an id past the highest custom one, so a deleted gap is not reused', async () => {
+    vi.mocked(api.listCustomRules).mockResolvedValue({
+      data: {
+        rules: [{ id: 10001, description: 'stored probe', category: 'SSRF', severity: 3, pattern: 'x' }],
+        total: 1,
+        categories: ['SSRF'],
+      },
+    });
+    await openForm('stored probe');
+    expect((screen.getByLabelText('Rule ID') as HTMLInputElement).value).toBe('10002');
+  });
+
+  it('shows the API refusal in the form', async () => {
+    vi.spyOn(api, 'createCustomRule').mockResolvedValue({
+      error: { code: 'bad_request', message: 'invalid pattern: repetition operator missing expression' },
+    });
+    await openForm();
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText(/repetition operator missing expression/)).toBeInTheDocument();
+  });
+});
+
+describe('Security page, fleet ban bound (X-7)', () => {
+  it('keeps the fleet ban button disabled past the API ceiling', async () => {
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+    await fireEvent.input(await screen.findByLabelText('Ban across the fleet'), {
+      target: { value: '192.0.2.99' },
+    });
+    const minutes = screen.getByLabelText('for (minutes)');
+    const submit = screen.getByRole('button', { name: 'Ban on every node' }) as HTMLButtonElement;
+    await fireEvent.input(minutes, { target: { value: String(FLEET_BAN_MAX_MINUTES) } });
+    expect(submit.disabled).toBe(false);
+    await fireEvent.input(minutes, { target: { value: String(FLEET_BAN_MAX_MINUTES + 1) } });
+    expect(submit.disabled).toBe(true);
+    await fireEvent.input(minutes, { target: { value: '' } });
+    expect(submit.disabled).toBe(true);
   });
 });
 

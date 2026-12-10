@@ -411,6 +411,13 @@ export function isControlPlane(status: ClusterStatus | null): boolean {
 export const ALL_FOLLOWERS = '*';
 
 /**
+ * Longest fleet ban the API accepts, in the minutes the form takes
+ * (`MAX_FLEET_BAN_DURATION_S` in `lorica-api/src/cluster/mod.rs`;
+ * `fleet-ban-bounds.test.ts` reads that file to hold the two equal).
+ */
+export const FLEET_BAN_MAX_MINUTES = 24 * 60;
+
+/**
  * The audit tab's choice of every chain, this node's included.
  *
  * Deliberately not `ALL_FOLLOWERS`: audit rows fan into this node's
