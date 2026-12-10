@@ -105,6 +105,8 @@ pub(crate) fn issued_certificate(
         not_before: parsed.not_before,
         not_after: parsed.not_after,
         is_acme: true,
+        // On a renewal [`store_issued_certificate`] replaces it with
+        // the row's own setting.
         acme_auto_renew,
         // `update_certificate` does not touch `created_at`, so the
         // original insert timestamp is preserved on a renewal.
@@ -116,6 +118,36 @@ pub(crate) fn issued_certificate(
         adcs_template_oid: None,
         adcs_request_id: None,
     }
+}
+
+/// Write an automated ACME issuance: a new row on first issuance, the
+/// renewed leaf onto row `cert.id` when `renewing`.
+///
+/// A renewal keeps the row's `acme_auto_renew`: the operator's opt-out
+/// is a setting of the certificate, not of the order, and a manual
+/// Renew used to store the issuance default over it, so the loop then
+/// renewed a certificate the operator had taken out of its hands.
+/// `created_at` needs nothing here, `update_certificate` never writes
+/// it. `cert` is left as stored, for the disk export that follows.
+///
+/// # Errors
+///
+/// `NotFound` when the renewed row is gone, or the store's error.
+pub(crate) fn store_issued_certificate(
+    store: &lorica_config::ConfigStore,
+    cert: &mut lorica_config::models::Certificate,
+    renewing: bool,
+) -> Result<(), crate::error::ApiError> {
+    if !renewing {
+        store.create_certificate(cert)?;
+        return Ok(());
+    }
+    let current = store
+        .get_certificate(&cert.id)?
+        .ok_or_else(|| crate::error::ApiError::NotFound(format!("certificate {}", cert.id)))?;
+    cert.acme_auto_renew = current.acme_auto_renew;
+    store.update_certificate(cert)?;
+    Ok(())
 }
 
 /// The shared tail of every certificate issuance path (HTTP-01,

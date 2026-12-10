@@ -888,6 +888,54 @@ fn an_issued_row_carries_the_leaf_metadata() {
     assert!(row.is_acme && row.acme_auto_renew);
 }
 
+/// A renewal keeps the operator's auto-renew setting and the row's
+/// creation time; a first issuance stores what the issuance path asks.
+/// A manual Renew used to store `true` over an opt-out (C-1).
+#[test]
+fn a_renewal_keeps_the_stored_auto_renew_setting() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: store");
+    let now = chrono::Utc::now();
+    for stored_flag in [false, true] {
+        let mut row = renewal_cert_fixture(now, 5, true, stored_flag, Some("http01"));
+        row.id = format!("cert-{stored_flag}");
+        store.create_certificate(&row).expect("test setup: row");
+
+        let mut renewed = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+        renewed.id = row.id.clone();
+        renewed.created_at = now;
+        super::store_issued_certificate(&store, &mut renewed, true).expect("renewal stored");
+
+        let stored = store.get_certificate(&row.id).expect("read").expect("row");
+        assert_eq!(stored.acme_auto_renew, stored_flag, "the setting is kept");
+        assert_eq!(
+            renewed.acme_auto_renew, stored_flag,
+            "the export sees it too"
+        );
+        assert_eq!(stored.created_at, row.created_at);
+        assert_eq!(
+            stored.not_after, renewed.not_after,
+            "the new leaf is stored"
+        );
+    }
+
+    let mut issued = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    issued.id = "cert-new".into();
+    super::store_issued_certificate(&store, &mut issued, false).expect("issuance stored");
+    let stored = store
+        .get_certificate("cert-new")
+        .expect("read")
+        .expect("row");
+    assert!(stored.acme_auto_renew, "a first issuance keeps its default");
+
+    let mut gone = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    gone.id = "cert-gone".into();
+    let refused = super::store_issued_certificate(&store, &mut gone, true);
+    assert!(
+        matches!(refused, Err(crate::error::ApiError::NotFound(_))),
+        "{refused:?}"
+    );
+}
+
 /// Inline DNS-01 credentials become a provider renewal can use: the
 /// certificate that names it plans a DNS-01 renewal instead of failing
 /// for want of a provider while its badge said it would renew.

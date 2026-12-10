@@ -256,7 +256,7 @@ pub(super) async fn provision_with_acme_dns(
     let is_renewal = existing_cert_id.is_some();
     let cert_id =
         existing_cert_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToString::to_string);
-    let cert = super::issued_certificate(
+    let mut cert = super::issued_certificate(
         cert_id.clone(),
         domains,
         issued.cert_pem,
@@ -270,11 +270,7 @@ pub(super) async fn provision_with_acme_dns(
         if let Some(provider) = &new_provider {
             store.create_dns_provider(provider)?;
         }
-        if is_renewal {
-            store.update_certificate(&cert)?;
-        } else {
-            store.create_certificate(&cert)?;
-        }
+        super::store_issued_certificate(store, &mut cert, is_renewal)?;
         let snapshot = crate::cert_export::snapshot_export_inputs(store);
         Ok::<_, ApiError>((cert, snapshot))
     })
