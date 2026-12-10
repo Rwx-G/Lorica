@@ -35,8 +35,10 @@
 
   const managedNotice = $derived(adcsManagedCertificateNotice(editingCert));
   // Auto-renew drives both renewal loops, ACME and AD CS (Epic 13 D14);
-  // only a manual certificate has nothing to renew from.
-  const renewable = $derived(editingCert.source !== 'manual');
+  // a manual certificate has nothing to renew from, and the loop never
+  // renews a manual DNS-01 one, whose TXT records a person publishes.
+  const manualDns = $derived(editAcmeMethod === 'dns01-manual');
+  const renewable = $derived(editingCert.source !== 'manual' && !manualDns);
 
   function validateEditForm(): string {
     if (!editDomain.trim()) return 'Domain is required';
@@ -143,6 +145,9 @@
         </select>
         <span class="hint">Select the DNS provider for auto-renewal. Configure providers in Settings.</span>
       </div>
+    {/if}
+    {#if manualDns}
+      <p class="hint" data-testid="manual-dns-renewal-hint">A manual DNS-01 certificate does not renew automatically: renew it by running the manual DNS-01 flow again.</p>
     {/if}
   {/if}
 
