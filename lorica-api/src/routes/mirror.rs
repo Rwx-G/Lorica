@@ -31,10 +31,16 @@ fn default_mirror_max_body_bytes() -> u32 {
     1_048_576
 }
 
-/// Validate a MirrorConfigRequest and convert to stored model. Rejects
-/// the two operator mistakes that make the feature silently broken:
-/// non-existent backend IDs (caught at reload via a warning too, but
-/// better to fail the write) and out-of-range weights.
+/// Validate a MirrorConfigRequest and convert to stored model: a
+/// non-empty, trimmed and deduplicated id list, and a sample percent,
+/// timeout and body cap in range.
+///
+/// The ids are not looked up among the stored backends here. A backend
+/// a mirror names cannot be deleted from under it: the delete answers
+/// 409 while a route's mirror names it, and a drain delete checks again
+/// before it removes the row. An id that names no backend is skipped
+/// when the proxy builds its configuration, with a warning, and the
+/// mirror sends to the ids that resolve.
 pub(super) fn build_mirror_config(
     body: &MirrorConfigRequest,
 ) -> Result<lorica_config::models::MirrorConfig, ApiError> {

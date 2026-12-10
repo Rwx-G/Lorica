@@ -699,6 +699,56 @@ pub(crate) async fn update_backend_as(
     Ok(json_data(backend_to_response(&backend, score, conns)))
 }
 
+/// Hostnames of the routes whose path rules, header rules, traffic
+/// splits or mirror name `backend_id` ([`Route::backend_references`]),
+/// which a delete must not silently strip.
+///
+/// [`Route::backend_references`]: lorica_config::models::Route::backend_references
+fn routes_naming(
+    store: &lorica_config::ConfigStore,
+    backend_id: &str,
+) -> Result<Vec<String>, lorica_config::ConfigError> {
+    Ok(store
+        .list_routes()?
+        .into_iter()
+        .filter(|route| route.backend_references().contains(&backend_id))
+        .map(|route| route.hostname)
+        .collect())
+}
+
+/// How the delete that waited out a drain ended.
+#[derive(Debug, PartialEq, Eq)]
+enum DrainedDelete {
+    /// The row is gone.
+    Deleted,
+    /// A route, edited during the drain, names the backend (the
+    /// hostnames): the row is kept and returned to normal service.
+    KeptForRoutes(Vec<String>),
+}
+
+/// The end of a drain delete. The reference check ran when the delete
+/// was asked for, but the drain takes up to a minute, and a route edited
+/// meanwhile to name the backend would lose it without a word; so the
+/// check runs again here, under the same lock as the delete. A backend
+/// kept that way goes back to normal service, since a route now relies
+/// on it and a closing backend receives no new requests.
+fn finish_drained_delete(
+    store: &lorica_config::ConfigStore,
+    backend_id: &str,
+) -> Result<DrainedDelete, lorica_config::ConfigError> {
+    let naming_routes = routes_naming(store, backend_id)?;
+    if naming_routes.is_empty() {
+        store.delete_backend(backend_id)?;
+        return Ok(DrainedDelete::Deleted);
+    }
+    if let Some(mut backend) = store.get_backend(backend_id)? {
+        backend.lifecycle_state = lorica_config::models::LifecycleState::Normal;
+        backend.updated_at = Utc::now();
+        store.update_backend(&backend)?;
+    }
+    Ok(DrainedDelete::KeptForRoutes(naming_routes))
+}
+
 /// DELETE /api/v1/backends/:id - graceful drain delete.
 ///
 /// Initiates graceful drain: sets lifecycle_state to Closing so no new
@@ -769,12 +819,7 @@ pub(crate) async fn delete_backend_as(
         // emptied header rule falls back to the default pool), so the
         // operator edits the route first. Same reading as the fleet
         // cut's, so the two cannot disagree on what a route needs.
-        let naming_routes: Vec<String> = store
-            .list_routes()?
-            .into_iter()
-            .filter(|route| route.backend_references().contains(&id_db.as_str()))
-            .map(|route| route.hostname)
-            .collect();
+        let naming_routes = routes_naming(store, &id_db)?;
         if !naming_routes.is_empty() {
             return Err(ApiError::Conflict(format!(
                 "backend {id_db} is named by a path rule, header rule, traffic split or \
@@ -888,15 +933,24 @@ pub(crate) async fn delete_backend_as(
             tokio::time::sleep(POLL_INTERVAL).await;
         }
 
-        // Delete from DB (blocking pool ; this task is plain
-        // `tokio::spawn`, so log the error instead of propagating).
+        // Blocking pool; this task is plain `tokio::spawn`, so log the
+        // error instead of propagating.
         let delete_id = drain_id.clone();
-        let deleted = db_blocking(&drain_state.store, move |store| {
-            store.delete_backend(&delete_id)
+        let finished = db_blocking(&drain_state.store, move |store| {
+            finish_drained_delete(store, &delete_id)
         })
         .await;
-        if let Err(e) = deleted {
-            tracing::warn!(backend_id = %drain_id, error = %e, "failed to delete drained backend");
+        match finished {
+            Ok(DrainedDelete::Deleted) => {}
+            Ok(DrainedDelete::KeptForRoutes(hostnames)) => tracing::warn!(
+                backend_id = %drain_id,
+                routes = %hostnames.join(", "),
+                "drained backend not deleted: a route edited during the drain names it; \
+                 it is back in service"
+            ),
+            Err(e) => {
+                tracing::warn!(backend_id = %drain_id, error = %e, "failed to delete drained backend");
+            }
         }
         drain_state.notify_config_changed();
     });
@@ -1716,5 +1770,69 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// The delete that waited out a drain checks the routes again: a
+    /// route edited during the drain to name the backend keeps it, back
+    /// in normal service, and once nothing names it the row goes.
+    #[tokio::test]
+    async fn a_route_edited_during_the_drain_keeps_its_backend() {
+        use super::{finish_drained_delete, DrainedDelete};
+        use lorica_config::models::LifecycleState;
+
+        let node = Node::new().await;
+        let (status, answer) = node
+            .create(json!({ "address": "192.0.2.30:8080", "health_check_enabled": false }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let backend_id = answer["data"]["id"].as_str().expect("an id").to_string();
+        let (status, answer) = node
+            .call(
+                "POST",
+                "/api/v1/routes",
+                json!({ "hostname": "drain.example.com" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let route_id = answer["data"]["id"].as_str().expect("an id").to_string();
+
+        let store = node.state.store.lock().await;
+        let mut closing = store
+            .get_backend(&backend_id)
+            .expect("store read")
+            .expect("stored");
+        closing.lifecycle_state = LifecycleState::Closing;
+        store.update_backend(&closing).expect("store write");
+        let mut route = store
+            .get_route(&route_id)
+            .expect("store read")
+            .expect("stored");
+        route.path_rules = vec![lorica_config::models::PathRule {
+            path: "/api".to_string(),
+            backend_ids: Some(vec![backend_id.clone()]),
+            ..lorica_config::models::PathRule::default()
+        }];
+        store.update_route(&route).expect("store write");
+
+        assert_eq!(
+            finish_drained_delete(&store, &backend_id).expect("finish"),
+            DrainedDelete::KeptForRoutes(vec!["drain.example.com".to_string()])
+        );
+        let kept = store
+            .get_backend(&backend_id)
+            .expect("store read")
+            .expect("the backend is kept");
+        assert_eq!(kept.lifecycle_state, LifecycleState::Normal);
+
+        route.path_rules.clear();
+        store.update_route(&route).expect("store write");
+        assert_eq!(
+            finish_drained_delete(&store, &backend_id).expect("finish"),
+            DrainedDelete::Deleted
+        );
+        assert!(store
+            .get_backend(&backend_id)
+            .expect("store read")
+            .is_none());
     }
 }
