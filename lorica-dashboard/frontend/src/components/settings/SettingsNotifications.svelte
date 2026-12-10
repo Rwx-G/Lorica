@@ -7,7 +7,13 @@
   import { showToast } from '../../lib/toast';
   import { validateUrl } from '../../lib/validators';
   import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
-  import { ALERT_TYPE_CHOICES, choiceSelected, mergeAlertTypes } from '../../lib/alert-types';
+  import {
+    ALERT_TYPE_CHOICES,
+    ALERT_TYPE_WILDCARD,
+    choiceSelected,
+    mergeAlertTypes,
+    subscribesToAll,
+  } from '../../lib/alert-types';
   import Icon from '../Icon.svelte';
   import Modal from '../Modal.svelte';
 
@@ -69,6 +75,10 @@
   // kept so a save preserves the types the checkboxes do not show.
   let notifAlerts = $state<Record<string, boolean>>({});
   let notifStoredAlertTypes = $state<string[]>([]);
+  // An empty list is "every alert type" to the dispatcher, so the form
+  // offers that as its own choice instead of letting an empty selection
+  // read as "none". A channel meant to receive nothing is disabled.
+  let notifAllAlerts = $state(true);
 
   function setAllAlerts(value: boolean) {
     notifAlerts = Object.fromEntries(ALERT_TYPE_CHOICES.map((choice) => [choice.label, value]));
@@ -93,6 +103,7 @@
     notifUrl = '';
     notifAuthHeader = '';
     notifStoredAlertTypes = [];
+    notifAllAlerts = true;
     setAllAlerts(false);
     notifError = '';
     showNotifForm = true;
@@ -142,6 +153,7 @@
 
     // Populate alert type checkboxes
     notifStoredAlertTypes = [...(nc.alert_types || [])];
+    notifAllAlerts = subscribesToAll(notifStoredAlertTypes);
     notifAlerts = Object.fromEntries(
       ALERT_TYPE_CHOICES.map((choice) => [choice.label, choiceSelected(choice, notifStoredAlertTypes)]),
     );
@@ -150,9 +162,28 @@
     showNotifForm = true;
   }
 
+  /**
+   * The `alert_types` to save, or `null` when the selection is empty.
+   * Under "All alert types" a stored list that already means all is
+   * kept as it is. Under a selection the wildcard is dropped, or the
+   * channel would still receive everything.
+   */
+  function alertTypesToSave(): string[] | null {
+    if (notifAllAlerts) return subscribesToAll(notifStoredAlertTypes) ? notifStoredAlertTypes : [];
+    const stored = notifStoredAlertTypes.filter((type) => type !== ALERT_TYPE_WILDCARD);
+    const selected = new Set(ALERT_TYPE_CHOICES.filter((choice) => notifAlerts[choice.label]).map((choice) => choice.label));
+    const merged = mergeAlertTypes(stored, selected);
+    return merged.length === 0 ? null : merged;
+  }
+
   async function saveNotification() {
-    notifSaving = true;
     notifError = '';
+    const alertArr = alertTypesToSave();
+    if (alertArr === null) {
+      notifError = 'Tick at least one alert type, or choose "All alert types". To receive nothing, untick Enabled.';
+      return;
+    }
+    notifSaving = true;
 
     // Build config JSON from individual fields
     let configObj: Record<string, unknown>;
@@ -178,9 +209,6 @@
       }
     }
     const configStr = JSON.stringify(configObj);
-
-    const selected = new Set(ALERT_TYPE_CHOICES.filter((choice) => notifAlerts[choice.label]).map((choice) => choice.label));
-    const alertArr = mergeAlertTypes(notifStoredAlertTypes, selected);
 
     const body = { channel: notifChannel, enabled: notifEnabled, config: configStr, alert_types: alertArr };
 
@@ -253,7 +281,7 @@
               {#each notifications as nc (nc.id)}
                 <tr>
                   <td class="settings-capitalize">{nc.channel}</td>
-                  <td>{nc.alert_types.join(', ') || '-'}</td>
+                  <td>{subscribesToAll(nc.alert_types) ? 'All' : nc.alert_types.join(', ')}</td>
                   <td>
                     <span class="settings-status-dot" class:enabled={nc.enabled} class:disabled={!nc.enabled}></span>
                     {nc.enabled ? 'Yes' : 'No'}
@@ -370,19 +398,29 @@
 
     <fieldset class="settings-fieldset">
       <legend>Alert types</legend>
-      <div class="settings-alert-select-all">
-        <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(true)}>Select all</button>
-        <span class="settings-separator">|</span>
-        <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(false)}>None</button>
-      </div>
-      <div class="settings-alert-checkboxes">
-        {#each ALERT_TYPE_CHOICES as choice (choice.label)}
-          <label><input type="checkbox" bind:checked={notifAlerts[choice.label]} /> {choice.label}</label>
-        {/each}
-      </div>
+      <label>
+        <input type="radio" name="notif-alert-scope" value={true} bind:group={notifAllAlerts} />
+        All alert types, including ones added in later releases
+      </label>
+      <label>
+        <input type="radio" name="notif-alert-scope" value={false} bind:group={notifAllAlerts} />
+        Only the types ticked below
+      </label>
+      {#if !notifAllAlerts}
+        <div class="settings-alert-select-all">
+          <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(true)}>Tick all</button>
+          <span class="settings-separator">|</span>
+          <button type="button" class="settings-btn-link" onclick={() => setAllAlerts(false)}>Untick all</button>
+        </div>
+        <div class="settings-alert-checkboxes">
+          {#each ALERT_TYPE_CHOICES as choice (choice.label)}
+            <label><input type="checkbox" bind:checked={notifAlerts[choice.label]} /> {choice.label}</label>
+          {/each}
+        </div>
+      {/if}
     </fieldset>
     {#if notifError}
-      <div class="settings-form-error">{notifError}</div>
+      <div class="settings-form-error" role="alert">{notifError}</div>
     {/if}
     <div class="settings-dialog-actions">
       <button class="btn btn-cancel" onclick={() => showNotifForm = false}>Cancel</button>

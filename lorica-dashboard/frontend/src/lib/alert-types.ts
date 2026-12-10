@@ -32,6 +32,21 @@ export const ALERT_TYPE_CHOICES: readonly AlertTypeChoice[] = ALERT_TYPES.filter
   ],
 }));
 
+/**
+ * The stored entry the dispatcher reads as "every alert type"
+ * (`lorica-notify/src/channels/mod.rs`, the subscription check).
+ */
+export const ALERT_TYPE_WILDCARD = '*';
+
+/**
+ * Whether a channel holding `stored` receives every alert, including
+ * types added after it was saved: the dispatcher sends everything to a
+ * channel whose list is empty or holds the wildcard.
+ */
+export function subscribesToAll(stored: readonly string[]): boolean {
+  return stored.length === 0 || stored.includes(ALERT_TYPE_WILDCARD);
+}
+
 /** Whether a channel holding `stored` shows `choice` as ticked. */
 export function choiceSelected(choice: AlertTypeChoice, stored: readonly string[]): boolean {
   return stored.includes(choice.types[0]);

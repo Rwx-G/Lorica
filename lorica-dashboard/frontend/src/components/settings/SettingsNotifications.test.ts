@@ -28,6 +28,12 @@ function props(notifications: NotificationConfigResponse[]) {
   };
 }
 
+/** Make the new-channel form valid: a webhook with a URL. */
+async function fillNewWebhook(): Promise<void> {
+  await fireEvent.change(screen.getByLabelText('Channel'), { target: { value: 'webhook' } });
+  await fireEvent.input(screen.getByLabelText(/^URL/), { target: { value: 'https://hooks.example.com/x' } });
+}
+
 beforeEach(() => {
   vi.restoreAllMocks();
   toasts.set([]);
@@ -63,14 +69,16 @@ describe('SettingsNotifications AD CS alert types', () => {
     ]);
   });
 
-  it('includes both AD CS types in Select all', async () => {
+  it('includes both AD CS types in Tick all', async () => {
     const create = vi
       .spyOn(api, 'createNotification')
       .mockResolvedValue({ data: channel([]) });
     render(SettingsNotifications, { props: props([]) });
 
     await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+    await fillNewWebhook();
+    await fireEvent.click(screen.getByRole('radio', { name: 'Only the types ticked below' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Tick all' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
 
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
@@ -120,14 +128,65 @@ describe('SettingsNotifications keeps every subscription on edit', () => {
     const update = vi
       .spyOn(api, 'updateNotification')
       .mockResolvedValue({ data: channel([]) });
-    render(SettingsNotifications, { props: props([channel(['cluster_config_refused'])]) });
+    render(SettingsNotifications, { props: props([channel(['cluster_config_refused', 'backend_down'])]) });
 
     await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
     await fireEvent.click(screen.getByRole('checkbox', { name: 'Cluster configuration refused' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-    expect(update.mock.calls[0][1].alert_types).toEqual([]);
+    expect(update.mock.calls[0][1].alert_types).toEqual(['backend_down']);
+  });
+});
+
+describe('SettingsNotifications "all alert types" (an empty list)', () => {
+  // The dispatcher sends every alert to a channel whose list is empty
+  // or holds the wildcard, so the form must never save an empty list
+  // that the operator reads as "none".
+  it('refuses a selection left empty instead of saving the list that means all', async () => {
+    const update = vi.spyOn(api, 'updateNotification');
+    render(SettingsNotifications, { props: props([channel(['cluster_config_refused'])]) });
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Cluster configuration refused' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('untick Enabled');
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('opens a new channel on "All alert types" and saves the empty list', async () => {
+    const create = vi.spyOn(api, 'createNotification').mockResolvedValue({ data: channel([]) });
+    render(SettingsNotifications, { props: props([]) });
+
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
+    expect(screen.getByRole('radio', { name: /^All alert types/ })).toBeChecked();
+    expect(screen.queryByRole('checkbox', { name: 'WAF alert' })).toBeNull();
+    await fillNewWebhook();
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0][0].alert_types).toEqual([]);
+  });
+
+  it.each([[[]], [['*']]])('shows a stored %j as "All" in the list and in the form', async (stored) => {
+    render(SettingsNotifications, { props: props([channel(stored)]) });
+    expect(screen.getByRole('row', { name: /webhook/i })).toHaveTextContent('All');
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
+    expect(screen.getByRole('radio', { name: /^All alert types/ })).toBeChecked();
+  });
+
+  it('drops the wildcard when the operator narrows to a selection', async () => {
+    const update = vi.spyOn(api, 'updateNotification').mockResolvedValue({ data: channel([]) });
+    render(SettingsNotifications, { props: props([channel(['*', 'future_alert'])]) });
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit / }));
+    await fireEvent.click(screen.getByRole('radio', { name: 'Only the types ticked below' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'WAF alert' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0][1].alert_types).toEqual(['waf_alert', 'future_alert']);
   });
 });
 
