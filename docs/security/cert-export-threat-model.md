@@ -92,7 +92,7 @@ service user (and root) can write into the export dir.
 | | |
 |-|-|
 | **Scenario** | Operator enables the export but leaves the default file mode `0o644` or weaker. A colocated unprivileged user reads `privkey.pem`. |
-| **Mitigation** | Default `cert_export_file_mode = 0o640` and `cert_export_dir_mode = 0o750`. Per-pattern ACL rows override the `chown` target so Ansible / HAProxy sidecars land in a dedicated Unix group without opening the dir. The dashboard surfaces a red warning banner at the top of the settings tab before the operator flips the enable toggle. |
+| **Mitigation** | Default `cert_export_file_mode = 0o640` and `cert_export_dir_mode = 0o750`. Per-pattern ACL rows override the `chown` target of a certificate's own directory and files, so Ansible / HAProxy sidecars land in a dedicated Unix group without opening the dir. The shared export root never takes a pattern's owner: it is owned by the global `cert_export_owner_uid` / `cert_export_group_gid` and carries `cert_export_dir_mode`. When at least one pattern names a uid or gid other than the global ones, the root also gets search for "other" (`o+x`, never `o+r`), so that pattern's readers can reach their own directory by name without being able to list the root; each per-host directory keeps `cert_export_dir_mode`, so it is the per-host directory and the file mode that keep one pattern's readers out of another pattern's keys. Since v1.11.2: before it, the root took the owner and group of whichever certificate was exported last (with `CAP_CHOWN`). The dashboard surfaces a red warning banner at the top of the settings tab before the operator flips the enable toggle. |
 | **Residual risk** | Operator deliberately weakens the modes (e.g. `0o666`). This is out of scope - the feature documents the safe default and the banner warns. |
 
 ### T2 - Path traversal via ACL pattern or export dir (A2, A4)
@@ -132,7 +132,7 @@ service user (and root) can write into the export dir.
 | | |
 |-|-|
 | **Scenario** | Two ACL rows match the same hostname (e.g. `*.mibu.fr` and `*.prod.mibu.fr`). The operator expected the more specific one to win but a naive implementation might apply the first-inserted rule. |
-| **Mitigation** | `resolve_cert_export_acl` ranks matches by specificity: exact hostname > wildcard suffix length > catch-all. The logic lives in `lorica-config::models::cert_export_acl` and is covered by unit tests that explicitly assert the ordering with the two-pattern-one-host scenario. |
+| **Mitigation** | `resolve_cert_export_acl` ranks matches by specificity: exact hostname > wildcard suffix length > catch-all. The logic lives in `lorica-config::models::cert_export_acl` and is covered by unit tests that explicitly assert the ordering with the two-pattern-one-host scenario. Two rows carrying the same pattern would tie, and the newest would win silently: since v1.11.2 `POST /api/v1/cert-export/acls` refuses a pattern an existing row already carries, compared case-insensitively, with `409 Conflict`. |
 | **Residual risk** | None - the ordering is deterministic and tested. |
 
 ### T7 - Missing CAP_CHOWN silently downgrades permissions (A2)

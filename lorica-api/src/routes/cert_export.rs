@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use lorica_config::models::CertExportAcl;
+use lorica_config::route_selection::same_name;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -142,9 +143,23 @@ pub async fn create_acl(
         allowed_gid: body.allowed_gid,
         created_at: Utc::now(),
     };
+    // Two rows with one pattern tie on specificity, and the resolver
+    // then picks the newest without a word, so the older row's owner
+    // silently stops applying. The check runs under the store lock so
+    // two concurrent creates cannot both pass it.
     let acl = db_blocking(&state.store, move |store| {
+        let existing = store.list_cert_export_acls()?;
+        if let Some(twin) = existing
+            .iter()
+            .find(|row| same_name(&row.hostname_pattern, &acl.hostname_pattern))
+        {
+            return Err(ApiError::Conflict(format!(
+                "a cert export ACL already covers the pattern {:?} (id {}); edit or delete it instead",
+                twin.hostname_pattern, twin.id
+            )));
+        }
         store.create_cert_export_acl(&acl)?;
-        Ok::<_, lorica_config::ConfigError>(acl)
+        Ok::<_, ApiError>(acl)
     })
     .await?;
 
@@ -413,5 +428,52 @@ mod tests {
         let long = "a".repeat(64);
         let input = format!("*.{long}.com");
         assert!(expect_err(&input).contains("63"));
+    }
+
+    /// L-7: a second row with a pattern already present (in any case)
+    /// is refused with 409 and nothing is stored, so the resolver never
+    /// meets two rows of equal specificity for one pattern.
+    #[tokio::test]
+    async fn a_duplicate_pattern_is_refused_with_409() {
+        let (state, sessions, limiter) = crate::tests::test_state().await;
+        let admin = crate::tests::setup_admin_and_login(&state, &sessions, &limiter).await;
+        let create = |pattern: &str, gid: u32| {
+            let body = serde_json::json!({ "hostname_pattern": pattern, "allowed_gid": gid });
+            crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/cert-export/acls",
+                &admin,
+                Some(body),
+            )
+        };
+
+        assert_eq!(
+            create("*.prod.example.com", 100).await.status(),
+            StatusCode::CREATED
+        );
+        for twin in ["*.prod.example.com", "*.PROD.example.com"] {
+            let resp = create(twin, 200).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{twin}");
+        }
+        assert_eq!(
+            create("*.internal.example.com", 200).await.status(),
+            StatusCode::CREATED
+        );
+
+        let stored = state
+            .store
+            .lock()
+            .await
+            .list_cert_export_acls()
+            .expect("list");
+        let prod: Vec<_> = stored
+            .iter()
+            .filter(|row| same_name(&row.hostname_pattern, "*.prod.example.com"))
+            .collect();
+        assert_eq!(prod.len(), 1);
+        assert_eq!(prod[0].allowed_gid, Some(100), "the first row stays");
     }
 }

@@ -206,6 +206,33 @@ fn write_atomic(target: &Path, content: &[u8]) -> Result<(), ExportError> {
     }
 }
 
+/// Search (traverse) permission for "other", the only bit the root adds
+/// to the configured directory mode.
+const OTHER_SEARCH: u32 = 0o001;
+
+/// Mode of the shared export root: the configured directory mode, plus
+/// search for "other" when a pattern hands its certificates to an
+/// owner or group other than the global ones. That pattern's readers are
+/// then neither owner nor group of the root, and without the bit they
+/// could not reach their own directory. Search without read lets them
+/// open a directory whose name they know but not list the others, and
+/// every per-host directory keeps the configured mode. The mode is
+/// derived from the whole ACL set, never from the certificate being
+/// exported, so it does not depend on export order.
+fn root_dir_mode(settings: &GlobalSettings, acls: &[CertExportAcl]) -> u32 {
+    let differs =
+        |acl_value: Option<u32>, global: Option<u32>| acl_value.is_some() && acl_value != global;
+    let a_pattern_owns_elsewhere = acls.iter().any(|acl| {
+        differs(acl.allowed_uid, settings.cert_export_owner_uid)
+            || differs(acl.allowed_gid, settings.cert_export_group_gid)
+    });
+    if a_pattern_owns_elsewhere {
+        settings.cert_export_dir_mode | OTHER_SEARCH
+    } else {
+        settings.cert_export_dir_mode
+    }
+}
+
 /// Main entry point. Export a certificate's PEM bytes to the disk
 /// zone configured in `settings`. Returns `Ok(Disabled)` when the
 /// feature is off so the ACME renewal callers can unconditionally
@@ -280,19 +307,29 @@ pub fn export_certificate(
         "cert export: ACL matched"
     );
 
-    // Ensure both the root and the per-host directory exist with the
-    // configured dir mode. `create_dir_all` is idempotent.
     fs::create_dir_all(&host_dir)?;
-    // Best-effort permission fix on the parent dir (no-op when it
-    // already matches).
+    // The root is shared by every certificate, so it takes the global
+    // owner and group only. Giving it the matched pattern's owner made
+    // it follow whichever certificate was exported last, which locked
+    // the other patterns' readers out of it and could hand a reader
+    // write access to every other certificate's directory.
     let mut any_perm_skipped = false;
-    for d in [&root, &host_dir] {
-        match apply_permissions(
-            d,
+    let permissions = [
+        (
+            &root,
+            settings.cert_export_owner_uid,
+            settings.cert_export_group_gid,
+            root_dir_mode(settings, acls),
+        ),
+        (
+            &host_dir,
             effective_uid,
             effective_gid,
             settings.cert_export_dir_mode,
-        ) {
+        ),
+    ];
+    for (d, uid, gid, mode) in permissions {
+        match apply_permissions(d, uid, gid, mode) {
             Ok(true) => {}
             Ok(false) => any_perm_skipped = true,
             Err(e) => {
@@ -1000,6 +1037,102 @@ mod tests {
         ));
         // Matching the ACL wildcard yields a host subdir under the root.
         assert!(tmp.path().join("grafana.mibu.fr").exists());
+    }
+
+    fn acl_with_gid(id: &str, pattern: &str, gid: Option<u32>) -> CertExportAcl {
+        CertExportAcl {
+            hostname_pattern: pattern.into(),
+            allowed_gid: gid,
+            ..catchall_acl(id)
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).expect("stat").permissions().mode() & 0o7777
+    }
+
+    /// The root keeps the configured mode while no pattern hands its
+    /// certificates elsewhere, and gains search for "other" (never read)
+    /// as soon as one does, whatever the order certificates are
+    /// exported in. chmod needs no capability, so this runs everywhere.
+    #[cfg(unix)]
+    #[test]
+    fn root_mode_follows_the_acl_set_not_the_last_export() {
+        let tmp = tempfile::tempdir().expect("test setup");
+        let settings = GlobalSettings {
+            cert_export_enabled: true,
+            cert_export_dir: Some(tmp.path().to_string_lossy().into_owned()),
+            cert_export_group_gid: Some(500),
+            cert_export_dir_mode: 0o750,
+            ..GlobalSettings::default()
+        };
+        let pem = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n";
+        let prod = dummy_cert("a.prod.example.com", pem, "k");
+        let internal = dummy_cert("b.internal.example.com", pem, "k");
+
+        let same_group = vec![
+            acl_with_gid("acl-prod", "*.prod.example.com", Some(500)),
+            acl_with_gid("acl-internal", "*.internal.example.com", None),
+        ];
+        export_certificate(&settings, &same_group, &prod).expect("export");
+        assert_eq!(mode_of(tmp.path()), 0o750);
+
+        let other_group = vec![
+            acl_with_gid("acl-prod", "*.prod.example.com", None),
+            acl_with_gid("acl-internal", "*.internal.example.com", Some(9999)),
+        ];
+        for cert in [&internal, &prod, &internal] {
+            export_certificate(&settings, &other_group, cert).expect("export");
+            assert_eq!(mode_of(tmp.path()), 0o750 | OTHER_SEARCH);
+        }
+        for host in ["a.prod.example.com", "b.internal.example.com"] {
+            assert_eq!(mode_of(&tmp.path().join(host)), 0o750, "{host}");
+        }
+    }
+
+    /// H-4: the shared root is owned by the global group whichever
+    /// certificate was exported last, and each per-host directory by
+    /// its pattern's group. chown to an arbitrary gid needs root (or
+    /// CAP_CHOWN, which the test harness lacks), so the test returns
+    /// early when it does not run as root.
+    #[cfg(unix)]
+    #[test]
+    fn root_ownership_stays_global_across_patterns() {
+        use std::os::unix::fs::MetadataExt;
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("test setup");
+        let global_gid = 4242;
+        let settings = GlobalSettings {
+            cert_export_enabled: true,
+            cert_export_dir: Some(tmp.path().to_string_lossy().into_owned()),
+            cert_export_group_gid: Some(global_gid),
+            ..GlobalSettings::default()
+        };
+        let acls = vec![
+            acl_with_gid("acl-prod", "*.prod.example.com", Some(4100)),
+            acl_with_gid("acl-internal", "*.internal.example.com", Some(4200)),
+        ];
+        let pem = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n";
+        let gid_of = |p: &Path| fs::metadata(p).expect("stat").gid();
+        for (host, host_gid) in [
+            ("a.prod.example.com", 4100),
+            ("b.internal.example.com", 4200),
+            ("a.prod.example.com", 4100),
+        ] {
+            let outcome =
+                export_certificate(&settings, &acls, &dummy_cert(host, pem, "k")).expect("export");
+            assert!(matches!(outcome, ExportOutcome::Ok), "{outcome:?}");
+            assert_eq!(gid_of(tmp.path()), global_gid, "root after {host}");
+            assert_eq!(gid_of(&tmp.path().join(host)), host_gid, "{host}");
+            assert_eq!(
+                gid_of(&tmp.path().join(host).join(PRIVKEY_FILE)),
+                host_gid,
+                "{host} key"
+            );
+        }
     }
 
     #[test]
