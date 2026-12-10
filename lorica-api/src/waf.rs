@@ -384,7 +384,8 @@ pub struct CreateCustomRuleRequest {
     pub category: String,
     /// Rust `regex` pattern matched against the request.
     pub pattern: String,
-    /// Severity level 1..=5 (higher = more urgent). Default 3.
+    /// Severity on [`lorica_waf::SEVERITY_SCALE`] (higher = more
+    /// urgent). Default 3.
     pub severity: Option<u8>,
 }
 
@@ -400,9 +401,10 @@ pub fn custom_rule_categories() -> Vec<&'static str> {
 
 /// POST /api/v1/waf/rules/custom - create a user-defined WAF rule
 ///
-/// Validated in full (category, pattern, an id no custom rule holds)
-/// before anything is written, then written to the store before the
-/// engine, for the reason [`toggle_waf_rule`] gives.
+/// Validated in full (category, pattern, severity, an id no built-in
+/// or custom rule holds) before anything is written, then written to
+/// the store before the engine, for the reason [`toggle_waf_rule`]
+/// gives.
 pub async fn create_custom_rule(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -426,6 +428,21 @@ pub async fn create_custom_rule(
     }
     lorica_waf::WafEngine::compile_custom_pattern(&body.pattern).map_err(ApiError::BadRequest)?;
     let severity = body.severity.unwrap_or(3);
+    if !lorica_waf::SEVERITY_SCALE.contains(&severity) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid severity: {severity} is outside {}..={}",
+            lorica_waf::SEVERITY_SCALE.start(),
+            lorica_waf::SEVERITY_SCALE.end()
+        )));
+    }
+    // A shared id would make the built-in rule's disable toggle and
+    // every event attributed to the id ambiguous.
+    if engine.is_builtin_rule(body.id) {
+        return Err(ApiError::Conflict(format!(
+            "rule {} is a built-in rule; a custom rule needs an id of its own",
+            body.id
+        )));
+    }
     // Stored under the canonical name, whichever spelling was sent.
     let category_name = category.as_str();
 
@@ -979,5 +996,96 @@ mod tests {
 
         store.clear_waf_events().expect("clear");
         assert_eq!(dashboard_total(state).await, 0);
+    }
+
+    /// A node whose API runs a WAF engine, and an operator's cookie.
+    async fn node_with_waf() -> (
+        AppState,
+        crate::middleware::auth::SessionStore,
+        crate::middleware::rate_limit::RateLimiter,
+        String,
+    ) {
+        let (mut state, sessions, limiter) = crate::tests::test_state().await;
+        state.waf_engine = Some(Arc::new(lorica_waf::WafEngine::new()));
+        let cookie = crate::tests::setup_admin_and_login(&state, &sessions, &limiter).await;
+        (state, sessions, limiter, cookie)
+    }
+
+    fn custom_rule(id: u32, severity: u8) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "description": "probe",
+            "category": "xss",
+            "pattern": "evil-probe",
+            "severity": severity,
+        })
+    }
+
+    /// A custom rule under a built-in rule's id, or scored off the scale
+    /// the built-in rules use, was stored and loaded as sent.
+    #[tokio::test]
+    async fn a_custom_rule_off_the_scale_or_under_a_builtin_id_is_refused() {
+        let (state, sessions, limiter, cookie) = node_with_waf().await;
+        let engine = Arc::clone(state.waf_engine.as_ref().expect("engine"));
+        let post = |body: serde_json::Value| {
+            let (state, sessions, limiter, cookie) = (
+                state.clone(),
+                sessions.clone(),
+                limiter.clone(),
+                cookie.clone(),
+            );
+            async move {
+                crate::tests::send(
+                    &state,
+                    &sessions,
+                    &limiter,
+                    "POST",
+                    "/api/v1/waf/rules/custom",
+                    &cookie,
+                    Some(body),
+                )
+                .await
+                .status()
+            }
+        };
+        let free_id = 90_001;
+        assert!(!engine.is_builtin_rule(free_id));
+        let in_scale = *lorica_waf::SEVERITY_SCALE.start();
+
+        for builtin in engine.list_rules() {
+            assert_eq!(
+                post(custom_rule(builtin.id, in_scale)).await,
+                http::StatusCode::CONFLICT,
+                "rule {}",
+                builtin.id
+            );
+        }
+        let off_scale = [
+            lorica_waf::SEVERITY_SCALE.start().checked_sub(1),
+            lorica_waf::SEVERITY_SCALE.end().checked_add(1),
+        ];
+        for severity in off_scale.into_iter().flatten() {
+            assert_eq!(
+                post(custom_rule(free_id, severity)).await,
+                http::StatusCode::BAD_REQUEST,
+                "severity {severity}"
+            );
+        }
+        assert!(state
+            .store
+            .lock()
+            .await
+            .load_waf_custom_rules()
+            .expect("load")
+            .is_empty());
+        assert!(engine.list_custom_rules().is_empty());
+
+        for severity in lorica_waf::SEVERITY_SCALE {
+            assert_eq!(
+                post(custom_rule(free_id + u32::from(severity), severity)).await,
+                http::StatusCode::OK,
+                "severity {severity}"
+            );
+        }
     }
 }
