@@ -65,7 +65,9 @@
         {/each}
       </select>
     {:else if spec.kind === 'int' || spec.kind === 'optional'}
-      <input {id} type="number" {disabled} placeholder={spec.empty ?? ''} bind:value />
+      <!-- An emptied required number keeps the stored value on an edit
+           (`buildBody`), so its create-time placeholder would lie there. -->
+      <input {id} type="number" {disabled} placeholder={spec.kind === 'int' && !creating ? 'current value kept' : (spec.empty ?? '')} bind:value />
     {:else if spec.kind === 'lines'}
       <textarea {id} rows="3" {disabled} placeholder={spec.empty ?? ''} bind:value></textarea>
     {:else}

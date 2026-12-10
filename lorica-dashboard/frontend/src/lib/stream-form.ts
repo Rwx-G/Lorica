@@ -552,6 +552,23 @@ function scalarOf(field: ScalarField, value: DraftValue, mode: 'create' | 'edit'
 }
 
 /**
+ * Why an edit cannot be sent as it stands, or `null`, with the tab that
+ * holds the field. An emptied required number keeps its stored value
+ * on an edit; for `requests_per_session` that stored value may be
+ * `null`, no bound, so unticking "No bound" with the input left empty
+ * would save nothing and leave the stream unbounded. The operator
+ * enters the bound instead.
+ */
+export function editDraftError(draft: StreamDraft): { tab: StreamTab; message: string } | null {
+  if (shapeOf(draft).protocol !== 'udp' || draft.udpRequestsUnbounded) return null;
+  const requests = draft.udp.requests_per_session;
+  if (requests === null || requests === '') {
+    return { tab: 'udp', message: 'Requests per session: enter a bound, or tick "No bound on requests per session"' };
+  }
+  return null;
+}
+
+/**
  * The body a save sends: only the fields `fieldsFor` the draft's shape
  * takes. On an edit, every one of them with its value, except a
  * required number left empty, which keeps its stored value. On a

@@ -12,6 +12,7 @@
     buildBody,
     buildCreateBody,
     draftOf,
+    editDraftError,
     fieldTab,
     fieldsFor,
     newDraft,
@@ -66,6 +67,12 @@
   const badges = $derived(editing ? streamBadges(editing, status) : []);
 
   async function save() {
+    const refused = editing ? editDraftError(draft) : null;
+    if (refused) {
+      tabError = refused;
+      activeTab = refused.tab;
+      return;
+    }
     submitting = true;
     tabError = null;
     const res = editing
@@ -151,7 +158,14 @@
       </fieldset>
 
       <div class="drawer-footer">
-        <p class="hint">Empty fields take the server's default. Every cap and rate applies on each node that binds the stream.</p>
+        <p class="hint">
+          {#if creating}
+            Empty fields take the server's default.
+          {:else}
+            An emptied number keeps its current value; an emptied optional limit goes back to its default.
+          {/if}
+          Every cap and rate applies on each node that binds the stream.
+        </p>
         <div class="drawer-footer-actions">
           <button class="btn btn-cancel" onclick={onclose}>{$canWrite ? 'Cancel' : 'Close'}</button>
           {#if $canWrite}

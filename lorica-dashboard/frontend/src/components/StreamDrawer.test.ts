@@ -139,6 +139,32 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(tab('General')).toHaveAttribute('aria-selected', 'true');
   });
 
+  it('asks for a bound when "No bound" is unticked on an unbounded stream, instead of saving nothing', async () => {
+    const update = vi.spyOn(api, 'updateStream');
+    render(StreamDrawer, {
+      props: props({ editing: stream({ protocol: 'udp', udp: udpSettings({ requests_per_session: null }) }) }),
+    });
+    await fireEvent.click(tab('UDP'));
+    await fireEvent.click(screen.getByLabelText('No bound on requests per session'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('enter a bound');
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('says on an edit that an emptied number keeps its current value', async () => {
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    await fireEvent.click(tab('Connection'));
+    expect(screen.getByLabelText('Connect timeout (ms)')).toHaveAttribute('placeholder', 'current value kept');
+    expect(screen.getByText(/An emptied number keeps its current value/)).toBeInTheDocument();
+  });
+
+  it("says on a create that an empty field takes the server's default", async () => {
+    render(StreamDrawer, { props: props() });
+    await fireEvent.click(tab('Connection'));
+    expect(screen.getByLabelText('Connect timeout (ms)')).toHaveAttribute('placeholder', 'server default');
+    expect(screen.getByText(/Empty fields take the server's default/)).toBeInTheDocument();
+  });
+
   it('suspends the two response bounds while responses are unbounded', async () => {
     render(StreamDrawer, {
       props: props({ editing: stream({ protocol: 'udp', udp: udpSettings({ unbounded_responses: true }) }) }),

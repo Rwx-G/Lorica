@@ -13,6 +13,7 @@ import {
   buildBody,
   buildCreateBody,
   draftOf,
+  editDraftError,
   fieldTab,
   fieldsFor,
   labelOf,
@@ -188,6 +189,20 @@ describe('UDP settings', () => {
 
   it('reads a stored null requests_per_session as no bound', () => {
     expect(draftOf(stream({ protocol: 'udp', udp: udpSettings({ requests_per_session: null }) })).udpRequestsUnbounded).toBe(true);
+  });
+
+  it('refuses an edit that unticks "No bound" with no bound entered, which would save nothing', () => {
+    const draft = draftOf(stream({ protocol: 'udp', udp: udpSettings({ requests_per_session: null }) }));
+    expect(editDraftError(draft)).toBeNull();
+    draft.udpRequestsUnbounded = false;
+    expect(editDraftError(draft)).toEqual({ tab: 'udp', message: expect.stringMatching(/Requests per session/) });
+    draft.udp.requests_per_session = 64;
+    expect(editDraftError(draft)).toBeNull();
+    expect(buildBody(draft, 'edit').udp?.requests_per_session).toBe(64);
+  });
+
+  it('has nothing to refuse on a TCP stream', () => {
+    expect(editDraftError(draftOf(stream()))).toBeNull();
   });
 });
 
