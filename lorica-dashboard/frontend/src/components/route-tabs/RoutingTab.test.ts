@@ -260,3 +260,19 @@ describe('RoutingTab AD CS template (D17)', () => {
     expect(issue.mock.calls[0][0].template).toBe('LoricaEcdsa');
   });
 });
+
+describe('RoutingTab header rules', () => {
+  it('flags a rule with a value but no header name, which Save refuses', async () => {
+    served();
+    await rendered(
+      routeForm({ header_rules: [{ header_name: '', match_type: 'exact', value: 'beta', backend_ids: [] }] }),
+    );
+    expect(screen.getByText(/Header name: required once a value or a backend is set/)).toBeInTheDocument();
+  });
+
+  it('does not flag a rule left as added', async () => {
+    served();
+    await rendered(routeForm({ header_rules: [{ header_name: '', match_type: 'exact', value: '', backend_ids: [] }] }));
+    expect(screen.queryByText(/Header name:/)).toBeNull();
+  });
+});

@@ -7,12 +7,16 @@
 
   /**
    * Compute per-field errors for a given header rule. Returns `null`
-   * for an OK field. Empty fields are treated as "not set yet" and
-   * never flag - the submit-time validator catches those.
+   * for an OK field. An empty value is "not set yet" and never flags
+   * here; `headerRuleError`, the Save check, refuses it. An empty name
+   * flags once anything else of the rule is set, since Save refuses
+   * that too.
    */
   function ruleErrors(rule: HeaderRuleFormState) {
+    const name = rule.header_name.trim();
+    const somethingSet = rule.value.trim() !== '' || rule.backend_ids.length > 0;
     return {
-      name: rule.header_name.trim() === '' ? null : validateHttpHeaderName(rule.header_name.trim()),
+      name: name === '' ? (somethingSet ? 'required once a value or a backend is set' : null) : validateHttpHeaderName(name),
       value: (() => {
         if (rule.match_type !== 'regex') return null;
         if (rule.value.trim() === '') return null;

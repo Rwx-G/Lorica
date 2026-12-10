@@ -961,18 +961,38 @@ describe('formStateToCreateRequest', () => {
 // ---------------------------------------------------------------------------
 
 describe('header_rules', () => {
-  it('drops empty-header_name rules silently', () => {
+  it('drops a rule left with nothing set', () => {
     const form = {
       ...ROUTE_DEFAULTS,
       hostname: 'test.com',
       header_rules: [
-        { header_name: '  ', match_type: 'exact', value: 'v', backend_ids: [] },
+        { header_name: '  ', match_type: 'exact', value: '', backend_ids: [] },
         { header_name: 'X-Tenant', match_type: 'exact', value: 'acme', backend_ids: ['b1'] },
       ],
     };
     const req = formStateToCreateRequest(form);
     expect(req.header_rules).toHaveLength(1);
     expect(req.header_rules![0].header_name).toBe('X-Tenant');
+  });
+
+  it.each([
+    ['a rule left as added', { header_name: '', match_type: 'exact', value: '', backend_ids: [] }, null],
+    ['a named exact rule', { header_name: 'X-Tenant', match_type: 'exact', value: 'acme', backend_ids: [] }, null],
+    ['a Rust-syntax regex', { header_name: 'X-Tenant', match_type: 'regex', value: '(?i)^acme', backend_ids: [] }, null],
+    ['a value without a name', { header_name: ' ', match_type: 'exact', value: 'beta', backend_ids: [] }, /name is required/],
+    ['backends without a name', { header_name: '', match_type: 'exact', value: '', backend_ids: ['b1'] }, /name is required/],
+    ['a malformed name', { header_name: 'X Tenant', match_type: 'exact', value: 'a', backend_ids: [] }, /header name/],
+    ['an exact match without a value', { header_name: 'X-Tenant', match_type: 'exact', value: '', backend_ids: ['b1'] }, /needs a value/],
+    ['an unbalanced regex', { header_name: 'X-Tenant', match_type: 'regex', value: '(beta', backend_ids: [] }, /regex value/],
+  ])('Save check on %s', (_label, rule, expected) => {
+    const result = validateRouteFormWithTab({ ...ROUTE_DEFAULTS, hostname: 'test.com', header_rules: [rule] });
+    if (expected === null) {
+      expect(result.message).toBe('');
+    } else {
+      expect(result.message).toMatch(/^Header rule #1: /);
+      expect(result.message).toMatch(expected);
+      expect(result.tab).toBe('routing');
+    }
   });
 
   it('trims header_name but keeps value verbatim', () => {

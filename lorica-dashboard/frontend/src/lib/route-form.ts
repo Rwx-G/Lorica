@@ -15,6 +15,7 @@ import {
   validateGroupName,
   validateCidr,
   validateAsn,
+  validateHttpHeaderName,
 } from './validators';
 import { hostShape } from './cert-san-match';
 import {
@@ -789,8 +790,8 @@ function rateLimitFormFields(
 function headerRuleFormToRequest(rules: HeaderRuleFormState[]): HeaderRuleRequest[] | undefined {
   if (rules.length === 0) return undefined;
   return rules
-    // Drop empty rules silently so an operator who clicks "+ Add" and then
-    // navigates away doesn't send a malformed rule to the API.
+    // A rule left as "+ Add" created it is dropped; one with anything
+    // set but its name is refused by `headerRuleError` before a save.
     .filter((r) => r.header_name.trim().length > 0)
     .map((r) => ({
       header_name: r.header_name.trim(),
@@ -1218,6 +1219,28 @@ export function getModifiedFields(form: RouteFormState): Set<string> {
   return modified;
 }
 
+/**
+ * Why a header rule of the form cannot be saved, or `null`. A rule
+ * with nothing set (an "+ Add" left alone) is fine: the request drops
+ * it. One with a value or backends but no header name is refused,
+ * since dropping it would lose what the operator still sees.
+ */
+export function headerRuleError(rule: HeaderRuleFormState): string | null {
+  const name = rule.header_name.trim();
+  if (name === '') {
+    return rule.value.trim() !== '' || rule.backend_ids.length > 0 ? 'header name is required' : null;
+  }
+  const nameErr = validateHttpHeaderName(name);
+  if (nameErr !== null) return `header name: ${nameErr}`;
+  if (rule.match_type === 'regex') {
+    const regexErr = validateRegex(rule.value);
+    if (regexErr !== null) return `regex value: ${regexErr}`;
+  } else if (rule.value === '') {
+    return `${rule.match_type} match needs a value (a regex \`.*\` matches any)`;
+  }
+  return null;
+}
+
 const HOSTNAME_PATTERN = /^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
 /**
@@ -1371,6 +1394,10 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (stripErr !== null) return r(`Strip path prefix: ${stripErr}`, 'transform', 'strip-path');
   const addErr = validateRoutePath(form.add_path_prefix);
   if (addErr !== null) return r(`Add path prefix: ${addErr}`, 'transform', 'add-path');
+  for (let i = 0; i < form.header_rules.length; i++) {
+    const hrErr = headerRuleError(form.header_rules[i]);
+    if (hrErr !== null) return r(`Header rule #${i + 1}: ${hrErr}`, 'routing');
+  }
   for (let i = 0; i < form.path_rules.length; i++) {
     const prPathErr = validateRoutePath(form.path_rules[i].path);
     if (prPathErr !== null) return r(`Path rule #${i + 1} path: ${prPathErr}`, 'routing');
