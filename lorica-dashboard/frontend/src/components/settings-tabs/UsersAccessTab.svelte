@@ -162,7 +162,7 @@
     await load();
   }
 
-  // A role change takes effect on the account's next request, so it is
+  // A role change ends the account's sessions at once, so it is
   // confirmed first; until it is, the select shows the stored role.
   let pendingRole: { user: UserResponse; role: Role; select: HTMLSelectElement } | null = $state(null);
 
@@ -271,7 +271,7 @@
                   <td>
                     <!--
                       Your own role is not changed from here: a super admin
-                      demoting themselves loses this page on the next request.
+                      demoting themselves is signed out on the spot.
                     -->
                     <select
                       value={user.role}
@@ -296,16 +296,17 @@
                       <button class="btn-icon" title="Reset password" aria-label="Reset the password of {user.username}" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
                         <Icon name="key" />
                       </button>
-                      <button
-                        class="btn-icon btn-icon-power"
-                        class:off={user.disabled}
-                        title={user.disabled ? 'Enable' : 'Disable'}
-                        aria-label="{user.disabled ? 'Enable' : 'Disable'} {user.username}"
-                        onclick={() => toggleDisabled(user)}
-                      >
-                        <Icon name="power" />
-                      </button>
+                      <!-- Disabling yourself signs you out at once, with no confirmation: like Delete, not offered on your own row. -->
                       {#if user.username !== ownUsername}
+                        <button
+                          class="btn-icon btn-icon-power"
+                          class:off={user.disabled}
+                          title={user.disabled ? 'Enable' : 'Disable'}
+                          aria-label="{user.disabled ? 'Enable' : 'Disable'} {user.username}"
+                          onclick={() => toggleDisabled(user)}
+                        >
+                          <Icon name="power" />
+                        </button>
                         <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {user.username}" onclick={() => (deleteTarget = user)}>
                           <Icon name="trash" />
                         </button>
@@ -448,7 +449,7 @@
 {#if pendingRole !== null}
   <ConfirmDialog
     title="Change User Role"
-    message={`${pendingRole.user.username} becomes ${roleLabels[pendingRole.role]} (was ${roleLabels[pendingRole.user.role]}). The change applies to their next request.`}
+    message={`${pendingRole.user.username} becomes ${roleLabels[pendingRole.role]} (was ${roleLabels[pendingRole.user.role]}). Their sessions end now; they sign in again with the new role.`}
     confirmLabel="Change role"
     confirmStyle="primary"
     onconfirm={confirmRoleChange}

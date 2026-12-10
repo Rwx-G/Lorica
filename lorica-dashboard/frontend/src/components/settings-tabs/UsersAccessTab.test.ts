@@ -113,6 +113,12 @@ describe('UsersAccessTab role changes', () => {
     expect(screen.getByLabelText('Role of jdoe')).toBeEnabled();
   });
 
+  it('does not offer the signed-in admin a Disable on their own row', async () => {
+    render(UsersAccessTab, { props: props() });
+    expect(await screen.findByRole('button', { name: 'Disable jdoe' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Disable admin' })).toBeNull();
+  });
+
   it('asks before changing a role, and keeps the stored one on cancel', async () => {
     const update = vi.spyOn(api, 'updateUser');
     render(UsersAccessTab, { props: props() });
