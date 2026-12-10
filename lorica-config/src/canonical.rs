@@ -933,9 +933,12 @@ impl SelectorResolution {
 /// predicate, enabled or not (Story 12.1, D-8: only the bind reads
 /// `enabled`), their links and their SLA targets (Story 12.9) travel
 /// with them, and the backends are the
-/// union of what the kept routes and the kept streams reference. A
-/// node serving only a stream would otherwise receive the stream and
-/// none of its backends, and the apply would delete them. The
+/// union of what the kept routes and the kept streams reference: a
+/// route's links and every backend its rules, splits and mirror name
+/// (`Route::backend_references`). A node serving only a stream would
+/// otherwise receive the stream and none of its backends, and a node
+/// serving a canary route none of its canary pool; the apply would
+/// delete them. The
 /// certificates are likewise the union of the kept routes' and the
 /// certificates the kept streams name (`Stream::certificate_references`,
 /// the same list that entitles a node to their keys, Story 12.4
@@ -984,6 +987,7 @@ pub fn restrict_for_recipient(
     let backend_ids: std::collections::HashSet<&str> = route_backends
         .iter()
         .map(|rb| rb.backend_id.as_str())
+        .chain(routes.iter().flat_map(Route::backend_references))
         .chain(stream_backends.iter().map(|sb| sb.backend_id.as_str()))
         .collect();
     let backends: Vec<Backend> = cfg
@@ -1452,6 +1456,120 @@ mod tests {
             streams: vec![stream],
             stream_backends: vec![stream_link],
             stream_sla_configs: vec![stream_sla],
+        }
+    }
+
+    /// Point every sub-resource of `route` that selects backends at a
+    /// backend of its own, and nothing else at any backend.
+    fn select_through_every_sub_resource(route: &mut Route) {
+        route.path_rules = vec![PathRule {
+            path: "/api".to_string(),
+            backend_ids: Some(vec!["b-path-rule".to_string()]),
+            ..PathRule::default()
+        }];
+        route.header_rules = vec![crate::models::HeaderRule {
+            header_name: "X-Tenant".to_string(),
+            backend_ids: vec!["b-header-rule".to_string()],
+            ..crate::models::HeaderRule::default()
+        }];
+        route.traffic_splits = vec![crate::models::TrafficSplit {
+            weight_percent: 10,
+            backend_ids: vec!["b-traffic-split".to_string()],
+            ..crate::models::TrafficSplit::default()
+        }];
+        route.mirror = Some(
+            serde_json::from_value(serde_json::json!({ "backend_ids": ["b-mirror"] }))
+                .expect("test setup: a mirror block"),
+        );
+    }
+
+    /// Every id the serialised value carries under a `backend_ids` key,
+    /// at any depth.
+    fn backend_ids_in(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, inner) in map {
+                    if key == "backend_ids" {
+                        found.extend(
+                            inner
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|id| id.as_str().map(str::to_string)),
+                        );
+                    }
+                    backend_ids_in(inner, found);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    backend_ids_in(item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The list is read off the route's serialised form, so a
+    /// sub-resource that gains backend ids and is left out of
+    /// `backend_references` fails here once the fixture fills it.
+    #[test]
+    fn a_route_references_every_backend_id_it_carries() {
+        let mut route = make_route("r-b", "b.example");
+        select_through_every_sub_resource(&mut route);
+        let mut carried = Vec::new();
+        backend_ids_in(
+            &serde_json::to_value(&route).expect("serialises"),
+            &mut carried,
+        );
+        carried.sort();
+        let mut referenced: Vec<String> = route
+            .backend_references()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        referenced.sort();
+        assert!(!carried.is_empty());
+        assert_eq!(referenced, carried);
+    }
+
+    /// A follower deleted the backends a route selects through its
+    /// rules, splits or mirror: the cut sent only those linked as the
+    /// default pool. Each backend here is named by one sub-resource and
+    /// linked nowhere else.
+    #[test]
+    fn a_backend_a_route_names_only_in_a_sub_resource_reaches_its_node() {
+        let mut cfg = fleet_config();
+        let route = cfg
+            .routes
+            .iter_mut()
+            .find(|r| r.id == "r-b")
+            .expect("test setup: r-b");
+        select_through_every_sub_resource(route);
+        let named: Vec<String> = route
+            .backend_references()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        for id in &named {
+            assert!(cfg.route_backends.iter().all(|rb| &rb.backend_id != id));
+            cfg.backends.push(make_backend(id, "10.0.0.20:8080"));
+        }
+
+        let cut = restrict_for_recipient(&cfg, "id-b", &resolution());
+        let sent: Vec<&str> = cut.backends.iter().map(|b| b.id.as_str()).collect();
+        for id in &named {
+            assert!(
+                sent.contains(&id.as_str()),
+                "{id} reaches r-b's node: {sent:?}"
+            );
+        }
+        let other = restrict_for_recipient(&cfg, "id-a", &resolution());
+        for id in &named {
+            assert!(
+                other.backends.iter().all(|b| &b.id != id),
+                "{id} stays off a node r-b does not target"
+            );
         }
     }
 

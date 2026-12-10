@@ -1414,6 +1414,45 @@ impl Route {
         validate_node_selector_names(&self.node_selector)
     }
 
+    /// Every backend the route's own fields name, each once: the
+    /// `backend_ids` of its path rules, header rules, traffic splits and
+    /// mirror. The route's default pool is not among them: it is linked
+    /// through `route_backends`, outside the row.
+    ///
+    /// The fleet cut that decides which backends a node receives and the
+    /// backend delete guard both read this list, so a backend a route
+    /// selects through a rule is neither withheld from a node serving
+    /// the route nor deleted from under it.
+    pub fn backend_references(&self) -> Vec<&str> {
+        let path_rules = self
+            .path_rules
+            .iter()
+            .flat_map(|rule| rule.backend_ids.iter().flatten());
+        let header_rules = self
+            .header_rules
+            .iter()
+            .flat_map(|rule| rule.backend_ids.iter());
+        let traffic_splits = self
+            .traffic_splits
+            .iter()
+            .flat_map(|split| split.backend_ids.iter());
+        let mirror = self
+            .mirror
+            .iter()
+            .flat_map(|mirror| mirror.backend_ids.iter());
+        let mut references: Vec<&str> = Vec::new();
+        for id in path_rules
+            .chain(header_rules)
+            .chain(traffic_splits)
+            .chain(mirror)
+        {
+            if !references.contains(&id.as_str()) {
+                references.push(id.as_str());
+            }
+        }
+        references
+    }
+
     /// Return a clone of this route with any `Some(_)` field of `rule`
     /// merged on top (cache, rate-limit, headers, redirect, return
     /// status). `None` fields on the rule leave the route unchanged.
