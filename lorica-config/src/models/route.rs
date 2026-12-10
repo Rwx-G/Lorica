@@ -666,12 +666,18 @@ pub struct Route {
     /// Request headers added on the way to the upstream.
     #[serde(default)]
     pub proxy_headers: HashMap<String, String>,
-    /// Response headers appended on the way back to the client.
+    /// Response headers set on the way back to the client, replacing
+    /// the upstream's header of the same name. A name the
+    /// `security_headers` preset or the route's CORS answer also sets
+    /// is sent with this value: the operator's own header wins. Only
+    /// the `X-RateLimit-*` headers the rate limiter computes for the
+    /// request override it.
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
     /// Named security-header preset (`"strict"`, `"moderate"`,
-    /// `"relaxed"`, `"none"`). Hardening layer on top of
-    /// `response_headers`.
+    /// `"relaxed"`, `"none"`, or a custom preset's name). Its headers
+    /// apply to every response except those `response_headers` names,
+    /// which keep the route's own value.
     #[serde(default = "default_security_headers")]
     pub security_headers: String,
     /// Upstream connect timeout in seconds.

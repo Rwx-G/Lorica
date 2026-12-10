@@ -425,6 +425,39 @@ pub(crate) fn vary_covers(vary: &str, name: &str) -> bool {
         .any(|token| token == "*" || token.eq_ignore_ascii_case(name))
 }
 
+/// The headers a route writes over the upstream response, each name
+/// once, with the value the client receives.
+///
+/// Four layers, from lowest to highest precedence: the security-header
+/// `preset`, the route's `cors` answer, the route's own `operator`
+/// headers (`Route::response_headers`), then the `rate_limit` headers. A
+/// layer replaces any header an earlier layer set under the same name,
+/// compared ASCII case-insensitively as header names are. The operator's
+/// value beats the preset and the CORS answer because it is the more
+/// specific statement about this one route; the rate-limit headers report
+/// the bucket the request was just charged against, which a static value
+/// cannot. Two names of one layer that differ only in case leave the one
+/// iterated last.
+pub(crate) fn assemble_response_headers<'a>(
+    preset: Option<&'a HashMap<String, String>>,
+    cors: &'a [(String, String)],
+    operator: &'a HashMap<String, String>,
+    rate_limit: &'a [(String, String)],
+) -> Vec<(&'a str, &'a str)> {
+    let layers = preset
+        .into_iter()
+        .flat_map(|headers| headers.iter())
+        .chain(cors.iter().map(|(n, v)| (n, v)))
+        .chain(operator.iter())
+        .chain(rate_limit.iter().map(|(n, v)| (n, v)));
+    let mut assembled: Vec<(&str, &str)> = Vec::new();
+    for (name, value) in layers {
+        assembled.retain(|(set, _)| !set.eq_ignore_ascii_case(name));
+        assembled.push((name.as_str(), value.as_str()));
+    }
+    assembled
+}
+
 /// How many attempts the proxy makes at the upstream for a `method`
 /// request on `route`: the first one plus `retry_attempts` retries, so
 /// `0` is a single attempt, never retried. A method the route's
