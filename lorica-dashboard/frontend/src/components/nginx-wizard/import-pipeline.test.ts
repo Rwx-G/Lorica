@@ -7,6 +7,7 @@ import {
   type GlobalSettingsResponse,
   type RouteResponse,
 } from '../../lib/api';
+import { DEFAULT_COMPRESSION_LEVEL } from '../../lib/compression.generated';
 import { convertToLoricaRoutes, parseNginxConfig, type LoricaRouteImport } from '../../lib/nginx-parser';
 import {
   buildCreateRequest,
@@ -61,6 +62,46 @@ server {
     }
 }`);
     expect(buildCreateRequest(route, new Map()).rate_limit).toBeUndefined();
+  });
+});
+
+describe('buildCreateRequest compression', () => {
+  // The importer reads gzip and brotli; nothing would notice if the
+  // request builder dropped what it read, and the route would be
+  // created uncompressed or at the default levels.
+  it('carries the compression the importer read into the route payload', () => {
+    const [route] = routesOf(`server {
+    listen 80;
+    server_name static.example.com;
+    gzip on;
+    gzip_comp_level 4;
+    brotli on;
+    brotli_comp_level 9;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+}`);
+    expect(route.compression_enabled).toBe(true);
+    expect([route.compression_gzip_level, route.compression_brotli_level]).toEqual([4, 9]);
+
+    const request = buildCreateRequest(route, new Map());
+    expect(request.compression_enabled).toBe(true);
+    expect(request.compression_encodings).toEqual(route.compression_encodings);
+    expect(request.compression_gzip_level).toBe(4);
+    expect(request.compression_brotli_level).toBe(9);
+    // nginx has no zstd level to import: the route takes the default.
+    expect(request.compression_zstd_level).toBe(DEFAULT_COMPRESSION_LEVEL);
+  });
+
+  it('carries compression left off as off', () => {
+    const [route] = routesOf(`server {
+    listen 80;
+    server_name plain.example.com;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+}`);
+    expect(buildCreateRequest(route, new Map()).compression_enabled).toBe(false);
   });
 });
 
