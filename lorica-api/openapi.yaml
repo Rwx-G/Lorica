@@ -2250,6 +2250,23 @@ paths:
               properties:
                 domain:
                   type: string
+                staging:
+                  type: boolean
+                  default: true
+                  description: >-
+                    Order from the Let's Encrypt staging directory. Omitted,
+                    the order goes to staging: a client that forgets the
+                    field gets an untrusted certificate rather than spending
+                    the production rate limit. Send `false` for a trusted
+                    certificate.
+                contact_email:
+                  type: string
+                  format: email
+                  description: >-
+                    Contact address of the ACME account, stored with the
+                    certificate so its renewals order with it. Blank means
+                    none; a value that is not one address (a list, a
+                    `mailto:` header) is refused with 400.
       responses:
         "200":
           description: Certificate provisioned
@@ -2290,6 +2307,23 @@ paths:
                   description: >
                     One or more domains (comma-separated). Wildcards supported
                     (e.g. "example.com, *.example.com").
+                staging:
+                  type: boolean
+                  default: true
+                  description: >-
+                    Order from the Let's Encrypt staging directory. Omitted,
+                    the order goes to staging: a client that forgets the
+                    field gets an untrusted certificate rather than spending
+                    the production rate limit. Send `false` for a trusted
+                    certificate.
+                contact_email:
+                  type: string
+                  format: email
+                  description: >-
+                    Contact address of the ACME account, stored with the
+                    certificate so its renewals order with it. Blank means
+                    none; a value that is not one address (a list, a
+                    `mailto:` header) is refused with 400.
       responses:
         "200":
           description: Certificate provisioned via DNS
@@ -2330,8 +2364,21 @@ paths:
                 staging:
                   type: boolean
                   default: true
+                  description: >-
+                    Order from the Let's Encrypt staging directory. Omitted,
+                    the order goes to staging: a client that forgets the
+                    field gets an untrusted certificate rather than spending
+                    the production rate limit. Send `false` for a trusted
+                    certificate.
                 contact_email:
                   type: string
+                  format: email
+                  description: >-
+                    Contact address of the ACME account, stored with the
+                    certificate so its renewals order with it. Blank means
+                    none, or, with `certificate_id`, the contact that
+                    certificate was issued with. A value that is not one
+                    address is refused with 400.
                 certificate_id:
                   type: string
                   description: >
@@ -4702,7 +4749,7 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: The run holding the engine, or `{"active": false}` when none does
+          description: 'The run holding the engine, or `{"active": false}` when none does'
           content:
             application/json:
               schema:
@@ -6012,13 +6059,14 @@ paths:
   /api/v1/acme/provision-dns-manual/check:
     post:
       tags: [ACME]
-      summary: Verify the operator-published TXT record is visible
+      summary: Check whether the published TXT records are visible
       description: |
-        Queries the public DNS for the `_acme-challenge.<domain>`
-        TXT record and reports whether the expected token is
-        present. Used by the dashboard to gate the "Confirm"
-        button so the operator does not finalise the ACME flow
-        before propagation lands.
+        Looks up every `_acme-challenge` TXT record of the pending
+        manual DNS-01 order, through the node's resolver or the DNS
+        server named in `dns_server`, and reports which carry the
+        expected value. Advisory only: it does not gate the confirm
+        step, which the operator may call at any time; the CA
+        validates the records itself.
       security:
         - sessionCookie: []
       requestBody:
@@ -6031,17 +6079,60 @@ paths:
               properties:
                 domain:
                   type: string
+                  description: The primary domain of the pending order.
+                dns_server:
+                  type: string
+                  description: >-
+                    The DNS server to ask instead of the node's resolver,
+                    an IP address (IPv6 possibly in brackets) or a
+                    hostname, which the node's resolver resolves. Anything
+                    else is refused with 400.
       responses:
         "200":
-          description: Probe outcome
+          description: Which records the resolver answers with the expected value
           content:
             application/json:
               schema:
                 type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      all_found:
+                        type: boolean
+                      records:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            domain:
+                              type: string
+                            record_name:
+                              type: string
+                            expected_value:
+                              type: string
+                            found:
+                              type: boolean
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No pending manual DNS-01 order for the domain
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: >-
+            The lookup failed rather than finding no record
+            (`dns_lookup_failed`): the resolver timed out or refused,
+            or the named DNS server does not resolve. It says nothing
+            about the records, so it is not reported as "not found yet".
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   # ---------------------------------------------------------------------------
   # Certificate ACME renewal
