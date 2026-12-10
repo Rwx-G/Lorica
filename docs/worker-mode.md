@@ -112,13 +112,20 @@ These items are not bugs; they are consequences of running independent
 worker processes that the operator should be aware of when choosing
 `N`.
 
+- **HTTP connection caps are per worker.** `max_global_connections`
+  and a route's `max_connections` are counted by each worker process on
+  its own, so under `--workers N` the node admits up to `N` times the
+  value, and a route up to `N` times its cap. Unlike the stream caps and
+  the auto-ban and flood counts, nothing shares them across workers.
+  `connection_limits_per_ip` is per worker too ([tuning.md](tuning.md)).
 - **Process figures.** The System page sums Lorica's memory and CPU
   over the supervisor and every worker it reports, and says how many
   processes that is. CPU is summed over cores, so a busy node reads
   above 100 %.
 - **Clears reach the workers** (v1.11.0, the `TelemetryClear` worker
-  command). A Logs Clear has every worker drain its access-log writer
-  before the rows are deleted, and an SLA Clear has every worker drop
+  command). A Logs Clear and a WAF events Clear have every worker drain
+  its log writer, whose one queue carries access-log and WAF event rows
+  alike, before the rows are deleted, and an SLA Clear has every worker drop
   the route's or stream's unflushed minutes first, so neither is undone
   a moment later by a worker's batch. A worker that does not answer
   within a few seconds is logged and the clear goes on.

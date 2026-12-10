@@ -415,13 +415,15 @@ pub async fn get_workers(
 /// What a clear asks every worker to hand over or drop before the
 /// supervisor clears the store.
 ///
-/// Under `--workers` each worker batches its access-log rows and holds
-/// its open SLA minutes in memory. A clear made on the supervisor alone
-/// is undone a moment later when those land, so the clear handlers ask
-/// the workers first ([`clear_worker_telemetry`]).
+/// Under `--workers` each worker batches its access-log and WAF event
+/// rows and holds its open SLA minutes in memory. A clear made on the
+/// supervisor alone is undone a moment later when those land, so the
+/// clear handlers ask the workers first ([`clear_worker_telemetry`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkerTelemetryClear {
-    /// Flush the access-log writer.
+    /// Flush the worker's log writer. Its one queue carries access-log
+    /// rows and WAF event rows alike, so the flush persists both; the
+    /// access-log and the WAF event clears each set it.
     pub access_logs: bool,
     /// Drop the unflushed SLA minutes of this route.
     pub sla_route_id: Option<String>,
