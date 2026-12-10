@@ -925,6 +925,138 @@ async fn test_viewer_can_read_but_not_mutate() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
+/// L-8, decided as intended: a Viewer reads the notification channels
+/// and the cert export ACLs (every GET is Viewer, `authorize.rs`), with
+/// every channel secret masked, and writes neither. The secrets are
+/// planted values asserted absent from the whole body, so the test does
+/// not restate which fields the mask covers.
+#[tokio::test]
+async fn test_viewer_reads_notification_channels_and_export_acls_without_secrets() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let smtp_secret = "planted-smtp-secret-1";
+    let url_secret = "planted-url-token-2";
+    let header_secret = "planted-auth-header-3";
+    let channels = [
+        serde_json::json!({
+            "channel": "email",
+            "config": serde_json::json!({
+                "smtp_host": "mail.example.com",
+                "smtp_username": "lorica",
+                "smtp_password": smtp_secret,
+                "from_address": "lorica@example.com",
+                "to_address": "ops@example.com",
+            })
+            .to_string(),
+            "alert_types": ["backend_down"],
+        }),
+        serde_json::json!({
+            "channel": "webhook",
+            "config": serde_json::json!({
+                "url": format!("https://hooks.example.com/{url_secret}"),
+                "auth_header": format!("Bearer {header_secret}"),
+            })
+            .to_string(),
+            "alert_types": ["backend_down"],
+        }),
+    ];
+    for channel in channels {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "POST",
+            "/api/v1/notifications",
+            &admin,
+            Some(channel),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/cert-export/acls",
+        &admin,
+        Some(serde_json::json!({ "hostname_pattern": "*.prod.example.com", "allowed_gid": 4100 })),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let viewer = create_user_and_login(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "viewer-l8",
+        lorica_config::models::Role::Viewer,
+    )
+    .await;
+    let get = |uri: &'static str| {
+        send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "GET",
+            uri,
+            &viewer,
+            None,
+        )
+    };
+
+    let resp = get("/api/v1/notifications").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let channels = body["data"]["notifications"].as_array().expect("channels");
+    assert_eq!(channels.len(), 2, "the viewer sees every channel");
+    let text = body.to_string();
+    for secret in [smtp_secret, url_secret, header_secret] {
+        assert!(!text.contains(secret), "{secret} reached a viewer: {text}");
+    }
+    assert!(
+        text.contains("mail.example.com"),
+        "the metadata is readable"
+    );
+
+    let resp = get("/api/v1/cert-export/acls").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(
+        body["data"]["acls"][0]["hostname_pattern"],
+        "*.prod.example.com"
+    );
+    assert_eq!(
+        get("/api/v1/cert-export/orphans").await.status(),
+        StatusCode::OK
+    );
+
+    for (method, uri, payload) in [
+        (
+            "POST",
+            "/api/v1/notifications",
+            serde_json::json!({ "channel": "webhook", "config": "{}", "alert_types": [] }),
+        ),
+        (
+            "POST",
+            "/api/v1/cert-export/acls",
+            serde_json::json!({ "hostname_pattern": "*.viewer.example.com" }),
+        ),
+    ] {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            method,
+            uri,
+            &viewer,
+            Some(payload),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
 #[tokio::test]
 async fn test_operator_can_mutate_but_not_touch_settings_or_users() {
     let (state, session_store, rate_limiter) = test_state().await;
