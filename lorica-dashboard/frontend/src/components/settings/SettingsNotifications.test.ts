@@ -7,6 +7,7 @@ import { get } from 'svelte/store';
 
 import { api, type NotificationConfigResponse } from '../../lib/api';
 import { SMTP_DEFAULT_PORT } from '../../lib/smtp';
+import { HEADER_VALUE_MAX_BYTES } from '../../lib/route-bounds.generated';
 import { toasts } from '../../lib/toast';
 import SettingsNotifications from './SettingsNotifications.svelte';
 
@@ -216,6 +217,40 @@ async function editAndSave(nc: NotificationConfigResponse, before?: () => Promis
   await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
   return { body: update.mock.calls[0][1], config: JSON.parse(update.mock.calls[0][1].config) };
 }
+
+describe('SettingsNotifications Authorization header', () => {
+  // The server holds the header to a route's header value rule; the
+  // form reads the bound and the refused bytes from what it publishes.
+  it.each([
+    ['past the bound', 'a'.repeat(HEADER_VALUE_MAX_BYTES + 1)],
+    ['past the bound in bytes', 'é'.repeat(HEADER_VALUE_MAX_BYTES / 2 + 1)],
+    // A text input drops a typed line break itself; the other controls
+    // reach the value.
+    ['holding a control character', 'Bearer t\u0001'],
+    ['holding a DEL', 'Bearer t\u007f'],
+  ])('refuses one %s before sending anything', async (_what, value) => {
+    const create = vi.spyOn(api, 'createNotification');
+    render(SettingsNotifications, { props: props([]) });
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
+    await fillNewWebhook();
+    await fireEvent.input(screen.getByLabelText('Authorization header'), { target: { value } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(within(screen.getByRole('dialog')).getAllByRole('alert').length).toBeGreaterThan(0);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('sends one at the bound', async () => {
+    const create = vi.spyOn(api, 'createNotification').mockResolvedValue({ data: channel([]) });
+    render(SettingsNotifications, { props: props([]) });
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Channel' }));
+    await fillNewWebhook();
+    const value = 'a'.repeat(HEADER_VALUE_MAX_BYTES);
+    await fireEvent.input(screen.getByLabelText('Authorization header'), { target: { value } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(create.mock.calls[0][0].config).auth_header).toBe(value);
+  });
+});
 
 describe('SettingsNotifications stored secrets', () => {
   // The API restores the mask only for a key the stored config holds

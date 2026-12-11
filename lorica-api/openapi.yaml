@@ -13805,7 +13805,11 @@ components:
             for backwards compat. Unknown encryption values are
             rejected with a serde error (v1.5.2 SMTP encryption
             feature). For Webhook / Slack :
-            `{"url", "auth_header"?}`. Channel secrets
+            `{"url", "auth_header"?}`. `auth_header` is sent as the
+            `Authorization` header and is refused (400) when it holds
+            a byte an HTTP header value cannot carry (CR, LF, NUL and
+            the other controls but tab) or is longer than a route's
+            header value may be, 4096 bytes. Channel secrets
             (`smtp_password`, `url`, `auth_header`) are scrubbed
             to `**REDACTED**` when this struct surfaces through
             `GET /api/v1/config/export`, and to `********` on JSON

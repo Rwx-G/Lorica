@@ -379,7 +379,7 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
 /// keeps the two from drifting. CR and LF are among what it refuses,
 /// which keeps response splitting out; UTF-8 is accepted and sent as
 /// its bytes. Length capped at [`HEADER_VALUE_MAX_BYTES`] bytes of UTF-8.
-fn validate_http_header_value(value: &str, field_label: &str) -> Result<(), ApiError> {
+pub(crate) fn validate_http_header_value(value: &str, field_label: &str) -> Result<(), ApiError> {
     if value.len() > HEADER_VALUE_MAX_BYTES {
         return Err(ApiError::BadRequest(format!(
             "{field_label}: header value must be <= {HEADER_VALUE_MAX_BYTES} bytes of UTF-8"

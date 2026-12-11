@@ -7,7 +7,7 @@
   import { formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
-  import { validateUrl } from '../../lib/validators';
+  import { validateHttpHeaderValue, validateUrl } from '../../lib/validators';
   import { SMTP_DEFAULT_PORT, type SmtpEncryption } from '../../lib/smtp';
   import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
   import {
@@ -69,25 +69,15 @@
   let notifAuthHeader = $state('');
   // Blur-time validators so the operator sees the problem before
   // they click Save. Auth header value = Authorization header raw
-  // value (e.g. `Bearer xyz`, `Basic abc==`). Reject CR / LF / NUL
-  // so a malformed value can not enable response splitting.
+  // value (e.g. `Bearer xyz`, `Basic abc==`), held to the rule the
+  // server holds it to, which is a route's header value rule.
   let notifUrlError = $state<string | null>(null);
   let notifAuthHeaderError = $state<string | null>(null);
   function checkNotifUrl() {
     notifUrlError = validateUrl(notifUrl);
   }
   function checkNotifAuthHeader() {
-    const raw = notifAuthHeader;
-    if (raw.trim() === '') { notifAuthHeaderError = null; return; }
-    if (/[\r\n\0]/.test(raw)) {
-      notifAuthHeaderError = 'must not contain CR, LF, or NUL';
-      return;
-    }
-    if (raw.length > 4096) {
-      notifAuthHeaderError = 'must be <= 4096 characters';
-      return;
-    }
-    notifAuthHeaderError = null;
+    notifAuthHeaderError = notifAuthHeader.trim() === '' ? null : validateHttpHeaderValue(notifAuthHeader);
   }
   // Alert type checkboxes, keyed by choice label. The stored list is
   // kept so a save preserves the types the checkboxes do not show.

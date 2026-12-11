@@ -2112,7 +2112,10 @@ fn mask_sensitive_config(
 /// Refuse a notification channel the dispatcher could not register or
 /// would never fire: a `config` that does not deserialise into the
 /// channel's `lorica_notify` config type (Slack is a webhook), a
-/// required address left blank, or an alert type that is neither one
+/// required address left blank, an `auth_header` the sender could not
+/// put on its request (the rule of a route's header values,
+/// `crate::routes::crud::validate_http_header_value`, bound included),
+/// or an alert type that is neither one
 /// of [`AlertType::ALL`](lorica_notify::events::AlertType::ALL) nor the
 /// `"*"` wildcard. Run on the merged config of an update, so a masked
 /// secret the update restores is checked as it will be stored, and on
@@ -2146,6 +2149,12 @@ pub(crate) fn validate_notification_config(
             let webhook: WebhookConfig =
                 serde_json::from_str(config).map_err(|e| refused(e.to_string()))?;
             blank("url", &webhook.url)?;
+            if let Some(auth_header) = &webhook.auth_header {
+                crate::routes::crud::validate_http_header_value(
+                    auth_header,
+                    &format!("{name} config: auth_header"),
+                )?;
+            }
         }
     }
     let known = |alert: &str| {
@@ -3466,10 +3475,13 @@ mod tests {
             .chain(std::iter::once("*"))
             .collect();
         let webhook = serde_json::json!({ "url": "https://hooks.example.com/x" });
+        let with_auth_header = |auth_header: String| serde_json::json!({ "url": "https://hooks.example.com/x", "auth_header": auth_header });
+        let bound = lorica_config::validation::route::HEADER_VALUE_MAX_BYTES;
         let accepted = [
             channel("email", email(), &every_alert),
             channel("webhook", webhook.clone(), &[]),
             channel("slack", webhook.clone(), &["*"]),
+            channel("webhook", with_auth_header("a".repeat(bound)), &[]),
         ];
         let mut without_recipient = email();
         without_recipient["to_address"] = serde_json::json!(" ");
@@ -3483,6 +3495,13 @@ mod tests {
             channel("webhook", serde_json::json!({ "method": "POST" }), &[]),
             channel("slack", serde_json::json!({ "url": "" }), &[]),
             channel("webhook", webhook, &["no_such_alert"]),
+            channel("webhook", with_auth_header("a".repeat(bound + 1)), &[]),
+            channel(
+                "webhook",
+                with_auth_header("Bearer t\r\nX-Injected: 1".into()),
+                &[],
+            ),
+            channel("slack", with_auth_header("Bearer \u{0}".into()), &[]),
         ];
         let create = |body: serde_json::Value| {
             let (state, sessions, admin) = (&state, &sessions, &admin);
