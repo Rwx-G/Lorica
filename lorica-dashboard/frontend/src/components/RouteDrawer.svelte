@@ -18,6 +18,7 @@
   } from '../lib/route-form';
   import { showToast } from '../lib/toast';
   import { managedEditHint } from '../lib/managed-by';
+  import { geoipChipLabel, loadBalancingLabel } from '../lib/proxy-wording';
   import { readOnlyHint, revealField, type DrawerChip, type DrawerTab } from '../lib/drawer';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Drawer from './Drawer.svelte';
@@ -169,7 +170,7 @@
 
     if (form.load_balancing !== editing.load_balancing) {
       warnings.push(
-        `Load balancing algorithm: ${editing.load_balancing} -> ${form.load_balancing}. Breaks sticky affinity for existing sessions.`,
+        `Load balancing algorithm: ${loadBalancingLabel(editing.load_balancing)} -> ${loadBalancingLabel(form.load_balancing)}. Breaks sticky affinity for existing sessions.`,
       );
     }
     if ((form.certificate_id || '') !== (editing.certificate_id || '')) {
@@ -267,12 +268,7 @@
       const countries = form.geoip_countries
         .split(/[,\s]+/)
         .filter((c) => c.length > 0);
-      const preview = countries.slice(0, 2).join(',');
-      const more = countries.length > 2 ? `+${countries.length - 2}` : '';
-      chips.push({
-        label: `GeoIP ${form.geoip_mode === 'denylist' ? 'deny' : 'allow'} ${preview}${more}`,
-        tone: 'orange',
-      });
+      chips.push({ label: geoipChipLabel(form.geoip_mode, countries), tone: 'orange' });
     }
     if (form.bot_enabled) {
       const mode =

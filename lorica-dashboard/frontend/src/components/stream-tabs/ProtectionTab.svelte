@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { StreamProtocol } from '../../lib/api';
+  import { GEOIP_MODE_LABELS } from '../../lib/proxy-wording';
   import { scalarsOn, type StreamDraft, type StreamField } from '../../lib/stream-form';
   import CountryPicker from '../CountryPicker.svelte';
   import ScalarFields from './ScalarFields.svelte';
@@ -27,8 +28,9 @@
     <label for="stream-geoip-mode">Country filter (GeoIP)</label>
     <select id="stream-geoip-mode" bind:value={draft.geoipMode}>
       <option value="">None</option>
-      <option value="allowlist">Allow only the listed countries</option>
-      <option value="denylist">Refuse the listed countries</option>
+      {#each Object.entries(GEOIP_MODE_LABELS) as [mode, label] (mode)}
+        <option value={mode}>{label}</option>
+      {/each}
     </select>
     <span class="hint">A client whose country is unknown passes either way: this is not an address allowlist.</span>
   </div>

@@ -8,10 +8,10 @@
  * range error appears on save, not on keystroke.
  */
 
+import { LOAD_BALANCING_LABELS } from './proxy-wording';
 import type {
   CreateStreamRequest,
   GeoIpMode,
-  StreamLoadBalancing,
   StreamMatchRule,
   StreamProtocol,
   StreamProxyProtocol,
@@ -252,7 +252,11 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec> = {
     help: 'A no-SNI rule admits clients that name no server; without a source allowlist the server asks for this acknowledgement.',
   },
   clienthello_timeout_ms: { label: 'ClientHello timeout (ms)', kind: 'optional', empty: 'server default' },
-  load_balancing: { label: 'Load balancing', kind: 'choice' },
+  load_balancing: {
+    label: 'Load balancing',
+    kind: 'choice',
+    help: 'Consistent hash keys on the client address; Peak EWMA weighs connect latency, so a TCP stream only.',
+  },
   connect_timeout_ms: { label: 'Connect timeout (ms)', kind: 'int', empty: 'server default' },
   idle_timeout_s: { label: 'Idle timeout (s)', kind: 'int', empty: 'server default' },
   total_timeout_s: { label: 'Total timeout (s)', kind: 'optional', empty: 'no limit' },
@@ -318,14 +322,6 @@ export function labelOf(spec: ScalarSpec): string {
 }
 
 /** The choices of each `choice` field, the stream's protocol narrowing two of them (12.5 D-l). */
-const LOAD_BALANCING: Record<StreamLoadBalancing, string> = {
-  round_robin: 'Round robin',
-  consistent_hash: 'Consistent hash (client address)',
-  random: 'Random',
-  peak_ewma: 'Peak EWMA (connect latency)',
-  least_conn: 'Least connections',
-};
-
 const PROXY_SEND: Record<StreamProxyProtocol, string> = { off: 'Off', v1: 'v1', v2: 'v2' };
 const PROTOCOLS: Record<StreamProtocol, string> = { tcp: 'TCP', udp: 'UDP' };
 const TLS_MODES: Record<StreamTlsMode, string> = {
@@ -343,7 +339,7 @@ export function choicesOf(field: ScalarField, protocol: StreamProtocol): { value
       return pairs(TLS_MODES);
     case 'load_balancing':
       // Peak EWMA weighs connect latency, which a UDP session has not.
-      return pairs(LOAD_BALANCING).filter((c) => protocol === 'tcp' || c.value !== 'peak_ewma');
+      return pairs(LOAD_BALANCING_LABELS).filter((c) => protocol === 'tcp' || c.value !== 'peak_ewma');
     case 'proxy_protocol_send':
       // A UDP stream sends v2 per datagram; v1 is text over a connection.
       return pairs(PROXY_SEND).filter((c) => protocol === 'tcp' || c.value !== 'v1');
