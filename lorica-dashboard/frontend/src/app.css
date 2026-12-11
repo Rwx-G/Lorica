@@ -596,7 +596,10 @@ td.col-actions {
   margin-bottom: var(--space-4);
 }
 
-.form-group label {
+/* A group label names a set of controls (checkboxes, a picker) that no
+   single <label for> can point at; it reads as a field label. */
+.form-group label,
+.form-group .group-label {
   display: block;
   font-size: var(--text-base);
   font-weight: 500;
@@ -799,7 +802,15 @@ td.col-actions {
   background: var(--color-text-muted);
 }
 
-/* ---- Route drawer tabs (components/route-tabs/) ---- */
+/* ---- Drawer tabs (components/route-tabs/, components/stream-tabs/) ---- */
+
+/* A tab's body: its sections stacked. A rule editor embedded in a
+   section sets its own gap. */
+.tab-content {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
 
 /* A titled card: a SubsectionHeader above, this body below it. */
 .subsection {

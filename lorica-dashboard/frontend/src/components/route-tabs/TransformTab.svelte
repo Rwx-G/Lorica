@@ -607,8 +607,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
   .warn-banner {
     margin-bottom: 1rem;
     padding: 0.5rem 0.75rem;

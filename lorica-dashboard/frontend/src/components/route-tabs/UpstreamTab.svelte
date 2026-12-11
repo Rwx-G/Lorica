@@ -283,8 +283,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
   .form-group:last-child { margin-bottom: 0.5rem; }
 
   .form-row-3 { grid-template-columns: 1fr 1fr 1fr; }

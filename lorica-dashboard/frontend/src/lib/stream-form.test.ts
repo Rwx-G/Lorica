@@ -12,14 +12,22 @@ import {
   UDP_SPECS,
   buildBody,
   buildCreateBody,
+  draftChips,
   draftOf,
+  draftPreview,
   editDraftError,
   fieldTab,
   fieldsFor,
   labelOf,
   newDraft,
+  pairRows,
+  refusedFieldId,
+  riskyDraftChanges,
+  scalarRows,
   tabsFor,
+  type ScalarField,
   type ScalarSpec,
+  type UdpField,
   type StreamField,
 } from './stream-form';
 import iv1Create from './stream-iv1-create.json';
@@ -168,6 +176,127 @@ describe('a protocol switch', () => {
   });
 });
 
+describe('scalarRows', () => {
+  it('pairs a range and both timeouts side by side', () => {
+    const tcp = fieldsFor('tcp', 'none');
+    expect(scalarRows('general', 'listener', tcp, false)).toEqual([['protocol'], ['listen_address'], ['port_first', 'port_last']]);
+    expect(scalarRows('connection', 'timeouts', tcp, false)).toEqual([['connect_timeout_ms'], ['idle_timeout_s', 'total_timeout_s']]);
+  });
+
+  it('keeps a pair together when the field before it is not taken, and drops a section the shape takes nothing of', () => {
+    const udp = fieldsFor('udp', 'none');
+    expect(scalarRows('connection', 'timeouts', udp, false)).toEqual([['idle_timeout_s', 'total_timeout_s']]);
+    expect(scalarRows('connection', 'keepalive', udp, false)).toEqual([]);
+  });
+
+  it('leaves an edit-only field out of a create', () => {
+    const tcp = fieldsFor('tcp', 'none');
+    expect(scalarRows('general', 'identity', tcp, false).flat()).toContain('enabled');
+    expect(scalarRows('general', 'identity', tcp, true).flat()).not.toContain('enabled');
+  });
+
+  it('places every scalar field in one section of its own tab, once', () => {
+    const every = new Set(Object.keys(FIELD_TAB) as StreamField[]);
+    for (const field of Object.keys(SCALAR_SPECS) as ScalarField[]) {
+      const rows = scalarRows(FIELD_TAB[field], SCALAR_SPECS[field].section, every, false);
+      expect(rows.flat().filter((f) => f === field), field).toHaveLength(1);
+    }
+  });
+});
+
+describe('the drawer header', () => {
+  it('previews the draft as it stands, also on a create', () => {
+    const draft = newDraft();
+    expect(draftPreview(draft, null)).toBe('');
+    draft.scalars.name = 'db';
+    expect(draftPreview(draft, null)).toBe('db');
+    draft.scalars.port_first = 5432;
+    expect(draftPreview(draft, null)).toBe('db on 0.0.0.0:5432');
+    draft.scalars.port_last = 5439;
+    expect(draftPreview(draft, null)).toBe('db on 0.0.0.0:5432-5439');
+  });
+
+  it('previews an emptied port of an edit as the stored one, which the save keeps', () => {
+    const saved = stream({ listen_address: '::', port_first: 7000, port_last: 7000 });
+    const draft = draftOf(saved);
+    draft.scalars.port_first = null;
+    expect(draftPreview(draft, saved)).toBe('pg on [::]:7000');
+  });
+
+  it('chips what the draft arms among the fields its shape takes', () => {
+    const draft = draftOf(stream({ port_first: 6000, port_last: 6009, proxy_protocol_send: 'v2', proxy_protocol_accept: true, open_rate: 50 }));
+    draft.geoipMode = 'denylist';
+    draft.geoipCountries = 'FR,DE,IT';
+    expect(draftChips(draft).map((c) => c.label)).toEqual([
+      'TCP',
+      '10 ports',
+      'PROXY v2 out',
+      'PROXY in',
+      'GeoIP deny FR,DE+1',
+      'Open 50/s',
+    ]);
+    draft.scalars.protocol = 'udp';
+    expect(draftChips(draft).map((c) => c.label)).not.toContain('PROXY in');
+    draft.scalars.protocol = 'tcp';
+    draft.scalars.tls_mode = 'terminate';
+    expect(draftChips(draft).map((c) => c.label)).toContain('TLS terminate');
+  });
+});
+
+describe('riskyDraftChanges', () => {
+  it('says nothing of an untouched stream, nor of an emptied port the save keeps', () => {
+    const saved = stream();
+    const draft = draftOf(saved);
+    expect(riskyDraftChanges(saved, draft)).toEqual([]);
+    draft.scalars.port_first = null;
+    expect(riskyDraftChanges(saved, draft)).toEqual([]);
+  });
+
+  it('names a protocol switch, a TLS mode switch, a new listener and a disable', () => {
+    const saved = stream();
+    const udp = draftOf(saved);
+    udp.scalars.protocol = 'udp';
+    expect(riskyDraftChanges(saved, udp)).toEqual([expect.stringMatching(/^Protocol: TCP -> UDP\. Saving resets/)]);
+    const tls = draftOf(saved);
+    tls.scalars.tls_mode = 'passthrough';
+    expect(riskyDraftChanges(saved, tls)).toEqual([expect.stringMatching(/^TLS mode: None \(forward bytes\) -> Passthrough/)]);
+    const moved = draftOf(saved);
+    moved.scalars.port_first = 5433;
+    moved.scalars.enabled = false;
+    expect(riskyDraftChanges(saved, moved)).toEqual([
+      expect.stringMatching(/^Listener: 0\.0\.0\.0:5432 -> 0\.0\.0\.0:5433\./),
+      expect.stringMatching(/^Stream disabled/),
+    ]);
+  });
+});
+
+describe('pairRows', () => {
+  it('joins a paired key to a lone key before it, never to a full row', () => {
+    const specs: Record<'a' | 'b' | 'c', ScalarSpec> = {
+      a: { label: 'A', kind: 'int' },
+      b: { label: 'B', kind: 'int', pairsWithPrevious: true },
+      c: { label: 'C', kind: 'int', pairsWithPrevious: true },
+    };
+    expect(pairRows(['a', 'b', 'c'], specs)).toEqual([['a', 'b'], ['c']]);
+  });
+});
+
+describe('the node selector', () => {
+  it('reads as comma-separated names, as the route form holds it, and sends a list', () => {
+    const draft = draftOf(stream({ node_selector: ['edge-1', 'edge-2'] }));
+    expect(draft.nodeSelector).toBe('edge-1, edge-2');
+    draft.nodeSelector = 'edge-2,\nedge-3 ';
+    expect(buildBody(draft, 'edit').node_selector).toEqual(['edge-2', 'edge-3']);
+  });
+
+  it('is left to the server on a create when empty, and cleared on an edit', () => {
+    expect(buildCreateBody(newDraft())).not.toHaveProperty('node_selector');
+    const draft = draftOf(stream({ node_selector: ['edge-1'] }));
+    draft.nodeSelector = '';
+    expect(buildBody(draft, 'edit').node_selector).toEqual([]);
+  });
+});
+
 describe('UDP settings', () => {
   it('clears source_session_cap on an edit by sending null, and sends nothing for it on a create', () => {
     // Left out, an edit keeps the stored cap: only null restores the
@@ -233,6 +362,30 @@ describe('fieldTab', () => {
 
   it('falls back to General when no field is named', () => {
     expect(fieldTab('stream port conflict on host01')).toBe('general');
+  });
+});
+
+describe('refusedFieldId', () => {
+  it('names the control of each scalar field a refusal names', () => {
+    for (const field of Object.keys(SCALAR_SPECS) as ScalarField[]) {
+      expect(refusedFieldId(`stream \`${field}\`: ${field} is out of range`), field).toBe(`stream-${field}`);
+    }
+  });
+
+  it('names the control of each UDP setting', () => {
+    for (const field of Object.keys(UDP_SPECS) as UdpField[]) {
+      expect(refusedFieldId(`udp.${field} must be between 1 and 2`), field).toBe(`stream-udp-${field}`);
+    }
+  });
+
+  it('names the hand-built controls of the node selector and the country filter', () => {
+    expect(refusedFieldId('node_selector names no enrolled node: edge-9')).toBe('stream-node_selector');
+    expect(refusedFieldId('geoip.countries must not be empty on an allowlist')).toBe('stream-geoip-mode');
+  });
+
+  it('names no control for a list without one, or no field at all', () => {
+    expect(refusedFieldId('match_rules[0].backend_ids names no backend')).toBeNull();
+    expect(refusedFieldId('stream port conflict on host01')).toBeNull();
   });
 });
 

@@ -88,7 +88,14 @@ function record(hostname: string): RouteProtectionRecord {
   };
 }
 
-function drawer(props: Partial<{ editing: RouteResponse | null; readOnly: boolean }> = {}) {
+type DrawerProps = {
+  editing: RouteResponse | null;
+  readOnly: boolean;
+  onsave: () => void | Promise<void>;
+  onclose: () => void;
+};
+
+function drawer(props: Partial<DrawerProps> = {}) {
   return render(RouteDrawer, {
     props: {
       open: true,
@@ -96,8 +103,8 @@ function drawer(props: Partial<{ editing: RouteResponse | null; readOnly: boolea
       readOnly: props.readOnly ?? false,
       backends: [],
       certificates: [],
-      onsave: () => {},
-      onclose: () => {},
+      onsave: props.onsave ?? (() => {}),
+      onclose: props.onclose ?? (() => {}),
     },
   });
 }
@@ -116,8 +123,8 @@ afterEach(() => {
   auth.set({ status: 'unauthenticated' });
 });
 
-// RouteDrawer is a listed exception in dialog-shell.test.ts, so it owes
-// the naming Modal would have given it.
+// RouteDrawer opens the Drawer shell, a listed exception in
+// dialog-shell.test.ts, so it owes the naming Modal would have given it.
 describe('RouteDrawer dialog', () => {
   it('is a modal dialog named after its heading', () => {
     drawer({ editing: null });
@@ -170,7 +177,7 @@ describe('RouteDrawer validation banner', () => {
     });
     const jump = screen.getByRole('button', { name: 'Go to Routing' });
     await fireEvent.click(jump);
-    expect(screen.getByRole('button', { name: /^Routing/ })).toHaveClass('active');
+    expect(screen.getByRole('tab', { name: /^Routing/ })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('puts a new route on its empty hostname, which shows no error of its own yet', async () => {
@@ -189,6 +196,42 @@ describe('RouteDrawer validation banner', () => {
     expect(hostname.closest('.form-group')).toHaveClass('field-flash');
     await fireEvent.focusOut(hostname);
     expect(hostname.closest('.form-group')).not.toHaveClass('field-flash');
+  });
+});
+
+describe('RouteDrawer tabs', () => {
+  it('marks the tab holding the validation error and dots a tab with non-default values', () => {
+    drawer({ editing: route({ hostname: '', waf_enabled: true }) });
+    expect(screen.getByRole('tablist')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /^General/ })).toHaveClass('has-error');
+    expect(screen.getByRole('tab', { name: /^Security/ })).not.toHaveClass('has-error');
+    expect(screen.getByRole('tab', { name: /^Security/ })).toHaveAccessibleName('Security This tab has non-default values');
+  });
+
+  it('marks the tab a server refusal names', async () => {
+    vi.spyOn(api, 'updateRoute').mockResolvedValue({
+      error: { code: 'bad_request', message: 'path_rewrite_pattern: regex parse error' },
+    });
+    drawer();
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await vi.waitFor(() => expect(screen.getByRole('tab', { name: /^Transform/ })).toHaveClass('has-error'));
+    expect(screen.getByRole('tab', { name: /^Transform/ })).toHaveAttribute('aria-selected', 'true');
+  });
+});
+
+describe('RouteDrawer save', () => {
+  it('closes only once the list reload it triggers has finished', async () => {
+    vi.spyOn(api, 'updateRoute').mockResolvedValue({ data: route() });
+    let reloaded: () => void = () => {};
+    const onsave = vi.fn(() => new Promise<void>((resolve) => { reloaded = resolve; }));
+    const onclose = vi.fn();
+    drawer({ onsave, onclose });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await vi.waitFor(() => expect(onsave).toHaveBeenCalled());
+    expect(onclose).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+    reloaded();
+    await vi.waitFor(() => expect(onclose).toHaveBeenCalledTimes(1));
   });
 });
 

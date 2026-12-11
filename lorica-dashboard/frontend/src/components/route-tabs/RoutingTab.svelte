@@ -9,6 +9,7 @@
     type CertificateResponse,
   } from '../../lib/api';
   import { ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { LOAD_BALANCING_LABELS } from '../../lib/proxy-wording';
   import { findUncoveredHostnames } from '../../lib/cert-san-match';
   import {
     adcsIpHostnameNotice,
@@ -41,13 +42,7 @@
 
   let { form = $bindable(), backends, certificates = $bindable(), importedFields }: Props = $props();
 
-  const loadBalancingOptions = [
-    { value: 'round_robin', label: 'Weighted Round Robin' },
-    { value: 'consistent_hash', label: 'Consistent Hash' },
-    { value: 'random', label: 'Random' },
-    { value: 'peak_ewma', label: 'Peak EWMA' },
-    { value: 'least_conn', label: 'Least Connections' },
-  ];
+  const loadBalancingOptions = Object.entries(LOAD_BALANCING_LABELS).map(([value, label]) => ({ value, label }));
 
   let activeHelp = $state<
     | null
@@ -249,7 +244,7 @@
         {/if}
         {#if adcsOffered}
           <div class="adcs-offer" role="note" data-testid="adcs-route-offer">
-            <span>
+            <span class="adcs-offer-text">
               No stored certificate covers
               {hostnamesNeedingCert.length === 1 ? 'this hostname' : 'these hostnames'}:
               {hostnamesNeedingCert.join(', ')}.
@@ -549,25 +544,25 @@
     <p>Algorithm used to pick one backend per request:</p>
     <ul>
       <li>
-        <strong>Weighted Round Robin</strong> (default) - rotates through
+        <strong>{LOAD_BALANCING_LABELS.round_robin}</strong> (default) - rotates through
         backends respecting their weight. Simple, fair, predictable.
       </li>
       <li>
-        <strong>Consistent Hash</strong> - hashes client IP (or a custom
+        <strong>{LOAD_BALANCING_LABELS.consistent_hash}</strong> - hashes client IP (or a custom
         header) and maps to the same backend. Good when backends hold
         per-client state and sticky-cookie is not usable.
       </li>
       <li>
-        <strong>Random</strong> - uniformly random pick. Useful under
+        <strong>{LOAD_BALANCING_LABELS.random}</strong> - uniformly random pick. Useful under
         heavy load when state-of-art LB matters less than lock contention.
       </li>
       <li>
-        <strong>Peak EWMA</strong> - picks the backend with the lowest
+        <strong>{LOAD_BALANCING_LABELS.peak_ewma}</strong> - picks the backend with the lowest
         exponentially-weighted moving average of response time. Adapts to
         backend latency drift.
       </li>
       <li>
-        <strong>Least Connections</strong> - sends the next request to the
+        <strong>{LOAD_BALANCING_LABELS.least_conn}</strong> - sends the next request to the
         backend with the fewest in-flight requests. Good for long-lived
         connections (WebSockets, streaming).
       </li>
@@ -625,8 +620,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
   .warn-banner {
     margin-top: 0.5rem;
     padding: 0.5rem 0.75rem;
@@ -639,8 +632,11 @@
   }
   .warn-banner strong { color: var(--color-text-heading); }
 
+  /* Wraps: a long hostname list moves the actions under the text
+     rather than pushing them out of the drawer. */
   .adcs-offer {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
@@ -659,6 +655,11 @@
     line-height: 1.45;
   }
   .adcs-result.ok { color: var(--color-green); }
+  .adcs-offer-text {
+    flex: 1 1 16rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .adcs-offer-actions .btn { flex: none; }
   .adcs-offer-actions {
     display: flex;

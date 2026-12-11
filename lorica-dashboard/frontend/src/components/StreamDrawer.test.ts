@@ -4,6 +4,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { api, type BackendResponse } from '../lib/api';
 import { auth, type Role } from '../lib/auth';
+import { clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { GROUP_PLACEHOLDER } from '../lib/proxy-wording';
 import { toasts } from '../lib/toast';
 import iv1Create from '../lib/stream-iv1-create.json';
 import { status, stream, udpSettings } from '../test-stream-fixtures';
@@ -54,15 +56,18 @@ function tab(name: string): HTMLElement {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  // jsdom lays nothing out and has no scrollIntoView.
+  Element.prototype.scrollIntoView = vi.fn();
   signIn('operator');
 });
 
 afterEach(() => {
   auth.set({ status: 'unauthenticated' });
+  clusterStatus.set(null);
 });
 
-// StreamDrawer is a listed exception in dialog-shell.test.ts, so it owes
-// the naming Modal would have given it.
+// StreamDrawer opens the Drawer shell, a listed exception in
+// dialog-shell.test.ts, so it owes the naming Modal would have given it.
 describe('StreamDrawer dialog', () => {
   it('is a modal dialog named after its heading', () => {
     render(StreamDrawer, { props: props() });
@@ -120,6 +125,30 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     await waitFor(() => expect(tab('UDP')).toHaveAttribute('aria-selected', 'true'));
     expect(screen.getByRole('alert')).toHaveTextContent('udp.max_sessions must be between');
     expect(screen.getByLabelText('Max sessions (per node)')).toBeInTheDocument();
+  });
+
+  it('marks the tab of a refusal and puts the operator on the field it names', async () => {
+    vi.spyOn(api, 'updateStream').mockResolvedValue({
+      error: { code: 'unprocessable', message: 'stream `pg`: connect_timeout_ms must be at least 1', status: 422 },
+    });
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await waitFor(() => expect(tab('Connection')).toHaveAttribute('aria-selected', 'true'));
+    expect(tab('Connection')).toHaveClass('has-error');
+    const field = screen.getByLabelText('Connect timeout (ms)');
+    await waitFor(() => expect(field).toHaveFocus());
+    expect(field.closest('.form-group')).toHaveClass('field-flash');
+  });
+
+  it('moves along the tabs with the arrow keys', async () => {
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    expect(tab('General')).toHaveAttribute('tabindex', '0');
+    await fireEvent.keyDown(tab('General'), { key: 'ArrowRight' });
+    expect(tab('Backends')).toHaveAttribute('aria-selected', 'true');
+    expect(tab('Backends')).toHaveFocus();
+    await fireEvent.keyDown(tab('Backends'), { key: 'ArrowLeft' });
+    await fireEvent.keyDown(tab('General'), { key: 'ArrowLeft' });
+    expect(tab('Protection')).toHaveAttribute('aria-selected', 'true');
   });
 
   it('shows a refusal naming a field on a tab this shape hides on General', async () => {
@@ -208,10 +237,119 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(saved.type).toBe('success');
   });
 
+  it('asks before Escape, the backdrop or Cancel discard an edit', async () => {
+    const onclose = vi.fn();
+    const { container } = render(StreamDrawer, { props: props({ editing: stream(), onclose }) });
+    await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'pg-renamed' } });
+    const closers: [string, () => Promise<boolean>][] = [
+      ['Escape', () => fireEvent.keyDown(screen.getByRole('dialog', { name: 'Edit Stream' }), { key: 'Escape' })],
+      ['backdrop', () => fireEvent.click(container.querySelector('.drawer-backdrop') as HTMLElement)],
+      ['Cancel', () => fireEvent.click(within(screen.getByRole('dialog', { name: 'Edit Stream' })).getByRole('button', { name: 'Cancel' }))],
+    ];
+    for (const [how, close] of closers) {
+      await close();
+      const confirm = screen.getByRole('dialog', { name: 'Discard Unsaved Changes' });
+      expect(onclose, how).not.toHaveBeenCalled();
+      await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Discard Unsaved Changes' })).toBeNull());
+    }
+    await fireEvent.keyDown(screen.getByRole('dialog', { name: 'Edit Stream' }), { key: 'Escape' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes at once when nothing was edited', async () => {
+    const onclose = vi.fn();
+    render(StreamDrawer, { props: props({ editing: stream(), onclose }) });
+    await fireEvent.click(tab('Connection'));
+    await fireEvent.keyDown(screen.getByRole('dialog', { name: 'Edit Stream' }), { key: 'Escape' });
+    expect(onclose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: 'Discard Unsaved Changes' })).toBeNull();
+  });
+
+  it('sections the Connection tab, and shows a UDP stream only the sections it takes', async () => {
+    const { unmount } = render(StreamDrawer, { props: props({ editing: stream() }) });
+    await fireEvent.click(tab('Connection'));
+    for (const title of ['Balancing', 'Timeouts', 'Keepalive', 'Limits', 'PROXY protocol', 'Source']) {
+      expect(screen.getByRole('heading', { name: title })).toBeInTheDocument();
+    }
+    const idle = screen.getByLabelText('Idle timeout (s)').closest('.form-row') as HTMLElement;
+    expect(within(idle).getByLabelText('Total timeout (s)')).toBeInTheDocument();
+    unmount();
+    render(StreamDrawer, { props: props({ editing: stream({ protocol: 'udp', udp: udpSettings() }) }) });
+    await fireEvent.click(tab('Connection'));
+    expect(screen.queryByRole('heading', { name: 'Keepalive' })).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Timeouts' })).toBeInTheDocument();
+  });
+
+  it('previews a new stream from its draft and chips what it arms', async () => {
+    render(StreamDrawer, { props: props() });
+    await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'db' } });
+    await fireEvent.input(screen.getByLabelText('Port (first)'), { target: { value: '5432' } });
+    expect(screen.getByText('db on 0.0.0.0:5432')).toBeInTheDocument();
+    const chips = screen.getByRole('group', { name: 'Effective configuration summary' });
+    expect(within(chips).getByText('TCP')).toBeInTheDocument();
+  });
+
+  it('lists a risky change above Save, in place of a standing warning', async () => {
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    expect(screen.queryByText(/Risky change/)).toBeNull();
+    await fireEvent.click(screen.getByLabelText('Enabled'));
+    expect(screen.getByRole('note')).toHaveTextContent(/Risky change before save:.*Stream disabled/);
+  });
+
+  it('leaves Enabled to the server on a create and offers it on an edit', () => {
+    const { unmount } = render(StreamDrawer, { props: props() });
+    expect(screen.queryByLabelText('Enabled')).toBeNull();
+    unmount();
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    expect(screen.getByLabelText('Enabled')).toBeChecked();
+  });
+
+  it('words the group field as the route form does', () => {
+    render(StreamDrawer, { props: props() });
+    const group = screen.getByLabelText('Group');
+    expect(group).toHaveAttribute('placeholder', GROUP_PLACEHOLDER);
+    expect(group.closest('.form-group')?.textContent).toContain('filtering in the streams list');
+  });
+
+  it('shows the node selector in a fleet or when the stream carries one, as the route form does', async () => {
+    clusterStatus.set({ role: 'standalone' } as ClusterStatus);
+    const { unmount } = render(StreamDrawer, { props: props({ editing: stream() }) });
+    expect(document.getElementById('stream-node_selector')).toBeNull();
+    unmount();
+    const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: stream() });
+    render(StreamDrawer, { props: props({ editing: stream({ node_selector: ['edge-1'] }) }) });
+    const nodes = document.getElementById('stream-node_selector') as HTMLInputElement;
+    expect(nodes.value).toBe('edge-1');
+    await fireEvent.input(nodes, { target: { value: 'edge-1, edge-2' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update.mock.calls[0][1].node_selector).toEqual(['edge-1', 'edge-2']);
+  });
+
+  it('edits the source lists as CIDR chips, a malformed entry marked', async () => {
+    render(StreamDrawer, { props: props({ editing: stream({ source_allow_cidrs: ['10.0.0.0/8', '10.0.0.0/99'] }) }) });
+    await fireEvent.click(tab('Protection'));
+    const allow = screen.getByRole('list', { name: 'Source allowlist' });
+    expect(within(allow).getAllByRole('listitem').filter((c) => c.classList.contains('invalid'))).toHaveLength(1);
+    expect(screen.getByText(/1 invalid entry/)).toBeInTheDocument();
+  });
+
   it('lets a Viewer read a stream but not save it', () => {
     signIn('viewer');
     render(StreamDrawer, { props: props({ editing: stream() }) });
     expect(screen.queryByRole('button', { name: 'Update' })).toBeNull();
     expect(screen.getByLabelText('Name')).toBeDisabled();
+    expect(screen.getByRole('note')).toHaveTextContent('Read-only');
+  });
+
+  it('opens a stream read-only for an Operator too, with the locked banner and no footer hint', () => {
+    render(StreamDrawer, { props: props({ editing: stream(), readOnly: true }) });
+    expect(screen.getByRole('heading', { name: 'Stream' })).toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent('Read-only');
+    expect(screen.queryByRole('button', { name: 'Update' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Name')).toBeDisabled();
+    expect(screen.queryByText(/An emptied number keeps its current value/)).toBeNull();
   });
 });
