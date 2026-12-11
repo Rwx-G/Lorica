@@ -437,6 +437,27 @@ describe('Overview needs attention', () => {
     ]);
     expect(lines.map((line) => line.classList.contains('red'))).toEqual([true, false, false]);
   });
+
+  it('judges the blocklist stale against the interval the server reports', async () => {
+    // Three hours without a refresh: past two one-hour intervals, well
+    // within two of the six-hour default.
+    const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: { enabled: true, ip_count: 10, source: 'x', last_refreshed_at: threeHoursAgo, refresh_interval_s: 3600 },
+    });
+    render(Overview);
+    expect(await screen.findByText(/^IP blocklist not refreshed for/)).toBeInTheDocument();
+  });
+
+  it('leaves a blocklist refreshed within its interval off the list', async () => {
+    const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: { enabled: true, ip_count: 10, source: 'x', last_refreshed_at: threeHoursAgo, refresh_interval_s: 21_600 },
+    });
+    render(Overview);
+    await waitFor(() => expect(cardDetail('Blocklist IPs')).toBe('refreshed 3 hours ago'));
+    expect(screen.queryByText(/^IP blocklist not refreshed for/)).toBeNull();
+  });
 });
 
 describe('Overview by role', () => {

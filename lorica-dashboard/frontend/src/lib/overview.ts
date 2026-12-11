@@ -162,9 +162,13 @@ export const DNS_CHALLENGE_URGENT_SHARE = 1 / 3;
 export const GEO_DATABASE_STALE_DAYS = 45;
 
 /**
- * The blocklist's refresh interval when the settings name none: the
- * interval the refresh task (`spawn_blocklist_refresh` in
- * lorica-api/src/waf.rs) is started with.
+ * The blocklist's refresh interval when the caller passes none. The
+ * Overview passes the interval the blocklist status reports (the stored
+ * `ip_blocklist_refresh_interval_s`, issue #74), so this applies only to
+ * a status that lacks it. It mirrors the server's default,
+ * `GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S` in
+ * lorica-config: no generated file carries settings defaults to the
+ * dashboard, and the status already answers the value in force.
  */
 export const BLOCKLIST_REFRESH_DEFAULT_HOURS = 6;
 

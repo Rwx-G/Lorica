@@ -184,7 +184,7 @@
         done: blocklist?.enabled ?? false,
         label: 'Enable IP blocklist',
         summary: 'Block known malicious IPs automatically.',
-        detail: `The IPv4 blocklist${blocklist && blocklist.ip_count > 0 ? ` holds ${blocklist.ip_count.toLocaleString()} IPs` : ' holds IPs'} flagged for scanning, brute-force, and botnet activity (updated every 6 hours from Data-Shield). Blocked IPs receive 403 before any route lookup or WAF evaluation. Toggle it on the Security page. You can also manually ban/unban individual IPs.`,
+        detail: `The IPv4 blocklist${blocklist && blocklist.ip_count > 0 ? ` holds ${blocklist.ip_count.toLocaleString()} IPs` : ' holds IPs'} flagged for scanning, brute-force, and botnet activity, refreshed from its source (the Data-Shield feed unless set otherwise on the Security page). Blocked IPs receive 403 before any route lookup or WAF evaluation. Toggle it on the Security page. You can also manually ban/unban individual IPs.`,
         route: '/security',
       },
       {
@@ -295,6 +295,8 @@
       deliveries,
       security,
       blocklist,
+      // The interval the server applies (issue #74); the status carries it.
+      blocklistRefreshHours: blocklist?.refresh_interval_s ? blocklist.refresh_interval_s / 3600 : null,
     }),
   );
 
