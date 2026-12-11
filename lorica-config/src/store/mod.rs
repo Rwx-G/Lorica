@@ -215,6 +215,7 @@ const MIGRATIONS: &[Migration] = &[
     (81, migrate_route_compression_settings),
     (82, migrate_certificate_acme_contact),
     (83, migrate_certificate_renewals),
+    (84, migrate_certificate_renewal_leaf),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -1994,6 +1995,24 @@ fn migrate_certificate_renewals(conn: &Connection) -> rusqlite::Result<()> {
             outcome TEXT NOT NULL,
             error_class TEXT
         );",
+    )
+}
+
+/// The fingerprint of the leaf each renewal attempt was made on, so a
+/// failure stops describing a certificate as soon as it serves another
+/// leaf, however that leaf arrived: a renewal, an upload, an import, or
+/// a release that kept no record. Comparing the attempt's time with the
+/// new leaf's `notBefore` did not hold: a CA that backdates `notBefore`
+/// (Let's Encrypt sets it an hour early) made a failure recorded just
+/// before a successful renewal look newer than the leaf it preceded.
+/// NULL for an attempt recorded before it, which is then never shown as
+/// a failure.
+fn migrate_certificate_renewal_leaf(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(
+        conn,
+        "certificate_renewals",
+        "leaf_fingerprint",
+        "TEXT DEFAULT NULL",
     )
 }
 

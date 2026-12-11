@@ -13340,6 +13340,9 @@ components:
         renews, never replicated, so a follower shows none. On the list
         and the detail reads, absent when no attempt is recorded and on
         the answers of writes; the automation plane does not answer it.
+        A failed attempt is answered only while the certificate still
+        serves the leaf it was made on: once another leaf replaced it,
+        however it arrived, the failure describes nothing in service.
       required: [attempted_at, outcome, error_class]
       properties:
         attempted_at:

@@ -229,6 +229,49 @@ async fn record_acme_renewal<T>(state: &AppState, cert_id: &str, ordered: &Resul
     }
 }
 
+/// Forget the failed attempt of each of `certs` the loop will not retry
+/// ([`retried_by_the_loop`] on `bound_ids`): the certificate unbound, its
+/// auto-renew off, reverted to manual. Nothing would ever replace it, so
+/// it would keep the certificate views and the Overview red for good.
+async fn forget_failures_not_retried(
+    state: &AppState,
+    certs: &[lorica_config::models::Certificate],
+    bound_ids: &HashSet<String>,
+) {
+    let not_retried: Vec<String> = certs
+        .iter()
+        .filter(|cert| !retried_by_the_loop(cert, bound_ids))
+        .map(|cert| cert.id.clone())
+        .collect();
+    if let Err(e) = db_blocking(&state.store, move |store| {
+        let ids: Vec<&str> = not_retried.iter().map(String::as_str).collect();
+        store.forget_failed_certificate_renewals(&ids)
+    })
+    .await
+    {
+        warn!(error = %e, "certificate renewal: failed to forget the failures nothing retries");
+    }
+}
+
+/// [`forget_failures_not_retried`] at the start of the renewal task, on
+/// the certificates read without their keys: the first tick runs a whole
+/// interval later.
+pub(crate) async fn forget_failures_not_retried_at_start(state: &AppState) {
+    let read = db_blocking(&state.store, |store| {
+        Ok::<_, ApiError>((
+            store.list_certificates_without_private_keys()?,
+            store.certificate_ids_in_use()?,
+        ))
+    })
+    .await;
+    match read {
+        Ok((certs, bound_ids)) => forget_failures_not_retried(state, &certs, &bound_ids).await,
+        Err(e) => {
+            warn!(error = %e, "certificate renewal: failed to read the certificates at start");
+        }
+    }
+}
+
 /// The error code a token gets for an AD CS certificate (Epic 13 D6).
 pub const ADCS_NOT_ON_AUTOMATION_PLANE: &str = crate::adcs::NOT_ON_AUTOMATION_PLANE.code;
 
@@ -433,8 +476,11 @@ use super::dns01::provision_with_acme_dns;
 use super::http01::provision_with_acme;
 
 /// Spawn a background task that checks ACME and AD CS certificates
-/// for renewal, every `check_interval`; see [`renewal_tick`]. Ends when
-/// the process's shutdown begins ([`crate::shutdown`]).
+/// for renewal, every `check_interval`; see [`renewal_tick`]. At once,
+/// before the first wait, it forgets the failures nothing will retry
+/// ([`forget_failures_not_retried`]), so one left by an earlier run or
+/// release does not stay on the certificate views until the first tick.
+/// Ends when the process's shutdown begins ([`crate::shutdown`]).
 pub fn spawn_renewal_task(
     state: AppState,
     check_interval: std::time::Duration,
@@ -446,6 +492,7 @@ pub fn spawn_renewal_task(
         // `state.renewals`, shared with the manual renewal path, so a
         // token asking for a certificate this loop is ordering or the
         // CA has refused is told so. Not persisted across restarts.
+        forget_failures_not_retried_at_start(&state).await;
         while crate::shutdown::sleep(check_interval).await {
             renewal_tick(&state, renewal_threshold_days).await;
         }
@@ -494,22 +541,7 @@ pub(crate) async fn renewal_tick(state: &AppState, renewal_threshold_days: i64) 
             }
         };
 
-    // A failed attempt nothing will retry (the certificate unbound, its
-    // auto-renew off, reverted to manual) would keep the certificate
-    // views and the Overview red for good.
-    let not_retried: Vec<String> = certs
-        .iter()
-        .filter(|cert| !retried_by_the_loop(cert, &bound_ids))
-        .map(|cert| cert.id.clone())
-        .collect();
-    if let Err(e) = db_blocking(&state.store, move |store| {
-        let ids: Vec<&str> = not_retried.iter().map(String::as_str).collect();
-        store.forget_failed_certificate_renewals(&ids)
-    })
-    .await
-    {
-        warn!(error = %e, "certificate renewal: failed to forget the failures nothing retries");
-    }
+    forget_failures_not_retried(state, &certs, &bound_ids).await;
 
     let now = chrono::Utc::now();
     // Drop expired cooldown entries so the map stays bounded by

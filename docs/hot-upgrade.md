@@ -373,13 +373,15 @@ configuration replication until it runs 1.11.0 again; the nodes keep
 serving. `docs/cluster.md`, "From 1.10.x to 1.11.0", has the reason
 and the upgrade order.
 
-**From 1.11.2 back to 1.11.1.** 1.11.2 adds two migrations: 82, a
+**From 1.11.2 back to 1.11.1.** 1.11.2 adds three migrations: 82, a
 nullable `acme_contact_email` column on `certificates`, the ACME
-contact a certificate was issued with; and 83, a `certificate_renewals`
-table holding each certificate's last renewal attempt. 1.11.1 opens a
-database at schema 83 and runs as before: its migration runner applies
-only the migrations above the highest recorded version, so it applies
-nothing, and it does not refuse a schema newer than its own.
+contact a certificate was issued with; 83, a `certificate_renewals`
+table holding each certificate's last renewal attempt; and 84, a
+nullable `leaf_fingerprint` column on that table, the fingerprint of
+the leaf the attempt was made on. 1.11.1 opens a database at schema 84
+and runs as before: its migration runner applies only the migrations
+above the highest recorded version, so it applies nothing, and it does
+not refuse a schema newer than its own.
 
 1.11.1 never reads `certificate_renewals`. Each of its rows references
 its certificate with `ON DELETE CASCADE`, and 1.11.1 turns foreign keys
@@ -388,9 +390,12 @@ or by an import, takes its row with it: nothing blocks a delete and
 nothing is left to clean up. Back on 1.11.2, a certificate shows no
 last renewal until its next attempt. A PEM replaced, or auto-renew
 turned off, under 1.11.1 leaves the certificate's last attempt in
-place, where 1.11.2 drops it; back on 1.11.2 a failed attempt older
-than the certificate's current leaf is not shown, and the next renewal
-pass drops the failure of a certificate it no longer renews.
+place, where 1.11.2 drops it. Back on 1.11.2, a failed attempt made on
+a leaf other than the one the certificate now serves is not shown,
+whatever that leaf's `notBefore` (a CA that backdates it, as Let's
+Encrypt does, no longer makes an old failure look current), and the
+renewal task drops the failure of a certificate it no longer renews as
+soon as the node starts, not at its first pass 12 hours later.
 
 Every statement 1.11.1 runs on `certificates` names its columns, so it
 ignores the contact column:

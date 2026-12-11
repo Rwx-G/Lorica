@@ -976,34 +976,41 @@ fn only_a_bound_auto_renewed_issued_certificate_is_retried() {
     );
 }
 
-/// A renewal tick forgets the failed attempt of a certificate nothing
-/// retries, here one no route or stream uses, which kept its red
-/// "Renewal failed" line for good.
+/// A renewal tick, and the renewal task as it starts, forget the failed
+/// attempt of a certificate nothing retries, here one no route or stream
+/// uses, which kept its red "Renewal failed" line for good. The start
+/// matters: the first tick runs a whole interval after it.
 #[tokio::test]
-async fn a_tick_forgets_the_failure_of_a_certificate_nothing_retries() {
+async fn a_tick_and_the_start_forget_the_failure_of_a_certificate_nothing_retries() {
     use lorica_config::models::{CertificateRenewal, RenewalOutcome};
-    let (state, _, _) = crate::tests::test_state().await;
-    let cert = certificate_expiring_in("unbound", chrono::Duration::days(365));
-    {
-        let store = state.store.lock().await;
-        store.create_certificate(&cert).expect("test setup: stored");
-        store
-            .record_certificate_renewal(&CertificateRenewal {
-                certificate_id: cert.id.clone(),
-                attempted_at: chrono::Utc::now(),
-                outcome: RenewalOutcome::Failed,
-                error_class: Some("order".into()),
-            })
-            .expect("test setup: recorded");
+    for at_start in [false, true] {
+        let (state, _, _) = crate::tests::test_state().await;
+        let cert = certificate_expiring_in("unbound", chrono::Duration::days(365));
+        {
+            let store = state.store.lock().await;
+            store.create_certificate(&cert).expect("test setup: stored");
+            store
+                .record_certificate_renewal(&CertificateRenewal {
+                    certificate_id: cert.id.clone(),
+                    attempted_at: chrono::Utc::now(),
+                    outcome: RenewalOutcome::Failed,
+                    error_class: Some("order".into()),
+                })
+                .expect("test setup: recorded");
+        }
+        if at_start {
+            super::renewal::forget_failures_not_retried_at_start(&state).await;
+        } else {
+            super::renewal_tick(&state, 30).await;
+        }
+        let kept = state
+            .store
+            .lock()
+            .await
+            .get_certificate_renewal(&cert.id)
+            .expect("read");
+        assert_eq!(kept, None, "at start: {at_start}");
     }
-    super::renewal_tick(&state, 30).await;
-    let kept = state
-        .store
-        .lock()
-        .await
-        .get_certificate_renewal(&cert.id)
-        .expect("read");
-    assert_eq!(kept, None);
 }
 
 // --- cooldown_from_error (AC3) ---

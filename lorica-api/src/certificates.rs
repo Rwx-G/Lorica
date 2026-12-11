@@ -65,7 +65,9 @@ pub struct CertificateResponse {
     #[serde(flatten)]
     pub adcs: AdcsCertificateFields,
     /// The last renewal attempt this node recorded, on the list read;
-    /// absent when none is recorded, and on the answers of writes.
+    /// absent when none is recorded, and on the answers of writes. A
+    /// failure is returned only while the certificate still serves the
+    /// leaf it was made on (`ConfigStore::list_certificate_renewals`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_renewal: Option<LastRenewal>,
 }
@@ -89,26 +91,6 @@ impl From<lorica_config::models::CertificateRenewal> for LastRenewal {
             outcome: renewal.outcome,
             error_class: renewal.error_class,
         }
-    }
-}
-
-impl LastRenewal {
-    /// The last renewal attempt the views show for `cert`: `renewal`,
-    /// except a failure older than the certificate's current leaf
-    /// (`not_before`), which a certificate issued or uploaded since has
-    /// superseded. The record is dropped when a write replaces the PEM;
-    /// this covers a leaf that arrived another way, a renewal under a
-    /// release that kept no record, for one.
-    pub fn shown_for(
-        cert: &lorica_config::models::Certificate,
-        renewal: Option<lorica_config::models::CertificateRenewal>,
-    ) -> Option<LastRenewal> {
-        renewal
-            .filter(|renewal| {
-                renewal.outcome != lorica_config::models::RenewalOutcome::Failed
-                    || renewal.attempted_at >= cert.not_before
-            })
-            .map(LastRenewal::from)
     }
 }
 
@@ -640,7 +622,7 @@ pub async fn list_certificates(
         let responses: Vec<CertificateResponse> = certs
             .iter()
             .map(|cert| CertificateResponse {
-                last_renewal: LastRenewal::shown_for(cert, renewals.remove(&cert.id)),
+                last_renewal: renewals.remove(&cert.id).map(LastRenewal::from),
                 ..cert_to_response(cert)
             })
             .collect();
@@ -784,7 +766,7 @@ pub async fn get_certificate(
         subject: leaf.subject,
         source: cert.source(),
         adcs: AdcsCertificateFields::of(&cert),
-        last_renewal: LastRenewal::shown_for(&cert, last_renewal),
+        last_renewal: last_renewal.map(LastRenewal::from),
     };
 
     Ok(json_data(response))

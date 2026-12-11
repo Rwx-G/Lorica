@@ -1,5 +1,5 @@
 //! The last renewal attempt of each certificate on `ConfigStore`
-//! (`certificate_renewals`, migration 83).
+//! (`certificate_renewals`, migrations 83 and 84).
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -13,17 +13,20 @@ use crate::models::{CertificateRenewal, RenewalOutcome};
 
 impl ConfigStore {
     /// Record `renewal` as its certificate's last attempt, replacing the
-    /// one before. A certificate deleted meanwhile records nothing: the
-    /// attempt describes a row that is gone.
+    /// one before, with the fingerprint of the leaf the certificate holds
+    /// as it is recorded: the leaf a failure describes. A certificate
+    /// deleted meanwhile records nothing: the attempt describes a row
+    /// that is gone.
     pub fn record_certificate_renewal(&self, renewal: &CertificateRenewal) -> Result<()> {
         self.conn.execute(
             "INSERT INTO certificate_renewals
-                 (certificate_id, attempted_at, outcome, error_class)
-             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM certificates WHERE id = ?1)
+                 (certificate_id, attempted_at, outcome, error_class, leaf_fingerprint)
+             SELECT ?1, ?2, ?3, ?4, fingerprint FROM certificates WHERE id = ?1
              ON CONFLICT(certificate_id) DO UPDATE SET
                  attempted_at = excluded.attempted_at,
                  outcome = excluded.outcome,
-                 error_class = excluded.error_class",
+                 error_class = excluded.error_class,
+                 leaf_fingerprint = excluded.leaf_fingerprint",
             params![
                 renewal.certificate_id,
                 renewal.attempted_at.to_rfc3339(),
@@ -60,12 +63,12 @@ impl ConfigStore {
     }
 
     /// The last renewal attempt of every certificate that has one, by
-    /// certificate id.
+    /// certificate id. A failed attempt is returned only while its
+    /// certificate still holds the leaf it was made on
+    /// (`SHOWN_ATTEMPTS`).
     pub fn list_certificate_renewals(&self) -> Result<HashMap<String, CertificateRenewal>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT certificate_id, attempted_at, outcome, error_class FROM certificate_renewals",
-        )?;
-        let rows = stmt.query_map([], read_row)?;
+        let mut stmt = self.conn.prepare(SHOWN_ATTEMPTS)?;
+        let rows = stmt.query_map(params![RenewalOutcome::Failed.as_str()], read_row)?;
         let mut renewals = HashMap::new();
         for row in rows {
             let renewal = decode(row?)?;
@@ -75,13 +78,13 @@ impl ConfigStore {
     }
 
     /// The last renewal attempt of certificate `id`, when one is
-    /// recorded.
+    /// recorded and, for a failure, still describes the leaf the
+    /// certificate holds (`SHOWN_ATTEMPTS`).
     pub fn get_certificate_renewal(&self, id: &str) -> Result<Option<CertificateRenewal>> {
         self.conn
             .query_row(
-                "SELECT certificate_id, attempted_at, outcome, error_class
-                 FROM certificate_renewals WHERE certificate_id = ?1",
-                params![id],
+                &format!("{SHOWN_ATTEMPTS} AND r.certificate_id = ?2"),
+                params![RenewalOutcome::Failed.as_str(), id],
                 read_row,
             )
             .optional()?
@@ -89,6 +92,15 @@ impl ConfigStore {
             .transpose()
     }
 }
+
+/// The attempts the reads return: every one but a failure made on a leaf
+/// other than the one its certificate holds now. That leaf was replaced
+/// since, by a renewal, an upload or an import, or under a release that
+/// kept no record, and the failure says nothing of the one in service.
+/// `?1` is the stored word of a failure.
+const SHOWN_ATTEMPTS: &str = "SELECT r.certificate_id, r.attempted_at, r.outcome, r.error_class
+     FROM certificate_renewals r JOIN certificates c ON c.id = r.certificate_id
+     WHERE (r.outcome != ?1 OR r.leaf_fingerprint = c.fingerprint)";
 
 /// A row's columns as stored: id, attempted_at, outcome, error_class.
 type RenewalRow = (String, String, String, Option<String>);
@@ -215,6 +227,45 @@ mod tests {
                 .expect("read")
                 .map(|r| r.outcome),
             Some(RenewalOutcome::Pending)
+        );
+    }
+
+    /// A failure stops reading back once the certificate holds another
+    /// leaf, whatever wrote it and whatever its `notBefore`; any other
+    /// outcome stays, since it says nothing wrong of the new leaf.
+    #[test]
+    fn a_failure_on_a_leaf_since_replaced_is_not_returned() {
+        let store = ConfigStore::open_in_memory().expect("store");
+        stored_certificate(&store, "cert-1");
+        stored_certificate(&store, "cert-2");
+        store
+            .record_certificate_renewal(&attempt("cert-1", RenewalOutcome::Failed, Some("order")))
+            .expect("recorded");
+        store
+            .record_certificate_renewal(&attempt("cert-2", RenewalOutcome::Renewed, None))
+            .expect("recorded");
+        for id in ["cert-1", "cert-2"] {
+            let mut cert = store.get_certificate(id).expect("read").expect("stored");
+            cert.fingerprint = format!("{id}-next-leaf");
+            cert.not_before = chrono::Utc::now() - chrono::Duration::days(1);
+            store.update_certificate(&cert).expect("updated");
+        }
+
+        assert_eq!(store.get_certificate_renewal("cert-1").expect("read"), None);
+        let listed = store.list_certificate_renewals().expect("listed");
+        assert!(!listed.contains_key("cert-1"), "{listed:?}");
+        assert_eq!(listed["cert-2"].outcome, RenewalOutcome::Renewed);
+
+        store
+            .record_certificate_renewal(&attempt("cert-1", RenewalOutcome::Failed, Some("order")))
+            .expect("recorded");
+        assert_eq!(
+            store
+                .get_certificate_renewal("cert-1")
+                .expect("read")
+                .map(|r| r.outcome),
+            Some(RenewalOutcome::Failed),
+            "a failure on the leaf in service"
         );
     }
 

@@ -2853,8 +2853,9 @@ created_at = "2025-01-01T00:00:00Z"
 // ---- Self-signed certificate generation test ----
 
 /// A failed renewal stops showing once it no longer describes the
-/// certificate: older than the leaf now stored, after the PEM is
-/// replaced, after auto-renew is turned off.
+/// certificate: made on a leaf the certificate no longer serves, whatever
+/// replaced it and whatever its `notBefore`, after the PEM is replaced,
+/// after auto-renew is turned off.
 #[tokio::test]
 async fn a_failed_renewal_stops_showing_once_superseded() {
     use lorica_config::models::{CertificateRenewal, RenewalOutcome};
@@ -2875,12 +2876,27 @@ async fn a_failed_renewal_stops_showing_once_superseded() {
         .as_str()
         .expect("an id")
         .to_string();
-    let (cert_pem, not_before) = {
+    let cert_pem = {
         let store = state.store.lock().await;
         let mut cert = store.get_certificate(&id).expect("reads").expect("stored");
         cert.acme_auto_renew = true;
         store.update_certificate(&cert).expect("test setup");
-        (cert.cert_pem, cert.not_before)
+        cert.cert_pem
+    };
+    // Another leaf landing on the row without going through a write
+    // that forgets the record: an import, or a renewal under 1.11.1.
+    // Its `notBefore` is backdated before the failure, as Let's Encrypt
+    // backdates it.
+    let replace_leaf = |fingerprint: &'static str| {
+        let state = state.clone();
+        let id = id.clone();
+        async move {
+            let store = state.store.lock().await;
+            let mut cert = store.get_certificate(&id).expect("reads").expect("stored");
+            cert.fingerprint = fingerprint.to_string();
+            cert.not_before = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+            store.update_certificate(&cert).expect("test setup");
+        }
     };
     let fail_at = |attempted_at: chrono::DateTime<chrono::Utc>| {
         let state = state.clone();
@@ -2923,17 +2939,23 @@ async fn a_failed_renewal_stops_showing_once_superseded() {
         }
     };
 
-    fail_at(not_before - chrono::TimeDelta::hours(1)).await;
-    assert!(
-        shown(state.clone(), admin.clone(), id.clone())
-            .await
-            .is_null(),
-        "a failure older than the leaf"
-    );
     fail_at(chrono::Utc::now()).await;
     assert_eq!(
         shown(state.clone(), admin.clone(), id.clone()).await["outcome"],
         "failed"
+    );
+    replace_leaf("next-leaf").await;
+    assert!(
+        shown(state.clone(), admin.clone(), id.clone())
+            .await
+            .is_null(),
+        "a failure on a leaf since replaced"
+    );
+    fail_at(chrono::Utc::now()).await;
+    assert_eq!(
+        shown(state.clone(), admin.clone(), id.clone()).await["outcome"],
+        "failed",
+        "a failure on the leaf in service"
     );
 
     let uri = format!("/api/v1/certificates/{id}");
