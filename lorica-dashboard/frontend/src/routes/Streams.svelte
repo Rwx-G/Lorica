@@ -30,6 +30,8 @@
   import { showToast } from '../lib/toast';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
+  import { visibleInterval } from '../lib/visible-interval';
   import GroupPill from '../components/GroupPill.svelte';
   import { sortedByKey, type SortKey } from '../lib/sort';
 
@@ -47,6 +49,8 @@
   /** Why the bind states and counters could not be read, if they could not. */
   let statusError = $state('');
   let loading = $state(true);
+  /** When the bind states and counters on screen were read. */
+  let lastRefresh: Date | null = $state(null);
 
   let searchQuery = $state('');
   let groupFilter = $state('');
@@ -100,6 +104,7 @@
       return;
     }
     statusError = '';
+    lastRefresh = new Date();
     const now = Date.now();
     const nextStatuses: Record<string, StreamStatus> = {};
     const nextRates: Record<string, StreamRates> = {};
@@ -129,10 +134,7 @@
   onMount(() => {
     void reload();
     void loadDrainTimeout();
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void loadStatus();
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    return visibleInterval(() => void loadStatus(), REFRESH_MS);
   });
 
   function requestToggle(stream: StreamReadResponse) {
@@ -268,9 +270,12 @@
 <div class="streams-page">
   <div class="page-header">
     <h1>Streams</h1>
-    {#if $canWrite}
-      <button class="btn btn-primary" onclick={() => void openDrawer(null)}>+ New Stream</button>
-    {/if}
+    <div class="header-actions">
+      <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void reload()} />
+      {#if $canWrite}
+        <button class="btn btn-primary" onclick={() => void openDrawer(null)}>+ New Stream</button>
+      {/if}
+    </div>
   </div>
 
   {#if $nodeRole === 'control_plane'}

@@ -17,6 +17,7 @@
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
   import { sortedByKey, type SortKey } from '../lib/sort';
 
   let routes: RouteResponse[] = $state([]);
@@ -24,6 +25,8 @@
   let certificates: CertificateResponse[] = $state([]);
   let error = $state('');
   let loading = $state(true);
+  /** When the route list on screen was read. */
+  let lastRefresh: Date | null = $state(null);
 
   // Drawer state
   let showDrawer = $state(false);
@@ -103,8 +106,9 @@
     if (t) await applyMaintenance(t, true);
   }
 
+  // `loading` covers the first read only: a reload (the Refresh button,
+  // or after a save) keeps the table on screen until the answer lands.
   async function loadData() {
-    loading = true;
     const [routesRes, backendsRes, certsRes] = await Promise.all([
       api.listRoutes(),
       api.listBackends(),
@@ -118,6 +122,7 @@
       failures.push(`Routes: ${routesRes.error.message}`);
     } else if (routesRes.data) {
       routes = routesRes.data.routes;
+      lastRefresh = new Date();
     }
     if (backendsRes.error) {
       failures.push(`Backends: ${backendsRes.error.message}`);
@@ -240,12 +245,13 @@
 <div class="routes-page">
   <div class="page-header">
     <h1>Routes</h1>
-    {#if $canWrite}
-      <div class="header-actions">
+    <div class="header-actions">
+      <RefreshControl {lastRefresh} onrefresh={() => void loadData()} />
+      {#if $canWrite}
         <button class="btn btn-secondary" onclick={() => { showImportWizard = true; }}>Import from Nginx</button>
         <button class="btn btn-primary" onclick={openCreateForm}>+ New Route</button>
-      </div>
-    {/if}
+      {/if}
+    </div>
   </div>
 
   {#if error}

@@ -129,6 +129,16 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     expect(within(rowOf('dns')).queryByText(/^TLS /)).toBeNull();
   });
 
+  it('says when the counters were read and how often, and reads everything again on demand', async () => {
+    render(Streams);
+    await screen.findByText('[::]:53');
+    expect(await screen.findByText(/^Last update:/)).toHaveAttribute('title', 'Refreshed every 5s');
+    expect(api.listStreams).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(api.listStreams).toHaveBeenCalledTimes(2));
+    expect(api.getStreamStatus).toHaveBeenCalledTimes(2);
+  });
+
   it('dims a disabled stream', async () => {
     vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...PG, enabled: false }, DNS] } });
     render(Streams);

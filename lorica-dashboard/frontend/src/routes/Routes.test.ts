@@ -241,3 +241,15 @@ describe('Routes page rows', () => {
     expect(screen.getByText('MAINT')).toHaveClass('badge', 'badge-orange');
   });
 });
+
+describe('Routes page freshness', () => {
+  it('says when the list was read, and reads it again on demand', async () => {
+    render(Routes);
+    await screen.findByText('shop.example.com');
+    expect(screen.getByText(/^Last update:/)).toHaveAttribute('title', 'Refreshed on demand');
+    expect(api.listRoutes).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await vi.waitFor(() => expect(api.listRoutes).toHaveBeenCalledTimes(2));
+    expect(screen.getByText('shop.example.com')).toBeInTheDocument();
+  });
+});
