@@ -442,8 +442,10 @@ pub const ADCS_INTERNAL_FIELDS: &[&str] = &[
 /// would show a token addresses no grant was checked against.
 ///
 /// The ACME contact address: a person's mailbox, which the operator
-/// edits on the dashboard and no token caller needs, since a token
-/// neither issues nor renews an ACME certificate.
+/// edits on the dashboard and no token caller needs. A token may renew
+/// an ACME certificate (`POST /automation/v1/certificates/{id}/renew`),
+/// but the renewal orders with the contact stored on the row, and the
+/// automation plane has no write that sets one.
 pub const DASHBOARD_ONLY_CERTIFICATE_FIELDS: &[&str] = &["san_ips", "acme_contact_email"];
 
 /// A certificate row as the automation plane may answer it: without

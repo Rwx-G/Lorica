@@ -1191,6 +1191,29 @@ fn an_acme_contact_is_one_address_or_none() {
     }
 }
 
+/// The cap is on the address as stored, so the padding a contact is
+/// trimmed of does not count against it.
+#[test]
+fn an_acme_contact_is_at_most_the_rfc_5321_path_length() {
+    let domain = "@example.com";
+    let longest = format!(
+        "{}{domain}",
+        "a".repeat(super::ACME_CONTACT_MAX_LEN - domain.len())
+    );
+    assert_eq!(
+        super::acme_contact(Some(&format!("  {longest}  ")), "contact_email")
+            .expect("the longest address")
+            .as_deref(),
+        Some(longest.as_str())
+    );
+    let refused = super::acme_contact(Some(&format!("a{longest}")), "contact_email");
+    assert!(
+        matches!(&refused, Err(crate::error::ApiError::BadRequest(m))
+            if m.contains(&super::ACME_CONTACT_MAX_LEN.to_string())),
+        "{refused:?}"
+    );
+}
+
 /// Inline DNS-01 credentials become a provider renewal can use: the
 /// certificate that names it plans a DNS-01 renewal instead of failing
 /// for want of a provider while its badge said it would renew.

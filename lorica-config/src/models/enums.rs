@@ -208,6 +208,19 @@ impl NotificationChannel {
     pub fn as_str(&self) -> &'static str {
         self.into()
     }
+
+    /// The keys of a channel's JSON `config` that carry a credential:
+    /// the SMTP password, and a webhook's URL (Slack, Discord and Teams
+    /// put the token in its path) and `Authorization` value. Every
+    /// surface that withholds a channel secret reads this list: the TOML
+    /// export redacts them, the import refuses their placeholders, and
+    /// the import preview never compares their values.
+    pub fn secret_fields(&self) -> &'static [&'static str] {
+        match self {
+            NotificationChannel::Email => &["smtp_password"],
+            NotificationChannel::Webhook | NotificationChannel::Slack => &["url", "auth_header"],
+        }
+    }
 }
 
 /// Tri-state value persisted in [`UserPreference`] for "always / never /

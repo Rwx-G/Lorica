@@ -155,12 +155,13 @@ fn check_imported_streams(
 /// a rule that needs a parser `lorica-config` does not carry (whose
 /// own rules `parse_toml` has already applied): a route's headers,
 /// forward-auth address or mTLS bundle, a custom security preset
-/// header, the syslog sink's endpoint or TLS material, or a
-/// notification channel the dispatcher could not use. The import writes
-/// rows past those handlers, and such a row would be saved, then
-/// skipped at runtime. One function for the import and its preview, so
-/// a preview that comes back clean is an import that will not be
-/// refused for any of them.
+/// header, the syslog sink's endpoint or TLS material, a notification
+/// channel the dispatcher could not use, a certificate whose bundle the
+/// worker's loader refuses, or an ACME contact `PUT /certificates/{id}`
+/// refuses. The import writes rows past those handlers, and such a row
+/// would be saved, then skipped or failed at runtime. One function for
+/// the import and its preview, so a preview that comes back clean is an
+/// import that will not be refused for any of them.
 fn check_imported_rows(import: &ImportData) -> Result<(), ApiError> {
     for route in &import.routes {
         crate::routes::crud::validate_route_with_api_parsers(
@@ -185,6 +186,54 @@ fn check_imported_rows(import: &ImportData) -> Result<(), ApiError> {
             }
             other => other,
         })?;
+    }
+    for cert in &import.certificates {
+        check_imported_certificate(cert).map_err(|e| match e {
+            ApiError::BadRequest(msg) => {
+                ApiError::BadRequest(format!("certificate {:?}: {msg}", cert.domain))
+            }
+            other => other,
+        })?;
+    }
+    Ok(())
+}
+
+/// One certificate of an import, held to what the certificate handlers
+/// hold a write to.
+///
+/// Its cert and key, by the worker's loader, so a single bad row in a
+/// bulk import cannot land in the database and poison later
+/// `cert_resolver.reload(...)` batches at runtime, and a cert and key
+/// from two different keypairs are refused at the boundary rather than
+/// surfacing as a TLS `DecryptError` alert at handshake time. A key the
+/// export redacted is left to the redaction check: the import refuses
+/// it before this runs, and the preview, which does not judge redaction
+/// so that an export can be previewed, judges the rest of the file.
+///
+/// Its ACME contact, as `PUT /certificates/{id}` takes it
+/// ([`crate::acme::acme_contact`]): every renewal orders with the stored
+/// value, so one that is not a single address in the form the handlers
+/// store fails each of them. A contact on a certificate ACME does not
+/// renew is refused as that handler refuses it.
+fn check_imported_certificate(cert: &lorica_config::models::Certificate) -> Result<(), ApiError> {
+    if cert.key_pem != lorica_config::export::REDACTED {
+        crate::certificates::validate_certificate_bundle(&cert.cert_pem, &cert.key_pem)?;
+    }
+    let Some(raw) = cert.acme_contact_email.as_deref() else {
+        return Ok(());
+    };
+    let contact = crate::acme::acme_contact(Some(raw), "acme_contact_email")?;
+    if contact.as_deref() != Some(raw) {
+        return Err(ApiError::BadRequest(
+            "acme_contact_email must be one email address with no surrounding blanks, or \
+             absent"
+                .into(),
+        ));
+    }
+    if cert.source() != lorica_config::models::CertificateSource::Acme {
+        return Err(ApiError::BadRequest(
+            "acme_contact_email applies to ACME certificates only".into(),
+        ));
     }
     Ok(())
 }
@@ -251,10 +300,12 @@ fn same_but_timestamps(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 
 /// The users whose sessions an import must end: every stored user the
 /// file drops, or whose role, disabled mark or password hash it
-/// changes. A session carries the role it was opened with and no request
-/// reads the user row again, so without this a user the import revokes
-/// keeps their access until the session expires. The users handlers end
-/// sessions on the same changes.
+/// changes, or whom it now requires to change their password. A session
+/// carries the role and the forced password change it was opened with
+/// and no request reads the user row again, so without this a user the
+/// import revokes keeps their access until the session expires, and one
+/// it requires to change their password goes on without doing so. The
+/// users handlers end sessions on the same changes.
 fn users_revoked_by_import(
     before: &[lorica_config::models::User],
     after: &[lorica_config::models::User],
@@ -269,6 +320,7 @@ fn users_revoked_by_import(
                     user.role != stored.role
                         || user.disabled_at != stored.disabled_at
                         || user.password_hash != stored.password_hash
+                        || (user.must_change_password && !stored.must_change_password)
                 })
         })
         .map(|stored| stored.id.clone())
@@ -280,7 +332,12 @@ fn users_revoked_by_import(
 ///
 /// Once the transaction has committed, the sessions of every user the
 /// import revoked ([`users_revoked_by_import`]) are ended, the
-/// importer's own included when the file changes their account.
+/// importer's own included when the file changes their account. Every
+/// revocation is attempted and the audit rows are written whatever their
+/// outcome, since the import has landed; a revocation that failed then
+/// answers an error naming the users whose sessions survived, so the
+/// operator ends them by hand (a retry of the same file revokes nobody,
+/// the store already holding what it carries).
 pub async fn import_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -301,25 +358,6 @@ pub async fn import_config(
         .map_err(|e| ApiError::BadRequest(format!("invalid TOML: {e}")))?;
     check_imported_rows(&import_data)?;
 
-    // Validate every cert+key bundle with the worker's loader before
-    // touching the store so a single bad row in a bulk import cannot
-    // land in the database and poison subsequent
-    // `cert_resolver.reload(...)` batches at runtime, *and* so an
-    // import where the cert and key come from two different keypairs
-    // is rejected at the boundary rather than surfacing as a TLS
-    // `DecryptError` alert at handshake time. Same invariant as
-    // POST/PUT /certificates.
-    for cert in &import_data.certificates {
-        crate::certificates::validate_certificate_bundle(&cert.cert_pem, &cert.key_pem).map_err(
-            |e| match e {
-                ApiError::BadRequest(msg) => {
-                    ApiError::BadRequest(format!("certificate {:?}: {}", cert.domain, msg))
-                }
-                other => other,
-            },
-        )?;
-    }
-
     let role = crate::streams::LocalRole::of(&state);
     let budget = crate::streams::BudgetInputs::of(&state);
     // What the import changed on its own initiative, such as an AD CS
@@ -334,8 +372,14 @@ pub async fn import_config(
         let before = crate::streams::stream_views(store)?;
         let users_before = store.list_users()?;
         warnings.extend(
-            lorica_config::import::import_to_store(&*store, &import_data)
-                .map_err(|e| ApiError::Internal(e.to_string()))?,
+            lorica_config::import::import_to_store(&*store, &import_data).map_err(|e| match e {
+                // A row the store's own writers refuse: the file's
+                // fault, as a refusal of `parse_toml` is.
+                lorica_config::ConfigError::Validation(_) => {
+                    ApiError::BadRequest(format!("invalid TOML: {e}"))
+                }
+                other => ApiError::Internal(other.to_string()),
+            })?,
         );
         let after = crate::streams::stream_views(store)?;
         let revoked = users_revoked_by_import(&users_before, &store.list_users()?);
@@ -344,8 +388,12 @@ pub async fn import_config(
     .await?;
     state.notify_config_changed();
     // After the commit, never before: a refused import revokes nobody.
+    let mut surviving: Vec<&str> = Vec::new();
     for user_id in &revoked {
-        session_store.remove_all_for_user(user_id).await?;
+        if let Err(e) = session_store.remove_all_for_user(user_id).await {
+            tracing::error!(user_id = %user_id, error = %e, "imported user's sessions not ended");
+            surviving.push(user_id);
+        }
     }
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
@@ -374,6 +422,19 @@ pub async fn import_config(
             change.after.as_ref(),
         )
         .await;
+    }
+    if !surviving.is_empty() {
+        // Coded rather than `Internal`, whose message never reaches the
+        // caller: the importer has to learn which accounts kept access.
+        return Err(ApiError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sessions_not_ended",
+            format!(
+                "the configuration was imported, but the sessions of user(s) {} could not be \
+                 ended: they keep the access they had until they expire",
+                surviving.join(", ")
+            ),
+        ));
     }
 
     Ok(json_data(serde_json::json!({
@@ -561,6 +622,181 @@ mod tests {
             std::slice::from_ref(&admin)
         )
         .is_empty());
+    }
+
+    /// A session carries the forced password change it was opened with:
+    /// an import that now requires one ends the user's sessions, so the
+    /// next sign-in carries it; one that lifts it changes no session.
+    #[test]
+    fn an_import_requiring_a_password_change_ends_the_users_sessions() {
+        let free = user("u-1", Role::Operator);
+        let mut forced = free.clone();
+        forced.must_change_password = true;
+        assert_eq!(
+            super::users_revoked_by_import(
+                std::slice::from_ref(&free),
+                std::slice::from_ref(&forced)
+            ),
+            vec!["u-1".to_string()]
+        );
+        assert!(super::users_revoked_by_import(
+            std::slice::from_ref(&forced),
+            std::slice::from_ref(&free)
+        )
+        .is_empty());
+    }
+
+    /// A revocation the session table refuses does not stop the others,
+    /// nor the audit row: the import has landed, and the answer names
+    /// the user whose sessions survived.
+    #[tokio::test]
+    async fn a_failed_revocation_is_reported_after_the_audit_row_and_the_other_revocations() {
+        let (mut state, _, limiter) = test_state().await;
+        let dir = tempfile::tempdir().expect("test setup: dir");
+        state.log_store = Some(std::sync::Arc::new(
+            crate::log_store::LogStore::open(dir.path()).expect("test setup: log store"),
+        ));
+        let sessions_path = dir.path().join("sessions.db");
+        let sessions = crate::middleware::auth::SessionStore::new(std::sync::Arc::new(
+            tokio::sync::Mutex::new(
+                lorica_config::ConfigStore::open(&sessions_path, None)
+                    .expect("test setup: session store"),
+            ),
+        ))
+        .await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        state
+            .store
+            .lock()
+            .await
+            .create_user(&user("demoted", Role::Operator))
+            .expect("test setup: user");
+        let mut users = state.store.lock().await.list_users().expect("users");
+        for u in &mut users {
+            if u.id == "demoted" {
+                u.role = Role::Viewer;
+            }
+        }
+        let exported =
+            lorica_config::export::export_to_toml(&*state.store.lock().await).expect("export");
+        let mut content = without_users(&exported);
+        for u in &users {
+            content.push_str(&users_table(u));
+        }
+        rusqlite::Connection::open(&sessions_path)
+            .and_then(|conn| conn.execute_batch("DROP TABLE sessions"))
+            .expect("test setup: the revocation has nowhere to land");
+
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/config/import",
+            &admin,
+            Some(serde_json::json!({ "toml_content": content })),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = crate::tests::body_json(answer).await;
+        assert!(body.to_string().contains("demoted"), "{body}");
+        let stored = state
+            .store
+            .lock()
+            .await
+            .get_user("demoted")
+            .expect("read")
+            .expect("kept");
+        assert_eq!(stored.role, Role::Viewer, "the import landed");
+        let rows = crate::automation::test_support::audit_rows_under(&state, "config.import").await;
+        assert_eq!(rows.len(), 1, "the import is on the trail");
+    }
+
+    /// The preview holds each certificate of the file to what the import
+    /// does, the bundle and the ACME contact alike, so a clean preview is
+    /// not answered by a refused import.
+    #[tokio::test]
+    async fn the_preview_and_the_import_refuse_the_same_certificates() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let exported = {
+            let store = state.store.lock().await;
+            lorica_config::export::export_to_toml(&store).expect("export")
+        };
+        let file = without_tables(&exported, &["users", "certificates"]);
+        let not_a_certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let certificate = |is_acme: bool, contact: Option<&str>| {
+            let mut table = format!(
+                "\n[[certificates]]\nid = \"c-1\"\ndomain = \"app.example.com\"\n\
+                 san_domains = []\nfingerprint = \"ab\"\ncert_pem = {}\nkey_pem = {}\n\
+                 issuer = \"Example CA\"\nnot_before = \"2026-01-01T00:00:00Z\"\n\
+                 not_after = \"2027-01-01T00:00:00Z\"\nis_acme = {is_acme}\n\
+                 acme_auto_renew = {is_acme}\ncreated_at = \"2026-01-01T00:00:00Z\"\n",
+                serde_json::json!(not_a_certificate),
+                serde_json::json!(not_a_certificate),
+            );
+            if let Some(contact) = contact {
+                table.push_str(&format!(
+                    "acme_contact_email = {}\n",
+                    serde_json::json!(contact)
+                ));
+            }
+            serde_json::json!({ "toml_content": format!("{file}{table}") })
+        };
+        for body in [certificate(true, None), certificate(false, None)] {
+            for uri in ["/api/v1/config/import/preview", "/api/v1/config/import"] {
+                let answer = send(
+                    &state,
+                    &sessions,
+                    &RateLimiter::new(),
+                    "POST",
+                    uri,
+                    &admin,
+                    Some(body.clone()),
+                )
+                .await;
+                assert_eq!(
+                    answer.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{uri}: the bundle"
+                );
+            }
+        }
+
+        let contact = |is_acme: bool, raw: &str| {
+            let cert: lorica_config::models::Certificate = serde_json::from_value(serde_json::json!({
+                "id": "c-1", "domain": "app.example.com", "san_domains": [],
+                "fingerprint": "ab", "cert_pem": "CERT", "key_pem": lorica_config::export::REDACTED,
+                "issuer": "Example CA", "not_before": "2026-01-01T00:00:00Z",
+                "not_after": "2027-01-01T00:00:00Z", "is_acme": is_acme,
+                "acme_auto_renew": is_acme, "created_at": "2026-01-01T00:00:00Z",
+                "acme_contact_email": raw,
+            }))
+            .expect("test setup: a certificate");
+            super::check_imported_certificate(&cert)
+        };
+        contact(true, "admin@example.com").expect("one address on an ACME certificate");
+        for raw in [
+            "a@example.com,b@example.com",
+            "admin@example.com?subject=x",
+            " admin@example.com",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    contact(true, raw),
+                    Err(crate::error::ApiError::BadRequest(_))
+                ),
+                "{raw:?}"
+            );
+        }
+        assert!(
+            matches!(
+                contact(false, "admin@example.com"),
+                Err(crate::error::ApiError::BadRequest(m)) if m.contains("ACME certificates only")
+            ),
+            "a contact on a certificate ACME does not renew"
+        );
     }
 
     /// `value` as a TOML inline value: a JSON string literal is a valid

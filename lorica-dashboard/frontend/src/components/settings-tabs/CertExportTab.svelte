@@ -365,6 +365,11 @@
           <span class="hint">
             Applied to the root export directory and every
             per-hostname subdirectory. Default <code>750</code>.
+            When an ACL pattern names a UID or GID other than the
+            ones above, the root also gets search for others
+            (<code>o+x</code>, never <code>o+r</code>) so that
+            pattern's readers can reach their own directory without
+            listing the root.
           </span>
         </div>
       </div>

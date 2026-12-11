@@ -526,83 +526,10 @@
 <style>
   .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
 
-  .subsection {
-    display: flex;
-    flex-direction: column;
-    border-radius: 0.5rem;
-    overflow: hidden;
-  }
-
-  .subsection-body {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-top: none;
-    border-radius: 0 0 0.5rem 0.5rem;
-    padding: 1rem 1rem 0.5rem;
-  }
-
-  .form-group { margin-bottom: 1rem; }
   .form-group:last-child { margin-bottom: 0.5rem; }
-  .form-group.modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
-
-  .form-group label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: 0.375rem;
-  }
-
-  .required { color: var(--color-red); }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-
-  .form-group input[type="text"],
-  .form-group input[type="number"],
-  .form-group textarea {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-    font-family: inherit;
-  }
-
-  .form-group input[type="text"]:focus,
-  .form-group input[type="number"]:focus,
-  .form-group textarea:focus {
-    outline: none;
-    border-color: var(--color-primary);
-  }
 
   .form-group textarea {
     font-family: var(--font-mono, ui-monospace, monospace);
     font-size: 0.8125rem;
-  }
-
-  .checkbox-item {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.8125rem;
-    cursor: pointer;
-  }
-
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
-
-  .hint { font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
   }
 </style>

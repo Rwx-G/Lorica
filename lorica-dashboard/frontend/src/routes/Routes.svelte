@@ -11,11 +11,13 @@
   import RouteDrawer from '../components/RouteDrawer.svelte';
   import NginxImportWizard from '../components/NginxImportWizard.svelte';
   import AutomationBadge from '../components/AutomationBadge.svelte';
+  import GroupPill from '../components/GroupPill.svelte';
   import { managedEditHint } from '../lib/managed-by';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
   import { sortedByKey, type SortKey } from '../lib/sort';
 
   let routes: RouteResponse[] = $state([]);
@@ -23,6 +25,8 @@
   let certificates: CertificateResponse[] = $state([]);
   let error = $state('');
   let loading = $state(true);
+  /** When the route list on screen was read. */
+  let lastRefresh: Date | null = $state(null);
 
   // Drawer state
   let showDrawer = $state(false);
@@ -102,8 +106,9 @@
     if (t) await applyMaintenance(t, true);
   }
 
+  // `loading` covers the first read only: a reload (the Refresh button,
+  // or after a save) keeps the table on screen until the answer lands.
   async function loadData() {
-    loading = true;
     const [routesRes, backendsRes, certsRes] = await Promise.all([
       api.listRoutes(),
       api.listBackends(),
@@ -117,6 +122,7 @@
       failures.push(`Routes: ${routesRes.error.message}`);
     } else if (routesRes.data) {
       routes = routesRes.data.routes;
+      lastRefresh = new Date();
     }
     if (backendsRes.error) {
       failures.push(`Backends: ${backendsRes.error.message}`);
@@ -184,20 +190,6 @@
     return c ? c.domain : id.slice(0, 8);
   }
 
-  /**
-   * FNV-1a 32-bit hash of the group name mapped to an HSL hue so each
-   * group gets a stable, visually distinct pill color without the
-   * operator picking colors. Deterministic: same input -> same hue.
-   */
-  function groupHue(name: string): number {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < name.length; i++) {
-      hash = (hash ^ name.charCodeAt(i)) >>> 0;
-      hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-    return hash % 360;
-  }
-
   function resolveHealthStatus(route: RouteResponse): 'healthy' | 'degraded' | 'down' | 'unknown' {
     if (route.backends.length === 0) return 'unknown';
     const statuses = route.backends.map((bid) => {
@@ -233,6 +225,7 @@
       result = result.filter((r) =>
         r.hostname.toLowerCase().includes(q) ||
         r.path_prefix.toLowerCase().includes(q) ||
+        (r.group_name ?? '').toLowerCase().includes(q) ||
         r.id.toLowerCase().includes(q) ||
         r.hostname_aliases.some((a) => a.toLowerCase().includes(q))
       );
@@ -253,12 +246,13 @@
 <div class="routes-page">
   <div class="page-header">
     <h1>Routes</h1>
-    {#if $canWrite}
-      <div class="header-actions">
+    <div class="header-actions">
+      <RefreshControl {lastRefresh} onrefresh={() => void loadData()} />
+      {#if $canWrite}
         <button class="btn btn-secondary" onclick={() => { showImportWizard = true; }}>Import from Nginx</button>
         <button class="btn btn-primary" onclick={openCreateForm}>+ New Route</button>
-      </div>
-    {/if}
+      {/if}
+    </div>
   </div>
 
   {#if error}
@@ -278,7 +272,7 @@
     </div>
   {:else}
     <div class="filter-bar">
-      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by hostname, path, or route id..." aria-label="Search routes" />
+      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by hostname, path, group or route id..." aria-label="Search routes" />
       {#if availableGroups.length > 0}
         <select class="group-filter" bind:value={groupFilter} aria-label="Filter by group">
           <option value="">All groups</option>
@@ -305,17 +299,17 @@
         </thead>
         <tbody>
           {#each filteredRoutes as route (route.id)}
-            <tr class:row-maintenance={route.maintenance_mode}>
+            <tr class:row-maintenance={route.maintenance_mode} class:row-disabled={!route.enabled}>
               <td class="hostname">
                 {route.hostname}
                 {#if route.hostname_aliases.length > 0}
                   <span class="alias-badge" title={route.hostname_aliases.join(', ')}>+{route.hostname_aliases.length}</span>
                 {/if}
                 {#if route.group_name}
-                  <span class="group-pill" style="--pill-hue: {groupHue(route.group_name)}" title="Group: {route.group_name}">{route.group_name}</span>
+                  <GroupPill name={route.group_name} />
                 {/if}
                 {#if route.maintenance_mode}
-                  <span class="maintenance-badge" title="Route is in maintenance: all requests return 503">MAINT</span>
+                  <span class="badge badge-orange name-badge" title="Route is in maintenance: all requests return 503">MAINT</span>
                 {/if}
                 {#if route.managed_by}
                   <AutomationBadge managedBy={route.managed_by} />
@@ -331,21 +325,21 @@
               </td>
               <td>
                 {#if route.certificate_id}
-                  <span class="tls-on" title={certLabel(route.certificate_id)}>TLS</span>
+                  <span class="badge badge-green" title={certLabel(route.certificate_id)}>TLS</span>
                 {:else}
-                  <span class="tls-off">-</span>
+                  <span class="text-muted">-</span>
                 {/if}
               </td>
               <td>
                 {#if route.waf_enabled}
-                  <span class="waf-on" title={route.waf_mode === 'blocking' ? 'Blocking' : 'Detection'}>{route.waf_mode === 'blocking' ? 'Block' : 'Detect'}</span>
+                  <span class="badge badge-orange" title={route.waf_mode === 'blocking' ? 'Blocking' : 'Detection'}>{route.waf_mode === 'blocking' ? 'Block' : 'Detect'}</span>
                 {:else}
-                  <span class="waf-off">-</span>
+                  <span class="text-muted">-</span>
                 {/if}
               </td>
               <td><StatusBadge status={resolveHealthStatus(route)} /></td>
               <td>
-                <span class="enabled-indicator" class:on={route.enabled} class:off={!route.enabled}>
+                <span class="enabled-indicator" class:on={route.enabled}>
                   {route.enabled ? 'Yes' : 'No'}
                 </span>
               </td>
@@ -455,57 +449,8 @@
     cursor: help;
   }
 
-  .group-pill {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    margin-left: var(--space-2);
-    border-radius: var(--radius-full, 9999px);
-    background: hsl(var(--pill-hue) 55% 35% / 0.18);
-    color: hsl(var(--pill-hue) 60% 45%);
-    border: 1px solid hsl(var(--pill-hue) 55% 35% / 0.35);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: help;
-  }
-
   .backend-count {
     color: var(--color-text);
-  }
-
-  .tls-on {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    border-radius: var(--radius-full);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    background: var(--color-green-subtle);
-    color: var(--color-green);
-  }
-
-  .tls-off {
-    color: var(--color-text-muted);
-  }
-
-  .waf-on {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    border-radius: var(--radius-full);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    background: var(--color-orange-subtle);
-    color: var(--color-orange);
-  }
-
-  .waf-off {
-    color: var(--color-text-muted);
-  }
-
-  .enabled-indicator.on {
-    color: var(--color-green);
-  }
-
-  .enabled-indicator.off {
-    color: var(--color-text-muted);
   }
 
   /* Whole-row visual: tint + left border accent so the operator
@@ -519,16 +464,10 @@
     box-shadow: inset 3px 0 0 0 var(--color-orange, #f59e0b);
   }
 
-  .maintenance-badge {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
+  /* A badge beside the hostname, as small as the group pill next to it. */
+  .name-badge {
     margin-left: var(--space-2);
-    border-radius: var(--radius-full);
     font-size: var(--text-xs);
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    background: var(--color-orange-subtle);
-    color: var(--color-orange-text);
     cursor: help;
   }
 </style>

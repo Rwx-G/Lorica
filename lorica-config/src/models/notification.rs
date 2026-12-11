@@ -24,3 +24,11 @@ pub struct NotificationConfig {
     /// identifiers, see `lorica-notify::events::AlertType`).
     pub alert_types: Vec<String>,
 }
+
+impl NotificationConfig {
+    /// The value the management API answers in place of each secret of
+    /// a channel ([`NotificationChannel::secret_fields`]), and reads back
+    /// on an update as "keep the stored value". Never a credential, so
+    /// never stored as one.
+    pub const MASKED_SECRET: &'static str = "********";
+}

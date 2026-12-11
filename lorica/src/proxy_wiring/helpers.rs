@@ -450,7 +450,8 @@ pub(crate) fn assemble_response_headers<'a>(
         .chain(cors.iter().map(|(n, v)| (n, v)))
         .chain(operator.iter())
         .chain(rate_limit.iter().map(|(n, v)| (n, v)));
-    let mut assembled: Vec<(&str, &str)> = Vec::new();
+    let capacity = preset.map_or(0, HashMap::len) + cors.len() + operator.len() + rate_limit.len();
+    let mut assembled: Vec<(&str, &str)> = Vec::with_capacity(capacity);
     for (name, value) in layers {
         assembled.retain(|(set, _)| !set.eq_ignore_ascii_case(name));
         assembled.push((name.as_str(), value.as_str()));

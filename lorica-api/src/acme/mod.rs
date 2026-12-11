@@ -121,14 +121,20 @@ pub(crate) fn issued_certificate(
     }
 }
 
+/// The longest ACME contact address, in bytes: the longest path
+/// RFC 5321 (section 4.5.3.1.3) lets a mail server accept, less its
+/// angle brackets.
+pub(crate) const ACME_CONTACT_MAX_LEN: usize = 254;
+
 /// The ACME account contact an operator gave, as it is ordered with and
 /// stored: trimmed, and `None` when absent or blank.
 ///
 /// It becomes the account's `mailto:` contact, so a value that would not
 /// read back as one address is refused here rather than by the CA in
-/// the middle of an order: a second `@`, a blank part, a domain without
-/// a dot, whitespace, or a character that separates or extends a
-/// `mailto:` URI (`,` lists recipients, `?` starts header fields).
+/// the middle of an order: one longer than [`ACME_CONTACT_MAX_LEN`], a
+/// second `@`, a blank part, a domain without a dot, whitespace, or a
+/// character that separates or extends a `mailto:` URI (`,` lists
+/// recipients, `?` starts header fields).
 ///
 /// # Errors
 ///
@@ -140,6 +146,11 @@ pub(crate) fn acme_contact(
     let Some(contact) = raw.map(str::trim).filter(|c| !c.is_empty()) else {
         return Ok(None);
     };
+    if contact.len() > ACME_CONTACT_MAX_LEN {
+        return Err(crate::error::ApiError::BadRequest(format!(
+            "{field} must be at most {ACME_CONTACT_MAX_LEN} bytes"
+        )));
+    }
     let refused =
         || crate::error::ApiError::BadRequest(format!("{field} must be one email address"));
     if contact

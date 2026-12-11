@@ -611,3 +611,17 @@ describe('Backends page sort', () => {
     expect(order()).toEqual(['Edit gamma', 'Edit beta', 'Edit Alpha']);
   });
 });
+
+describe('Backends form: upstream options', () => {
+  it('names each option briefly and carries its scope in a hint the control is described by', async () => {
+    render(Backends);
+    await screen.findByText('web-01');
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
+    await fireEvent.click(screen.getByLabelText('TLS upstream'));
+    for (const name of ['TLS upstream', 'HTTP/2 upstream', 'Skip TLS verification', 'TLS SNI override']) {
+      const control = screen.getByLabelText(name);
+      expect(control).toHaveAccessibleDescription(/HTTP routes only; streams ignore it\.$/);
+    }
+    expect(screen.getByLabelText('HTTP/2 upstream')).toHaveAccessibleDescription(/^h2c for plaintext, ALPN h2 for TLS\./);
+  });
+});

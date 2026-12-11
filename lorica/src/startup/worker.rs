@@ -146,6 +146,7 @@ pub(crate) fn run_worker(
             std::process::exit(1);
         }
     };
+    lorica::reload::declare_bot_secret_role(lorica::reload::BotSecretRole::ReadsStored);
 
     // The certificate resolver for TLS termination, filled before the
     // stream runtime starts: the HTTPS listener and the terminating
@@ -1256,32 +1257,34 @@ fn worker_restore_waf_state(
 mod tests {
     use super::*;
 
-    /// A respawned worker on a node whose secret is not stored yet:
-    /// the boot both installs one in the process and stores it, as the
-    /// reload bundle would, instead of answering every challenge solve
-    /// 503 until the next reload.
+    /// A respawned worker installs the secret the supervisor stored
+    /// before forking it, without waiting for a reload, instead of
+    /// answering every challenge solve 503 until the next one.
     #[tokio::test]
     async fn the_boot_installs_the_bot_secret_without_waiting_for_a_reload() {
         let store = Arc::new(Mutex::new(
             ConfigStore::open_in_memory().expect("test setup: config store"),
         ));
-        assert!(store
-            .lock()
-            .await
-            .get_global_settings()
-            .expect("settings")
-            .bot_hmac_secret_hex
-            .is_empty());
+        let stored = "5a".repeat(lorica_challenge::secret::SECRET_LEN);
+        {
+            let s = store.lock().await;
+            let mut settings = s.get_global_settings().expect("test setup: settings");
+            settings.bot_hmac_secret_hex = stored.clone();
+            s.update_global_settings(&settings)
+                .expect("test setup: the supervisor stored the secret");
+        }
 
         install_bundle_members_at_boot(&store).await;
 
-        let stored = store
-            .lock()
-            .await
-            .get_global_settings()
-            .expect("settings")
-            .bot_hmac_secret_hex;
-        assert_eq!(stored.len(), 2 * lorica_challenge::secret::SECRET_LEN);
         assert!(lorica_challenge::secret::handle().is_some());
+        assert_eq!(
+            store
+                .lock()
+                .await
+                .get_global_settings()
+                .expect("settings")
+                .bot_hmac_secret_hex,
+            stored
+        );
     }
 }

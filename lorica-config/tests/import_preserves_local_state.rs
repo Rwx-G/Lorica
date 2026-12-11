@@ -247,13 +247,32 @@ fn a_refusal_half_way_leaves_the_store_as_it_was() {
     let (store, _) = seeded();
     let before = export_to_toml(&store).expect("export");
     let mut data = exported(&store);
-    data.routes
-        .iter_mut()
-        .find(|r| r.id == "r-kept")
-        .expect("test setup: the kept route")
-        .read_timeout_s = 90;
-    // Two routes answering to one name: refused only once both are
-    // written, after every other table of the file.
+    data.global_settings.default_health_check_interval_s += 1;
+    data.routes.retain(|r| r.id != "r-gone");
+    // An address only the store's writer reads: refused once the
+    // settings are written and the dropped route deleted.
+    data.backends.push(
+        serde_json::from_value(json!({
+            "id": "b-bad", "address": "192.0.2.10:not-a-port", "weight": 1,
+            "health_status": "unknown", "health_check_enabled": false,
+            "health_check_interval_s": 10, "lifecycle_state": "normal",
+            "active_connections": 0, "tls_upstream": false,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a backend decodes"),
+    );
+
+    let err = import_to_store(&store, &data).expect_err("the address is refused");
+    assert!(err.to_string().contains("not-a-port"), "{err}");
+    assert_eq!(export_to_toml(&store).expect("export"), before);
+    assert_eq!(store.list_probe_configs().expect("probes").len(), 2);
+}
+
+#[test]
+fn a_file_whose_routes_share_a_name_is_refused_before_any_write() {
+    let (store, _) = seeded();
+    let before = export_to_toml(&store).expect("export");
+    let mut data = exported(&store);
     data.routes
         .iter_mut()
         .find(|r| r.id == "r-gone")
@@ -263,7 +282,6 @@ fn a_refusal_half_way_leaves_the_store_as_it_was() {
     let err = import_to_store(&store, &data).expect_err("a twin is refused");
     assert!(err.to_string().contains("already used"), "{err}");
     assert_eq!(export_to_toml(&store).expect("export"), before);
-    assert_eq!(store.list_probe_configs().expect("probes").len(), 2);
 }
 
 #[test]

@@ -43,11 +43,9 @@ pub struct ExportData {
     pub stream_backends: Vec<StreamBackend>,
     /// All rows of the `certificates` table (private keys redacted).
     pub certificates: Vec<Certificate>,
-    /// All rows of `notification_configs`. Channel-specific secrets
-    /// are redacted in the embedded JSON `config` blob : Email
-    /// scrubs `smtp_password` ; Webhook + Slack scrub `url` and
-    /// `auth_header` (the URL itself carries the bearer-style
-    /// token in path for Slack / Discord / Teams incoming webhooks).
+    /// All rows of `notification_configs`, each secret of the embedded
+    /// JSON `config` blob ([`NotificationChannel::secret_fields`])
+    /// redacted.
     pub notification_configs: Vec<NotificationConfig>,
     /// All rows of `user_preferences`.
     pub user_preferences: Vec<UserPreference>,
@@ -83,19 +81,10 @@ pub fn export_to_toml(store: &ConfigStore) -> Result<String> {
             // URL can post to the channel) and `auth_header` carries
             // a literal `Bearer <token>` / `Basic <base64>`.
             if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&nc.config) {
-                let mutated = match nc.channel {
-                    NotificationChannel::Email => scrub_secret_field(&mut val, "smtp_password"),
-                    NotificationChannel::Webhook | NotificationChannel::Slack => {
-                        // `url` carries the secret in the path for
-                        // Slack / Discord / Teams webhooks.
-                        // `auth_header` is the bearer / basic
-                        // credential for plain HTTP webhooks. Both
-                        // are scrubbed even when only one is set.
-                        let a = scrub_secret_field(&mut val, "url");
-                        let b = scrub_secret_field(&mut val, "auth_header");
-                        a || b
-                    }
-                };
+                let mut mutated = false;
+                for field in nc.channel.secret_fields() {
+                    mutated |= scrub_secret_field(&mut val, field);
+                }
                 if mutated {
                     nc.config = serde_json::to_string(&val).unwrap_or(nc.config);
                 }

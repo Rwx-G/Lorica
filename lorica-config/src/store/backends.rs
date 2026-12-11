@@ -1,5 +1,7 @@
 //! Backend CRUD and route-backend link operations on `ConfigStore`.
 
+use std::collections::HashSet;
+
 use rusqlite::{params, OptionalExtension};
 
 use super::row_helpers::row_to_backend;
@@ -15,6 +17,16 @@ const BACKEND_COLUMNS: &str = "id, address, name, group_name, weight, health_sta
      health_check_enabled, health_check_interval_s, health_check_path, \
      lifecycle_state, active_connections, tls_upstream, created_at, updated_at, h2_upstream, \
      tls_sni, tls_skip_verify, managed_by, health_check_json";
+
+/// How [`ConfigStore::delete_backend_unless_named`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendDelete {
+    /// The row is gone, its route and stream links with it.
+    Deleted,
+    /// The row is kept: the routes, by hostname, whose path rules, header
+    /// rules, traffic splits or mirror name it.
+    NamedBy(Vec<String>),
+}
 
 /// The typed health check a write persists, and the legacy path it
 /// projects onto: the reconciled definition (`HealthCheck::reconcile`)
@@ -214,8 +226,52 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Every backend id, read without decoding a row.
+    pub fn backend_ids(&self) -> Result<HashSet<String>> {
+        self.ids_in("backends")
+    }
+
+    /// Hostnames of the routes whose path rules, header rules, traffic
+    /// splits or mirror name `backend_id` ([`Route::backend_references`]).
+    ///
+    /// Those ids live in the route row, outside the foreign keys, so a
+    /// delete does not cascade into them: removing the backend would
+    /// silently change what the route does (an emptied header rule falls
+    /// back to the default pool, a path rule serves an empty one).
+    pub fn routes_naming_backend(&self, backend_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .list_routes()?
+            .into_iter()
+            .filter(|route| route.backend_references().contains(&backend_id))
+            .map(|route| route.hostname)
+            .collect())
+    }
+
+    /// Delete backend `id` unless a route names it in a rule, split or
+    /// mirror ([`ConfigStore::routes_naming_backend`]), in which case the
+    /// row is left as it is. The one delete every writer of a single
+    /// backend goes through; [`ConfigStore::delete_backend`] is for a
+    /// writer applying a whole consistent snapshot.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` when no backend has the id, or a database error.
+    pub fn delete_backend_unless_named(&self, id: &str) -> Result<BackendDelete> {
+        let naming_routes = self.routes_naming_backend(id)?;
+        if !naming_routes.is_empty() {
+            return Ok(BackendDelete::NamedBy(naming_routes));
+        }
+        self.delete_backend(id)?;
+        Ok(BackendDelete::Deleted)
+    }
+
     /// Delete a backend by ID. Returns `NotFound` if the ID does not exist.
     /// Its route and stream links go with it (both foreign keys cascade).
+    ///
+    /// Unguarded: a route rule, split or mirror naming the backend keeps
+    /// the dangling id. For a writer applying a whole snapshot whose
+    /// routes are written with it (the replica apply); a writer deleting
+    /// one backend uses [`ConfigStore::delete_backend_unless_named`].
     pub fn delete_backend(&self, id: &str) -> Result<()> {
         let changed = self
             .conn

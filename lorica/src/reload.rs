@@ -664,29 +664,63 @@ pub(crate) async fn apply_asn_settings_from_store(store: &Arc<Mutex<ConfigStore>
     );
 }
 
+/// What a process does when the bot HMAC secret it finds in the store
+/// is missing or malformed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotSecretRole {
+    /// Generate a secret, store it and install it: the supervisor, which
+    /// settles the secret before it forks the workers and before it asks
+    /// them to reload, and the single process.
+    Settles,
+    /// Keep the secret already installed and store nothing: a worker.
+    /// Every worker reads the one row, so the secret they install is the
+    /// same; a worker storing a secret of its own would leave its
+    /// siblings on another, and a challenge solved on one worker would be
+    /// refused by the next until a later reload.
+    ReadsStored,
+}
+
+/// The role this process declared through [`declare_bot_secret_role`].
+static BOT_SECRET_ROLE: std::sync::OnceLock<BotSecretRole> = std::sync::OnceLock::new();
+
+/// Declare how this process treats a missing or malformed stored bot
+/// secret. A process that declares nothing is [`BotSecretRole::Settles`];
+/// a worker declares [`BotSecretRole::ReadsStored`] before its first
+/// configuration load. A second call keeps the first.
+pub fn declare_bot_secret_role(role: BotSecretRole) {
+    let _ = BOT_SECRET_ROLE.set(role);
+}
+
+/// The reload-bundle member for the bot secret: [`apply_bot_secret`]
+/// with the role this process declared.
+pub(crate) async fn apply_bot_secret_from_store(store: &Arc<Mutex<ConfigStore>>) {
+    let role = BOT_SECRET_ROLE
+        .get()
+        .copied()
+        .unwrap_or(BotSecretRole::Settles);
+    apply_bot_secret(store, role).await;
+}
+
 /// Re-apply the bot-protection HMAC secret stored in
 /// `GlobalSettings.bot_hmac_secret_hex` to the live process
 /// (v1.4.0 Epic 3). Called from every `reload_proxy_config*` so a
 /// cert-renewal-triggered `rotate_bot_hmac_secret` persistence
 /// takes effect without a proxy restart.
 ///
-/// First-boot contract: if the persisted hex is empty (fresh
-/// install before the bot-protection feature has ever been
-/// enabled), this helper generates a random 32-byte secret, writes
-/// it back to the DB, and installs it in memory. Subsequent
-/// reloads read the same hex and install it (idempotent - dedup is
-/// by value, not by "already run once").
+/// When the stored hex is empty (a fresh install) or malformed (a
+/// hand-edited row, an imported configuration that cleared it), a
+/// process that [`BotSecretRole::Settles`] generates a random 32-byte
+/// secret, writes it back and installs it. Cookies signed with the
+/// previous bytes stop validating, an accepted degradation for a
+/// cleared or corrupt row. A [`BotSecretRole::ReadsStored`] process
+/// warns and keeps what it has installed. Reloads that find a valid
+/// row install it (idempotent - dedup is by value, not by "already run
+/// once").
 ///
-/// Failure modes:
-/// - Hex in the DB is malformed / wrong length: `warn!`, generate a
-///   fresh one, overwrite. A hand-edited bad row cannot leave the
-///   secret slot empty. Outstanding cookies signed with the
-///   previous (good) bytes stop validating - acceptable degradation
-///   for a corrupt config.
-/// - DB write failure: `warn!`, leave the in-memory slot alone.
-///   The process serves traffic with whatever secret is installed
-///   (or without bot-protection until the next reload succeeds).
-pub(crate) async fn apply_bot_secret_from_store(store: &Arc<Mutex<ConfigStore>>) {
+/// A store read or write failure: `warn!`, leave the in-memory slot
+/// alone. The process serves traffic with whatever secret is installed
+/// (or without bot-protection until the next reload succeeds).
+pub async fn apply_bot_secret(store: &Arc<Mutex<ConfigStore>>, role: BotSecretRole) {
     use std::sync::OnceLock;
 
     static LAST_APPLIED: OnceLock<parking_lot::Mutex<Option<[u8; 32]>>> = OnceLock::new();
@@ -707,6 +741,13 @@ pub(crate) async fn apply_bot_secret_from_store(store: &Arc<Mutex<ConfigStore>>)
     // generate a fresh secret and schedule it for persistence.
     let (bytes, persist_back) = match parse_bot_secret_hex(&settings.bot_hmac_secret_hex) {
         Some(b) => (b, false),
+        None if role == BotSecretRole::ReadsStored => {
+            warn!(
+                "bot_hmac_secret_hex in DB is missing or malformed; keeping the installed secret until the supervisor stores one"
+            );
+            lorica_api::metrics::inc_resolver_apply_failed("bot_secret");
+            return;
+        }
         None => {
             if !settings.bot_hmac_secret_hex.trim().is_empty() {
                 warn!(
@@ -1837,7 +1878,60 @@ mod log_sinks_transition_tests {
 
 #[cfg(test)]
 mod bot_secret_hex_tests {
-    use super::{encode_bot_secret_hex, parse_bot_secret_hex};
+    use super::{
+        apply_bot_secret, encode_bot_secret_hex, parse_bot_secret_hex, BotSecretRole, ConfigStore,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    async fn store_holding(hex: &str) -> Arc<Mutex<ConfigStore>> {
+        let store = ConfigStore::open_in_memory().expect("test setup: config store");
+        let mut settings = store.get_global_settings().expect("test setup: settings");
+        settings.bot_hmac_secret_hex = hex.to_string();
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: store the hex");
+        Arc::new(Mutex::new(store))
+    }
+
+    async fn stored_hex(store: &Mutex<ConfigStore>) -> String {
+        store
+            .lock()
+            .await
+            .get_global_settings()
+            .expect("settings")
+            .bot_hmac_secret_hex
+    }
+
+    /// A worker that finds the row cleared (an import) or garbled stores
+    /// nothing: only the supervisor writes the secret every worker reads.
+    #[tokio::test]
+    async fn a_worker_never_stores_a_secret_of_its_own() {
+        for hex in ["", "not-hex"] {
+            let store = store_holding(hex).await;
+            apply_bot_secret(&store, BotSecretRole::ReadsStored).await;
+            assert_eq!(stored_hex(&store).await, hex, "{hex:?}");
+        }
+    }
+
+    /// The settling process replaces a cleared or garbled row with a
+    /// valid secret, and keeps a valid one as it is.
+    #[tokio::test]
+    async fn the_settling_process_stores_a_secret_when_the_row_has_none() {
+        for hex in ["", "not-hex"] {
+            let store = store_holding(hex).await;
+            apply_bot_secret(&store, BotSecretRole::Settles).await;
+            let settled = stored_hex(&store).await;
+            assert!(
+                parse_bot_secret_hex(&settled).is_some(),
+                "{hex:?}: {settled:?}"
+            );
+        }
+        let valid = encode_bot_secret_hex(&[0x5a; 32]);
+        let store = store_holding(&valid).await;
+        apply_bot_secret(&store, BotSecretRole::Settles).await;
+        assert_eq!(stored_hex(&store).await, valid);
+    }
 
     #[test]
     fn round_trip_preserves_bytes() {

@@ -84,6 +84,13 @@ service user (and root) can write into the export dir.
   management port. Goal: read a cert bundle over HTTP.
 - **A4 - Compromised Lorica process.** RCE in Lorica itself. Goal:
   pivot by writing keys to arbitrary paths outside the export dir.
+- **A5 - A consumer an ACL row names.** The Unix user a pattern's
+  `allowed_uid` (or the global `cert_export_owner_uid`) designates
+  owns the per-host directories its certificates land in, and can
+  therefore create, delete and rename entries in them. Goal: turn
+  Lorica's next export into a write, chmod or chown of a file
+  outside the export zone (the configuration database, the at-rest
+  encryption key).
 
 ## 5. Threats + mitigations
 
@@ -108,8 +115,16 @@ service user (and root) can write into the export dir.
 | | |
 |-|-|
 | **Scenario** | An external tool reads `privkey.pem` while the ACME renewal path is mid-way through writing the new key. Half-written content leaks or the tool consumes a zero-byte file. |
-| **Mitigation** | Atomic write via stage-to-`.tmp` → `fsync` → `rename`. POSIX `rename(2)` is atomic within a filesystem, so an external reader always sees either the old full file or the new full file. A cross-mount `EXDEV` fallback copies the staged file onto the destination filesystem before renaming, preserving the same atomicity guarantee. |
+| **Mitigation** | Atomic write via stage-to-`.tmp` → `fsync` → `rename`. The staging file sits in the same directory as the file it replaces, so POSIX `rename(2)` is atomic and an external reader always sees either the old full file or the new full file. Its mode and owner are applied before the rename, so the final name never carries a looser mode, even briefly. |
 | **Residual risk** | Readers that do not tolerate mid-cycle `ENOENT` (the `.tmp` briefly exists). Typical tools retry on ENOENT; this is a documented caveat. |
+
+### T3b - Symlinks planted in the export tree (A5)
+
+| | |
+|-|-|
+| **Scenario** | A5 owns `<export>/<host>/` and plants `privkey.tmp -> /var/lib/lorica/lorica.db`. A writer that creates the staging file by path truncates the database and writes the PEM into it, renames the link onto `privkey.pem`, then chmods and chowns by path, which follows the link and hands the database to A5 when Lorica holds `CAP_CHOWN`. A global owner other than `lorica`, which owns the export root, can likewise replace a per-host directory with a link so that the directory creation and its chown land on the link's target. |
+| **Mitigation** | Since v1.11.2 no symlink in the export tree is followed. The export root and each per-host directory are opened with `O_DIRECTORY` and `O_NOFOLLOW`, and an entry that is a symlink or not a directory is refused: the certificate is not exported and the refusal is logged. Every operation under the root resolves relative to those descriptors (`mkdirat`, `openat`, `unlinkat`, `renameat`), so a directory swapped after it was opened is not followed either. A stale staging entry is unlinked, which removes a link and never touches its target; the staging file is then created with `O_CREAT`, `O_EXCL` and `O_NOFOLLOW`, so a link that reappears in between fails the create. Modes and owners are applied with `fchmod` and `fchown` on the open descriptors, never by path, and the rename replaces whatever sits at the final name rather than following it. The configured export directory must therefore be a real directory, not a symlink; the components above it are the operator's and are resolved normally. |
+| **Residual risk** | Without `CAP_CHOWN` (the shipped unit denies it) the chown half was never reachable, but the write through a planted link was, and that is what this closes. A5 can still delete or replace its own copies of the files, which it can already read; that does not reach anything outside its directory. |
 
 ### T4 - Feature leak when disabled (A2, A4)
 
@@ -139,7 +154,7 @@ service user (and root) can write into the export dir.
 
 | | |
 |-|-|
-| **Scenario** | Operator configures `cert_export_owner_uid = 1001` (Ansible user). Lorica runs without `CAP_CHOWN`, so `nix::unistd::chown` returns `EPERM` and the file silently stays owned by the lorica process user. Ansible cannot read the bundle. |
+| **Scenario** | Operator configures `cert_export_owner_uid = 1001` (Ansible user). Lorica runs without `CAP_CHOWN`, so `fchown` returns `EPERM` and the file silently stays owned by the lorica process user. Ansible cannot read the bundle. |
 | **Mitigation** | `apply_permissions` detects `EPERM` and returns `ExportOutcome::PermissionsSkipped` which is logged at `warn!`. The dashboard surfaces the outcome via the `/reapply` endpoint's `failed` count. The systemd unit documents the opt-in `CAP_CHOWN` in a comment block. |
 | **Residual risk** | Operator ignores the warn line. This is documented in the settings tab hint text. |
 
@@ -192,7 +207,9 @@ Operators enabling this feature should, in order:
 3. If pointing `cert_export_dir` at a path OTHER than
    `/var/lib/lorica/exported-certs`, add the new path to
    `ReadWritePaths=` in the systemd unit (`ProtectSystem=strict`
-   blocks writes everywhere else).
+   blocks writes everywhere else). The path itself must be a real
+   directory: a symlink there is refused (T3b), so point the setting
+   at the link's target instead.
 4. Keep `cert_export_file_mode` at `0o640` or stricter and
    `cert_export_dir_mode` at `0o750` or stricter.
 5. Add an ACL row per pattern you intend to export. The catch-all
@@ -200,7 +217,9 @@ Operators enabling this feature should, in order:
    no cert is exported even when the feature is on. Start with
    narrow patterns and widen only if necessary.
 6. After the first export, `ls -l /var/lib/lorica/exported-certs/`
-   and confirm the modes + ownership match expectations.
+   and confirm the modes + ownership match expectations. When an
+   ACL row names a uid or gid other than the global ones, expect
+   the root to carry `cert_export_dir_mode` plus `o+x` (T1).
 
 ## 8. Related docs
 

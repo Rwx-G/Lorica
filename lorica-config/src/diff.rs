@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -33,7 +33,7 @@ pub struct ConfigDiff {
 }
 
 /// Per-entity type summary of adds, modifications, and removals.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct EntityDiff {
     /// IDs present in the import but absent from the current store.
     pub added: Vec<String>,
@@ -90,7 +90,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let routes = diff_by_id(
         &store.list_routes()?,
         &incoming.routes,
-        |r| r.id.clone(),
+        |r| r.id.as_str(),
         |a, b| unchanged(&with_canonical_names(a), &with_canonical_names(b), &[]),
         |r| format!("{} ({})", r.hostname, r.id),
     );
@@ -98,7 +98,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let backends = diff_by_id(
         &store.list_backends()?,
         &incoming.backends,
-        |b| b.id.clone(),
+        |b| b.id.as_str(),
         |a, b| unchanged(a, b, BACKEND_OBSERVED_FIELDS),
         |b| format!("{} ({})", b.address, b.id),
     );
@@ -106,7 +106,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let certificates = diff_by_id(
         &store.list_certificates()?,
         &incoming.certificates,
-        |c| c.id.clone(),
+        |c| c.id.as_str(),
         |a, b| unchanged(a, b, &[]),
         |c| format!("{} ({})", c.domain, c.id),
     );
@@ -120,7 +120,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let streams = diff_by_id(
         &store.list_streams()?,
         &incoming.streams,
-        |s| s.id.clone(),
+        |s| s.id.as_str(),
         |a, b| unchanged(a, b, &[]),
         |s| format!("{} ({})", s.name, s.id),
     );
@@ -131,7 +131,7 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let notification_configs = diff_by_id(
         &store.list_notification_configs()?,
         &incoming.notification_configs,
-        |n| n.id.clone(),
+        |n| n.id.as_str(),
         notification_unchanged,
         |n| format!("{} ({})", n.channel.as_str(), n.id),
     );
@@ -139,18 +139,24 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let user_preferences = diff_by_id(
         &store.list_user_preferences()?,
         &incoming.user_preferences,
-        |p| p.id.clone(),
+        |p| p.id.as_str(),
         |a, b| unchanged(a, b, &[]),
         |p| format!("{} ({})", p.preference_key, p.id),
     );
 
-    let users = diff_by_id(
-        &store.list_users()?,
-        &incoming.users,
-        |u| u.id.clone(),
-        |a, b| unchanged(a, b, USER_OBSERVED_FIELDS),
-        |u| format!("{} ({})", u.username, u.id),
-    );
+    // A file listing no user leaves the accounts as they are
+    // (`import::import_to_store`): it does not remove them.
+    let users = if incoming.users.is_empty() {
+        EntityDiff::default()
+    } else {
+        diff_by_id(
+            &store.list_users()?,
+            &incoming.users,
+            |u| u.id.as_str(),
+            |a, b| unchanged(a, b, USER_OBSERVED_FIELDS),
+            |u| format!("{} ({})", u.username, u.id),
+        )
+    };
 
     let global_settings = diff_settings(&store.get_global_settings()?, &incoming.global_settings);
 
@@ -168,46 +174,32 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     })
 }
 
+/// Diff two sets of rows keyed by `id_fn`: each side is indexed once,
+/// so a table of n rows costs n lookups rather than n scans.
 fn diff_by_id<T>(
     current: &[T],
     incoming: &[T],
-    id_fn: impl Fn(&T) -> String,
+    id_fn: fn(&T) -> &str,
     eq_fn: impl Fn(&T, &T) -> bool,
     label_fn: impl Fn(&T) -> String,
 ) -> EntityDiff {
-    let current_ids: HashSet<String> = current.iter().map(&id_fn).collect();
-    let incoming_ids: HashSet<String> = incoming.iter().map(&id_fn).collect();
+    let current_by_id: HashMap<&str, &T> = current.iter().map(|row| (id_fn(row), row)).collect();
+    let incoming_ids: HashSet<&str> = incoming.iter().map(id_fn).collect();
 
-    let added: Vec<String> = incoming
-        .iter()
-        .filter(|item| !current_ids.contains(&id_fn(item)))
-        .map(&label_fn)
-        .collect();
-
-    let removed: Vec<String> = current
-        .iter()
-        .filter(|item| !incoming_ids.contains(&id_fn(item)))
-        .map(&label_fn)
-        .collect();
-
-    let modified: Vec<String> = incoming
-        .iter()
-        .filter(|item| {
-            let id = id_fn(item);
-            if let Some(existing) = current.iter().find(|c| id_fn(c) == id) {
-                !eq_fn(existing, item)
-            } else {
-                false
-            }
-        })
-        .map(&label_fn)
-        .collect();
-
-    EntityDiff {
-        added,
-        modified,
-        removed,
+    let mut diff = EntityDiff::default();
+    for item in incoming {
+        match current_by_id.get(id_fn(item)).copied() {
+            None => diff.added.push(label_fn(item)),
+            Some(existing) if !eq_fn(existing, item) => diff.modified.push(label_fn(item)),
+            Some(_) => {}
+        }
     }
+    diff.removed = current
+        .iter()
+        .filter(|item| !incoming_ids.contains(id_fn(item)))
+        .map(&label_fn)
+        .collect();
+    diff
 }
 
 /// Diff two sets of join rows, each read as its `(owner, backend)` pair.
@@ -279,12 +271,39 @@ const USER_OBSERVED_FIELDS: &[&str] = &["last_login_at"];
 /// never be what lands.
 const REDACTED: &str = crate::export::REDACTED;
 
+/// Whether `text` stands in for a secret rather than being one: the
+/// export's [`REDACTED`] or the management API's mask
+/// ([`NotificationConfig::MASKED_SECRET`]).
+fn is_placeholder(text: &str) -> bool {
+    text == REDACTED || text == NotificationConfig::MASKED_SECRET
+}
+
+/// Whether an import would change a secret, decided without comparing
+/// its value: comparing would tell whoever reads the preview whether a
+/// value they guessed is the one stored. A secret the file sets is a
+/// change unless it is a placeholder; one the file leaves out or empty
+/// is a change when one is stored, since the import clears it. That a
+/// secret is set is no secret: the settings and notification reads
+/// answer a placeholder in its place.
+fn secret_changed(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
+    match secret_set(incoming) {
+        Some(text) => !is_placeholder(text),
+        None => secret_set(stored).is_some(),
+    }
+}
+
+/// The secret `value` holds, `None` when it holds none (absent, `null`
+/// or empty).
+fn secret_set(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.is_empty())
+}
+
 /// The settings diff: every key of the serialised document whose value
-/// differs. A secret ([`GlobalSettings::SECRET_FIELDS`]) is compared
-/// but its value is never rendered.
+/// differs. A secret ([`GlobalSettings::SECRET_FIELDS`]) is never
+/// compared ([`secret_changed`]) and its value never rendered.
 fn diff_settings(current: &GlobalSettings, incoming: &GlobalSettings) -> SettingsDiff {
     let (current, incoming) = (as_value(current), as_value(incoming));
-    let changes = changed_keys(&current, &incoming, &[])
+    let changes = changed_keys(&current, &incoming, &[], &GlobalSettings::SECRET_FIELDS)
         .into_iter()
         .map(|key| {
             let secret = GlobalSettings::SECRET_FIELDS.contains(&key.as_str());
@@ -320,11 +339,13 @@ fn as_value<T: Serialize>(item: &T) -> serde_json::Value {
 
 /// The top-level keys of two serialised documents whose values differ,
 /// in the incoming document's order, leaving out [`TIMESTAMP_FIELDS`]
-/// and `ignored`.
+/// and `ignored`. A key among `secrets` is weighed by [`secret_changed`],
+/// never by its value.
 fn changed_keys(
     current: &serde_json::Value,
     incoming: &serde_json::Value,
     ignored: &[&str],
+    secrets: &[&str],
 ) -> Vec<String> {
     let empty = serde_json::Map::new();
     let current = current.as_object().unwrap_or(&empty);
@@ -336,10 +357,15 @@ fn changed_keys(
         .filter(|key| !TIMESTAMP_FIELDS.contains(&key.as_str()))
         .filter(|key| !ignored.contains(&key.as_str()))
         .filter(|key| {
-            !same(
+            let (stored, incoming) = (
                 current.get(*key).unwrap_or(&null),
                 incoming.get(*key).unwrap_or(&null),
-            )
+            );
+            if secrets.contains(&key.as_str()) {
+                secret_changed(stored, incoming)
+            } else {
+                !same(stored, incoming)
+            }
         })
         .cloned()
         .collect()
@@ -366,7 +392,7 @@ fn same(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
 /// Whether an import would leave `stored` as `incoming`: every
 /// serialised field compared but the timestamps and `ignored`.
 fn unchanged<T: Serialize>(stored: &T, incoming: &T, ignored: &[&str]) -> bool {
-    changed_keys(&as_value(stored), &as_value(incoming), ignored).is_empty()
+    changed_keys(&as_value(stored), &as_value(incoming), ignored, &[]).is_empty()
 }
 
 /// `route` with its names as the store keeps them, so a spelling it
@@ -378,17 +404,33 @@ fn with_canonical_names(route: &Route) -> Route {
 }
 
 /// [`unchanged`] for a notification channel, its JSON `config` compared
-/// as the document it holds, so the secrets the export redacts inside
-/// it read as unchanged.
+/// as the document it holds, and the secrets in it
+/// ([`NotificationChannel::secret_fields`]) weighed by
+/// [`secret_changed`], never by their values. A `config` that is not
+/// JSON is reported changed: compared as text, it would be compared
+/// with the secrets in it.
 fn notification_unchanged(stored: &NotificationConfig, incoming: &NotificationConfig) -> bool {
-    let document = |config: &NotificationConfig| {
-        let mut value = as_value(config);
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&config.config) {
-            value["config"] = parsed;
-        }
-        value
+    let config_of = |config: &NotificationConfig| {
+        serde_json::from_str::<serde_json::Value>(&config.config)
+            .ok()
+            .filter(serde_json::Value::is_object)
     };
-    changed_keys(&document(stored), &document(incoming), &[]).is_empty()
+    let (Some(stored_config), Some(incoming_config)) = (config_of(stored), config_of(incoming))
+    else {
+        return false;
+    };
+    let mut stored_document = as_value(stored);
+    let mut incoming_document = as_value(incoming);
+    stored_document["config"] = stored_config;
+    incoming_document["config"] = incoming_config;
+    changed_keys(&stored_document, &incoming_document, &["config"], &[]).is_empty()
+        && changed_keys(
+            &stored_document["config"],
+            &incoming_document["config"],
+            &[],
+            incoming.channel.secret_fields(),
+        )
+        .is_empty()
 }
 
 #[cfg(test)]
@@ -643,7 +685,7 @@ mod tests {
         for key in document.as_object().expect("an object").keys() {
             let mut incoming = document.clone();
             incoming[key.as_str()] = mutated(&document[key.as_str()]);
-            let changed = changed_keys(document, &incoming, ignored);
+            let changed = changed_keys(document, &incoming, ignored, &[]);
             let excluded =
                 TIMESTAMP_FIELDS.contains(&key.as_str()) || ignored.contains(&key.as_str());
             if excluded {
@@ -693,6 +735,120 @@ mod tests {
         stored.prometheus_scrape_token = Some("live-token".into());
         incoming.prometheus_scrape_token = Some(REDACTED.into());
         assert!(diff_settings(&stored, &incoming).changes.is_empty());
+    }
+
+    /// The settings document with `field` set to `value`.
+    fn with_secret(field: &str, value: &str) -> GlobalSettings {
+        let mut document = as_value(&GlobalSettings::default());
+        document[field] = serde_json::json!(value);
+        serde_json::from_value(document).expect("test setup: a settings document")
+    }
+
+    /// No secret setting is ever compared: the stored value sent back
+    /// reads as a change exactly as a wrong guess does, a placeholder
+    /// reads as no change, and a secret the file leaves out reads as
+    /// the clearing it is.
+    #[test]
+    fn the_preview_never_tells_whether_a_guessed_secret_setting_is_the_stored_one() {
+        for field in GlobalSettings::SECRET_FIELDS {
+            let stored = with_secret(field, "live-secret");
+            let keys = |incoming: &GlobalSettings| -> Vec<String> {
+                diff_settings(&stored, incoming)
+                    .changes
+                    .into_iter()
+                    .map(|change| change.key)
+                    .collect()
+            };
+            let right_guess = keys(&with_secret(field, "live-secret"));
+            let wrong_guess = keys(&with_secret(field, "wrong-guess"));
+            assert_eq!(right_guess, vec![field.to_string()], "{field}");
+            assert_eq!(right_guess, wrong_guess, "{field}");
+            for placeholder in [REDACTED, NotificationConfig::MASKED_SECRET] {
+                assert!(
+                    keys(&with_secret(field, placeholder)).is_empty(),
+                    "{field}: {placeholder}"
+                );
+            }
+            assert_eq!(
+                keys(&GlobalSettings::default()),
+                vec![field.to_string()],
+                "{field}: cleared"
+            );
+        }
+        assert!(
+            diff_settings(&GlobalSettings::default(), &GlobalSettings::default())
+                .changes
+                .is_empty()
+        );
+    }
+
+    fn channel(channel: NotificationChannel, config: serde_json::Value) -> NotificationConfig {
+        NotificationConfig {
+            id: "n-1".into(),
+            channel,
+            enabled: true,
+            config: config.to_string(),
+            alert_types: vec!["*".into()],
+        }
+    }
+
+    /// The same for each secret of each channel, while a field holding
+    /// no secret is still compared by value.
+    #[test]
+    fn the_preview_never_tells_whether_a_guessed_channel_secret_is_the_stored_one() {
+        for kind in [
+            NotificationChannel::Email,
+            NotificationChannel::Webhook,
+            NotificationChannel::Slack,
+        ] {
+            for field in kind.secret_fields() {
+                let config = |value: &str| serde_json::json!({ "to": "ops", *field: value });
+                let stored = channel(kind.clone(), config("live-secret"));
+                let same_as = |value: &str| {
+                    notification_unchanged(&stored, &channel(kind.clone(), config(value)))
+                };
+                assert!(!same_as("live-secret"), "{field}: the right guess");
+                assert!(!same_as("wrong-guess"), "{field}: a wrong guess");
+                assert!(same_as(REDACTED), "{field}");
+                assert!(same_as(NotificationConfig::MASKED_SECRET), "{field}");
+                let without = channel(kind.clone(), serde_json::json!({ "to": "ops" }));
+                assert!(
+                    !notification_unchanged(&stored, &without),
+                    "{field}: cleared"
+                );
+                assert!(notification_unchanged(&without, &without.clone()));
+
+                let mut elsewhere = config(REDACTED);
+                elsewhere["to"] = serde_json::json!("other");
+                assert!(
+                    !notification_unchanged(&stored, &channel(kind.clone(), elsewhere)),
+                    "{field}: a field holding no secret is compared"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_listing_no_user_previews_no_user_change() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        store
+            .create_user(
+                &serde_json::from_value(serde_json::json!({
+                    "id": "u-1", "username": "admin", "password_hash": "$argon2id$hash",
+                    "role": "super_admin", "must_change_password": false,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }))
+                .expect("test setup: a user"),
+            )
+            .expect("test setup: user");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(compute_diff(&store, &incoming)
+            .expect("diff")
+            .users
+            .is_empty());
+        incoming.users.clear();
+        assert!(compute_diff(&store, &incoming).expect("diff").is_empty());
     }
 
     #[test]

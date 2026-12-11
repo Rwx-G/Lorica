@@ -2,7 +2,7 @@ import { render, screen, fireEvent } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../lib/auth';
-import { api, type RouteResponse } from '../lib/api';
+import { api, type CertificateResponse, type RouteResponse } from '../lib/api';
 import { clusterStatus } from '../lib/cluster';
 import Routes from './Routes.svelte';
 
@@ -201,5 +201,73 @@ describe('Routes page sort', () => {
     expect(order()).toEqual(['Edit Alpha.example.com/', 'Edit beta.example.com/', 'Edit gamma.example.com/']);
     await fireEvent.click(screen.getByRole('button', { name: /^Route/ }));
     expect(order()).toEqual(['Edit gamma.example.com/', 'Edit beta.example.com/', 'Edit Alpha.example.com/']);
+  });
+});
+
+describe('Routes page rows', () => {
+  it('dims a disabled route and colours its group', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue({
+      data: {
+        routes: [
+          route({ id: 'r-on', hostname: 'on.example.com', group_name: 'infra' }),
+          route({ id: 'r-off', hostname: 'off.example.com', enabled: false }),
+        ],
+      },
+    });
+    render(Routes);
+    const off = (await screen.findByText('off.example.com')).closest('tr') as HTMLElement;
+    const on = screen.getByText('on.example.com').closest('tr') as HTMLElement;
+    expect(off).toHaveClass('row-disabled');
+    expect(on).not.toHaveClass('row-disabled');
+    expect(screen.getByTitle('Group: infra')).toHaveTextContent('infra');
+  });
+
+  it('shows TLS, WAF and maintenance as the shared badges', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue({
+      data: {
+        routes: [
+          route({ certificate_id: 'cert-1', waf_enabled: true, waf_mode: 'blocking', maintenance_mode: true }),
+        ],
+      },
+    });
+    vi.mocked(api.listCertificates).mockResolvedValue({
+      data: { certificates: [{ id: 'cert-1', domain: 'shop.example.com' } as CertificateResponse] },
+    });
+    render(Routes);
+    const tls = await screen.findByTitle('shop.example.com');
+    expect(tls).toHaveTextContent('TLS');
+    expect(tls).toHaveClass('badge', 'badge-green');
+    expect(screen.getByText('Block')).toHaveClass('badge', 'badge-orange');
+    expect(screen.getByText('MAINT')).toHaveClass('badge', 'badge-orange');
+  });
+});
+
+describe('Routes page freshness', () => {
+  it('says when the list was read, and reads it again on demand', async () => {
+    render(Routes);
+    await screen.findByText('shop.example.com');
+    expect(screen.getByText(/^Last update:/)).toHaveAttribute('title', 'Refreshed on demand');
+    expect(api.listRoutes).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await vi.waitFor(() => expect(api.listRoutes).toHaveBeenCalledTimes(2));
+    expect(screen.getByText('shop.example.com')).toBeInTheDocument();
+  });
+});
+
+describe('Routes page search', () => {
+  it('matches the group as well as the hostname', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue({
+      data: {
+        routes: [
+          route({ id: 'r-1', hostname: 'a.example.com', group_name: 'infra' }),
+          route({ id: 'r-2', hostname: 'b.example.com', group_name: 'shop' }),
+        ],
+      },
+    });
+    render(Routes);
+    await screen.findByText('a.example.com');
+    await fireEvent.input(screen.getByLabelText('Search routes'), { target: { value: 'infra' } });
+    expect(screen.getByText('a.example.com')).toBeInTheDocument();
+    expect(screen.queryByText('b.example.com')).toBeNull();
   });
 });

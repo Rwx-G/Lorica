@@ -31,6 +31,7 @@ mod ai_crawlers;
 mod automation_environment;
 mod automation_token;
 mod backends;
+pub use backends::BackendDelete;
 pub mod bot_stash;
 mod capture;
 mod cert_export_acls;

@@ -1862,6 +1862,84 @@ async fn an_if_match_that_does_not_match_is_a_412() {
 
 // ---- Delete (AC #6) ----
 
+/// Point a mirror of the manual route `route_id` at `backend_id`, as an
+/// operator could through the management API.
+async fn mirror_onto(state: &AppState, route_id: &str, backend_id: &str) {
+    let store = state.store.lock().await;
+    let mut route = store
+        .get_route(route_id)
+        .expect("test setup: route read")
+        .expect("test setup: the route exists");
+    route.mirror = Some(
+        serde_json::from_value(serde_json::json!({ "backend_ids": [backend_id] }))
+            .expect("test setup: a mirror block"),
+    );
+    store.update_route(&route).expect("test setup: route write");
+}
+
+/// An environment backend an operator route mirrors to is neither
+/// deleted from under the route by a `PUT` that replaces it nor by the
+/// environment's delete: it is kept, handed to the operator, and the
+/// environment lets go of it.
+#[tokio::test]
+async fn a_backend_an_operator_route_names_outlives_its_environment() {
+    let state = crate::tests::test_state().await.0;
+    seed_wildcard(&state).await;
+    seed_manual_route(&state, "ops", "ops.example.com", &[]).await;
+    let token = writer(&state, "acme-ci").await;
+    let created = put(&state, &token, "pr-42", env_body()).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await["data"].clone();
+    let route_id = created["route_id"].as_str().expect("route id").to_string();
+    let first = created["backend_ids"][0]
+        .as_str()
+        .expect("a backend")
+        .to_string();
+    mirror_onto(&state, "ops", &first).await;
+
+    let replaced = put(&state, &token, "pr-42", env_body()).await;
+    assert_eq!(replaced.status(), StatusCode::OK);
+    let second = body_json(replaced).await["data"]["backend_ids"][0]
+        .as_str()
+        .expect("a backend")
+        .to_string();
+    {
+        let store = state.store.lock().await;
+        let kept = store
+            .get_backend(&first)
+            .expect("backend read")
+            .expect("the mirrored backend is kept");
+        assert_eq!(kept.managed_by, None, "handed to the operator");
+        assert_eq!(
+            store
+                .list_backends_for_route(&route_id)
+                .expect("links read"),
+            vec![second.clone()],
+            "the environment lets go of it"
+        );
+    }
+
+    mirror_onto(&state, "ops", &second).await;
+    let uri = format!("{COLLECTION}/pr-42");
+    assert_eq!(
+        automation(&state, "DELETE", &uri, &token, None, &[])
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let store = state.store.lock().await;
+    assert!(store.get_route(&route_id).expect("route read").is_none());
+    let kept = store
+        .get_backend(&second)
+        .expect("backend read")
+        .expect("the mirrored backend outlives the environment");
+    assert_eq!(kept.managed_by, None);
+    assert!(
+        store.get_backend(&first).expect("backend read").is_some(),
+        "the first one stays the operator's"
+    );
+}
+
 #[tokio::test]
 async fn delete_is_idempotent_and_removes_every_row() {
     let state = crate::tests::test_state().await.0;

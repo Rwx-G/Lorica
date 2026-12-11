@@ -444,6 +444,20 @@ tbody tr:hover td {
   background: var(--color-bg-hover);
 }
 
+/* A list row whose item is configured but switched off. */
+tr.row-disabled td {
+  opacity: 0.7;
+}
+
+/* A list's Enabled column: green when on, muted when off. */
+.enabled-indicator {
+  color: var(--color-text-muted);
+}
+
+.enabled-indicator.on {
+  color: var(--color-green);
+}
+
 .mono {
   font-family: var(--mono);
   font-size: var(--text-base);
@@ -783,6 +797,51 @@ td.col-actions {
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--color-text-muted);
+}
+
+/* ---- Route drawer tabs (components/route-tabs/) ---- */
+
+/* A titled card: a SubsectionHeader above, this body below it. */
+.subsection {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.subsection-body {
+  background: var(--color-bg-card);
+  border: 1px solid var(--color-border);
+  border-top: none;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  padding: var(--space-4) var(--space-4) var(--space-2);
+}
+
+/* A body that hosts a rule editor (canary, header or path rules, response
+   rewrites), which brings no outer padding of its own: without this its
+   inline buttons sit flush against the card's edge. */
+.subsection-body-panel {
+  padding: var(--space-3) 0.875rem var(--space-4);
+}
+
+/* A field set away from its default value. */
+.form-group.modified {
+  border-left: 3px solid var(--color-primary);
+  padding-left: var(--space-3);
+}
+
+/* Marks a field whose value came from an Nginx import. */
+.imported-badge {
+  display: inline-block;
+  padding: 0.0625rem 0.375rem;
+  border-radius: var(--radius-full);
+  font-size: 0.625rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: rgba(59, 130, 246, 0.15);
+  color: var(--color-primary-text);
+  margin-left: 0.375rem;
+  vertical-align: middle;
 }
 
 /* ---- Settings shared styles (used by Settings + sub-components) ---- */

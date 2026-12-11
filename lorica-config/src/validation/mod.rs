@@ -4,5 +4,6 @@
 //! API would refuse. Each refusal is the operator-facing reason, naming
 //! the field.
 
+pub mod references;
 pub mod route;
 pub mod settings;

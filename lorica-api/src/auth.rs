@@ -393,14 +393,11 @@ pub async fn change_password(
     // session_store calls take `self.db.lock()` internally ; doing
     // this AFTER dropping the store guard above avoids the
     // classic lock-ordering deadlock.
-    session_store.remove_all_for_user(&session.user_id).await?;
-    let new_session_id = session_store
-        .create(
-            session.user_id.clone(),
-            session.username.clone(),
-            session.role,
-        )
-        .await;
+    //
+    // The new hash has committed whatever the revocation answers, so the
+    // audit row is written first; a failed revocation is then reported,
+    // and no session is minted beside the ones that survived it.
+    let revoked = session_store.remove_all_for_user(&session.user_id).await;
 
     // Passwords never reach the audit payloads, not even as a hash:
     // before/after stay explicitly None.
@@ -414,6 +411,14 @@ pub async fn change_password(
         None,
     )
     .await;
+    revoked?;
+    let new_session_id = session_store
+        .create(
+            session.user_id.clone(),
+            session.username.clone(),
+            session.role,
+        )
+        .await;
 
     Ok((
         [(http::header::SET_COOKIE, session_cookie(&new_session_id))],

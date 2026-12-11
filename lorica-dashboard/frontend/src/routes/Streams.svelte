@@ -6,6 +6,7 @@
     type CertificateResponse,
     type StreamReadResponse,
     type StreamStatus,
+    type StreamTlsMode,
   } from '../lib/api';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import StreamDrawer from '../components/StreamDrawer.svelte';
@@ -29,6 +30,10 @@
   import { showToast } from '../lib/toast';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
+  import RefreshControl from '../components/RefreshControl.svelte';
+  import { visibleInterval } from '../lib/visible-interval';
+  import GroupPill from '../components/GroupPill.svelte';
+  import { sortedByKey, type SortKey } from '../lib/sort';
 
   /** As on the System page: the live counters move every 5 s. */
   const REFRESH_MS = 5000;
@@ -39,10 +44,13 @@
   // The previous reading of each stream, for the rates; not rendered.
   let lastSamples: Record<string, CounterSample> = {};
   let drainTimeoutS: number | null = $state(null);
-  let error = $state('');
+  /** Why the stream list could not be read, if it could not. */
+  let loadError = $state('');
   /** Why the bind states and counters could not be read, if they could not. */
   let statusError = $state('');
   let loading = $state(true);
+  /** When the bind states and counters on screen were read. */
+  let lastRefresh: Date | null = $state(null);
 
   let searchQuery = $state('');
   let groupFilter = $state('');
@@ -50,6 +58,9 @@
   let sortDirection: 'asc' | 'desc' = $state('asc');
 
   let deleting: StreamReadResponse | null = $state(null);
+  // Disabling drains every connection the stream holds, so it is
+  // confirmed; enabling only binds, so it is not.
+  let disabling: StreamReadResponse | null = $state(null);
 
   // The drawer: the backends and certificates it links are read when it opens.
   let showDrawer = $state(false);
@@ -76,10 +87,10 @@
   async function loadStreams() {
     const res = await api.listStreams();
     if (res.error) {
-      error = res.error.message;
+      loadError = res.error.message;
     } else if (res.data) {
       streams = res.data.streams;
-      error = '';
+      loadError = '';
     }
     loading = false;
   }
@@ -93,6 +104,7 @@
       return;
     }
     statusError = '';
+    lastRefresh = new Date();
     const now = Date.now();
     const nextStatuses: Record<string, StreamStatus> = {};
     const nextRates: Record<string, StreamRates> = {};
@@ -122,14 +134,22 @@
   onMount(() => {
     void reload();
     void loadDrainTimeout();
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void loadStatus();
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    return visibleInterval(() => void loadStatus(), REFRESH_MS);
   });
 
-  async function toggleEnabled(stream: StreamReadResponse) {
+  function requestToggle(stream: StreamReadResponse) {
     if (togglingId === stream.id) return;
+    if (stream.enabled) disabling = stream;
+    else void applyEnabled(stream);
+  }
+
+  async function confirmDisable() {
+    const target = disabling;
+    disabling = null;
+    if (target) await applyEnabled(target);
+  }
+
+  async function applyEnabled(stream: StreamReadResponse) {
     togglingId = stream.id;
     const res = await api.updateStream(stream.id, { enabled: !stream.enabled });
     togglingId = null;
@@ -146,8 +166,9 @@
     deleting = null;
     if (!target) return;
     const res = await api.deleteStream(target.id);
+    // A toast, not the page banner, which reports the list's own read.
     if (res.error) {
-      error = res.error.message;
+      showToast(`Failed to delete ${target.name}: ${res.error.message}`, 'error');
       return;
     }
     showToast(`Stream ${target.name} deleted`, 'success');
@@ -156,8 +177,15 @@
 
   /** What a delete does to the connections the stream holds (Story 12.2 AC #8). */
   function deleteMessage(stream: StreamReadResponse): string {
-    const drain = drainTimeoutS === null ? 'the drain timeout (Settings)' : `${drainTimeoutS} s`;
-    return `Delete the stream ${stream.name}? Its listening ports close on every node. Established connections drain for ${drain}, then close with the end reason config_removed. This action cannot be undone.`;
+    return `Delete the stream ${stream.name}? Its listening ports close on every node. Established connections drain for ${drainDescription()}, then close with the end reason config_removed. This action cannot be undone.`;
+  }
+
+  function drainDescription(): string {
+    return drainTimeoutS === null ? 'the drain timeout (Settings)' : `${drainTimeoutS} s`;
+  }
+
+  function disableMessage(stream: StreamReadResponse): string {
+    return `Disable the stream ${stream.name}? Its listening ports close on every node and stay reserved. Established connections drain for ${drainDescription()}, then close with the end reason config_removed.`;
   }
 
   function disableHint(stream: StreamReadResponse): string {
@@ -166,15 +194,11 @@
       : 'Enable';
   }
 
-  /** Same pill colour as Routes for the same group name. */
-  function groupHue(name: string): number {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < name.length; i++) {
-      hash = (hash ^ name.charCodeAt(i)) >>> 0;
-      hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-    return hash % 360;
-  }
+  /** The tooltip of a TLS stream's badge in the Protocol column. */
+  const TLS_MODE_HELP: Record<Exclude<StreamTlsMode, 'none'>, string> = {
+    terminate: 'Lorica terminates TLS with a stored certificate',
+    passthrough: 'TLS passes through untouched, routed on the SNI the client sends',
+  };
 
   function endpointOf(s: StreamReadResponse): string {
     return streamEndpoint(s.listen_address, s.port_first, s.port_last);
@@ -185,11 +209,15 @@
     return unit === 'bytes' ? `${formatBytes(value)}/s` : `${value.toFixed(1)}/s`;
   }
 
-  const SORT_KEYS: Record<string, (s: StreamReadResponse) => string | number> = {
+  /** What each sortable column orders the streams by. */
+  const SORT_KEYS: Partial<Record<string, (s: StreamReadResponse) => SortKey>> = {
     name: (s) => s.name,
     protocol: (s) => s.protocol,
     endpoint: (s) => endpointOf(s),
-    backends: (s) => streamBackendCounts(s).primaries + streamBackendCounts(s).backups,
+    backends: (s) => {
+      const counts = streamBackendCounts(s);
+      return counts.primaries + counts.backups;
+    },
     bind: (s) => bindSummary(statuses[s.id] ?? null)?.state ?? '',
     traffic: (s) => statuses[s.id]?.counters?.active ?? -1,
     enabled: (s) => (s.enabled ? 1 : 0),
@@ -218,21 +246,14 @@
         (s) =>
           s.name.toLowerCase().includes(q) ||
           s.group_name.toLowerCase().includes(q) ||
-          endpointOf(s).toLowerCase().includes(q),
+          endpointOf(s).toLowerCase().includes(q) ||
+          s.id.toLowerCase().includes(q),
       );
     }
     if (groupFilter === '_none') result = result.filter((s) => !s.group_name);
     else if (groupFilter) result = result.filter((s) => s.group_name === groupFilter);
-    const key = SORT_KEYS[sortColumn];
-    if (key) {
-      result = [...result].sort((a, b) => {
-        const va = key(a);
-        const vb = key(b);
-        if (va < vb) return sortDirection === 'asc' ? -1 : 1;
-        if (va > vb) return sortDirection === 'asc' ? 1 : -1;
-        return 0;
-      });
-    }
+    const keyOf = SORT_KEYS[sortColumn];
+    if (keyOf) result = sortedByKey(result, keyOf, sortDirection);
     return result;
   });
 
@@ -250,9 +271,12 @@
 <div class="streams-page">
   <div class="page-header">
     <h1>Streams</h1>
-    {#if $canWrite}
-      <button class="btn btn-primary" onclick={() => void openDrawer(null)}>+ New Stream</button>
-    {/if}
+    <div class="header-actions">
+      <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void reload()} />
+      {#if $canWrite}
+        <button class="btn btn-primary" onclick={() => void openDrawer(null)}>+ New Stream</button>
+      {/if}
+    </div>
   </div>
 
   {#if $nodeRole === 'control_plane'}
@@ -263,8 +287,8 @@
     </p>
   {/if}
 
-  {#if error}
-    <div class="error-banner" role="alert">{error}</div>
+  {#if loadError}
+    <div class="error-banner" role="alert">Could not read the streams: {loadError}</div>
   {/if}
   {#if statusError}
     <div class="error-banner" role="alert">
@@ -275,6 +299,8 @@
 
   {#if loading}
     <p class="loading">Loading streams...</p>
+  {:else if streams.length === 0 && loadError}
+    <!-- The banner above says why; "no streams" would be a claim. -->
   {:else if streams.length === 0}
     <div class="empty-state">
       <p>No streams configured yet. A stream forwards TCP connections or UDP datagrams from a listening port to its backends.</p>
@@ -288,7 +314,7 @@
         type="text"
         class="search-input"
         bind:value={searchQuery}
-        placeholder="Search by name, group or endpoint..."
+        placeholder="Search by name, group, endpoint or stream id..."
         aria-label="Search streams"
       />
       {#if availableGroups.length > 0}
@@ -322,7 +348,7 @@
               <td class="name">
                 {stream.name}
                 {#if stream.group_name}
-                  <span class="group-pill" style="--pill-hue: {groupHue(stream.group_name)}" title="Group: {stream.group_name}">{stream.group_name}</span>
+                  <GroupPill name={stream.group_name} />
                 {/if}
                 <div class="badges">
                   {#each streamBadges(stream, status) as b (b.kind)}
@@ -330,7 +356,12 @@
                   {/each}
                 </div>
               </td>
-              <td>{stream.protocol.toUpperCase()}{stream.tls_mode !== 'none' ? ` / TLS ${stream.tls_mode}` : ''}</td>
+              <td>
+                <span>{stream.protocol.toUpperCase()}</span>
+                {#if stream.tls_mode !== 'none'}
+                  <span class="badge badge-green" title={TLS_MODE_HELP[stream.tls_mode]}>TLS {stream.tls_mode}</span>
+                {/if}
+              </td>
               <td class="mono">{endpointOf(stream)}</td>
               <td>
                 {#if counts.primaries + counts.backups === 0}
@@ -356,9 +387,9 @@
                   {@const dropped = reasonTotals(counters.datagrams_dropped)}
                   <div>{counters.active} active{counters.pending > 0 ? `, ${counters.pending} pending` : ''}</div>
                   <div class="text-muted">
-                    {perSecond(rates[stream.id]?.accepted_per_s, 'count')} new,
-                    up {perSecond(rates[stream.id]?.upload_bytes_per_s, 'bytes')},
-                    down {perSecond(rates[stream.id]?.download_bytes_per_s, 'bytes')}
+                    <span>{perSecond(rates[stream.id]?.accepted_per_s, 'count')} new</span>,
+                    <span>up {perSecond(rates[stream.id]?.upload_bytes_per_s, 'bytes')}</span>,
+                    <span>down {perSecond(rates[stream.id]?.download_bytes_per_s, 'bytes')}</span>
                   </div>
                   <div class="text-muted outcomes">
                     <span title={refused.detail || 'Nothing refused'}>{refused.total} refused</span>,
@@ -395,7 +426,7 @@
                       title={disableHint(stream)}
                       aria-label="{stream.enabled ? 'Disable' : 'Enable'} {stream.name}"
                       disabled={togglingId === stream.id}
-                      onclick={() => void toggleEnabled(stream)}
+                      onclick={() => requestToggle(stream)}
                     >
                       <Icon name="power" />
                     </button>
@@ -423,6 +454,17 @@
   onclose={() => { showDrawer = false; editing = null; }}
 />
 
+{#if disabling}
+  <ConfirmDialog
+    title="Disable Stream"
+    message={disableMessage(disabling)}
+    confirmLabel="Disable"
+    confirmStyle="warning"
+    onconfirm={() => void confirmDisable()}
+    oncancel={() => (disabling = null)}
+  />
+{/if}
+
 {#if deleting}
   <ConfirmDialog
     title="Delete Stream"
@@ -432,32 +474,16 @@
   />
 {/if}
 
-<script lang="ts" module>
-  // The logs and SLA icons are the navigation's own, so a row's link
-  // shows the page it leads to.
-</script>
-
 <style>
   .streams-page { max-width: none; }
   .fleet-note { margin: 0 0 var(--space-4); font-size: var(--text-sm); }
   .name { font-weight: 600; color: var(--color-text-heading); }
   .badges { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); font-weight: 400; }
   .badges .badge { cursor: help; font-size: var(--text-xs); }
-  .group-pill {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    margin-left: var(--space-2);
-    border-radius: var(--radius-full, 9999px);
-    background: hsl(var(--pill-hue) 55% 35% / 0.18);
-    color: hsl(var(--pill-hue) 60% 45%);
-    border: 1px solid hsl(var(--pill-hue) 55% 35% / 0.35);
-    font-size: var(--text-xs);
-    font-weight: 600;
-  }
   .failure { font-size: var(--text-xs); color: var(--color-red-text); margin-top: var(--space-1); cursor: help; }
-  .traffic { font-size: var(--text-sm); white-space: nowrap; }
+  /* The line breaks between figures, never inside one ("1.2 KB/s"), so
+     the column takes the width the table has instead of widening it. */
+  .traffic { font-size: var(--text-sm); }
+  .traffic span { white-space: nowrap; }
   .outcomes span { cursor: help; }
-  .enabled-indicator { color: var(--color-text-muted); }
-  .enabled-indicator.on { color: var(--color-green); }
-  tr.row-disabled td { opacity: 0.7; }
 </style>
