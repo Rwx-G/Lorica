@@ -11,13 +11,19 @@
 //!
 //! Design notes:
 //!
-//! - **Linux-only**: `chown`/`chmod` rely on `std::os::unix::fs::*`.
-//!   Lorica has been Linux-only since v1.0 per the project README.
-//! - **Atomic writes**: every file is staged with a `.tmp` suffix and
-//!   `fs::rename`'d into place on success. If `rename` hits `EXDEV`
-//!   (the tmp and target are on different mounts), we fall back to
-//!   `copy + fsync + rename` so the export still lands atomically on
-//!   the destination filesystem.
+//! - **Linux-only**: the writer works on file descriptors through
+//!   `openat` / `renameat` / `fchmod` / `fchown`. Lorica has been
+//!   Linux-only since v1.0 per the project README.
+//! - **Atomic writes**: every file is staged with a `.tmp` suffix in
+//!   its own directory and `renameat`'d into place on success, so a
+//!   reader sees the old file or the new one, never a partial one.
+//! - **No symlink is ever followed**: a per-host directory belongs to
+//!   the uid its pattern names, so that uid can plant links in it.
+//!   The export root and each per-host directory are opened with
+//!   `O_NOFOLLOW` and refused when they are not real directories,
+//!   every file operation resolves relative to those descriptors, the
+//!   staging file is created with `O_EXCL | O_NOFOLLOW`, and modes and
+//!   owners are applied to open descriptors, never to paths.
 //! - **Fail-soft**: any error writing to the export directory emits a
 //!   `tracing::warn!` but never propagates up to the ACME renewal
 //!   handler. The cert is still in the DB; a missing disk copy is an
@@ -35,7 +41,13 @@
 
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+use nix::errno::Errno;
+use nix::fcntl::{openat, renameat, OFlag};
+use nix::sys::stat::{mkdirat, Mode};
+use nix::unistd::{unlinkat, UnlinkatFlags};
 
 use lorica_config::models::{
     resolve_cert_export_acl, CertExportAcl, Certificate, CertificateSource, GlobalSettings,
@@ -43,11 +55,6 @@ use lorica_config::models::{
 
 /// The file a certificate's private key is exported to.
 const PRIVKEY_FILE: &str = "privkey.pem";
-
-#[cfg(unix)]
-use nix::unistd::{chown, Gid, Uid};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 /// Outcome of a single export attempt. All arms are non-fatal;
 /// the caller logs and moves on.
@@ -133,77 +140,141 @@ fn sanitize_hostname(hostname: &str) -> Option<String> {
     Some(out)
 }
 
-/// Apply Unix owner/group/mode to a path. On a best-effort basis:
-/// returns `Ok(false)` if the process does not have the required
-/// capability so the caller can flag the export as
-/// `PermissionsSkipped` rather than failing hard.
-#[cfg(unix)]
+/// Apply Unix owner/group/mode to an open file or directory. On a
+/// best-effort basis: returns `Ok(false)` if the process does not have
+/// the capability to chown, so the caller can flag the export as
+/// `PermissionsSkipped` rather than failing hard. Working on the
+/// descriptor rather than a path is what keeps a symlink swapped in
+/// after the open from redirecting the chmod or the chown.
 fn apply_permissions(
-    path: &Path,
+    file: &File,
     uid: Option<u32>,
     gid: Option<u32>,
     mode: u32,
 ) -> std::io::Result<bool> {
     // chmod first - it works without CAP_CHOWN.
-    let perms = fs::Permissions::from_mode(mode);
-    fs::set_permissions(path, perms)?;
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
 
-    // chown is best-effort: without CAP_CHOWN it returns EPERM. We
-    // translate that to `Ok(false)` so the exporter can record a
-    // PermissionsSkipped outcome. Using `nix::unistd::chown` keeps
-    // the call in safe Rust per the crate-wide `deny(unsafe_code)`.
+    // Without CAP_CHOWN, or under the shipped unit's seccomp rule for
+    // the chown family, fchown returns EPERM.
     if uid.is_some() || gid.is_some() {
-        let nu = uid.map(Uid::from_raw);
-        let ng = gid.map(Gid::from_raw);
-        match chown(path, nu, ng) {
+        match fchown(file, uid, gid) {
             Ok(()) => {}
-            Err(nix::errno::Errno::EPERM) => return Ok(false),
-            Err(e) => {
-                return Err(std::io::Error::from_raw_os_error(e as i32));
-            }
+            Err(e) if e.raw_os_error() == Some(Errno::EPERM as i32) => return Ok(false),
+            Err(e) => return Err(e),
         }
     }
     Ok(true)
 }
 
-#[cfg(not(unix))]
-fn apply_permissions(
-    _path: &Path,
-    _uid: Option<u32>,
-    _gid: Option<u32>,
-    _mode: u32,
-) -> std::io::Result<bool> {
-    // Lorica is Linux-only (CLAUDE.md); the non-unix branch exists so
-    // rust-analyzer keeps working on Windows during development.
-    Ok(false)
+/// Apply permissions to `file`, recording a skipped chown in
+/// `any_perm_skipped` and logging any other failure against `path`.
+fn settle_permissions(
+    file: &File,
+    path: &Path,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: u32,
+    any_perm_skipped: &mut bool,
+) {
+    match apply_permissions(file, uid, gid, mode) {
+        Ok(true) => {}
+        Ok(false) => *any_perm_skipped = true,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cert export: chmod failed");
+        }
+    }
 }
 
-/// Stage `content` to `<target>.tmp`, fsync it, then atomic-rename
-/// to `target`. If rename hits `EXDEV` (target on a different mount
-/// than the parent dir's tmp) we fall back to a plain copy + rename
-/// on the target filesystem so the atomicity guarantee still holds
-/// relative to readers of the final path.
-fn write_atomic(target: &Path, content: &[u8]) -> Result<(), ExportError> {
-    let tmp = target.with_extension("tmp");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(content)?;
-        f.flush()?;
-        f.sync_all()?;
+fn errno_error(e: Errno) -> ExportError {
+    std::io::Error::from(e).into()
+}
+
+/// Map the error of an `O_DIRECTORY | O_NOFOLLOW` open: a symlink
+/// (`ELOOP`) or a non-directory (`ENOTDIR`) at `path` is a refusal
+/// worded as such, anything else stays the I/O error it is.
+fn refuse_unless_real_directory(path: &Path, e: std::io::Error) -> ExportError {
+    let not_a_real_directory = [Errno::ELOOP, Errno::ENOTDIR]
+        .iter()
+        .any(|n| e.raw_os_error() == Some(*n as i32));
+    if not_a_real_directory {
+        ExportError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to export into {}: not a real directory (a symlink is never followed)",
+                path.display()
+            ),
+        ))
+    } else {
+        e.into()
     }
-    match fs::rename(&tmp, target) {
-        Ok(()) => Ok(()),
-        // EXDEV = 18 on Linux. Cross-device link: the tmp file and the
-        // final target are on different mounts.
-        Err(e) if e.raw_os_error() == Some(18) => {
-            // Cross-device fallback.
-            let _ = fs::remove_file(target); // best-effort
-            fs::copy(&tmp, target)?;
-            fs::remove_file(&tmp)?;
-            Ok(())
-        }
-        Err(e) => Err(e.into()),
+}
+
+/// Open the export root, refusing it when it is a symlink or not a
+/// directory.
+fn open_export_root(root: &Path) -> Result<File, ExportError> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
+        .open(root)
+        .map_err(|e| refuse_unless_real_directory(root, e))
+}
+
+/// Create `<root>/<name>` if missing and open it, refusing an entry
+/// that is a symlink or not a directory. Both steps resolve `name`
+/// against the root's descriptor, so a root replaced after it was
+/// opened is not followed either. The directory is created owner-only;
+/// its configured mode is applied through the returned descriptor.
+fn open_host_dir(root: &File, name: &str, host_dir: &Path) -> Result<File, ExportError> {
+    match mkdirat(root, name, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(e) => return Err(errno_error(e)),
     }
+    openat(
+        root,
+        name,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|e| refuse_unless_real_directory(host_dir, e.into()))
+}
+
+/// Stage `content` to `<name>.tmp` inside `dir`, give it its final mode
+/// and owner through the open descriptor, fsync it, then rename it over
+/// `name`. Whoever owns `dir` can plant a symlink at the staging name:
+/// it is unlinked (the link itself, never its target), the staging file
+/// is created with `O_EXCL | O_NOFOLLOW`, so a link that reappears
+/// between the two fails the create instead of being written through,
+/// and `renameat` replaces a link at `name` rather than following it.
+/// Before it, a planted `privkey.tmp` link made the export write the
+/// key into its target and chown that target to the directory's owner.
+fn write_atomic(
+    dir: &File,
+    dir_path: &Path,
+    name: &str,
+    content: &[u8],
+    (uid, gid, mode): (Option<u32>, Option<u32>, u32),
+    any_perm_skipped: &mut bool,
+) -> Result<(), ExportError> {
+    let tmp = Path::new(name).with_extension("tmp");
+    match unlinkat(dir, &tmp, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => {}
+        Err(e) => return Err(errno_error(e)),
+    }
+    let fd = openat(
+        dir,
+        &tmp,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .map_err(errno_error)?;
+    let mut f = File::from(fd);
+    f.write_all(content)?;
+    settle_permissions(&f, &dir_path.join(name), uid, gid, mode, any_perm_skipped);
+    f.sync_all()?;
+    drop(f);
+    renameat(dir, &tmp, dir, name).map_err(errno_error)
 }
 
 /// Search (traverse) permission for "other", the only bit the root adds
@@ -307,36 +378,35 @@ pub fn export_certificate(
         "cert export: ACL matched"
     );
 
-    fs::create_dir_all(&host_dir)?;
+    // The root is the operator's own path, so the components above it
+    // are trusted and created as needed; the root itself and everything
+    // under it are not, and are opened without following symlinks.
+    fs::create_dir_all(&root)?;
+    let root_dir = open_export_root(&root)?;
+    let host = open_host_dir(&root_dir, &subdir_name, &host_dir)?;
+
     // The root is shared by every certificate, so it takes the global
     // owner and group only. Giving it the matched pattern's owner made
     // it follow whichever certificate was exported last, which locked
     // the other patterns' readers out of it and could hand a reader
     // write access to every other certificate's directory.
     let mut any_perm_skipped = false;
-    let permissions = [
-        (
-            &root,
-            settings.cert_export_owner_uid,
-            settings.cert_export_group_gid,
-            root_dir_mode(settings, acls),
-        ),
-        (
-            &host_dir,
-            effective_uid,
-            effective_gid,
-            settings.cert_export_dir_mode,
-        ),
-    ];
-    for (d, uid, gid, mode) in permissions {
-        match apply_permissions(d, uid, gid, mode) {
-            Ok(true) => {}
-            Ok(false) => any_perm_skipped = true,
-            Err(e) => {
-                tracing::warn!(path = %d.display(), error = %e, "cert export: chmod failed");
-            }
-        }
-    }
+    settle_permissions(
+        &root_dir,
+        &root,
+        settings.cert_export_owner_uid,
+        settings.cert_export_group_gid,
+        root_dir_mode(settings, acls),
+        &mut any_perm_skipped,
+    );
+    settle_permissions(
+        &host,
+        &host_dir,
+        effective_uid,
+        effective_gid,
+        settings.cert_export_dir_mode,
+        &mut any_perm_skipped,
+    );
 
     // Build the four derived PEM blobs. `fullchain` = leaf + any
     // extra chain bytes already stored in `cert_pem`; the store
@@ -354,10 +424,9 @@ pub fn export_certificate(
     // renewed certificate beside it.
     let exports_key: bool = cert.source() != CertificateSource::Adcs;
     if !exports_key {
-        match fs::remove_file(host_dir.join(PRIVKEY_FILE)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        match unlinkat(&host, PRIVKEY_FILE, UnlinkatFlags::NoRemoveDir) {
+            Ok(()) | Err(Errno::ENOENT) => {}
+            Err(e) => return Err(errno_error(e)),
         }
     }
     let mut files: Vec<(&str, &String)> = vec![
@@ -370,20 +439,14 @@ pub fn export_certificate(
     }
 
     for (name, content) in files {
-        let target = host_dir.join(name);
-        write_atomic(&target, content.as_bytes())?;
-        match apply_permissions(
-            &target,
-            effective_uid,
-            effective_gid,
-            settings.cert_export_file_mode,
-        ) {
-            Ok(true) => {}
-            Ok(false) => any_perm_skipped = true,
-            Err(e) => {
-                tracing::warn!(path = %target.display(), error = %e, "cert export: chmod failed");
-            }
-        }
+        write_atomic(
+            &host,
+            &host_dir,
+            name,
+            content.as_bytes(),
+            (effective_uid, effective_gid, settings.cert_export_file_mode),
+            &mut any_perm_skipped,
+        )?;
     }
 
     if any_perm_skipped {
@@ -1134,6 +1197,106 @@ mod tests {
                 "{host} key"
             );
         }
+    }
+
+    fn catchall_settings(root: &Path) -> GlobalSettings {
+        GlobalSettings {
+            cert_export_enabled: true,
+            cert_export_dir: Some(root.to_string_lossy().into_owned()),
+            cert_export_file_mode: 0o640,
+            ..GlobalSettings::default()
+        }
+    }
+
+    /// A staging-name symlink planted in a per-host directory (which the
+    /// pattern's uid owns) is replaced, never written through: its
+    /// target keeps its content and mode, and the key lands in a regular
+    /// file with the configured mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_staging_symlink_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("test setup");
+        let outside = tempfile::tempdir().expect("test setup");
+        let settings = catchall_settings(tmp.path());
+        let acls = vec![catchall_acl("acl-all")];
+        let pem = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n";
+        let host = "victim.example.com";
+        export_certificate(&settings, &acls, &dummy_cert(host, pem, "old-key")).expect("export");
+
+        let target = outside.path().join("lorica.db");
+        fs::write(&target, b"database bytes").expect("test setup");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("test setup");
+        let host_dir = tmp.path().join(host);
+        symlink(&target, host_dir.join("privkey.tmp")).expect("plant link");
+
+        export_certificate(&settings, &acls, &dummy_cert(host, pem, "new-key")).expect("export");
+
+        assert_eq!(fs::read(&target).expect("read target"), b"database bytes");
+        assert_eq!(mode_of(&target), 0o600, "the link target was chmod'ed");
+        let key = host_dir.join(PRIVKEY_FILE);
+        let md = fs::symlink_metadata(&key).expect("stat key");
+        assert!(md.file_type().is_file(), "the key must be a regular file");
+        assert_eq!(fs::read_to_string(&key).expect("read key"), "new-key");
+        assert_eq!(mode_of(&key), 0o640);
+        assert!(
+            fs::symlink_metadata(host_dir.join("privkey.tmp")).is_err(),
+            "no staging entry is left behind"
+        );
+    }
+
+    /// A per-host directory replaced by a symlink is refused: nothing is
+    /// written through it and its target's mode is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_directory_that_is_a_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("test setup");
+        let outside = tempfile::tempdir().expect("test setup");
+        fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o700)).expect("test setup");
+        let host = "victim.example.com";
+        let link = tmp.path().join(host);
+        symlink(outside.path(), &link).expect("plant link");
+
+        let pem = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n";
+        let err = export_certificate(
+            &catchall_settings(tmp.path()),
+            &[catchall_acl("acl-all")],
+            &dummy_cert(host, pem, "k"),
+        )
+        .expect_err("a symlinked host directory must be refused");
+        assert!(err.to_string().contains("not a real directory"), "{err}");
+        assert_eq!(
+            fs::read_dir(outside.path()).expect("list").count(),
+            0,
+            "nothing may be written through the link"
+        );
+        assert_eq!(mode_of(outside.path()), 0o700);
+        assert!(fs::symlink_metadata(&link)
+            .expect("stat link")
+            .file_type()
+            .is_symlink());
+    }
+
+    /// An export root that is a symlink is refused the same way.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_root_that_is_a_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir().expect("test setup");
+        let outside = tempfile::tempdir().expect("test setup");
+        let root = parent.path().join("exported-certs");
+        symlink(outside.path(), &root).expect("plant link");
+
+        let pem = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n";
+        let err = export_certificate(
+            &catchall_settings(&root),
+            &[catchall_acl("acl-all")],
+            &dummy_cert("a.example.com", pem, "k"),
+        )
+        .expect_err("a symlinked root must be refused");
+        assert!(err.to_string().contains("not a real directory"), "{err}");
+        assert_eq!(fs::read_dir(outside.path()).expect("list").count(), 0);
     }
 
     #[test]
