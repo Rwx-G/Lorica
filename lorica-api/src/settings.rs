@@ -34,6 +34,10 @@ use lorica_config::validation::settings::{SettingBound, SETTING_BOUNDS};
 /// bounds from the shared constants; defaults from
 /// [`GlobalSettings::default`].
 ///
+/// `ip_blocklist_source_url` is published as a `string` whose
+/// `default` is the source an unset value fetches, with its
+/// `max_length` and the `schemes` it may use.
+///
 /// Two more keys describe the document rather than a field:
 /// [`BUILTIN_SECURITY_PRESETS_KEY`], the built-in presets with their
 /// headers, and [`NODE_LOCAL_FIELDS_KEY`], the settings that never
@@ -85,6 +89,12 @@ pub fn settings_schema() -> serde_json::Value {
             "type": "enum",
             "choices": SYSLOG_TRANSPORT_CHOICES,
             "default": d.syslog_transport,
+        },
+        "ip_blocklist_source_url": {
+            "type": "string",
+            "default": d.ip_blocklist_source(),
+            "max_length": IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
+            "schemes": IP_BLOCKLIST_SOURCE_SCHEMES,
         },
     });
     if let Some(fields) = schema.as_object_mut() {
@@ -476,6 +486,17 @@ pub struct UpdateSettingsRequest {
     /// never availability. Per process: under `--workers N` the
     /// effective fleet ceiling is N times this value.
     pub waf_body_scan_max_inflight_bytes: Option<u64>,
+    /// Issue #74. Where the IP blocklist is fetched from: `http` or
+    /// `https`, a host, no credentials. Empty (after trim) returns to the
+    /// built-in feed. Any other scheme, a URL carrying credentials or one
+    /// past the schema's `max_length` is a 400. A change makes every
+    /// process fetch the list from it on the reload it signals, when the
+    /// blocklist is on.
+    pub ip_blocklist_source_url: Option<String>,
+    /// Issue #74. Seconds between two blocklist fetches by one process.
+    /// Bounds: the schema's `ip_blocklist_refresh_interval_s`. Applied on
+    /// the reload the write signals, without a restart.
+    pub ip_blocklist_refresh_interval_s: Option<u32>,
 }
 
 /// Read a field that tells an absent key from a JSON `null`: with
@@ -1025,6 +1046,16 @@ pub(crate) async fn update_settings_as(
             body.otlp_logs_stream_enabled,
             &mut settings.otlp_logs_stream_enabled,
         );
+        apply_ip_blocklist_source_url(
+            body.ip_blocklist_source_url,
+            &mut settings.ip_blocklist_source_url,
+        )?;
+        apply_ranged(
+            body.ip_blocklist_refresh_interval_s,
+            &mut settings.ip_blocklist_refresh_interval_s,
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN..=IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX,
+            "ip_blocklist_refresh_interval_s",
+        )?;
 
         caller_bounds(&before, &settings)?;
         // Cross-field invariants (backlog #48). Per-field bounds are applied
@@ -1513,6 +1544,30 @@ fn apply_otlp_endpoint(value: Option<String>, target: &mut Option<String>) -> Re
              Use https:// in production."
         );
     }
+    *target = Some(trimmed.to_string());
+    Ok(())
+}
+
+/// Assign `ip_blocklist_source_url` when present (issue #74). An empty
+/// (after trim) value clears it, which is the built-in feed; otherwise
+/// it must pass
+/// [`validate_ip_blocklist_source_url`](lorica_config::validation::settings::validate_ip_blocklist_source_url),
+/// the rule the import and a follower's blob check are held to, or the
+/// write is a 400.
+fn apply_ip_blocklist_source_url(
+    value: Option<String>,
+    target: &mut Option<String>,
+) -> Result<(), ApiError> {
+    let Some(source) = value else {
+        return Ok(());
+    };
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        *target = None;
+        return Ok(());
+    }
+    lorica_config::validation::settings::validate_ip_blocklist_source_url(trimmed)
+        .map_err(ApiError::BadRequest)?;
     *target = Some(trimmed.to_string());
     Ok(())
 }
@@ -2966,6 +3021,11 @@ mod tests {
     /// whose redacted hashes the import refuses (a file listing no user
     /// leaves the accounts as they are).
     fn with_setting(exported: &str, key: &str, value: i64) -> String {
+        with_setting_raw(exported, key, &value.to_string())
+    }
+
+    /// [`with_setting`] with the value written as `raw` TOML.
+    fn with_setting_raw(exported: &str, key: &str, raw: &str) -> String {
         let mut file = String::new();
         let mut section = String::new();
         for line in exported.lines() {
@@ -2978,7 +3038,7 @@ mod tests {
                 file.push('\n');
             }
             if line == "[global_settings]" {
-                file.push_str(&format!("{key} = {value}\n"));
+                file.push_str(&format!("{key} = {raw}\n"));
             }
         }
         file
@@ -3106,6 +3166,141 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Write `ip_blocklist_source_url` as `value` on a rate budget of its
+    /// own.
+    async fn put_blocklist_source(
+        state: &crate::server::AppState,
+        sessions: &crate::middleware::auth::SessionStore,
+        admin: &str,
+        value: &str,
+    ) -> axum::response::Response {
+        send(
+            state,
+            sessions,
+            &crate::middleware::rate_limit::RateLimiter::new(),
+            "PUT",
+            "/api/v1/settings",
+            admin,
+            Some(serde_json::json!({ "ip_blocklist_source_url": value })),
+        )
+        .await
+    }
+
+    /// Issue #74: a blocklist source is `http` or `https`, names a host,
+    /// carries no credentials and stays inside its length; anything else
+    /// is a 400 on the dashboard's write and on the import alike, and
+    /// nothing is stored. Empty returns to the built-in feed.
+    #[tokio::test]
+    async fn the_blocklist_source_is_refused_off_http_or_with_credentials_by_put_and_import() {
+        use lorica_config::validation::settings::bounds::{
+            IP_BLOCKLIST_SOURCE_SCHEMES, IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
+        };
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let stored_source = |state: &crate::server::AppState| {
+            let state = state.clone();
+            async move {
+                state
+                    .store
+                    .lock()
+                    .await
+                    .get_global_settings()
+                    .expect("settings")
+                    .ip_blocklist_source_url
+            }
+        };
+
+        for scheme in IP_BLOCKLIST_SOURCE_SCHEMES {
+            let url = format!("{scheme}://mirror.example.com/v4.txt");
+            let answer = put_blocklist_source(&state, &sessions, &admin, &format!(" {url} ")).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{url}");
+            assert_eq!(parse_data(answer).await["ip_blocklist_source_url"], url);
+            assert_eq!(stored_source(&state).await.as_deref(), Some(url.as_str()));
+        }
+        let kept = stored_source(&state).await;
+
+        let too_long = format!(
+            "https://mirror.example.com/{}",
+            "a".repeat(IP_BLOCKLIST_SOURCE_URL_MAX_LEN)
+        );
+        for refused in [
+            "ftp://mirror.example.com/v4.txt",
+            "gopher://mirror.example.com/",
+            "mirror.example.com/v4.txt",
+            "https://user:hunter2@mirror.example.com/v4.txt",
+            "https://user@mirror.example.com/v4.txt",
+            too_long.as_str(),
+        ] {
+            let answer = put_blocklist_source(&state, &sessions, &admin, refused).await;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{refused}");
+            let message = String::from_utf8(
+                axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .expect("body")
+                    .to_vec(),
+            )
+            .expect("utf-8");
+            assert!(message.contains("ip_blocklist_source_url"), "{message}");
+            assert!(
+                !message.contains("hunter2"),
+                "the refusal echoes a credential"
+            );
+            assert_eq!(stored_source(&state).await, kept, "{refused} was stored");
+        }
+
+        let exported =
+            lorica_config::export::export_to_toml(&*state.store.lock().await).expect("export");
+        let imported = send(
+            &state,
+            &sessions,
+            &crate::middleware::rate_limit::RateLimiter::new(),
+            "POST",
+            "/api/v1/config/import",
+            &admin,
+            Some(serde_json::json!({
+                "toml_content": with_setting_raw(
+                    &exported,
+                    "ip_blocklist_source_url",
+                    "\"ftp://mirror.example.com/v4.txt\"",
+                ),
+            })),
+        )
+        .await;
+        assert_eq!(imported.status(), StatusCode::BAD_REQUEST, "import ftp");
+        assert_eq!(stored_source(&state).await, kept, "the import stored it");
+
+        let answer = put_blocklist_source(&state, &sessions, &admin, "  ").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert!(parse_data(answer).await["ip_blocklist_source_url"].is_null());
+        assert_eq!(
+            stored_source(&state).await,
+            None,
+            "empty is the built-in feed"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_schema_publishes_the_blocklist_source_s_default_length_and_schemes() {
+        use lorica_config::validation::settings::bounds::{
+            IP_BLOCKLIST_SOURCE_SCHEMES, IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
+        };
+        let schema = super::settings_schema();
+        let source = &schema["ip_blocklist_source_url"];
+        assert_eq!(source["type"], "string");
+        assert_eq!(
+            source["default"],
+            lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL
+        );
+        assert_eq!(
+            source["max_length"].as_u64(),
+            Some(IP_BLOCKLIST_SOURCE_URL_MAX_LEN as u64)
+        );
+        assert_eq!(
+            source["schemes"],
+            serde_json::json!(IP_BLOCKLIST_SOURCE_SCHEMES)
+        );
     }
 
     #[tokio::test]

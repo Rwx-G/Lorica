@@ -583,20 +583,186 @@ pub async fn delete_custom_rule(
 
 // ---- IP Blocklist endpoints ----
 
+/// The most bytes one blocklist fetch reads, after any content decoding.
+///
+/// Past it the fetch fails as [`BlocklistFetchError::TooLarge`] and the
+/// list in place stays. The default feed weighed about 1.5 MB (about
+/// 107 000 addresses, one per line) on 2026-12-11, so this leaves it ten
+/// times room to grow, which is also about a million addresses at that
+/// density: past that, the set every worker holds a copy of in memory is
+/// no longer a rounding error. A source the operator chose can be
+/// anything, a wrong URL included, and the body used to be read with no
+/// limit at all.
+pub const BLOCKLIST_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// How long one blocklist fetch may take, connection to last byte.
+pub const BLOCKLIST_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Why a blocklist fetch failed, in a closed vocabulary.
+///
+/// What a status, a toggle answer or a refused reload reports of a
+/// failure is [`Self::class`] and [`Self::message`]: neither carries
+/// text from the response, which is never echoed anywhere, so a source
+/// URL pointed somewhere else can at most be fetched blind (issue #74).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlocklistFetchError {
+    /// The source could not be reached: name resolution, connection,
+    /// TLS or the transfer failed.
+    Unreachable,
+    /// The source did not finish answering within
+    /// [`BLOCKLIST_FETCH_TIMEOUT`].
+    Timeout,
+    /// The source answered with this status other than a success.
+    /// Redirects are not followed, so a 3xx lands here too.
+    HttpStatus(u16),
+    /// The body is larger than [`BLOCKLIST_MAX_BYTES`].
+    TooLarge,
+    /// The body holds no IP address.
+    NoAddress,
+    /// This node could not build its HTTP client.
+    Internal,
+}
+
+impl BlocklistFetchError {
+    /// Every class [`Self::class`] answers, for a surface that
+    /// documents the vocabulary.
+    pub const CLASSES: [&'static str; 6] = [
+        "unreachable",
+        "timeout",
+        "http_status",
+        "too_large",
+        "no_address",
+        "internal",
+    ];
+
+    /// The failure's short fixed name, one of [`Self::CLASSES`].
+    pub fn class(self) -> &'static str {
+        match self {
+            BlocklistFetchError::Unreachable => Self::CLASSES[0],
+            BlocklistFetchError::Timeout => Self::CLASSES[1],
+            BlocklistFetchError::HttpStatus(_) => Self::CLASSES[2],
+            BlocklistFetchError::TooLarge => Self::CLASSES[3],
+            BlocklistFetchError::NoAddress => Self::CLASSES[4],
+            BlocklistFetchError::Internal => Self::CLASSES[5],
+        }
+    }
+
+    /// The failure as a sentence an operator reads, built from the class
+    /// and the status code alone.
+    pub fn message(self) -> String {
+        match self {
+            BlocklistFetchError::Unreachable => {
+                "the blocklist source could not be reached".to_string()
+            }
+            BlocklistFetchError::Timeout => format!(
+                "the blocklist source did not answer within {} s",
+                BLOCKLIST_FETCH_TIMEOUT.as_secs()
+            ),
+            BlocklistFetchError::HttpStatus(status) => {
+                format!("the blocklist source answered HTTP {status}")
+            }
+            BlocklistFetchError::TooLarge => format!(
+                "the blocklist source is larger than the {} MiB cap",
+                BLOCKLIST_MAX_BYTES / (1024 * 1024)
+            ),
+            BlocklistFetchError::NoAddress => {
+                "the blocklist source holds no IP address".to_string()
+            }
+            BlocklistFetchError::Internal => {
+                "this node could not build the client that fetches the blocklist".to_string()
+            }
+        }
+    }
+
+    fn from_transfer(error: &reqwest::Error) -> Self {
+        if error.is_timeout() {
+            BlocklistFetchError::Timeout
+        } else {
+            BlocklistFetchError::Unreachable
+        }
+    }
+}
+
+impl std::fmt::Display for BlocklistFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for BlocklistFetchError {}
+
+/// Where a process fetches the IP blocklist from, and how often.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlocklistSource {
+    /// The URL fetched: the stored source, or the built-in feed.
+    pub url: String,
+    /// The wait between two periodic fetches.
+    pub refresh_interval: std::time::Duration,
+}
+
+impl BlocklistSource {
+    /// The source `settings` describe.
+    ///
+    /// The interval is held to its bounds here as well as at every
+    /// writer: a row edited by hand reaches this function unchecked, and
+    /// an interval of 0 would turn the refresh loop into a fetch loop.
+    pub fn from_settings(settings: &lorica_config::models::GlobalSettings) -> Self {
+        use lorica_config::validation::settings::bounds::{
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX, IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN,
+        };
+        let interval_s = settings.ip_blocklist_refresh_interval_s.clamp(
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN,
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX,
+        );
+        Self {
+            url: settings.ip_blocklist_source().to_string(),
+            refresh_interval: std::time::Duration::from_secs(u64::from(interval_s)),
+        }
+    }
+
+    /// The source `store` holds, or the shipped defaults when its
+    /// settings cannot be read, which is logged.
+    pub fn stored(store: &lorica_config::ConfigStore) -> Self {
+        match store.get_global_settings() {
+            Ok(settings) => Self::from_settings(&settings),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "settings unreadable; the IP blocklist uses its default source"
+                );
+                Self::from_settings(&lorica_config::models::GlobalSettings::default())
+            }
+        }
+    }
+}
+
 /// GET /api/v1/waf/blocklist - get IP blocklist status
+///
+/// `source` and `refresh_interval_s` are the stored settings, the
+/// source resolved to `default_source` when none is stored. `enabled`,
+/// `ip_count` and `last_error` describe the copy of the list this
+/// process enforces: `last_error` is the class and the sentence of the
+/// last failed fetch, `null` once a fetch has loaded the list.
 pub async fn get_blocklist_status(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (enabled, count) = if let Some(ref engine) = state.waf_engine {
+    let settings = db_blocking(&state.store, |store| store.get_global_settings()).await?;
+    let (enabled, count, last_error) = if let Some(ref engine) = state.waf_engine {
         let bl = engine.ip_blocklist();
-        (bl.is_enabled(), bl.len())
+        (bl.is_enabled(), bl.len(), bl.last_load_failure())
     } else {
-        (false, 0)
+        (false, 0, None)
     };
     Ok(json_data(serde_json::json!({
         "enabled": enabled,
         "ip_count": count,
-        "source": lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL,
+        "source": settings.ip_blocklist_source(),
+        "default_source": lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL,
+        "refresh_interval_s": settings.ip_blocklist_refresh_interval_s,
+        "last_error": last_error.map(|failure| serde_json::json!({
+            "class": failure.class,
+            "message": failure.message,
+        })),
     })))
 }
 
@@ -609,11 +775,12 @@ pub struct BlocklistToggleRequest {
 
 /// PUT /api/v1/waf/blocklist - enable or disable the IP blocklist
 ///
-/// Turning it on fetches the list into this process at once, so the
-/// answer counts what is now enforced; before, the list stayed empty
-/// until the six-hourly refresh. Each worker fetches its own copy when
-/// the reload this signals reaches it ([`apply_waf_state`]). A failed
-/// fetch leaves the blocklist on, empty, and says why in `load_error`.
+/// Turning it on fetches the list from the stored source into this
+/// process at once, so the answer counts what is now enforced; before,
+/// the list stayed empty until the six-hourly refresh. Each worker
+/// fetches its own copy when the reload this signals reaches it
+/// ([`apply_waf_state`]). A failed fetch leaves the blocklist on, with
+/// the list it had, and says why in `load_error` and `load_error_class`.
 pub async fn toggle_blocklist(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -627,17 +794,20 @@ pub async fn toggle_blocklist(
         .ok_or_else(|| ApiError::BadRequest("WAF engine not initialized".into()))?;
 
     let enabled = body.enabled;
-    db_blocking(&state.store, move |store| {
+    let source = db_blocking(&state.store, move |store| {
         let mut settings = store.get_global_settings()?;
         settings.ip_blocklist_enabled = enabled;
-        store.update_global_settings(&settings)
+        store.update_global_settings(&settings)?;
+        Ok::<_, lorica_config::ConfigError>(settings.ip_blocklist_source().to_string())
     })
     .await?;
 
     let turned_on = enabled && !engine.ip_blocklist().is_enabled();
     engine.ip_blocklist().set_enabled(enabled);
     let load_error = if turned_on {
-        fetch_and_load_blocklist(engine.ip_blocklist()).await.err()
+        fetch_and_load_blocklist(engine.ip_blocklist(), &source)
+            .await
+            .err()
     } else {
         None
     };
@@ -650,8 +820,9 @@ pub async fn toggle_blocklist(
         "enabled": body.enabled,
         "ip_count": count,
     });
-    if let Some(reason) = &load_error {
-        payload["load_error"] = serde_json::Value::String(reason.clone());
+    if let Some(failure) = load_error {
+        payload["load_error"] = serde_json::Value::String(failure.message());
+        payload["load_error_class"] = serde_json::Value::String(failure.class().to_string());
     }
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
@@ -668,16 +839,19 @@ pub async fn toggle_blocklist(
 }
 
 /// What [`apply_waf_state`] changed that its caller has to act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WafStateApplied {
     /// The IP blocklist went from off to on: the list itself is not in
     /// the store and has to be fetched.
     pub blocklist_turned_on: bool,
+    /// The blocklist source the store holds, `None` when its settings
+    /// could not be read.
+    pub blocklist_source: Option<BlocklistSource>,
 }
 
 /// Bring `engine` in line with the WAF state `store` holds: the IP
 /// blocklist's enable flag, the disabled built-in rules and the custom
-/// rules.
+/// rules, and report the blocklist source the store holds.
 ///
 /// Every process that evaluates requests or answers the WAF API calls
 /// it, at start and on every configuration change, so a change written
@@ -689,11 +863,13 @@ pub fn apply_waf_state(
     engine: &lorica_waf::WafEngine,
 ) -> WafStateApplied {
     let mut blocklist_turned_on = false;
+    let mut blocklist_source = None;
     match store.get_global_settings() {
         Ok(settings) => {
             let blocklist = engine.ip_blocklist();
             blocklist_turned_on = settings.ip_blocklist_enabled && !blocklist.is_enabled();
             blocklist.set_enabled(settings.ip_blocklist_enabled);
+            blocklist_source = Some(BlocklistSource::from_settings(&settings));
         }
         Err(e) => tracing::warn!(error = %e, "WAF state: settings unreadable, blocklist flag kept"),
     }
@@ -738,54 +914,104 @@ pub fn apply_waf_state(
     }
     WafStateApplied {
         blocklist_turned_on,
+        blocklist_source,
     }
 }
 
-/// Fetch and load the blocklist from the remote URL.
-/// Shared between the manual reload endpoint and the background task.
+/// Fetch the blocklist from `url` and load it into `blocklist`.
+/// Shared by the toggle and reload endpoints, the reload bundle, the
+/// worker's refetch directive and the background refresh.
+///
+/// The URL is the operator's `ip_blocklist_source_url`, or the built-in
+/// feed. The fetch is fenced so that a URL can only download a list: no
+/// redirect is followed (one to an internal address would let whoever
+/// controls the source pivot into the node's loopback, audit L-7), it
+/// gives up after [`BLOCKLIST_FETCH_TIMEOUT`] and past
+/// [`BLOCKLIST_MAX_BYTES`], and a body that holds no address loads
+/// nothing. On any failure the list in place stays and the failure is
+/// recorded on `blocklist` by class; the body is never returned, logged
+/// or recorded.
+///
+/// # Errors
+///
+/// The [`BlocklistFetchError`] that ended the fetch.
 pub async fn fetch_and_load_blocklist(
     blocklist: &lorica_waf::IpBlocklist,
-) -> Result<usize, String> {
-    let url = lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL;
-
-    // Disable redirect following on the blocklist fetcher : the
-    // blocklist URL is operator-configurable (or comes from a third-
-    // party feed) ; a redirect to an internal address would let an
-    // attacker who controls the feed pivot into the supervisor's
-    // loopback. Audit L-7.
-    let tls = lorica_tls::http_client::public().map_err(|e| format!("trust roots: {e}"))?;
-    let client = lorica_tls::http_client::client_builder(tls)
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("failed to fetch blocklist: {e}"))?;
-
-    if !response.status().is_success() {
-        return Err(format!("blocklist fetch returned {}", response.status()));
+    url: &str,
+) -> Result<usize, BlocklistFetchError> {
+    match fetch_blocklist_addresses(url, BLOCKLIST_MAX_BYTES).await {
+        Ok(addresses) => Ok(blocklist.load_addresses(addresses)),
+        Err(failure) => {
+            blocklist.record_load_failure(lorica_waf::ip_blocklist::LoadFailure {
+                class: failure.class(),
+                message: failure.message(),
+            });
+            Err(failure)
+        }
     }
-
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("failed to read blocklist body: {e}"))?;
-
-    Ok(blocklist.load_from_text(&text))
 }
 
-/// The code of a blocklist reload whose fetch failed (502): the reason
-/// names the source's answer, which an operator can act on.
+/// The addresses the list at `url` holds, read up to `max_bytes`.
+async fn fetch_blocklist_addresses(
+    url: &str,
+    max_bytes: usize,
+) -> Result<std::collections::HashSet<std::net::IpAddr>, BlocklistFetchError> {
+    let tls = lorica_tls::http_client::public().map_err(|e| {
+        tracing::warn!(error = %e, "IP blocklist: trust roots unavailable");
+        BlocklistFetchError::Internal
+    })?;
+    let client = lorica_tls::http_client::client_builder(tls)
+        .timeout(BLOCKLIST_FETCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| {
+            tracing::warn!(error = %e, "IP blocklist: HTTP client not built");
+            BlocklistFetchError::Internal
+        })?;
+
+    let mut response = client.get(url).send().await.map_err(|e| {
+        tracing::warn!(error = %e, "IP blocklist: source request failed");
+        BlocklistFetchError::from_transfer(&e)
+    })?;
+    if !response.status().is_success() {
+        return Err(BlocklistFetchError::HttpStatus(response.status().as_u16()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|declared| declared > max_bytes as u64)
+    {
+        return Err(BlocklistFetchError::TooLarge);
+    }
+    // Read chunk by chunk so the cap holds whatever length the source
+    // declared, or did not.
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        tracing::warn!(error = %e, "IP blocklist: source body interrupted");
+        BlocklistFetchError::from_transfer(&e)
+    })? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(BlocklistFetchError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let addresses = lorica_waf::ip_blocklist::parse_addresses(&String::from_utf8_lossy(&body));
+    if addresses.is_empty() {
+        return Err(BlocklistFetchError::NoAddress);
+    }
+    Ok(addresses)
+}
+
+/// The code of a blocklist reload whose fetch failed (502). The
+/// envelope's `step` carries the failure's class
+/// ([`BlocklistFetchError::class`]) and its message the sentence for it,
+/// never anything the source answered.
 pub const BLOCKLIST_FETCH_FAILED: &str = "blocklist_fetch_failed";
 
-/// POST /api/v1/waf/blocklist/reload - reload the IP blocklist from the remote URL
+/// POST /api/v1/waf/blocklist/reload - reload the IP blocklist from its source
 ///
-/// Fetched into this process, then, in supervisor mode, into every
-/// worker, each of which enforces its own copy.
+/// Fetched from the stored source into this process, then, in
+/// supervisor mode, into every worker, each of which enforces its own
+/// copy.
 pub async fn reload_blocklist(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -797,14 +1023,17 @@ pub async fn reload_blocklist(
         .as_ref()
         .ok_or_else(|| ApiError::BadRequest("WAF engine not initialized".into()))?;
 
-    let count = fetch_and_load_blocklist(engine.ip_blocklist())
+    let source = db_blocking(&state.store, |store| {
+        Ok::<_, lorica_config::ConfigError>(BlocklistSource::stored(store))
+    })
+    .await?;
+    let count = fetch_and_load_blocklist(engine.ip_blocklist(), &source.url)
         .await
-        .map_err(|reason| {
-            ApiError::coded(
-                http::StatusCode::BAD_GATEWAY,
-                BLOCKLIST_FETCH_FAILED,
-                reason,
-            )
+        .map_err(|failure| ApiError::Coded {
+            status: http::StatusCode::BAD_GATEWAY,
+            code: BLOCKLIST_FETCH_FAILED,
+            message: failure.message(),
+            step: Some(failure.class().to_string()),
         })?;
     // Supervisor mode: each worker holds its own copy of the list.
     if let Some(directives) = state.worker_directives() {
@@ -825,48 +1054,66 @@ pub async fn reload_blocklist(
     Ok(json_data(serde_json::json!({
         "reloaded": true,
         "ip_count": count,
-        "source": lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL,
+        "source": source.url,
     })))
 }
 
 /// Spawn a background task that refreshes the IP blocklist periodically.
 ///
-/// Default interval: 6 hours (matching the Data-Shield update frequency).
-/// Only fetches if the blocklist is enabled. Failures are logged, never fatal.
+/// It fetches from the source `source` holds, every interval it holds,
+/// and only while the blocklist is enabled. A new source published on
+/// `source` (the reload bundle publishes the stored one on every
+/// configuration reload) starts a new interval at once; fetching the
+/// list when the URL moves is the bundle's, which knows whether the
+/// blocklist is on. A closed channel leaves the last source in force.
+/// The first fetch is the caller's: each process loads the list at
+/// start when the blocklist is on. Failures are logged, never fatal.
 /// Ends when the process's shutdown begins ([`crate::shutdown`]).
 pub fn spawn_blocklist_refresh(
     engine: std::sync::Arc<lorica_waf::WafEngine>,
-    interval: std::time::Duration,
+    mut source: tokio::sync::watch::Receiver<BlocklistSource>,
     tracker: &tokio_util::task::TaskTracker,
 ) -> tokio::task::JoinHandle<()> {
+    enum Wake {
+        Due,
+        ShuttingDown,
+        SourceMoved,
+        SourceGone,
+    }
     tracker.spawn(async move {
-        // Initial fetch at startup if blocklist is already enabled (restored from settings)
-        if engine.ip_blocklist().is_enabled() {
-            match fetch_and_load_blocklist(engine.ip_blocklist()).await {
-                Ok(count) => {
-                    tracing::info!(count, "IP blocklist loaded at startup");
+        let mut following = true;
+        loop {
+            let interval = source.borrow_and_update().refresh_interval;
+            let wake = tokio::select! {
+                slept = crate::shutdown::sleep(interval) => {
+                    if slept { Wake::Due } else { Wake::ShuttingDown }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "IP blocklist initial load failed");
+                moved = source.changed(), if following => {
+                    if moved.is_ok() { Wake::SourceMoved } else { Wake::SourceGone }
                 }
-            }
-        }
-
-        while crate::shutdown::sleep(interval).await {
-            if !engine.ip_blocklist().is_enabled() {
-                tracing::debug!("IP blocklist disabled, skipping refresh");
-                continue;
-            }
-
-            match fetch_and_load_blocklist(engine.ip_blocklist()).await {
-                Ok(count) => {
-                    tracing::info!(count, "IP blocklist refreshed from remote");
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "IP blocklist refresh failed, keeping previous list"
-                    );
+            };
+            match wake {
+                Wake::ShuttingDown => break,
+                Wake::SourceMoved => continue,
+                Wake::SourceGone => following = false,
+                Wake::Due => {
+                    if !engine.ip_blocklist().is_enabled() {
+                        tracing::debug!("IP blocklist disabled, skipping refresh");
+                        continue;
+                    }
+                    let url = source.borrow().url.clone();
+                    match fetch_and_load_blocklist(engine.ip_blocklist(), &url).await {
+                        Ok(count) => {
+                            tracing::info!(count, "IP blocklist refreshed from its source");
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                class = e.class(),
+                                error = %e,
+                                "IP blocklist refresh failed, keeping previous list"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1110,6 +1357,339 @@ mod tests {
                 "severity {severity}"
             );
         }
+    }
+
+    /// How a [`serve_list`] server shapes its answer.
+    #[derive(Clone)]
+    struct Answer {
+        status: u16,
+        body: Vec<u8>,
+        /// The `Content-Length` it declares, `None` to end the body by
+        /// closing the connection.
+        declared_length: Option<usize>,
+    }
+
+    impl Answer {
+        fn ok(body: &str) -> Self {
+            Self {
+                status: 200,
+                body: body.as_bytes().to_vec(),
+                declared_length: Some(body.len()),
+            }
+        }
+    }
+
+    /// A loopback HTTP server answering every request with `answer`,
+    /// and the URL of its list.
+    async fn serve_list(answer: Answer) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: bind");
+        let address = listener.local_addr().expect("test setup: address");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let mut head = format!(
+                        "HTTP/1.1 {} Test\r\nConnection: close\r\nContent-Type: text/plain\r\n",
+                        answer.status
+                    );
+                    if let Some(length) = answer.declared_length {
+                        head.push_str(&format!("Content-Length: {length}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&answer.body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{address}/list.txt")
+    }
+
+    /// A list of `lines` distinct addresses.
+    fn list_of(lines: u32) -> String {
+        (0..lines)
+            .map(|n| format!("198.51.{}.{}\n", n / 250, n % 250 + 1))
+            .collect()
+    }
+
+    #[test]
+    fn every_failure_has_a_class_of_its_own_from_the_vocabulary() {
+        let failures = [
+            BlocklistFetchError::Unreachable,
+            BlocklistFetchError::Timeout,
+            BlocklistFetchError::HttpStatus(404),
+            BlocklistFetchError::TooLarge,
+            BlocklistFetchError::NoAddress,
+            BlocklistFetchError::Internal,
+        ];
+        let mut classes: Vec<&str> = failures.iter().map(|f| f.class()).collect();
+        classes.sort_unstable();
+        classes.dedup();
+        let mut vocabulary = BlocklistFetchError::CLASSES.to_vec();
+        vocabulary.sort_unstable();
+        assert_eq!(classes, vocabulary);
+        assert!(failures.iter().all(|f| !f.message().is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_list_is_fetched_from_the_url_it_is_given() {
+        let url = serve_list(Answer::ok(&list_of(300))).await;
+        let blocklist = lorica_waf::IpBlocklist::new();
+        assert_eq!(fetch_and_load_blocklist(&blocklist, &url).await, Ok(300));
+        assert!(blocklist.is_blocked_str("198.51.0.1"));
+        assert_eq!(blocklist.last_load_failure(), None);
+    }
+
+    /// A source answering past the cap, whether it declares its length
+    /// or streams until it closes, fails the load as `too_large` and
+    /// leaves the list in place.
+    #[tokio::test]
+    async fn a_source_past_the_size_cap_fails_the_load_and_the_previous_list_stays() {
+        let cap = 4096;
+        let oversized = list_of(1000);
+        assert!(
+            oversized.len() > cap,
+            "test setup: the body must pass the cap"
+        );
+        for declared_length in [Some(oversized.len()), None] {
+            let url = serve_list(Answer {
+                status: 200,
+                body: oversized.clone().into_bytes(),
+                declared_length,
+            })
+            .await;
+            assert_eq!(
+                fetch_blocklist_addresses(&url, cap).await,
+                Err(BlocklistFetchError::TooLarge),
+                "declared {declared_length:?}"
+            );
+            assert_eq!(
+                fetch_blocklist_addresses(&url, oversized.len())
+                    .await
+                    .map(|set| set.len()),
+                Ok(1000),
+                "at the cap exactly, declared {declared_length:?}"
+            );
+        }
+
+        // The shipped cap, through the loader: a body one byte past it,
+        // with no declared length, so only the count read stops it.
+        let blocklist = lorica_waf::IpBlocklist::new();
+        blocklist.load_from_text("192.0.2.1\n192.0.2.2\n");
+        let url = serve_list(Answer {
+            status: 200,
+            body: vec![b'#'; BLOCKLIST_MAX_BYTES + 1],
+            declared_length: None,
+        })
+        .await;
+        assert_eq!(
+            fetch_and_load_blocklist(&blocklist, &url).await,
+            Err(BlocklistFetchError::TooLarge)
+        );
+        assert_eq!(blocklist.len(), 2, "the previous list stays");
+        assert!(blocklist.is_blocked_str("192.0.2.1"));
+        assert_eq!(
+            blocklist.last_load_failure().map(|f| f.class),
+            Some("too_large")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_with_no_address_loads_nothing_and_a_redirect_is_not_followed() {
+        let blocklist = lorica_waf::IpBlocklist::new();
+        blocklist.load_from_text("192.0.2.1\n");
+        let page = serve_list(Answer::ok("<html><body>not a list</body></html>")).await;
+        assert_eq!(
+            fetch_and_load_blocklist(&blocklist, &page).await,
+            Err(BlocklistFetchError::NoAddress)
+        );
+        let redirect = serve_list(Answer {
+            status: 302,
+            body: Vec::new(),
+            declared_length: Some(0),
+        })
+        .await;
+        assert_eq!(
+            fetch_and_load_blocklist(&blocklist, &redirect).await,
+            Err(BlocklistFetchError::HttpStatus(302))
+        );
+        assert_eq!(blocklist.len(), 1, "the previous list stays");
+    }
+
+    /// Issue #74: a wrong URL can at most be fetched blind. Whatever the
+    /// source answers, neither the status endpoint nor the reload's 502
+    /// carries a byte of it, only a count, a class and a sentence of
+    /// this node's.
+    #[tokio::test]
+    async fn the_body_reaches_neither_the_status_nor_the_reload_refusal() {
+        const SENTINEL: &str = "sentinel-from-the-fetched-body";
+        for answer in [
+            Answer {
+                status: 404,
+                body: format!("{SENTINEL} not found").into_bytes(),
+                declared_length: Some(SENTINEL.len() + 10),
+            },
+            Answer::ok(&format!("<html>{SENTINEL}</html>")),
+        ] {
+            let (state, sessions, limiter, cookie) = node_with_waf().await;
+            let url = serve_list(answer.clone()).await;
+            {
+                let store = state.store.lock().await;
+                let mut settings = store.get_global_settings().expect("settings");
+                settings.ip_blocklist_source_url = Some(url.clone());
+                store.update_global_settings(&settings).expect("write");
+            }
+            let refused = crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/waf/blocklist/reload",
+                &cookie,
+                None,
+            )
+            .await;
+            assert_eq!(refused.status(), http::StatusCode::BAD_GATEWAY);
+            let refusal = crate::tests::body_json(refused).await;
+            assert_eq!(refusal["error"]["code"], BLOCKLIST_FETCH_FAILED);
+            let expected = if answer.status == 404 {
+                "http_status"
+            } else {
+                "no_address"
+            };
+            assert_eq!(refusal["error"]["step"], expected);
+            assert!(!refusal.to_string().contains(SENTINEL), "{refusal}");
+
+            let status = crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/waf/blocklist",
+                &cookie,
+                None,
+            )
+            .await;
+            let status = crate::tests::parse_data(status).await;
+            assert_eq!(status["source"], url);
+            assert_eq!(status["last_error"]["class"], expected);
+            assert!(!status.to_string().contains(SENTINEL), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_reports_the_stored_source_and_interval_and_the_default() {
+        let (state, sessions, limiter, cookie) = node_with_waf().await;
+        let get_status = || async {
+            let answer = crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/waf/blocklist",
+                &cookie,
+                None,
+            )
+            .await;
+            crate::tests::parse_data(answer).await
+        };
+        let default = lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL;
+        let status = get_status().await;
+        assert_eq!(status["source"], default);
+        assert_eq!(status["default_source"], default);
+        assert_eq!(
+            status["refresh_interval_s"],
+            lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+        );
+        assert!(status["last_error"].is_null());
+
+        {
+            let store = state.store.lock().await;
+            let mut settings = store.get_global_settings().expect("settings");
+            settings.ip_blocklist_source_url = Some("https://mirror.example.com/v4.txt".into());
+            settings.ip_blocklist_refresh_interval_s = 3600;
+            store.update_global_settings(&settings).expect("write");
+        }
+        let status = get_status().await;
+        assert_eq!(status["source"], "https://mirror.example.com/v4.txt");
+        assert_eq!(status["default_source"], default);
+        assert_eq!(status["refresh_interval_s"], 3600);
+    }
+
+    /// The refresh loop schedules from the source it is handed, and a new
+    /// one published while it waits starts a new interval at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_refresh_follows_a_new_interval_without_a_restart() {
+        let url = serve_list(Answer::ok(&list_of(3))).await;
+        let engine = Arc::new(lorica_waf::WafEngine::new());
+        engine.ip_blocklist().set_enabled(true);
+        let hour = std::time::Duration::from_secs(3600);
+        let (publish, follow) = tokio::sync::watch::channel(BlocklistSource {
+            url: url.clone(),
+            refresh_interval: hour * 24,
+        });
+        let tracker = tokio_util::task::TaskTracker::new();
+        let task = spawn_blocklist_refresh(Arc::clone(&engine), follow, &tracker);
+
+        tokio::time::sleep(hour * 2).await;
+        assert!(engine.ip_blocklist().is_empty(), "a day has not passed");
+        publish.send_replace(BlocklistSource {
+            url,
+            refresh_interval: hour,
+        });
+        tokio::time::sleep(hour + std::time::Duration::from_secs(1)).await;
+        // The fetch runs on real sockets; let it land.
+        tokio::time::resume();
+        for _ in 0..200 {
+            if !engine.ip_blocklist().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.ip_blocklist().len(), 3, "refetched on the new hour");
+        task.abort();
+    }
+
+    /// The reload bundle's view of the store: the source it reports is
+    /// what the store holds, so a URL written by the API or replication
+    /// reaches every process on the next reload.
+    #[test]
+    fn the_waf_state_reports_the_stored_blocklist_source() {
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+        let engine = lorica_waf::WafEngine::new();
+        let applied = apply_waf_state(&store, &engine);
+        assert_eq!(
+            applied.blocklist_source.map(|source| source.url),
+            Some(
+                lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL.to_string()
+            )
+        );
+        let mut settings = store.get_global_settings().expect("settings");
+        settings.ip_blocklist_source_url = Some("https://mirror.example.com/v4.txt".into());
+        settings.ip_blocklist_refresh_interval_s = 0;
+        store.update_global_settings(&settings).expect("write");
+        let source = apply_waf_state(&store, &engine)
+            .blocklist_source
+            .expect("settings readable");
+        assert_eq!(source.url, "https://mirror.example.com/v4.txt");
+        assert_eq!(
+            source.refresh_interval.as_secs(),
+            u64::from(
+                lorica_config::validation::settings::bounds::IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN
+            ),
+            "a hand-edited 0 does not spin the refresh loop"
+        );
     }
 
     /// A stored row whose category this build cannot read used to load

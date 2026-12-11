@@ -181,10 +181,11 @@ pub(crate) fn run_single_process(cli: Cli) {
         // to complete.
         let single_task_tracker = tokio_util::task::TaskTracker::new();
 
-        // Spawn IP blocklist auto-refresh (every 6 hours, matching Data-Shield update frequency)
+        // IP blocklist auto-refresh, from the stored source at the
+        // stored interval, both followed across reloads.
         let _blocklist_refresh = lorica_api::waf::spawn_blocklist_refresh(
             Arc::clone(&waf_engine),
-            std::time::Duration::from_secs(6 * 3600),
+            lorica::reload::follow_blocklist_source(&store).await,
             &single_task_tracker,
         );
 
@@ -938,18 +939,19 @@ async fn load_certs_into_resolver(
 }
 
 /// Restore WAF runtime state from persisted settings: the IP blocklist
-/// (enable flag plus an initial Data-Shield fetch when on), the operator
-/// disabled-rule set, and any custom rules. Single-process mode owns the
-/// blocklist fetch (workers inherit the enable flag only).
+/// (enable flag plus an initial fetch from its source when on), the
+/// operator disabled-rule set, and any custom rules.
 async fn restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
     let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
-    if applied.blocklist_turned_on {
-        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
+    if let (true, Some(source)) = (applied.blocklist_turned_on, applied.blocklist_source) {
+        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist(), &source.url)
+            .await
+        {
             Ok(count) => info!(count, "IP blocklist loaded at startup"),
-            Err(e) => warn!(error = %e, "IP blocklist initial load failed"),
+            Err(e) => warn!(class = e.class(), error = %e, "IP blocklist initial load failed"),
         }
     }
     // From here every reload re-reads the WAF state, so a change

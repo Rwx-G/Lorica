@@ -3423,6 +3423,13 @@ paths:
     get:
       tags: [WAF]
       summary: Get blocklist status
+      description: >-
+        `source` and `refresh_interval_s` are the stored settings (issue
+        #74), the source resolved to `default_source` when none is stored;
+        both are written through `PUT /api/v1/settings`. `enabled`,
+        `ip_count` and `last_error` describe the copy of the list the
+        answering process enforces. Nothing the source answered is ever
+        reported: a failure is its class and a sentence of this node's.
       security:
         - sessionCookie: []
       responses:
@@ -3438,15 +3445,37 @@ paths:
                     properties:
                       enabled:
                         type: boolean
+                      ip_count:
+                        type: integer
+                      source:
+                        type: string
+                        description: The URL the list is fetched from.
+                      default_source:
+                        type: string
+                        description: >-
+                          The built-in feed, fetched when no source is
+                          stored.
+                      refresh_interval_s:
+                        type: integer
+                        description: Seconds between two fetches by one process.
+                      last_error:
+                        allOf:
+                          - $ref: "#/components/schemas/BlocklistLoadError"
+                        nullable: true
+                        description: >-
+                          Why the last fetch failed, `null` once a fetch
+                          loaded the list. The list in place stays on a
+                          failure.
         "401":
           $ref: "#/components/responses/Unauthorized"
     put:
       tags: [WAF]
       summary: Toggle blocklist on/off
       description: >
-        Turning it on fetches the list into this process before answering,
-        so `ip_count` is what is enforced; a failed fetch leaves it on and
-        empty and says why in `load_error`. Every worker and a follower
+        Turning it on fetches the list from the stored source into this
+        process before answering, so `ip_count` is what is enforced; a
+        failed fetch leaves it on with the list it had and says why in
+        `load_error` and `load_error_class`. Every worker and a follower
         fetch their own copy when the configuration reload reaches them.
       security:
         - sessionCookie: []
@@ -3477,7 +3506,12 @@ paths:
                         type: integer
                       load_error:
                         type: string
-                        description: Why the list could not be fetched, when it was turned on.
+                        description: >-
+                          Why the list could not be fetched, when it was
+                          turned on: a sentence of this node's, never text
+                          the source answered.
+                      load_error_class:
+                        $ref: "#/components/schemas/BlocklistLoadErrorClass"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -3486,8 +3520,9 @@ paths:
       tags: [WAF]
       summary: Reload blocklist from source
       description: >
-        Fetches the list into this process and, under `--workers`, has every
-        worker fetch its own copy. Rate limited (6 per minute).
+        Fetches the list from the stored source into this process and,
+        under `--workers`, has every worker fetch its own copy. Rate
+        limited (6 per minute).
       security:
         - sessionCookie: []
       responses:
@@ -3513,8 +3548,11 @@ paths:
           description: Rate limit exceeded
         "502":
           description: >-
-            The source could not be fetched (`blocklist_fetch_failed`); the
-            message gives its answer
+            The source could not be fetched (`blocklist_fetch_failed`).
+            `error.step` is the failure's class (see
+            `BlocklistLoadErrorClass`) and `error.message` a sentence of
+            this node's; nothing the source answered is echoed. The list in
+            place stays.
           content:
             application/json:
               schema:
@@ -14003,6 +14041,44 @@ components:
             memory, never availability. Per process: under `--workers N`
             the effective fleet ceiling is N times this value.
           example: 268435456
+        ip_blocklist_source_url:
+          type: string
+          description: >-
+            Issue #74. Where the IP blocklist is fetched from: an `http` or
+            `https` URL naming a host, with no credentials (`user:password@`);
+            any other scheme or a URL carrying credentials is a 400. Empty
+            returns to the built-in feed. The schema endpoint publishes the
+            default, the length bound and the schemes. Every process of
+            every node fetches it, blind: no redirect is followed, the body
+            is capped in size and never echoed. Not writable by an
+            automation token or the MCP tools.
+        ip_blocklist_refresh_interval_s:
+          type: integer
+          description: >-
+            Issue #74. Seconds between two blocklist fetches by one
+            process; applied on the reload the write signals, without a
+            restart. Its bounds and default are the schema endpoint's
+            `ip_blocklist_refresh_interval_s`, outside them a 422. Not
+            writable by an automation token or the MCP tools.
+
+    BlocklistLoadErrorClass:
+      type: string
+      enum: [unreachable, timeout, http_status, too_large, no_address, internal]
+      description: >-
+        Why a blocklist fetch failed: the source could not be reached, did
+        not finish in time, answered a non-success status (redirects
+        included, none is followed), sent more than the size cap, held no
+        IP address, or this node could not build its HTTP client.
+
+    BlocklistLoadError:
+      type: object
+      required: [class, message]
+      properties:
+        class:
+          $ref: "#/components/schemas/BlocklistLoadErrorClass"
+        message:
+          type: string
+          description: A sentence of this node's, never text the source answered.
 
     SettingsDocument:
       type: object
@@ -14034,6 +14110,11 @@ components:
               type: string
             message:
               type: string
+            step:
+              type: string
+              description: >-
+                Present on the codes that name a stage of their failure
+                (an AD CS enrollment step, a blocklist fetch's class).
 
   responses:
     BadRequest:

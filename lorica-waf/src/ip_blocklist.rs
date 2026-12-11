@@ -15,7 +15,9 @@
 //! IP address blocklist for WAF.
 //!
 //! Supports loading blocklists from plain-text files (one IP per line)
-//! such as the [Data-Shield IPv4 Blocklist](https://github.com/duggytuxy/Data-Shield_IPv4_Blocklist).
+//! such as the [Data-Shield IPv4 Blocklist](https://github.com/duggytuxy/Data-Shield_IPv4_Blocklist),
+//! the default source; where a node fetches the list from is the
+//! `ip_blocklist_source_url` setting.
 //! Lookup is O(1) via HashSet. Thread-safe with RwLock for hot-reload.
 
 use std::collections::HashSet;
@@ -24,9 +26,29 @@ use std::net::IpAddr;
 use parking_lot::RwLock;
 use tracing::info;
 
-/// Default blocklist URL (Data-Shield IPv4 Blocklist - updated every 6 hours).
-pub const DEFAULT_BLOCKLIST_URL: &str =
-    "https://raw.githubusercontent.com/duggytuxy/Data-Shield_IPv4_Blocklist/refs/heads/main/prod_data-shield_ipv4_blocklist.txt";
+/// Why the last attempt to load the list failed, as its loader
+/// classified it. The list in place is the one the last successful load
+/// installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadFailure {
+    /// A short fixed name of the kind of failure, from the loader's
+    /// closed vocabulary.
+    pub class: &'static str,
+    /// The loader's own sentence for it. Never text taken from what was
+    /// fetched: the source is fetched blind.
+    pub message: String,
+}
+
+/// The addresses a plain-text list holds: one per line, blank lines and
+/// `#` comments ignored. A line that does not parse as an `IpAddr`
+/// (CIDR notation included) is skipped.
+pub fn parse_addresses(text: &str) -> HashSet<IpAddr> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.parse::<IpAddr>().ok())
+        .collect()
+}
 
 /// Thread-safe IP blocklist with O(1) lookup.
 ///
@@ -37,6 +59,7 @@ pub const DEFAULT_BLOCKLIST_URL: &str =
 pub struct IpBlocklist {
     ips: RwLock<HashSet<IpAddr>>,
     enabled: RwLock<bool>,
+    last_failure: RwLock<Option<LoadFailure>>,
 }
 
 impl IpBlocklist {
@@ -45,6 +68,7 @@ impl IpBlocklist {
         Self {
             ips: RwLock::new(HashSet::new()),
             enabled: RwLock::new(false),
+            last_failure: RwLock::new(None),
         }
     }
 
@@ -67,33 +91,36 @@ impl IpBlocklist {
         }
     }
 
-    /// Load IPs from plain text (one IP per line, comments/blanks ignored).
+    /// Load IPs from plain text, read by [`parse_addresses`].
     ///
     /// Replaces any previously loaded entries atomically and enables
-    /// the blocklist on success. Lines that fail to parse as `IpAddr`
-    /// (including CIDR notation) are skipped silently. Returns the
+    /// the blocklist, as [`Self::load_addresses`] does. Returns the
     /// number of unique IPs loaded.
     pub fn load_from_text(&self, text: &str) -> usize {
-        let mut set = HashSet::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            match trimmed.parse::<IpAddr>() {
-                Ok(ip) => {
-                    set.insert(ip);
-                }
-                Err(_) => {
-                    // Skip invalid lines silently
-                }
-            }
-        }
+        self.load_addresses(parse_addresses(text))
+    }
+
+    /// Replace the list with `set` atomically, enable the blocklist and
+    /// clear the last load failure. Returns the number of addresses.
+    pub fn load_addresses(&self, set: HashSet<IpAddr>) -> usize {
         let count = set.len();
         *self.ips.write() = set;
         *self.enabled.write() = true;
+        *self.last_failure.write() = None;
         info!(count = count, "IP blocklist loaded");
         count
+    }
+
+    /// Record that an attempt to load the list failed. The list in place
+    /// stays; the next successful load clears the failure.
+    pub fn record_load_failure(&self, failure: LoadFailure) {
+        *self.last_failure.write() = Some(failure);
+    }
+
+    /// Why the last load attempt failed, or `None` when the last attempt
+    /// loaded the list or none was made.
+    pub fn last_load_failure(&self) -> Option<LoadFailure> {
+        self.last_failure.read().clone()
     }
 
     /// Enable or disable the blocklist.
@@ -186,6 +213,32 @@ invalid-line
         bl.clear();
         assert_eq!(bl.len(), 0);
         assert!(!bl.is_enabled());
+    }
+
+    #[test]
+    fn a_failed_load_is_recorded_beside_the_list_it_kept_and_a_load_clears_it() {
+        let bl = IpBlocklist::new();
+        assert_eq!(bl.last_load_failure(), None);
+        bl.load_from_text(SAMPLE_LIST);
+        let failure = LoadFailure {
+            class: "too_large",
+            message: "the blocklist source is larger than the cap".into(),
+        };
+        bl.record_load_failure(failure.clone());
+        assert_eq!(bl.last_load_failure(), Some(failure));
+        assert_eq!(bl.len(), 5, "the list in place stays");
+        assert!(bl.is_blocked_str("10.0.0.1"));
+        bl.load_from_text("192.0.2.1");
+        assert_eq!(bl.last_load_failure(), None);
+    }
+
+    #[test]
+    fn the_parser_and_the_loader_read_a_list_the_same_way() {
+        let parsed = parse_addresses(SAMPLE_LIST);
+        let bl = IpBlocklist::new();
+        assert_eq!(bl.load_from_text(SAMPLE_LIST), parsed.len());
+        assert!(parsed.iter().all(|ip| bl.is_blocked(ip)));
+        assert!(parse_addresses("<html>\n# not a list\n10.0.0.0/8\n").is_empty());
     }
 
     #[test]

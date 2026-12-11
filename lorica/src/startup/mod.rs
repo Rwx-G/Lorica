@@ -1958,9 +1958,14 @@ mod tests {
         let store = Arc::new(Mutex::new(
             lorica_config::ConfigStore::open_in_memory().expect("test setup: store"),
         ));
+        let (_blocklist_source, follow) =
+            tokio::sync::watch::channel(lorica_api::waf::BlocklistSource {
+                url: lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL.into(),
+                refresh_interval: IDLE,
+            });
         let blocklist = lorica_api::waf::spawn_blocklist_refresh(
             Arc::new(lorica_waf::WafEngine::new()),
-            IDLE,
+            follow,
             &tracker,
         );
         let sessions = lorica_api::middleware::auth::SessionStore::new(Arc::clone(&store))
