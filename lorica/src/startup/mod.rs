@@ -97,10 +97,14 @@ pub(crate) struct AlertingStack {
 /// - The alert-dispatcher `JoinHandle` was discarded at both original
 ///   call sites (`let _alert_dispatcher = ...`), so it is dropped
 ///   here; dropping a `JoinHandle` detaches the task.
+/// - The certificate alerts the sender holds for a digest are
+///   dispatched when the shutdown begins, on `tracker`, so the exit
+///   waits for them ([`spawn_held_alerts_flush_at_exit`]).
 pub(crate) async fn start_alerting_stack(
     store: &Arc<Mutex<ConfigStore>>,
     alert_sender: &lorica_notify::AlertSender,
     log_store: lorica_api::server::LogStoreSlot,
+    tracker: &tokio_util::task::TaskTracker,
 ) -> AlertingStack {
     let notify_dispatcher = {
         let s = store.lock().await;
@@ -110,8 +114,17 @@ pub(crate) async fn start_alerting_stack(
     let notify_dispatcher = Arc::new(Mutex::new(notify_dispatcher));
 
     // Bridge: alert_sender (broadcast) -> NotifyDispatcher (async dispatch) + DB persistence
-    let _alert_dispatcher =
-        spawn_persisted_alert_dispatcher(alert_sender, Arc::clone(&notify_dispatcher), log_store);
+    let _alert_dispatcher = spawn_persisted_alert_dispatcher(
+        alert_sender,
+        Arc::clone(&notify_dispatcher),
+        log_store.clone(),
+    );
+    spawn_held_alerts_flush_at_exit(
+        alert_sender,
+        Arc::clone(&notify_dispatcher),
+        log_store,
+        tracker,
+    );
 
     // Start active probe scheduler
     let probe_store = Arc::clone(store);
@@ -1096,6 +1109,69 @@ fn spawn_persisted_alert_dispatcher(
     })
 }
 
+/// How long the exit path spends at most dispatching the certificate
+/// alerts held for a digest: within [`BACKGROUND_TASK_DRAIN_TIMEOUT`],
+/// so what could not be sent is counted and logged before the drain
+/// stops waiting.
+const HELD_ALERTS_EXIT_TIMEOUT: Duration =
+    Duration::from_secs(BACKGROUND_TASK_DRAIN_TIMEOUT.as_secs() * 3 / 4);
+
+/// Dispatch the certificate alerts `alert_sender` holds for a digest as
+/// soon as the process's shutdown begins, a stop or a hot upgrade alike
+/// (`lorica_notify::AlertLedger::close_digests`). A digest leaves a
+/// window after its first held event, and a process that exits before
+/// that lost the events without a trace; the next generation does not
+/// raise them again, a failed renewal least of all.
+///
+/// On `tracker`, so [`drain_for_exit`] waits for the sends. What is not
+/// sent within [`HELD_ALERTS_EXIT_TIMEOUT`] is counted on
+/// `lorica_notifier_events_dropped_total{reason="exit"}` and logged.
+fn spawn_held_alerts_flush_at_exit(
+    alert_sender: &lorica_notify::AlertSender,
+    dispatcher: Arc<Mutex<lorica_notify::NotifyDispatcher>>,
+    log_store: lorica_api::server::LogStoreSlot,
+    tracker: &tokio_util::task::TaskTracker,
+) {
+    let ledger = alert_sender.ledger().clone();
+    tracker.spawn(async move {
+        lorica_api::shutdown::token().cancelled().await;
+        dispatch_held_alerts_at_exit(&ledger, &dispatcher, &log_store, HELD_ALERTS_EXIT_TIMEOUT)
+            .await;
+    });
+}
+
+/// The body of [`spawn_held_alerts_flush_at_exit`], once the shutdown
+/// has begun: returns how many held events were not sent in `budget`.
+async fn dispatch_held_alerts_at_exit(
+    ledger: &lorica_notify::AlertLedger,
+    dispatcher: &Mutex<lorica_notify::NotifyDispatcher>,
+    log_store: &lorica_api::server::LogStoreSlot,
+    budget: Duration,
+) -> u64 {
+    let mut unsent: std::collections::VecDeque<lorica_notify::AlertEvent> =
+        ledger.close_digests().into();
+    let sent = tokio::time::timeout(budget, async {
+        while let Some(event) = unsent.front() {
+            let outcome = dispatcher.lock().await.dispatch(event).await;
+            ledger.record_delivery(&event.alert_type, outcome);
+            if let Some(event) = unsent.pop_front() {
+                persist_notification(log_store, event).await;
+            }
+        }
+    })
+    .await;
+    if sent.is_ok() {
+        return 0;
+    }
+    let lost: u64 = unsent.iter().map(lorica_notify::digest::events_in).sum();
+    warn!(
+        events = lost,
+        "certificate alerts held for a digest were not sent before the exit"
+    );
+    lorica_api::metrics::inc_notifier_events_dropped("exit", lost);
+    lost
+}
+
 /// Persist one dispatched alert to the log store, when one is open.
 ///
 /// Both calls are sync rusqlite under `parking_lot::Mutex<Connection>`;
@@ -1840,6 +1916,83 @@ mod tests {
         ));
         let dispatcher = super::alert_dispatcher_for(&store, &alert_sender);
         assert_eq!(&alert_sender.digest_rate_limit(), dispatcher.rate_limit());
+    }
+
+    /// A sender holding `burst` reminders past the at-once share, as a
+    /// large expiry sweep leaves it.
+    fn sender_holding(burst: usize) -> lorica_notify::AlertSender {
+        let sender = lorica_notify::AlertSender::new(burst * 2);
+        for n in 0..burst {
+            sender.send(
+                lorica_notify::AlertEvent::new(
+                    lorica_notify::events::AlertType::CertExpiring,
+                    format!("c{n} expires"),
+                )
+                .with_detail("cert_id", format!("c{n}")),
+            );
+        }
+        sender
+    }
+
+    /// What a sweep left held leaves when the shutdown begins, before
+    /// its digest window has passed, and nothing is held after it.
+    #[tokio::test]
+    async fn held_certificate_alerts_are_dispatched_at_exit() {
+        let burst = 40;
+        let sender = sender_holding(burst);
+        let dispatcher = tokio::sync::Mutex::new(lorica_notify::NotifyDispatcher::new());
+        let lost = super::dispatch_held_alerts_at_exit(
+            sender.ledger(),
+            &dispatcher,
+            &lorica_api::server::LogStoreSlot::failed("none".to_string()),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(lost, 0);
+        let history = dispatcher.lock().await.recent_history(10);
+        assert_eq!(history.len(), 1, "one digest");
+        let rate = lorica_notify::RateLimitConfig::default();
+        assert_eq!(
+            lorica_notify::digest::events_in(&history[0]),
+            (burst - lorica_notify::digest::at_once_per_window(&rate)) as u64
+        );
+        assert!(
+            sender.ledger().close_digests().is_empty(),
+            "nothing is held once the exit began"
+        );
+    }
+
+    /// A channel that does not answer within the exit's budget: what
+    /// was not sent is counted, not dropped without a trace.
+    #[tokio::test]
+    async fn held_alerts_not_sent_in_time_are_counted() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup: bind");
+        let port = silent.local_addr().expect("test setup: addr").port();
+        let mut dispatcher = lorica_notify::NotifyDispatcher::new();
+        dispatcher.add_webhook_channel(
+            "silent".into(),
+            lorica_notify::channels::WebhookConfig {
+                url: format!("http://127.0.0.1:{port}/hook"),
+                auth_header: None,
+            },
+            vec![],
+            true,
+        );
+        let burst = 40;
+        let sender = sender_holding(burst);
+        let lost = super::dispatch_held_alerts_at_exit(
+            sender.ledger(),
+            &tokio::sync::Mutex::new(dispatcher),
+            &lorica_api::server::LogStoreSlot::failed("none".to_string()),
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        let rate = lorica_notify::RateLimitConfig::default();
+        assert_eq!(
+            lost,
+            (burst - lorica_notify::digest::at_once_per_window(&rate)) as u64
+        );
+        drop(silent);
     }
 
     /// The history ring is aliased by `AppState` at boot; a reload that

@@ -81,6 +81,14 @@ impl AlertLedger {
         due
     }
 
+    /// The digests of every certificate alert held, due or not, to
+    /// dispatch before the process exits; from then on no certificate
+    /// alert is held (see [`digest`]). Called once, when the process's
+    /// shutdown begins.
+    pub fn close_digests(&self) -> Vec<AlertEvent> {
+        self.digester.lock().close()
+    }
+
     /// Record what the dispatch of an event of `alert_type` achieved.
     pub fn record_delivery(&self, alert_type: &AlertType, outcome: DispatchOutcome) {
         self.deliveries.lock().insert(

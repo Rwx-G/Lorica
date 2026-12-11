@@ -49,6 +49,7 @@
 //!
 //! So these types never spend a channel's budget, and nothing a sweep
 //! raises is lost: what is not alerted on its own is counted in a digest.
+//! When the process stops, what is held leaves at once ([`AlertDigester::close`]).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -192,6 +193,7 @@ pub(crate) struct AlertDigester {
     rate: RateLimitConfig,
     pacing: Pacing,
     types: HashMap<&'static str, TypeState>,
+    closed: bool,
 }
 
 impl Default for AlertDigester {
@@ -206,6 +208,7 @@ impl AlertDigester {
             rate: rate.clone(),
             pacing: Pacing::of(rate),
             types: HashMap::new(),
+            closed: false,
         }
     }
 
@@ -223,7 +226,7 @@ impl AlertDigester {
     /// The event to broadcast now for `event`, or `None` when it is held
     /// for a later digest.
     pub(crate) fn admit(&mut self, event: AlertEvent, now: Instant) -> Option<AlertEvent> {
-        if !DIGESTED_TYPES.contains(&event.alert_type) {
+        if self.closed || !DIGESTED_TYPES.contains(&event.alert_type) {
             return Some(event);
         }
         let pacing = self.pacing.clone();
@@ -260,6 +263,22 @@ impl AlertDigester {
             }
         }
         digests
+    }
+
+    /// The digest of everything held, its window passed or not, and from
+    /// now on every event passes through: the process is stopping, and
+    /// an event held past its exit would be lost without a trace. One
+    /// digest per type stays within the budget, since the scheme leaves
+    /// half of it unspent; an event raised afterwards meets the
+    /// dispatcher's limiter, which counts what it refuses.
+    pub(crate) fn close(&mut self) -> Vec<AlertEvent> {
+        self.closed = true;
+        let window = self.pacing.window;
+        self.types
+            .values_mut()
+            .filter_map(|state| state.held.take())
+            .map(|held| digest_of(held, window))
+            .collect()
     }
 }
 
@@ -546,5 +565,26 @@ mod tests {
         let digests = digester.flush(start + tight.window);
         assert_eq!(digests.len(), 1);
         assert_eq!(digests[0].summary, expiring(0).summary);
+    }
+
+    /// Closing hands over what is held before its window has passed, one
+    /// digest per type, and lets every later event through.
+    #[test]
+    fn closing_releases_what_is_held_and_holds_nothing_after() {
+        let rate = rate();
+        let mut digester = AlertDigester::new(&rate);
+        let start = Instant::now();
+        let burst = 50;
+        for n in 0..burst {
+            digester.admit(expiring(n), start);
+            digester.admit(failed(n, "ACME", 10), start);
+        }
+        let mut released = digester.close();
+        released.sort_by_key(|digest| digest.alert_type.as_str());
+        let held = (burst - at_once_per_window(&rate)) as u64;
+        assert_eq!(released.len(), 2);
+        assert!(released.iter().all(|digest| events_in(digest) == held));
+        assert!(digester.admit(expiring(burst), start).is_some());
+        assert!(digester.flush(start + rate.window).is_empty());
     }
 }

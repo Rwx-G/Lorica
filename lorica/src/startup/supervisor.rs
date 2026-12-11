@@ -871,7 +871,13 @@ pub(crate) fn run_supervisor(cli: Cli) {
             probe_scheduler,
             sla_collector,
             stream_sla_collector,
-        } = startup::start_alerting_stack(&store, &alert_sender, log_store.clone()).await;
+        } = startup::start_alerting_stack(
+            &store,
+            &alert_sender,
+            log_store.clone(),
+            &task_tracker,
+        )
+        .await;
         let _log_store_retry = startup::log_store_health::spawn_log_store_retry(
             log_store.clone(),
             data_dir.clone(),
