@@ -2,6 +2,7 @@
   import type { CertificateDetailResponse, RouteResponse, StreamResponse } from '../../lib/api';
   import { CERTIFICATE_SOURCE_LABELS } from '../../lib/adcs.generated';
   import { acmeAutoRenews, certificateUsers } from '../../lib/cert-usage';
+  import { formatDateTime } from '../../lib/format';
   import CertExpiryBadge from '../CertExpiryBadge.svelte';
   import Modal from '../Modal.svelte';
 
@@ -34,6 +35,13 @@
       day: 'numeric',
     });
   }
+
+  /** What a renewal attempt came to, as the detail row words it. */
+  const RENEWAL_OUTCOMES = {
+    renewed: 'renewed',
+    failed: 'failed',
+    pending: 'pending at the authority',
+  } as const satisfies Record<NonNullable<CertificateDetailResponse['last_renewal']>['outcome'], string>;
 
   function getRouteHostname(routeId: string): string {
     const r = routes.find((r) => r.id === routeId);
@@ -126,6 +134,18 @@
         <div class="detail-row">
           <span class="detail-label">ACME contact</span>
           <span class="detail-value" data-testid="cert-detail-acme-contact">{detailCert.acme_contact_email ?? 'none'}</span>
+        </div>
+      {/if}
+      {#if detailCert.last_renewal}
+        {@const renewal = detailCert.last_renewal}
+        <div class="detail-row">
+          <span class="detail-label">Last renewal</span>
+          <span class="detail-value" data-testid="cert-detail-last-renewal">
+            {formatDateTime(renewal.attempted_at)}: {RENEWAL_OUTCOMES[renewal.outcome]}
+            {#if renewal.error_class}
+              <span class="method-badge missing" title="The class of the error the attempt ended on">{renewal.error_class}</span>
+            {/if}
+          </span>
         </div>
       {/if}
       <div class="detail-row">
