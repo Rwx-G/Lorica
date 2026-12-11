@@ -1,5 +1,7 @@
 //! Backend CRUD and route-backend link operations on `ConfigStore`.
 
+use std::collections::HashSet;
+
 use rusqlite::{params, OptionalExtension};
 
 use super::row_helpers::row_to_backend;
@@ -212,6 +214,11 @@ impl ConfigStore {
             return Err(ConfigError::NotFound(format!("backend {id}")));
         }
         Ok(())
+    }
+
+    /// Every backend id, read without decoding a row.
+    pub fn backend_ids(&self) -> Result<HashSet<String>> {
+        self.ids_in("backends")
     }
 
     /// Delete a backend by ID. Returns `NotFound` if the ID does not exist.

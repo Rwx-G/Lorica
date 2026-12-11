@@ -1772,6 +1772,54 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{answer}");
     }
 
+    /// A route write naming, in any sub-resource, a backend the node
+    /// does not hold is refused, create and update alike: the delete
+    /// guard above can only protect an id that names a backend.
+    #[tokio::test]
+    async fn a_route_naming_a_backend_that_does_not_exist_is_refused() {
+        let node = Node::new().await;
+        let (status, answer) = node
+            .create(json!({ "address": "192.0.2.40:8080", "health_check_enabled": false }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let real = answer["data"]["id"].as_str().expect("an id").to_string();
+        let naming = |id: &str| {
+            vec![
+                json!({ "path_rules": [{ "path": "/api", "backend_ids": [id] }] }),
+                json!({ "header_rules": [{ "header_name": "X-Tenant", "value": "a", "backend_ids": [id] }] }),
+                json!({ "traffic_splits": [{ "name": "canary", "weight_percent": 10, "backend_ids": [id] }] }),
+                json!({ "mirror": { "backend_ids": [id], "sample_percent": 100 } }),
+            ]
+        };
+
+        let (status, answer) = node
+            .call(
+                "POST",
+                "/api/v1/routes",
+                json!({ "hostname": "refs.example.com" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let route_id = answer["data"]["id"].as_str().expect("an id").to_string();
+        for (n, patch) in naming("b-ghost").into_iter().enumerate() {
+            let mut body = patch.clone();
+            body["hostname"] = json!(format!("ghost-{n}.example.com"));
+            let (status, answer) = node.call("POST", "/api/v1/routes", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "create {patch}: {answer}");
+            assert!(answer.to_string().contains("b-ghost"), "{answer}");
+            let (status, answer) = node
+                .call("PUT", &format!("/api/v1/routes/{route_id}"), patch.clone())
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "update {patch}: {answer}");
+        }
+        for patch in naming(&real) {
+            let (status, answer) = node
+                .call("PUT", &format!("/api/v1/routes/{route_id}"), patch.clone())
+                .await;
+            assert_eq!(status, StatusCode::OK, "update {patch}: {answer}");
+        }
+    }
+
     /// The delete that waited out a drain checks the routes again: a
     /// route edited during the drain to name the backend keeps it, back
     /// in normal service, and once nothing names it the row goes.

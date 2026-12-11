@@ -3854,6 +3854,7 @@ pub(crate) async fn create_route_as(
                 backend_ids: Some(&backend_ids),
             },
         )?;
+        refuse_unknown_backend_references(store, &route)?;
         if mode.previews() {
             return Ok::<_, ApiError>((route, backend_ids, Vec::new()));
         }
@@ -3906,6 +3907,22 @@ pub(crate) async fn create_route_as(
     record_settled(state, actor, settled).await;
 
     Ok(json_data_with_status(StatusCode::CREATED, response))
+}
+
+/// Refuse a route whose path rules, header rules, traffic splits or
+/// mirror name a backend the store does not hold
+/// ([`lorica_config::validation::references::validate_backend_references`]),
+/// the rule the TOML import holds a file's routes to. Run under the lock
+/// the write takes, so the backends weighed are the ones the row lands
+/// beside.
+fn refuse_unknown_backend_references(
+    store: &lorica_config::ConfigStore,
+    route: &lorica_config::models::Route,
+) -> Result<(), ApiError> {
+    let backends = store.backend_ids()?;
+    let known: std::collections::HashSet<&str> = backends.iter().map(String::as_str).collect();
+    lorica_config::validation::references::validate_backend_references(route, &known)
+        .map_err(ApiError::BadRequest)
 }
 
 /// The audit rows a route guard's settle answered, recorded beside the
@@ -4107,6 +4124,7 @@ pub(crate) async fn update_route_as(
                     backend_ids: linked.as_deref(),
                 },
             )?;
+            refuse_unknown_backend_references(store, &route)?;
 
             if mode.previews() {
                 let before_backend_ids = store.list_backends_for_route(&id)?;

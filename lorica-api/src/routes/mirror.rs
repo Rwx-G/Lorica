@@ -35,12 +35,15 @@ fn default_mirror_max_body_bytes() -> u32 {
 /// non-empty, trimmed and deduplicated id list, and a sample percent,
 /// timeout and body cap in range.
 ///
-/// The ids are not looked up among the stored backends here. A backend
-/// a mirror names cannot be deleted from under it: the delete answers
-/// 409 while a route's mirror names it, and a drain delete checks again
-/// before it removes the row. An id that names no backend is skipped
-/// when the proxy builds its configuration, with a warning, and the
-/// mirror sends to the ids that resolve.
+/// The ids are not looked up among the stored backends here: the route
+/// write does it under the store lock, for every sub-resource that names
+/// backends, and refuses an id that names none. A backend a mirror names
+/// cannot be deleted from under it: the delete answers 409 while a
+/// route's mirror names it, and a drain delete checks again before it
+/// removes the row. An id that still names no backend (a row written
+/// before the check existed) is skipped when the proxy builds its
+/// configuration, with a warning, and the mirror sends to the ids that
+/// resolve.
 pub(super) fn build_mirror_config(
     body: &MirrorConfigRequest,
 ) -> Result<lorica_config::models::MirrorConfig, ApiError> {
