@@ -1634,7 +1634,7 @@ fn migrate_address_spellings(conn: &Connection) -> rusqlite::Result<()> {
 /// only what no setting can change, 1..=65535 and `first <= last`; the
 /// range cap is `STREAM_PORT_RANGE_MAX`, enforced by `Stream::validate`.
 /// Both foreign keys cascade, like `route_backends`, so deleting a
-/// stream or a backend, and `clear_all`, need no ordering. The store
+/// stream or a backend needs no ordering. The store
 /// reads `streams` through `STREAM_COLUMNS`, never `SELECT *`, so a
 /// later story adds a column with its own migration.
 ///
@@ -2783,27 +2783,6 @@ impl ConfigStore {
                 Err(e)
             }
         }
-    }
-
-    /// Delete every row of the tables the TOML export carries, for a
-    /// test that needs them empty. The import does not call it: it
-    /// replaces only what the file carries
-    /// (`crate::import::import_to_store`), so a route it keeps keeps
-    /// the rows that cascade from it.
-    #[cfg(test)]
-    pub(crate) fn clear_all(&self) -> Result<()> {
-        self.conn.execute_batch(
-            "DELETE FROM stream_backends;
-             DELETE FROM streams;
-             DELETE FROM route_backends;
-             DELETE FROM routes;
-             DELETE FROM backends;
-             DELETE FROM certificates;
-             DELETE FROM notification_configs;
-             DELETE FROM user_preferences;
-             DELETE FROM users;",
-        )?;
-        Ok(())
     }
 }
 

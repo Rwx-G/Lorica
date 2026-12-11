@@ -2580,37 +2580,6 @@ backend_id = "also-nonexistent"
         assert_eq!(routes[0].hostname, route.hostname);
     }
 
-    // ---- Clear all ----
-
-    #[test]
-    fn test_clear_all() {
-        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
-        store
-            .create_route(&make_route())
-            .expect("test setup: route inserts");
-        store
-            .create_backend(&make_backend())
-            .expect("test setup: backend inserts");
-        store
-            .create_certificate(&make_certificate())
-            .expect("test setup: certificate inserts");
-
-        store.clear_all().expect("test setup: value present");
-
-        assert!(store
-            .list_routes()
-            .expect("test setup: routes listed")
-            .is_empty());
-        assert!(store
-            .list_backends()
-            .expect("test setup: backends listed")
-            .is_empty());
-        assert!(store
-            .list_certificates()
-            .expect("test setup: certificates listed")
-            .is_empty());
-    }
-
     // ---- Encryption at rest ----
 
     #[test]
