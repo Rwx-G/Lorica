@@ -244,7 +244,7 @@
         {/if}
         {#if adcsOffered}
           <div class="adcs-offer" role="note" data-testid="adcs-route-offer">
-            <span>
+            <span class="adcs-offer-text">
               No stored certificate covers
               {hostnamesNeedingCert.length === 1 ? 'this hostname' : 'these hostnames'}:
               {hostnamesNeedingCert.join(', ')}.
@@ -632,8 +632,11 @@
   }
   .warn-banner strong { color: var(--color-text-heading); }
 
+  /* Wraps: a long hostname list moves the actions under the text
+     rather than pushing them out of the drawer. */
   .adcs-offer {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
@@ -652,6 +655,11 @@
     line-height: 1.45;
   }
   .adcs-result.ok { color: var(--color-green); }
+  .adcs-offer-text {
+    flex: 1 1 16rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .adcs-offer-actions .btn { flex: none; }
   .adcs-offer-actions {
     display: flex;
