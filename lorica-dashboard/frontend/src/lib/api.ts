@@ -1651,9 +1651,23 @@ export interface CreateCertExportAclRequest {
   allowed_gid?: number | null;
 }
 
+/** A per-host export directory the exporter refused for its owner. */
+export interface CertExportRefusedDirectory {
+  /** Its name under the export root. */
+  directory: string;
+  /** The uid that owns it, neither Lorica's nor the reader's. */
+  owner_uid: number;
+}
+
 export interface CertExportReapplyResponse {
   enabled: boolean;
   exported: number;
+  /**
+   * Of `exported`, the certificates whose owner, group or ACLs could
+   * not be made what the settings say (a chown refused, or a network
+   * filesystem whose ACLs Lorica cannot see).
+   */
+  permissions_skipped: number;
   failed: number;
   /**
    * Certificates skipped because their hostname did not match
@@ -1662,6 +1676,11 @@ export interface CertExportReapplyResponse {
    * operator decision, not an error.
    */
   skipped: number;
+  /**
+   * The per-host directories not written into because another
+   * account owns them, counted in `failed`, sorted by name.
+   */
+  refused_directories: CertExportRefusedDirectory[];
 }
 
 export interface CertExportOrphan {

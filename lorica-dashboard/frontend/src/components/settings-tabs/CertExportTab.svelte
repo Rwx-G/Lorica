@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { api, type CertExportAclResponse, type CertExportOrphan, type SettingsFieldBounds } from '../../lib/api';
+  import {
+    api,
+    type CertExportAclResponse,
+    type CertExportOrphan,
+    type CertExportRefusedDirectory,
+    type SettingsFieldBounds,
+  } from '../../lib/api';
   import {
     parseOctalMode,
     settingsNumberDefault,
@@ -92,6 +98,11 @@
   let reapplying = $state(false);
   let reapplyMsg = $state('');
   let reapplyOk = $state(false);
+  // Kept until the next re-export, unlike the message: each entry asks
+  // the operator to act, and a list that vanished after ten seconds
+  // would be gone before it was copied.
+  let refusedDirectories: CertExportRefusedDirectory[] = $state([]);
+  let permissionsSkipped = $state(0);
 
   // --- Orphan sweep state ---
   let orphans: CertExportOrphan[] = $state([]);
@@ -183,6 +194,8 @@
     reapplying = true;
     reapplyMsg = '';
     reapplyOk = false;
+    refusedDirectories = [];
+    permissionsSkipped = 0;
     const res = await api.reapplyCertExport();
     if (res.error) {
       reapplyMsg = res.error.message || 'Re-export failed';
@@ -193,10 +206,13 @@
         reapplyOk = false;
       } else {
         const parts: string[] = [`${res.data.exported} exported`];
+        if (res.data.permissions_skipped > 0) parts.push(`${res.data.permissions_skipped} with permissions not applied`);
         if (res.data.skipped > 0) parts.push(`${res.data.skipped} skipped (no ACL)`);
         if (res.data.failed > 0) parts.push(`${res.data.failed} failed`);
         reapplyMsg = parts.join(', ');
-        reapplyOk = res.data.failed === 0;
+        reapplyOk = res.data.failed === 0 && res.data.permissions_skipped === 0;
+        refusedDirectories = res.data.refused_directories;
+        permissionsSkipped = res.data.permissions_skipped;
       }
     }
     reapplying = false;
@@ -537,6 +553,47 @@
             Honours the currently-persisted settings - save first if
             you just changed them.
           </span>
+          {#if permissionsSkipped > 0}
+            <p class="settings-hint" role="note">
+              {permissionsSkipped} exported
+              {permissionsSkipped === 1 ? 'certificate keeps' : 'certificates keep'}
+              an owner, a group or ACLs other than the settings say: a
+              chown was refused (the shipped unit grants no
+              <code>CAP_CHOWN</code>), or the export directory is on a
+              network filesystem whose ACLs Lorica cannot remove. The
+              log names each one.
+            </p>
+          {/if}
+          {#if refusedDirectories.length > 0}
+            <div class="settings-warning refused-directories" role="note">
+              <p>
+                <strong>Not exported:</strong> these per-host directories
+                belong to an account other than Lorica or the reader their
+                pattern names, so Lorica does not write a key into them.
+                Remove each one, or chown it to Lorica's user or to that
+                reader, then re-export. A directory a former reader still
+                owns from before 1.11.2 lands here after an upgrade: see
+                the upgrade note of T9 in
+                <code>docs/security/cert-export-threat-model.md</code>.
+              </p>
+              <table class="settings-table">
+                <thead>
+                  <tr>
+                    <th>Directory</th>
+                    <th>Owner UID</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each refusedDirectories as refused (refused.directory)}
+                    <tr>
+                      <td><code>{refused.directory}</code></td>
+                      <td>{refused.owner_uid}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
         </div>
       {/if}
 
@@ -688,6 +745,12 @@
     flex-wrap: wrap;
     gap: 0.75rem;
     margin-bottom: 0.25rem;
+  }
+  .refused-directories {
+    margin-top: 0.75rem;
+  }
+  .refused-directories p {
+    margin: 0 0 0.5rem;
   }
   .orphans-actions {
     display: flex;
