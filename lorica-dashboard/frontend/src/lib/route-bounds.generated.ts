@@ -68,6 +68,15 @@ export const BOT_POW_DIFFICULTY_MIN = 14;
 /** `BOT_POW_DIFFICULTY_MAX` of lorica-config's `validation::route`. */
 export const BOT_POW_DIFFICULTY_MAX = 22;
 
+/** `BOT_CAPTCHA_ALPHABET_MIN` of lorica-config's `validation::route`. */
+export const BOT_CAPTCHA_ALPHABET_MIN = 10;
+
+/** `BOT_CAPTCHA_ALPHABET_MAX` of lorica-config's `validation::route`. */
+export const BOT_CAPTCHA_ALPHABET_MAX = 128;
+
+/** `BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY` of lorica-config's `validation::route`. */
+export const BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY = 500;
+
 /** `MIRROR_TIMEOUT_MS_MAX` of lorica-config's `validation::route`. */
 export const MIRROR_TIMEOUT_MS_MAX = 60000;
 
@@ -82,6 +91,9 @@ export const RESPONSE_REWRITE_PATTERN_MAX_LEN = 4096;
 
 /** `RESPONSE_REWRITE_REPLACEMENT_MAX_LEN` of lorica-config's `validation::route`. */
 export const RESPONSE_REWRITE_REPLACEMENT_MAX_LEN = 4096;
+
+/** `TRAFFIC_SPLIT_NAME_MAX` of lorica-config's `validation::route`. */
+export const TRAFFIC_SPLIT_NAME_MAX = 128;
 
 /** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */
 export const WAF_SEVERITY_MIN = 1;

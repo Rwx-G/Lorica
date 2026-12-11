@@ -15,17 +15,14 @@
 //! The guard on the route bounds the dashboard checks before a save:
 //! `route-bounds.generated.ts`, which the route form and its tabs read,
 //! rendered here from `lorica_config::validation::route` (the field
-//! table and the bounds of the nested configurations) and from
+//! table and the table of the nested configurations' bounds) and from
 //! `lorica_waf::SEVERITY_SCALE` and `DEFAULT_CUSTOM_RULE_SEVERITY`, and
 //! compared with the committed file
 //! byte for byte. A bound moved in Rust turns this red until the file
 //! says the same. Nothing is auto-written.
 
 use lorica_config::validation::route::{
-    RouteFieldBound, BOT_COOKIE_TTL_MAX, BOT_POW_DIFFICULTY_MAX, BOT_POW_DIFFICULTY_MIN,
-    MIRROR_MAX_BODY_BYTES_MAX, MIRROR_TIMEOUT_MS_MAX, RATE_LIMIT_MAX,
-    RESPONSE_REWRITE_MAX_BODY_CEILING, RESPONSE_REWRITE_PATTERN_MAX_LEN,
-    RESPONSE_REWRITE_REPLACEMENT_MAX_LEN, ROUTE_FIELD_BOUNDS,
+    NamedBound, RouteFieldBound, NESTED_ROUTE_BOUNDS, ROUTE_FIELD_BOUNDS,
 };
 
 /// The generated module, read through `include_str!` so a rename or a
@@ -45,28 +42,13 @@ const OPENAPI: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi
 /// The schemas of `openapi.yaml` that carry a route's fields.
 const ROUTE_SCHEMAS: [&str; 3] = ["Route", "CreateRouteRequest", "UpdateRouteRequest"];
 
-/// A constant of `lorica_config::validation::route` under its own name,
-/// so the name the module exports cannot drift from the one it reads.
-macro_rules! named {
-    ($constant:ident) => {
-        (stringify!($constant), $constant as i64)
-    };
-}
-
-/// The bounds of a route's nested configurations, exported one by one.
-fn nested_bounds() -> [(&'static str, i64); 9] {
-    [
-        named!(RATE_LIMIT_MAX),
-        named!(BOT_COOKIE_TTL_MAX),
-        named!(BOT_POW_DIFFICULTY_MIN),
-        named!(BOT_POW_DIFFICULTY_MAX),
-        named!(MIRROR_TIMEOUT_MS_MAX),
-        named!(MIRROR_MAX_BODY_BYTES_MAX),
-        named!(RESPONSE_REWRITE_MAX_BODY_CEILING),
-        named!(RESPONSE_REWRITE_PATTERN_MAX_LEN),
-        named!(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN),
-    ]
-}
+/// The source of `lorica_config::validation::route`, read to find the
+/// constants it declares: a bound added there and left out of both
+/// tables is a bound the dashboard never learns.
+const ROUTE_RULES_SOURCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../lorica-config/src/validation/route.rs"
+));
 
 /// The whole TypeScript module as it must read.
 fn rendered_module() -> String {
@@ -102,7 +84,7 @@ fn rendered_module() -> String {
         out.push_str(&format!("  {field}: {{ min: {min}, max: {max} }},\n"));
     }
     out.push_str("};\n\n");
-    for (name, value) in nested_bounds() {
+    for NamedBound { name, value } in NESTED_ROUTE_BOUNDS {
         out.push_str(&format!(
             "/** `{name}` of lorica-config's `validation::route`. */\nexport const {name} = {value};\n\n"
         ));
@@ -210,6 +192,50 @@ fn the_openapi_route_schemas_state_the_enforced_bounds() {
                 assert_eq!(maximum, bound.max, "{schema}.{} maximum", bound.field);
             }
         }
+    }
+}
+
+/// The names `pub const` declares with an integer type in `source`.
+fn declared_integer_constants(source: &str) -> Vec<&str> {
+    const INTEGER_TYPES: [&str; 10] = [
+        "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
+    ];
+    source
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.strip_prefix("pub const ")?.split_once(':')?;
+            let declared_type = rest.trim_start().split([' ', '=', ';']).next()?;
+            INTEGER_TYPES.contains(&declared_type).then_some(name)
+        })
+        .collect()
+}
+
+/// A bound added to the route rules reaches the dashboard: each public
+/// integer constant of the module is read by the field table or carried
+/// by the nested table, which the module above renders.
+#[test]
+fn every_bound_of_the_route_rules_is_rendered() {
+    let field_table = ROUTE_RULES_SOURCE
+        .split_once("pub const ROUTE_FIELD_BOUNDS")
+        .and_then(|(_, rest)| rest.split_once("\n];"))
+        .map(|(table, _)| table)
+        .expect("the source declares ROUTE_FIELD_BOUNDS");
+    let declared = declared_integer_constants(ROUTE_RULES_SOURCE);
+    assert!(
+        declared.contains(&"RATE_LIMIT_MAX"),
+        "the declaration scan reads the source: {declared:?}"
+    );
+    for name in declared {
+        let read_by_field_table = field_table
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|token| token == name);
+        let nested = NESTED_ROUTE_BOUNDS.iter().any(|bound| bound.name == name);
+        assert!(
+            read_by_field_table || nested,
+            "`{name}` is a bound of lorica-config's validation::route that neither \
+             ROUTE_FIELD_BOUNDS reads nor NESTED_ROUTE_BOUNDS carries: add it to \
+             NESTED_ROUTE_BOUNDS so the dashboard can hold a form to it"
+        );
     }
 }
 

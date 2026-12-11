@@ -264,6 +264,50 @@ pub const ROUTE_FIELD_BOUNDS: &[RouteFieldBound] = &[
     ),
 ];
 
+/// A bound of this module under its constant's name.
+#[derive(Debug, Clone, Copy)]
+pub struct NamedBound {
+    /// The constant's name in this module.
+    pub name: &'static str,
+    /// Its value.
+    pub value: i64,
+}
+
+/// `$constant` under its own name, so the name a surface exports cannot
+/// drift from the value it reads.
+macro_rules! named_bound {
+    ($constant:ident) => {
+        NamedBound {
+            name: stringify!($constant),
+            value: $constant as i64,
+        }
+    };
+}
+
+/// The bounds of a route's nested configurations (rate limits, bot
+/// protection, mirroring, response rewriting, traffic splits): every
+/// public integer constant of this module that [`ROUTE_FIELD_BOUNDS`]
+/// does not read, and `RATE_LIMIT_MAX`, which a token bucket's own
+/// fields are held to as well. The dashboard reads them from
+/// `route-bounds.generated.ts`, rendered from this table by
+/// `lorica-api/tests/route_bounds_fixture.rs`, which also refuses a
+/// public integer constant of this module that neither table reads.
+pub const NESTED_ROUTE_BOUNDS: &[NamedBound] = &[
+    named_bound!(RATE_LIMIT_MAX),
+    named_bound!(BOT_COOKIE_TTL_MAX),
+    named_bound!(BOT_POW_DIFFICULTY_MIN),
+    named_bound!(BOT_POW_DIFFICULTY_MAX),
+    named_bound!(BOT_CAPTCHA_ALPHABET_MIN),
+    named_bound!(BOT_CAPTCHA_ALPHABET_MAX),
+    named_bound!(BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY),
+    named_bound!(MIRROR_TIMEOUT_MS_MAX),
+    named_bound!(MIRROR_MAX_BODY_BYTES_MAX),
+    named_bound!(RESPONSE_REWRITE_MAX_BODY_CEILING),
+    named_bound!(RESPONSE_REWRITE_PATTERN_MAX_LEN),
+    named_bound!(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN),
+    named_bound!(TRAFFIC_SPLIT_NAME_MAX),
+];
+
 /// Refuse `value` outside `min..=max`, naming `field_label`.
 ///
 /// # Errors
