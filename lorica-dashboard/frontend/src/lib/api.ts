@@ -3625,8 +3625,25 @@ export interface ProbeConfigResponse {
    * `max_active_probes` setting.
    */
   running: boolean;
+  /**
+   * The newest run on this node, `null` before the first. Present on the
+   * list reads only; a create or an update answers without it.
+   */
+  last_result?: ProbeLastResult | null;
   created_at: string;
   updated_at: string;
+}
+
+/** A probe's newest run, as the probe list carries it. */
+export interface ProbeLastResult {
+  executed_at: string;
+  /** Whether the status matched `expected_status`. */
+  success: boolean;
+  /** 0 when no answer came. */
+  status_code: number;
+  latency_ms: number;
+  /** Why no answer came, when none did. */
+  error: string | null;
 }
 
 export interface CreateProbeRequest {

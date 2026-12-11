@@ -10590,12 +10590,41 @@ components:
             Whether this node's probe scheduler runs it: enabled, and
             within the `max_active_probes` setting (the first enabled
             probes run, the rest wait for room).
+        last_result:
+          allOf:
+            - $ref: "#/components/schemas/ProbeLastResult"
+          nullable: true
+          description: >-
+            The probe's newest run on this node, `null` before its first.
+            On the list reads only (`GET /probes` and
+            `GET /probes/route/{route_id}`), read for every probe in one
+            query; a create or an update answers without it.
         created_at:
           type: string
           format: date-time
         updated_at:
           type: string
           format: date-time
+
+    ProbeLastResult:
+      type: object
+      required: [executed_at, success, status_code, latency_ms, error]
+      properties:
+        executed_at:
+          type: string
+          format: date-time
+        success:
+          type: boolean
+          description: Whether the status matched `expected_status`.
+        status_code:
+          type: integer
+          description: 0 when no answer came.
+        latency_ms:
+          type: integer
+        error:
+          type: string
+          nullable: true
+          description: Why no answer came, when none did.
 
     ProbeRequest:
       type: object

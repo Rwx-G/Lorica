@@ -18,30 +18,63 @@ use axum::extract::{Path, Query};
 use axum::Extension;
 use axum::Json;
 use chrono::Utc;
-use lorica_config::models::ProbeConfig;
+use lorica_config::models::{ProbeConfig, ProbeResultRow};
 use lorica_config::store::new_id;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
+/// The last run of a probe, as a probe view carries it.
+#[derive(Debug, Serialize)]
+pub struct ProbeLastResult {
+    /// RFC 3339 instant of the run.
+    pub executed_at: String,
+    /// Whether the status matched `expected_status`.
+    pub success: bool,
+    /// The status the route answered, 0 when no answer came.
+    pub status_code: u16,
+    /// Wire latency of the run (ms).
+    pub latency_ms: u64,
+    /// Why no answer came, when none did.
+    pub error: Option<String>,
+}
+
+impl From<ProbeResultRow> for ProbeLastResult {
+    fn from(row: ProbeResultRow) -> ProbeLastResult {
+        ProbeLastResult {
+            executed_at: row.executed_at,
+            success: row.success,
+            status_code: row.status_code,
+            latency_ms: row.latency_ms,
+            error: row.error,
+        }
+    }
+}
+
 /// `probes` as the API answers them: each configuration with `running`,
 /// whether this node's probe scheduler runs it (enabled, and within
-/// `max_active_probes`; see `lorica_bench::active_probes::running_probe_ids`).
+/// `max_active_probes`; see `lorica_bench::active_probes::running_probe_ids`),
+/// and `last_result`, its newest stored run on this node or `null`,
+/// read for every probe in one query.
 fn probe_views(
     store: &lorica_config::ConfigStore,
     probes: Vec<ProbeConfig>,
 ) -> Result<Vec<serde_json::Value>, ApiError> {
     let running = lorica_bench::active_probes::running_probe_ids(store)?;
+    let mut latest = store.latest_probe_results()?;
     probes
         .into_iter()
         .map(|probe| {
             let is_running = running.contains(&probe.id);
+            let last_result = latest.remove(&probe.id).map(ProbeLastResult::from);
             let mut view = serde_json::to_value(probe)
                 .map_err(|e| ApiError::Internal(format!("probe encode: {e}")))?;
             view["running"] = serde_json::Value::Bool(is_running);
+            view["last_result"] = serde_json::to_value(last_result)
+                .map_err(|e| ApiError::Internal(format!("probe result encode: {e}")))?;
             Ok(view)
         })
         .collect()
@@ -58,7 +91,8 @@ fn stored_method(method: &str) -> String {
 }
 
 /// GET /api/v1/probes
-/// List all probe configurations, each with `running` (see [`probe_views`]).
+/// List all probe configurations, each with `running` and `last_result`
+/// (see [`probe_views`]).
 pub async fn list_probes(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {

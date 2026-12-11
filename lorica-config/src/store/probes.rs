@@ -1,5 +1,7 @@
 //! Probe configuration and result persistence on `ConfigStore`.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, OptionalExtension};
 
 use super::row_helpers::row_to_probe_config;
@@ -156,23 +158,30 @@ impl ConfigStore {
              FROM probe_results WHERE probe_id = ?1
              ORDER BY id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![probe_id, limit as i64], |row| {
-            Ok(ProbeResultRow {
-                id: row.get(0)?,
-                probe_id: row.get(1)?,
-                route_id: row.get(2)?,
-                status_code: row.get::<_, i64>(3)? as u16,
-                latency_ms: row.get::<_, i64>(4)? as u64,
-                success: row.get(5)?,
-                error: row.get(6)?,
-                executed_at: row.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![probe_id, limit as i64], row_to_probe_result)?;
         let mut results = Vec::new();
         for r in rows {
             results.push(r?);
         }
         Ok(results)
+    }
+
+    /// The newest result of every probe that has one, by probe id, in
+    /// one query: the newest row is the highest id, as in
+    /// [`ConfigStore::list_probe_results`].
+    pub fn latest_probe_results(&self) -> Result<HashMap<String, ProbeResultRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, probe_id, route_id, status_code, latency_ms, success, error, executed_at
+             FROM probe_results
+             WHERE id IN (SELECT MAX(id) FROM probe_results GROUP BY probe_id)",
+        )?;
+        let rows = stmt.query_map([], row_to_probe_result)?;
+        let mut latest = HashMap::new();
+        for r in rows {
+            let row = r?;
+            latest.insert(row.probe_id.clone(), row);
+        }
+        Ok(latest)
     }
 
     /// Purge old probe results, keeping at most `max_per_probe` entries per probe.
@@ -205,4 +214,19 @@ impl ConfigStore {
         }
         Ok(total_deleted)
     }
+}
+
+/// A `probe_results` row selected as `id, probe_id, route_id,
+/// status_code, latency_ms, success, error, executed_at`.
+fn row_to_probe_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProbeResultRow> {
+    Ok(ProbeResultRow {
+        id: row.get(0)?,
+        probe_id: row.get(1)?,
+        route_id: row.get(2)?,
+        status_code: row.get::<_, i64>(3)? as u16,
+        latency_ms: row.get::<_, i64>(4)? as u64,
+        success: row.get(5)?,
+        error: row.get(6)?,
+        executed_at: row.get(7)?,
+    })
 }
