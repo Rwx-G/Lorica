@@ -11,6 +11,7 @@ use axum::Json;
 use chrono::Utc;
 use lorica_config::models::CertExportAcl;
 use lorica_config::route_selection::same_name;
+use lorica_config::route_selection::{DNS_LABEL_MAX_LEN, DNS_NAME_MAX_LEN};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -62,10 +63,10 @@ fn validate_pattern(raw: &str) -> Result<String, ApiError> {
             "cert export ACL hostname_pattern must not be empty".into(),
         ));
     }
-    if trimmed.len() > 253 {
-        return Err(ApiError::BadRequest(
-            "cert export ACL hostname_pattern is longer than 253 characters".into(),
-        ));
+    if trimmed.len() > DNS_NAME_MAX_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "cert export ACL hostname_pattern is longer than {DNS_NAME_MAX_LEN} characters"
+        )));
     }
     if trimmed == "*" {
         return Ok(trimmed.to_string());
@@ -91,10 +92,10 @@ fn validate_pattern(raw: &str) -> Result<String, ApiError> {
                 "cert export ACL hostname_pattern contains an empty DNS label".into(),
             ));
         }
-        if label.len() > 63 {
-            return Err(ApiError::BadRequest(
-                "cert export ACL hostname_pattern has a label longer than 63 characters".into(),
-            ));
+        if label.len() > DNS_LABEL_MAX_LEN {
+            return Err(ApiError::BadRequest(format!(
+                "cert export ACL hostname_pattern has a label longer than {DNS_LABEL_MAX_LEN} characters"
+            )));
         }
         if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err(ApiError::BadRequest(

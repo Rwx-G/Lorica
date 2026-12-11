@@ -399,8 +399,11 @@ pub fn validate_mode(mode: u32, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse a filesystem path that is not absolute, is longer than 4096
-/// characters, or holds a `..` component. `path` is already trimmed and
+/// Longest filesystem path a setting takes, in bytes: Linux's `PATH_MAX`.
+pub const ABSOLUTE_PATH_MAX_LEN: usize = 4096;
+
+/// Refuse a filesystem path that is not absolute, is longer than
+/// [`ABSOLUTE_PATH_MAX_LEN`] bytes, or holds a `..` component. `path` is already trimmed and
 /// not empty.
 ///
 /// # Errors
@@ -412,8 +415,10 @@ pub fn validate_abs_path(path: &str, label: &str) -> Result<(), String> {
             "{label} must be an absolute path (starting with '/')"
         ));
     }
-    if path.len() > 4096 {
-        return Err(format!("{label} too long (> 4096 chars)"));
+    if path.len() > ABSOLUTE_PATH_MAX_LEN {
+        return Err(format!(
+            "{label} too long (> {ABSOLUTE_PATH_MAX_LEN} chars)"
+        ));
     }
     // The path is operator-supplied through an authenticated surface,
     // but refusing traversal keeps a typo from writing outside the

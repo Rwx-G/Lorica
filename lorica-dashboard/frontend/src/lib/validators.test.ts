@@ -5,6 +5,12 @@ import {
   settingsBound,
   validateAbsolutePath,
   validateCertExportPattern,
+  validateCorsOrigin,
+  validateErrorPageHtml,
+  validateGroupName,
+  validateHostnameAliasList,
+  validateRewriteReplacement,
+  validateRoutePath,
   validateExtraSd,
   validateHeadersMapText,
   validateHostPort,
@@ -16,7 +22,20 @@ import {
   validatePosixId,
 } from './validators';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
-import { HEADER_NAME_MAX_LEN, HEADER_VALUE_MAX_BYTES, HTTP_METHOD_MAX_LEN } from './route-bounds.generated';
+import {
+  ABSOLUTE_PATH_MAX_LEN,
+  CORS_ORIGIN_MAX_LEN,
+  DNS_LABEL_MAX_LEN,
+  DNS_NAME_MAX_LEN,
+  ERROR_PAGE_HTML_MAX_BYTES,
+  GROUP_NAME_MAX_LEN,
+  HEADER_NAME_MAX_LEN,
+  HEADER_VALUE_MAX_BYTES,
+  HTTP_METHOD_MAX_LEN,
+  PATH_REWRITE_REPLACEMENT_MAX_LEN,
+  RESPONSE_REWRITE_REPLACEMENT_MAX_LEN,
+  ROUTE_PATH_MAX_LEN,
+} from './route-bounds.generated';
 
 describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
   it('holds a vector set to replay', () => {
@@ -53,6 +72,44 @@ describe('validateHttpHeaderValue caps the length as the API does', () => {
     expect(validateHttpHeaderValue('é'.repeat(half + 1))).toBe(
       `header value must be <= ${HEADER_VALUE_MAX_BYTES} bytes of UTF-8`,
     );
+  });
+});
+
+/** A DNS name of exactly `length` characters, in labels of `label` characters but the last. */
+function dnsName(length: number, label: number): string {
+  return Array.from({ length: Math.ceil(length / label) }, () => 'a'.repeat(label)).join('.').slice(0, length);
+}
+
+describe('text fields are held to the API lengths, in the unit the API counts', () => {
+  // [validator, the longest accepted value, the shortest refused one]
+  const cases: [string, (s: string) => string | null, string, string][] = [
+    ['CORS origin', validateCorsOrigin, 'https://' + 'a'.repeat(CORS_ORIGIN_MAX_LEN - 8), 'https://' + 'a'.repeat(CORS_ORIGIN_MAX_LEN - 7)],
+    ['group name', validateGroupName, 'a'.repeat(GROUP_NAME_MAX_LEN), 'a'.repeat(GROUP_NAME_MAX_LEN + 1)],
+    ['route path', validateRoutePath, '/' + 'a'.repeat(ROUTE_PATH_MAX_LEN - 1), '/' + 'a'.repeat(ROUTE_PATH_MAX_LEN)],
+    // Two bytes of UTF-8 each: the API counts bytes, not characters.
+    ['route path in bytes', validateRoutePath, '/' + 'é'.repeat((ROUTE_PATH_MAX_LEN - 2) / 2), '/' + 'é'.repeat(ROUTE_PATH_MAX_LEN / 2)],
+    ['absolute path', validateAbsolutePath, '/' + 'a'.repeat(ABSOLUTE_PATH_MAX_LEN - 1), '/' + 'a'.repeat(ABSOLUTE_PATH_MAX_LEN)],
+    ['error page', validateErrorPageHtml, 'a'.repeat(ERROR_PAGE_HTML_MAX_BYTES), 'é'.repeat(ERROR_PAGE_HTML_MAX_BYTES / 2 + 1)],
+    ['path rewrite replacement', (s) => validateRewriteReplacement(s, ''), 'a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN), 'a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN + 1)],
+    ['hostname alias label', validateHostnameAliasList, `${'a'.repeat(DNS_LABEL_MAX_LEN)}.com`, `${'a'.repeat(DNS_LABEL_MAX_LEN + 1)}.com`],
+    ['hostname alias', validateHostnameAliasList, dnsName(DNS_NAME_MAX_LEN, DNS_LABEL_MAX_LEN), dnsName(DNS_NAME_MAX_LEN + 1, DNS_LABEL_MAX_LEN)],
+    ['cert export pattern label', validateCertExportPattern, `*.${'a'.repeat(DNS_LABEL_MAX_LEN)}.com`, `*.${'a'.repeat(DNS_LABEL_MAX_LEN + 1)}.com`],
+    ['cert export pattern', validateCertExportPattern, dnsName(DNS_NAME_MAX_LEN, DNS_LABEL_MAX_LEN), dnsName(DNS_NAME_MAX_LEN + 1, DNS_LABEL_MAX_LEN)],
+  ];
+  for (const [what, validate, longest, refused] of cases) {
+    it(`takes the longest ${what} the API takes and refuses one longer`, () => {
+      expect(validate(longest), `${what} at the bound`).toBeNull();
+      expect(validate(refused), `${what} past the bound`).not.toBeNull();
+    });
+  }
+
+  it('holds a response rewrite replacement to its own bound, not the path rewrite one', () => {
+    const between = 'a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN + 1);
+    expect(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN).toBeGreaterThan(PATH_REWRITE_REPLACEMENT_MAX_LEN);
+    expect(validateRewriteReplacement(between, '(a)', RESPONSE_REWRITE_REPLACEMENT_MAX_LEN)).toBeNull();
+    expect(
+      validateRewriteReplacement('a'.repeat(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN + 1), '(a)', RESPONSE_REWRITE_REPLACEMENT_MAX_LEN),
+    ).not.toBeNull();
   });
 });
 

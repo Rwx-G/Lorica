@@ -14,6 +14,7 @@ use crate::models::{
     ResponseRewriteConfig, Route, SecurityHeaderPreset, TrafficSplit,
     WAF_BODY_SCAN_MAX_BYTES_DEFAULT,
 };
+use crate::route_selection::{DNS_LABEL_MAX_LEN, DNS_NAME_MAX_LEN};
 
 const ONE_DAY_S: i32 = 86_400;
 const ONE_YEAR_S: i32 = 365 * ONE_DAY_S;
@@ -131,6 +132,22 @@ pub const HEADER_VALUE_MAX_BYTES: usize = 4096;
 
 /// Longest HTTP method a route's method lists may carry.
 pub const HTTP_METHOD_MAX_LEN: usize = 32;
+
+/// Longest CORS origin a route may list, in bytes.
+pub const CORS_ORIGIN_MAX_LEN: usize = 2048;
+
+/// Longest `group_name` of a route or a backend.
+pub const GROUP_NAME_MAX_LEN: usize = 64;
+
+/// Longest path-prefix field (`path_prefix`, `strip_path_prefix`,
+/// `add_path_prefix`, a path rule's `path`), in bytes.
+pub const ROUTE_PATH_MAX_LEN: usize = 1024;
+
+/// Longest `path_rewrite_replacement`, in bytes.
+pub const PATH_REWRITE_REPLACEMENT_MAX_LEN: usize = 2048;
+
+/// Largest `error_page_html`, in bytes: 128 KiB.
+pub const ERROR_PAGE_HTML_MAX_BYTES: usize = 128 * 1024;
 
 /// Lowest `forward_auth.timeout_ms`.
 pub const FORWARD_AUTH_TIMEOUT_MS_MIN: u32 = 1;
@@ -311,9 +328,11 @@ macro_rules! named_bound {
     };
 }
 
-/// The bounds of a route's nested configurations (rate limits, header
-/// names, values and methods, forward authentication, bot protection,
-/// mirroring, response rewriting, traffic splits, mTLS, GeoIP): every
+/// The bounds of a route's nested configurations and text fields (rate
+/// limits, header names, values and methods, CORS origins, group names,
+/// paths, the path rewrite, the error page, hostnames, forward
+/// authentication, bot protection, mirroring, response rewriting,
+/// traffic splits, mTLS, GeoIP): every
 /// public integer constant of this module that [`ROUTE_FIELD_BOUNDS`]
 /// does not read, and `RATE_LIMIT_MAX`, which a token bucket's own
 /// fields are held to as well. The dashboard reads them from
@@ -325,6 +344,13 @@ pub const NESTED_ROUTE_BOUNDS: &[NamedBound] = &[
     named_bound!(HEADER_NAME_MAX_LEN),
     named_bound!(HEADER_VALUE_MAX_BYTES),
     named_bound!(HTTP_METHOD_MAX_LEN),
+    named_bound!(CORS_ORIGIN_MAX_LEN),
+    named_bound!(GROUP_NAME_MAX_LEN),
+    named_bound!(ROUTE_PATH_MAX_LEN),
+    named_bound!(PATH_REWRITE_REPLACEMENT_MAX_LEN),
+    named_bound!(ERROR_PAGE_HTML_MAX_BYTES),
+    named_bound!(DNS_NAME_MAX_LEN),
+    named_bound!(DNS_LABEL_MAX_LEN),
     named_bound!(FORWARD_AUTH_TIMEOUT_MS_MIN),
     named_bound!(FORWARD_AUTH_TIMEOUT_MS_MAX),
     named_bound!(FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX),
@@ -591,8 +617,8 @@ pub fn validate_ip_list(entries: &[String], field: &str) -> Result<(), String> {
 }
 
 /// Validate a `group_name` for a route or a backend: empty (after trim)
-/// is "ungrouped", anything else is `^[a-z0-9_-]{1,64}$`. Returns the
-/// trimmed value.
+/// is "ungrouped", anything else is 1 to [`GROUP_NAME_MAX_LEN`] of
+/// `[a-z0-9_-]`. Returns the trimmed value.
 ///
 /// # Errors
 ///
@@ -602,8 +628,10 @@ pub fn validate_group_name(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if trimmed.len() > 64 {
-        return Err("group_name must be <= 64 characters".into());
+    if trimmed.len() > GROUP_NAME_MAX_LEN {
+        return Err(format!(
+            "group_name must be <= {GROUP_NAME_MAX_LEN} characters"
+        ));
     }
     if !trimmed
         .chars()
@@ -715,7 +743,8 @@ fn groups(n: usize) -> &'static str {
     }
 }
 
-/// Validate a `path_rewrite_replacement`: at most 2048 characters, and
+/// Validate a `path_rewrite_replacement`: at most
+/// [`PATH_REWRITE_REPLACEMENT_MAX_LEN`] bytes, and
 /// no `$N` the pattern has no group for (it would be sent literally).
 /// `captures_len` is the pattern's
 /// [`PathRewritePattern::captures_len`], `None` when the route has no
@@ -728,10 +757,9 @@ pub fn validate_path_rewrite_replacement(
     replacement: &str,
     captures_len: Option<usize>,
 ) -> Result<String, String> {
-    const MAX_REPLACEMENT_LEN: usize = 2048;
-    if replacement.len() > MAX_REPLACEMENT_LEN {
+    if replacement.len() > PATH_REWRITE_REPLACEMENT_MAX_LEN {
         return Err(format!(
-            "path_rewrite_replacement must be <= {MAX_REPLACEMENT_LEN} characters"
+            "path_rewrite_replacement must be <= {PATH_REWRITE_REPLACEMENT_MAX_LEN} characters"
         ));
     }
     if let Some(captures) = captures_len {
@@ -769,16 +797,17 @@ pub fn validate_http_method(method: &str, field_label: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Validate an `error_page_html` body: at most 128 KiB.
+/// Validate an `error_page_html` body: at most
+/// [`ERROR_PAGE_HTML_MAX_BYTES`].
 ///
 /// # Errors
 ///
 /// The size bound.
 pub fn validate_error_page_html(raw: &str) -> Result<(), String> {
-    const ERROR_PAGE_MAX_BYTES: usize = 128 * 1024;
-    if raw.len() > ERROR_PAGE_MAX_BYTES {
+    if raw.len() > ERROR_PAGE_HTML_MAX_BYTES {
         return Err(format!(
-            "error_page_html must be <= {ERROR_PAGE_MAX_BYTES} bytes (128 KiB)"
+            "error_page_html must be <= {ERROR_PAGE_HTML_MAX_BYTES} bytes ({} KiB)",
+            ERROR_PAGE_HTML_MAX_BYTES / 1024
         ));
     }
     Ok(())
@@ -786,7 +815,8 @@ pub fn validate_error_page_html(raw: &str) -> Result<(), String> {
 
 /// Validate a path-prefix field (`path_prefix`, `strip_path_prefix`,
 /// `add_path_prefix`): empty is "clear", anything else starts with `/`,
-/// holds no whitespace or control character, at most 1024 characters.
+/// holds no whitespace or control character, at most
+/// [`ROUTE_PATH_MAX_LEN`] bytes.
 /// Returns it trimmed.
 ///
 /// # Errors
@@ -800,8 +830,10 @@ pub fn validate_route_path(raw: &str, field_label: &str) -> Result<String, Strin
     if !trimmed.starts_with('/') {
         return Err(format!("{field_label} must start with '/'"));
     }
-    if trimmed.len() > 1024 {
-        return Err(format!("{field_label} must be <= 1024 characters"));
+    if trimmed.len() > ROUTE_PATH_MAX_LEN {
+        return Err(format!(
+            "{field_label} must be <= {ROUTE_PATH_MAX_LEN} characters"
+        ));
     }
     if trimmed.chars().any(|c| c.is_whitespace()) {
         return Err(format!("{field_label} must not contain whitespace"));
@@ -822,9 +854,9 @@ pub fn validate_cors_origin(origin: &str, field_label: &str) -> Result<(), Strin
     if origin == "*" || origin == "null" {
         return Ok(());
     }
-    if origin.len() > 2048 {
+    if origin.len() > CORS_ORIGIN_MAX_LEN {
         return Err(format!(
-            "{field_label}: origin {origin:?} is longer than 2048 characters"
+            "{field_label}: origin {origin:?} is longer than {CORS_ORIGIN_MAX_LEN} characters"
         ));
     }
     if origin.chars().any(|c| c.is_whitespace()) {

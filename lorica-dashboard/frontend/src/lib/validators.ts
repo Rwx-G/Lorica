@@ -13,16 +13,32 @@
 import { formatByteLimit } from './format';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
 import {
+  ABSOLUTE_PATH_MAX_LEN,
+  CORS_ORIGIN_MAX_LEN,
+  DNS_LABEL_MAX_LEN,
+  DNS_NAME_MAX_LEN,
+  ERROR_PAGE_HTML_MAX_BYTES,
+  GROUP_NAME_MAX_LEN,
   HEADER_NAME_MAX_LEN,
   HEADER_VALUE_MAX_BYTES,
   HTTP_METHOD_MAX_LEN,
+  PATH_REWRITE_REPLACEMENT_MAX_LEN,
   MTLS_ALLOWED_ORGANIZATIONS_MAX,
   MTLS_CA_PEM_MAX_BYTES,
   MTLS_ORGANIZATION_MAX_LEN,
+  ROUTE_PATH_MAX_LEN,
 } from './route-bounds.generated';
 
 const HEADER_VALUE_REFUSED = new Set(HEADER_VALUE_REFUSED_BYTES);
 const UTF8 = new TextEncoder();
+
+/**
+ * The length the API measures a text in: its bytes of UTF-8 (Rust's
+ * `str::len`), where a JavaScript string's `length` counts UTF-16 units.
+ */
+function utf8Length(s: string): number {
+  return UTF8.encode(s).length;
+}
 
 /**
  * Validate a CIDR block or bare IPv4/IPv6 address. Accepts:
@@ -245,7 +261,7 @@ export function validateCorsOrigin(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return null;
   if (s === '*' || s === 'null') return null;
-  if (s.length > 2048) return 'origin is longer than 2048 characters';
+  if (utf8Length(s) > CORS_ORIGIN_MAX_LEN) return `origin is longer than ${CORS_ORIGIN_MAX_LEN} bytes`;
   if (/\s/.test(s)) return 'origin contains whitespace';
   let rest: string;
   if (s.startsWith('http://')) rest = s.slice('http://'.length);
@@ -273,14 +289,14 @@ export function validateHostnameAliasList(input: string): string | null {
 }
 
 function validateHostnameAlias(value: string): string | null {
-  if (value.length > 253) return 'longer than 253 characters';
+  if (value.length > DNS_NAME_MAX_LEN) return `longer than ${DNS_NAME_MAX_LEN} characters`;
   if (value.includes('://') || value.includes('/')) return 'must be a bare hostname';
   if (/\s/.test(value)) return 'contains whitespace';
   if (value.startsWith('.') || value.endsWith('.')) return 'starts or ends with a dot';
   const body = value.startsWith('*.') ? value.slice(2) : value;
   for (const label of body.split('.')) {
     if (label === '') return 'empty DNS label';
-    if (label.length > 63) return 'DNS label longer than 63 chars';
+    if (label.length > DNS_LABEL_MAX_LEN) return `DNS label longer than ${DNS_LABEL_MAX_LEN} chars`;
     if (label.startsWith('-') || label.endsWith('-')) return 'DNS label starts/ends with `-`';
     if (!/^[A-Za-z0-9-]+$/.test(label)) return 'non-ASCII or invalid character in label';
   }
@@ -293,22 +309,22 @@ function validateHostnameAlias(value: string): string | null {
  * on the client.
  */
 export function validateErrorPageHtml(input: string): string | null {
-  if (input.length > 128 * 1024) return 'HTML must be <= 128 KiB';
+  if (utf8Length(input) > ERROR_PAGE_HTML_MAX_BYTES) return `HTML must be <= ${ERROR_PAGE_HTML_MAX_BYTES / 1024} KiB`;
   return null;
 }
 
 /**
  * Validate a `group_name` for a Route or a Backend. Empty string
- * (after trim) is accepted as "ungrouped". Non-empty must match the
- * RFC-1035-inspired identifier alphabet `^[a-z0-9_-]{1,64}$`:
+ * (after trim) is accepted as "ungrouped". Non-empty must be 1 to
+ * `GROUP_NAME_MAX_LEN` of the RFC-1035-inspired identifier alphabet:
  * lowercase ASCII letters, digits, dash and underscore. Mirrors the
- * server-side `validate_group_name` in lorica-api so the UI can fail
+ * server-side `validate_group_name` in lorica-config so the UI can fail
  * fast with the same contract.
  */
 export function validateGroupName(input: string): string | null {
   const s = input.trim();
   if (s === '') return null;
-  if (s.length > 64) return 'group name must be <= 64 characters';
+  if (s.length > GROUP_NAME_MAX_LEN) return `group name must be <= ${GROUP_NAME_MAX_LEN} characters`;
   if (!/^[a-z0-9_-]+$/.test(s)) {
     return 'group name may only contain ASCII lowercase letters, digits, `-` and `_`';
   }
@@ -319,14 +335,15 @@ export function validateGroupName(input: string): string | null {
  * Validate a path-prefix-style field (route `path_prefix`,
  * `strip_path_prefix`, `add_path_prefix`, path-rule paths). Empty
  * => null ("clear the field"). Non-empty value must start with
- * `/`, have no whitespace or control characters, and fit in 1024
- * chars. Mirrors `validate_route_path` in lorica-api.
+ * `/`, have no whitespace or control characters, and fit in
+ * `ROUTE_PATH_MAX_LEN` bytes. Mirrors `validate_route_path` in
+ * lorica-config.
  */
 export function validateRoutePath(input: string): string | null {
   const s = input.trim();
   if (s === '') return null;
   if (!s.startsWith('/')) return "must start with '/'";
-  if (s.length > 1024) return 'must be <= 1024 characters';
+  if (utf8Length(s) > ROUTE_PATH_MAX_LEN) return `must be <= ${ROUTE_PATH_MAX_LEN} bytes`;
   if (/\s/.test(s)) return 'must not contain whitespace';
   for (const c of s) {
     const code = c.codePointAt(0) ?? 0;
@@ -471,10 +488,15 @@ export function validateCorsOriginList(input: string): string | null {
  * the replacement is treated as a literal `$` and skipped. Mirrors
  * the server-side `validate_path_rewrite_replacement` +
  * `build_response_rewrite` logic so the UI can fail fast with the
- * same contract.
+ * same contract. `maxBytes` is the field's own length bound: the path
+ * rewrite's by default, a response rewrite rule passes its own.
  */
-export function validateRewriteReplacement(replacement: string, pattern: string): string | null {
-  if (replacement.length > 2048) return 'replacement longer than 2048 characters';
+export function validateRewriteReplacement(
+  replacement: string,
+  pattern: string,
+  maxBytes: number = PATH_REWRITE_REPLACEMENT_MAX_LEN,
+): string | null {
+  if (utf8Length(replacement) > maxBytes) return `replacement longer than ${maxBytes} bytes`;
   const p = pattern.trim();
   if (p === '') return null;
   const scanned = scanRegex(p);
@@ -496,15 +518,15 @@ export function validateRewriteReplacement(replacement: string, pattern: string)
 /**
  * Validate an absolute POSIX directory path. Empty => null
  * ("feature off"). Used by `geoip_db_path`, `asn_db_path`, and
- * `cert_export_dir` inputs. Mirrors the checks applied server-side
- * by `lorica-api::settings::update_settings`: must start with `/`,
- * fit in 4096 chars, and not contain `/../` or a trailing `/..`.
+ * `cert_export_dir` inputs. Mirrors `validate_abs_path` in
+ * lorica-config: must start with `/`, fit in `ABSOLUTE_PATH_MAX_LEN`
+ * bytes, and not contain `/../` or a trailing `/..`.
  */
 export function validateAbsolutePath(input: string): string | null {
   const s = input.trim();
   if (s === '') return null;
   if (!s.startsWith('/')) return "must be an absolute path (starting with '/')";
-  if (s.length > 4096) return 'path too long (> 4096 chars)';
+  if (utf8Length(s) > ABSOLUTE_PATH_MAX_LEN) return `path too long (> ${ABSOLUTE_PATH_MAX_LEN} bytes)`;
   if (s.includes('/../') || s.endsWith('/..')) {
     return 'must not contain path traversal (../)';
   }
@@ -577,7 +599,7 @@ export function validatePosixId(input: string): string | null {
 export function validateCertExportPattern(input: string): string | null {
   const s = input.trim();
   if (s === '') return 'pattern must not be empty';
-  if (s.length > 253) return 'pattern must be <= 253 characters';
+  if (s.length > DNS_NAME_MAX_LEN) return `pattern must be <= ${DNS_NAME_MAX_LEN} characters`;
   if (s === '*') return null;
   let body: string;
   if (s.startsWith('*.')) {
@@ -592,7 +614,7 @@ export function validateCertExportPattern(input: string): string | null {
   }
   for (const label of body.split('.')) {
     if (label === '') return 'pattern contains an empty DNS label';
-    if (label.length > 63) return 'pattern has a label longer than 63 characters';
+    if (label.length > DNS_LABEL_MAX_LEN) return `pattern has a label longer than ${DNS_LABEL_MAX_LEN} characters`;
     if (!/^[A-Za-z0-9-]+$/.test(label)) {
       return 'pattern may only contain ASCII letters, digits, `-`, `.`, and a leading `*.`';
     }

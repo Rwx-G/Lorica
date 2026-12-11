@@ -38,6 +38,7 @@ use lorica_config::models::{
 use lorica_config::validation::route::{
     NamedBound, RouteFieldBound, NESTED_ROUTE_BOUNDS, ROUTE_FIELD_BOUNDS,
 };
+use lorica_config::validation::settings::ABSOLUTE_PATH_MAX_LEN;
 use serde_json::Value;
 
 /// The generated module, read through `include_str!` so a rename or a
@@ -113,6 +114,15 @@ fn rendered_module() -> String {
             "/** `{name}` of lorica-config's `validation::route`. */\nexport const {name} = {value};\n\n"
         ));
     }
+    // The path settings share the route form's validators module, so
+    // their one length bound rides here.
+    let NamedBound { name, value } = NamedBound {
+        name: stringify!(ABSOLUTE_PATH_MAX_LEN),
+        value: ABSOLUTE_PATH_MAX_LEN as i64,
+    };
+    out.push_str(&format!(
+        "/** `{name}` of lorica-config's `validation::settings`. */\nexport const {name} = {value};\n\n"
+    ));
     for NamedDefault { name, value } in ROUTE_NUMERIC_DEFAULTS {
         out.push_str(&format!(
             "/** `{name}` of lorica-config's route model, applied when the field is left unset. */\n\

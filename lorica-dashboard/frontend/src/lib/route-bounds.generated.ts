@@ -69,6 +69,27 @@ export const HEADER_VALUE_MAX_BYTES = 4096;
 /** `HTTP_METHOD_MAX_LEN` of lorica-config's `validation::route`. */
 export const HTTP_METHOD_MAX_LEN = 32;
 
+/** `CORS_ORIGIN_MAX_LEN` of lorica-config's `validation::route`. */
+export const CORS_ORIGIN_MAX_LEN = 2048;
+
+/** `GROUP_NAME_MAX_LEN` of lorica-config's `validation::route`. */
+export const GROUP_NAME_MAX_LEN = 64;
+
+/** `ROUTE_PATH_MAX_LEN` of lorica-config's `validation::route`. */
+export const ROUTE_PATH_MAX_LEN = 1024;
+
+/** `PATH_REWRITE_REPLACEMENT_MAX_LEN` of lorica-config's `validation::route`. */
+export const PATH_REWRITE_REPLACEMENT_MAX_LEN = 2048;
+
+/** `ERROR_PAGE_HTML_MAX_BYTES` of lorica-config's `validation::route`. */
+export const ERROR_PAGE_HTML_MAX_BYTES = 131072;
+
+/** `DNS_NAME_MAX_LEN` of lorica-config's `validation::route`. */
+export const DNS_NAME_MAX_LEN = 253;
+
+/** `DNS_LABEL_MAX_LEN` of lorica-config's `validation::route`. */
+export const DNS_LABEL_MAX_LEN = 63;
+
 /** `FORWARD_AUTH_TIMEOUT_MS_MIN` of lorica-config's `validation::route`. */
 export const FORWARD_AUTH_TIMEOUT_MS_MIN = 1;
 
@@ -125,6 +146,9 @@ export const MTLS_ORGANIZATION_MAX_LEN = 256;
 
 /** `GEOIP_COUNTRIES_MAX` of lorica-config's `validation::route`. */
 export const GEOIP_COUNTRIES_MAX = 300;
+
+/** `ABSOLUTE_PATH_MAX_LEN` of lorica-config's `validation::settings`. */
+export const ABSOLUTE_PATH_MAX_LEN = 4096;
 
 /** `CONNECT_TIMEOUT_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
 export const CONNECT_TIMEOUT_S_DEFAULT = 5;

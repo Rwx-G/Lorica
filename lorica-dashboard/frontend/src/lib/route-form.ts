@@ -1655,7 +1655,7 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
         if (patternErr !== null) {
           return r(`Response rewrite rule ${i + 1}: invalid regex (${patternErr})`, 'transform', `rr-pattern-${i}`);
         }
-        const replErr = validateRewriteReplacement(rule.replacement, rule.pattern);
+        const replErr = validateRewriteReplacement(rule.replacement, rule.pattern, RESPONSE_REWRITE_REPLACEMENT_MAX_LEN);
         if (replErr) {
           return r(`Response rewrite rule ${i + 1}: ${replErr}`, 'transform', `rr-replacement-${i}`);
         }

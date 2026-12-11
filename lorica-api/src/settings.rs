@@ -1495,8 +1495,9 @@ fn apply_mode_u32(value: Option<u32>, target: &mut u32, label: &str) -> Result<(
 
 /// Assign an optional absolute-filesystem-path field when present.
 /// An empty (after trim) value clears the field to `None`; otherwise
-/// the path must start with `/`, be at most 4096 chars, and contain
-/// no `..` traversal component.
+/// the path must start with `/`, be at most
+/// `validation::settings::ABSOLUTE_PATH_MAX_LEN` bytes, and contain no
+/// `..` traversal component.
 fn apply_optional_abs_path(
     value: Option<String>,
     target: &mut Option<String>,
