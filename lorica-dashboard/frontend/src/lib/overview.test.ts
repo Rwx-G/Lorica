@@ -260,8 +260,12 @@ function blocklist(lastRefreshedAt: string | null): BlocklistStatus {
   return {
     enabled: true,
     ip_count: 1000,
+    excluded_count: 0,
     source: 'https://lists.example.com/ipv4.txt',
+    source_plaintext: false,
+    default_source: 'https://lists.example.com/ipv4.txt',
     refresh_interval_s: BLOCKLIST_REFRESH_INTERVAL_S,
+    last_error: null,
     last_refreshed_at: lastRefreshedAt,
   };
 }

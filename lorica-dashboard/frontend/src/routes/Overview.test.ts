@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import {
   api,
+  type BlocklistStatus,
   type CertificateResponse,
   type ChannelDeliveries,
   type SecuritySummary,
@@ -19,6 +20,22 @@ import { clusterStatus, type ClusterStatus } from '../lib/cluster';
 import Overview, { NODE_SCOPE, REFRESH_MS } from './Overview.svelte';
 
 const DAY_MS = 86_400_000;
+
+/** A blocklist status with every field the server sends, `over` laid on top. */
+function blocklistStatus(over: Partial<BlocklistStatus> = {}): BlocklistStatus {
+  return {
+    enabled: false,
+    ip_count: 0,
+    excluded_count: 0,
+    source: 'x',
+    source_plaintext: false,
+    default_source: 'x',
+    refresh_interval_s: 21_600,
+    last_error: null,
+    last_refreshed_at: null,
+    ...over,
+  };
+}
 
 function wafStats(overrides: Partial<WafStatsResponse> = {}): WafStatsResponse {
   return {
@@ -186,7 +203,7 @@ beforeEach(() => {
   vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
   vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0 } });
   vi.spyOn(api, 'getLoadTestStatus').mockResolvedValue({ data: { active: false } as never });
-  vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: { enabled: false, ip_count: 0, source: '' } });
+  vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: blocklistStatus() });
   vi.spyOn(api, 'getStreamBudget').mockResolvedValue({ data: { nodes: [] } });
   vi.spyOn(api, 'listCaptureRules').mockResolvedValue({ data: { rules: [] } });
   vi.spyOn(api, 'getClusterDrift').mockResolvedValue({
@@ -466,7 +483,7 @@ describe('Overview needs attention', () => {
     // Three hours without a refresh: past two one-hour intervals.
     const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
     vi.mocked(api.getBlocklistStatus).mockResolvedValue({
-      data: { enabled: true, ip_count: 10, source: 'x', last_refreshed_at: threeHoursAgo, refresh_interval_s: 3600 },
+      data: blocklistStatus({ enabled: true, ip_count: 10, last_refreshed_at: threeHoursAgo, refresh_interval_s: 3600 }),
     });
     render(Overview);
     expect(await screen.findByText(/^IP blocklist not refreshed for/)).toBeInTheDocument();
@@ -475,7 +492,7 @@ describe('Overview needs attention', () => {
   it('leaves a blocklist refreshed within two of its intervals off the list', async () => {
     const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
     vi.mocked(api.getBlocklistStatus).mockResolvedValue({
-      data: { enabled: true, ip_count: 10, source: 'x', last_refreshed_at: threeHoursAgo, refresh_interval_s: 21_600 },
+      data: blocklistStatus({ enabled: true, ip_count: 10, last_refreshed_at: threeHoursAgo, refresh_interval_s: 21_600 }),
     });
     render(Overview);
     await waitFor(() => expect(cardDetail('Blocklist IPs')).toBe('refreshed 3 hours ago'));
@@ -604,7 +621,7 @@ describe('Overview getting-started guide', () => {
     vi.mocked(api.listRoutes).mockResolvedValue({
       data: { routes: [{ id: 'r1', waf_enabled: true, rate_limit_rps: 50 }] },
     } as never);
-    vi.mocked(api.getBlocklistStatus).mockResolvedValue({ data: { enabled: true, ip_count: 1234, source: 'x' } });
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({ data: blocklistStatus({ enabled: true, ip_count: 1234 }) });
     render(Overview);
 
     await waitFor(() => expect(stepDone('Enable WAF protection')).toBe(true));
@@ -758,7 +775,7 @@ describe('Overview with the API state of 1.11.2', () => {
 
   it('says when the blocklist was last refreshed', async () => {
     vi.mocked(api.getBlocklistStatus).mockResolvedValue({
-      data: { enabled: true, ip_count: 1234, source: 'x', last_refreshed_at: new Date(Date.now() - 3 * 3_600_000).toISOString() },
+      data: blocklistStatus({ enabled: true, ip_count: 1234, last_refreshed_at: new Date(Date.now() - 3 * 3_600_000).toISOString() }),
     });
     render(Overview);
 
