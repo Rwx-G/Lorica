@@ -1984,9 +1984,13 @@ pub async fn test_notification(
                     tracing::warn!(channel = "email", error = %e, "stored notification config failed JSON deserialisation");
                     ApiError::BadRequest("stored email notification config is malformed".into())
                 })?;
-            lorica_notify::channels::email::send(&config, &test_event)
-                .await
-                .map_err(|e| ApiError::Internal(format!("email send failed: {e}")))?;
+            lorica_notify::channels::send_recorded(
+                &nc.id,
+                lorica_notify::channels::ChannelConfig::Email(&config),
+                &test_event,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("email send failed: {e}")))?;
         }
         lorica_config::models::NotificationChannel::Webhook => {
             let config: lorica_notify::channels::WebhookConfig =
@@ -1994,9 +1998,13 @@ pub async fn test_notification(
                     tracing::warn!(channel = "webhook", error = %e, "stored notification config failed JSON deserialisation");
                     ApiError::BadRequest("stored webhook notification config is malformed".into())
                 })?;
-            lorica_notify::channels::webhook::send(&config, &test_event)
-                .await
-                .map_err(|e| ApiError::Internal(format!("webhook send failed: {e}")))?;
+            lorica_notify::channels::send_recorded(
+                &nc.id,
+                lorica_notify::channels::ChannelConfig::Webhook(&config),
+                &test_event,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("webhook send failed: {e}")))?;
         }
         lorica_config::models::NotificationChannel::Slack => {
             let config: lorica_notify::channels::WebhookConfig =
@@ -2004,9 +2012,13 @@ pub async fn test_notification(
                     tracing::warn!(channel = "slack", error = %e, "stored notification config failed JSON deserialisation");
                     ApiError::BadRequest("stored slack notification config is malformed".into())
                 })?;
-            lorica_notify::channels::slack::send(&config, &test_event)
-                .await
-                .map_err(|e| ApiError::Internal(format!("slack send failed: {e}")))?;
+            lorica_notify::channels::send_recorded(
+                &nc.id,
+                lorica_notify::channels::ChannelConfig::Slack(&config),
+                &test_event,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("slack send failed: {e}")))?;
         }
     }
 
@@ -2235,6 +2247,10 @@ pub async fn update_notification(
         Ok::<_, ApiError>(masked)
     })
     .await?;
+    // What the channel's previous configuration achieved says nothing of
+    // the new one: a fixed endpoint must not stay "failing" until its
+    // next alert.
+    lorica_notify::deliveries::ledger().forget(&masked.id);
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // body carries credentials: not even a hash
@@ -2264,6 +2280,7 @@ pub async fn delete_notification(
         store.delete_notification_config(&id)
     })
     .await?;
+    lorica_notify::deliveries::ledger().forget(&notification_id);
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(

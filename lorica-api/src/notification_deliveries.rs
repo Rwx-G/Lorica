@@ -54,8 +54,9 @@ struct DeliveriesResponse {
 /// last send that delivered, the last that failed and its class, and
 /// the failed sends within the window.
 ///
-/// Every send the dispatcher attempts is recorded; one its rate limiter
-/// held back is not an attempt. The record is this process's, in
+/// Every send the dispatcher attempts is recorded, and so is a test send
+/// (`POST /notifications/{id}/test`); one the rate limiter held back is
+/// not an attempt. Saving or deleting a channel clears its record. The record is this process's, in
 /// memory: it starts empty with the process (`since`), and on a fleet
 /// each node answers for the sends it made. Nothing of a message or of
 /// a channel's configuration is in the answer.
@@ -188,6 +189,97 @@ mod tests {
         assert!(
             !body.to_string().contains("s3cr3t") && !body.to_string().contains("hooks.example.com"),
             "nothing of the channel's configuration is answered: {body}"
+        );
+    }
+
+    /// A listener on loopback that answers one request `200 OK`.
+    fn answering_once() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup: bind");
+        let port = listener.local_addr().expect("test setup: addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut scratch = [0u8; 8192];
+                let _ = stream.read(&mut scratch);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        port
+    }
+
+    /// A test send from Settings that delivers is the channel's last
+    /// success, so a channel fixed after a failure stops reading as
+    /// failing; saving the channel forgets what its previous
+    /// configuration achieved.
+    #[tokio::test]
+    async fn a_test_send_is_recorded_and_a_saved_channel_starts_afresh() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let config = format!(
+            "{{\"url\":\"http://127.0.0.1:{}/hook\",\"auth_header\":null}}",
+            answering_once()
+        );
+        let created = body_json(
+            send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/notifications",
+                &admin,
+                Some(serde_json::json!({
+                    "channel": "webhook",
+                    "config": config,
+                    "alert_types": [],
+                })),
+            )
+            .await,
+        )
+        .await;
+        let id = created["data"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_string();
+        let failed_at = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
+        ledger().record(&id, Err(FailureClass::Http5xx), failed_at);
+
+        let before = chrono::Utc::now();
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            &format!("/api/v1/notifications/{id}/test"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let status = ledger().status(&id, chrono::Utc::now());
+        assert!(status.last_success_at.is_some_and(|at| at >= before));
+        assert_eq!(status.last_failure_at, Some(failed_at));
+
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &format!("/api/v1/notifications/{id}"),
+            &admin,
+            Some(serde_json::json!({
+                "channel": "webhook",
+                "config": config,
+                "alert_types": [],
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            ledger().status(&id, chrono::Utc::now()),
+            Default::default(),
+            "a saved channel starts afresh"
         );
     }
 }

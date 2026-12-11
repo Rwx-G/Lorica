@@ -6057,8 +6057,10 @@ paths:
         the last that failed and the class it is filed under (the
         `outcome` word of `lorica_notification_dispatch_total`), and the
         failed sends within the last `window_seconds`. Every send the
-        dispatcher attempts is recorded; one its rate limiter held back is
-        not an attempt. The record is held in memory by the process that
+        dispatcher attempts is recorded, and so is a test send from
+        `POST /notifications/{id}/test`; one the rate limiter held back is
+        not an attempt. Saving or deleting a channel clears its record. The
+        record is held in memory by the process that
         dispatches: it starts empty with the process (`since`), and on a
         fleet each node answers for its own sends. Nothing of a message or
         of a channel's configuration is answered. Viewer, like the channel

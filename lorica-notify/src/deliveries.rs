@@ -15,7 +15,8 @@
 //! What each notification channel's sends achieved, per channel id.
 //!
 //! [`crate::NotifyDispatcher::dispatch`] records every send it attempts
-//! on the process's [`ledger`]: delivered, or failed with the
+//! on the process's [`ledger`], as [`crate::channels::send_recorded`]
+//! records a test send: delivered, or failed with the
 //! [`FailureClass`] the `lorica_notification_dispatch_total` counter
 //! files it under. A send the rate limiter suppressed is not an attempt
 //! and is not recorded. Nothing of the message or of the channel's
@@ -165,6 +166,13 @@ impl DeliveryLedger {
         }
     }
 
+    /// Forget what `channel_id`'s sends achieved: its configuration
+    /// changed or it is gone, and a failure of the endpoint it had says
+    /// nothing of the one it has.
+    pub fn forget(&self, channel_id: &str) {
+        self.channels.lock().remove(channel_id);
+    }
+
     /// What `channel_id`'s sends achieved as of `now`; the default
     /// (nothing known) for a channel never sent to.
     pub fn status(&self, channel_id: &str, now: DateTime<Utc>) -> ChannelDeliveryStatus {
@@ -250,6 +258,16 @@ mod tests {
         assert_eq!(later.failures_in_window, 0);
         assert_eq!(later.last_failure_at, Some(at(30)));
         assert_eq!(later.last_failure_class, Some(FailureClass::Http4xx));
+    }
+
+    #[test]
+    fn a_forgotten_channel_reads_as_nothing_known() {
+        let ledger = DeliveryLedger::new();
+        ledger.record("c", Err(FailureClass::Timeout), at(0));
+        ledger.record("other", Ok(()), at(0));
+        ledger.forget("c");
+        assert_eq!(ledger.status("c", at(1)), ChannelDeliveryStatus::default());
+        assert_eq!(ledger.status("other", at(1)).last_success_at, Some(at(0)));
     }
 
     #[test]

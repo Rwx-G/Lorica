@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use crate::deliveries::Undelivered;
 use crate::events::AlertEvent;
 use tracing::{info, warn};
 
@@ -127,6 +128,83 @@ enum ChannelType {
     Email(EmailConfig),
     Webhook(WebhookConfig),
     Slack(WebhookConfig),
+}
+
+impl ChannelType {
+    fn as_config(&self) -> ChannelConfig<'_> {
+        match self {
+            ChannelType::Email(config) => ChannelConfig::Email(config),
+            ChannelType::Webhook(config) => ChannelConfig::Webhook(config),
+            ChannelType::Slack(config) => ChannelConfig::Slack(config),
+        }
+    }
+}
+
+/// One notification channel's configuration, by kind, as
+/// [`send_recorded`] takes it.
+#[derive(Debug, Clone, Copy)]
+pub enum ChannelConfig<'a> {
+    /// An SMTP channel.
+    Email(&'a EmailConfig),
+    /// A generic JSON webhook.
+    Webhook(&'a WebhookConfig),
+    /// A Slack incoming webhook.
+    Slack(&'a WebhookConfig),
+}
+
+impl ChannelConfig<'_> {
+    /// The channel kind as the log lines name it.
+    fn kind(self) -> &'static str {
+        match self {
+            ChannelConfig::Email(_) => "email",
+            ChannelConfig::Webhook(_) => "webhook",
+            ChannelConfig::Slack(_) => "Slack",
+        }
+    }
+}
+
+/// Send `event` to the channel `channel_id`, configured as `config`,
+/// and record what the send achieved on the delivery ledger
+/// ([`crate::deliveries`]): the one send path of
+/// [`NotifyDispatcher::dispatch`] and of [`send_recorded`].
+async fn deliver_recorded(
+    channel_id: &str,
+    config: ChannelConfig<'_>,
+    event: &AlertEvent,
+) -> Result<(), Undelivered> {
+    let sent = match config {
+        ChannelConfig::Email(config) => email::deliver(config, event).await,
+        ChannelConfig::Webhook(config) => webhook::deliver(config, event).await,
+        ChannelConfig::Slack(config) => slack::deliver(config, event).await,
+    };
+    crate::deliveries::ledger().record(
+        channel_id,
+        sent.as_ref()
+            .map(|_| ())
+            .map_err(|undelivered| undelivered.class),
+        chrono::Utc::now(),
+    );
+    sent
+}
+
+/// Send `event` to the channel `channel_id`, configured as `config`,
+/// outside any dispatcher and its rate limit: the test send from the
+/// Settings page. The outcome is recorded on the delivery ledger as
+/// [`NotifyDispatcher::dispatch`] records its own sends, so a test that
+/// delivers is the channel's last success, and one that fails its last
+/// failure.
+///
+/// # Errors
+///
+/// The send's [`NotifyError`] when it did not deliver.
+pub async fn send_recorded(
+    channel_id: &str,
+    config: ChannelConfig<'_>,
+    event: &AlertEvent,
+) -> Result<(), NotifyError> {
+    deliver_recorded(channel_id, config, event)
+        .await
+        .map_err(|undelivered| undelivered.error)
 }
 
 /// Rate limiter configuration.
@@ -354,19 +432,9 @@ impl NotifyDispatcher {
                 continue;
             }
 
-            let (kind, sent) = match &ch.channel_type {
-                ChannelType::Email(config) => ("email", email::deliver(config, event).await),
-                ChannelType::Webhook(config) => ("webhook", webhook::deliver(config, event).await),
-                ChannelType::Slack(config) => ("Slack", slack::deliver(config, event).await),
-            };
-            crate::deliveries::ledger().record(
-                &ch.id,
-                sent.as_ref()
-                    .map(|_| ())
-                    .map_err(|undelivered| undelivered.class),
-                chrono::Utc::now(),
-            );
-            match sent {
+            let config = ch.channel_type.as_config();
+            let kind = config.kind();
+            match deliver_recorded(&ch.id, config, event).await {
                 Ok(()) => {
                     self.record_send(&ch.id, alert_str);
                     outcome.delivered += 1;
@@ -571,6 +639,50 @@ mod tests {
             ledger().status("ledger-held", chrono::Utc::now()),
             Default::default()
         );
+    }
+
+    /// A send outside the dispatcher, the Settings page's test, lands on
+    /// the ledger as the dispatcher's own sends do: a test that delivers
+    /// after a failure makes the channel's last send a success.
+    #[tokio::test]
+    async fn a_test_send_lands_on_the_delivery_ledger() {
+        use crate::deliveries::{ledger, FailureClass};
+        let id = "ledger-test-send";
+        let failed_at = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
+        ledger().record(id, Err(FailureClass::Http5xx), failed_at);
+        let config = WebhookConfig {
+            url: format!("http://127.0.0.1:{}/hook", answering_once("200 OK")),
+            auth_header: None,
+        };
+        let before = chrono::Utc::now();
+        send_recorded(
+            id,
+            ChannelConfig::Webhook(&config),
+            &AlertEvent::new(AlertType::ConfigChanged, "test"),
+        )
+        .await
+        .expect("delivered");
+        let status = ledger().status(id, chrono::Utc::now());
+        assert!(status.last_success_at.is_some_and(|at| at >= before));
+        assert_eq!(status.last_failure_at, Some(failed_at));
+
+        let refused = WebhookConfig {
+            url: format!(
+                "http://127.0.0.1:{}/hook",
+                answering_once("503 Service Unavailable")
+            ),
+            auth_header: None,
+        };
+        send_recorded(
+            id,
+            ChannelConfig::Slack(&refused),
+            &AlertEvent::new(AlertType::ConfigChanged, "test"),
+        )
+        .await
+        .expect_err("a 503 is not a delivery");
+        let status = ledger().status(id, chrono::Utc::now());
+        assert_eq!(status.last_failure_class, Some(FailureClass::Http5xx));
+        assert!(status.last_failure_at.is_some_and(|at| at >= before));
     }
 
     #[tokio::test]
