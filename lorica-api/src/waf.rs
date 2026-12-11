@@ -822,6 +822,8 @@ pub fn is_never_blocked(ip: &std::net::IpAddr, protected: &[ipnet::IpNet]) -> bo
 /// the list. `last_refreshed_at` is when the list was last loaded, null
 /// before the first load; a failed refresh keeps the previous list and
 /// does not move it, so a stale time is a refresh that keeps failing.
+/// The list a node saved before a restart, put back until the first
+/// fetch lands, keeps the time it was loaded then.
 pub async fn get_blocklist_status(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,

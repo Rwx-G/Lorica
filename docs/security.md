@@ -765,12 +765,34 @@ refresh runs on, the stored one held to its bounds. The first fetch
 after a start runs in the background: an unreachable source delays the
 list, never the start of the node.
 
-A fetch that was in flight when the blocklist was turned off, or when
-its source changed, is dropped when it lands rather than installed: it
-neither turns the blocklist back on nor puts the old source's list
-over the new one's (`IpBlocklist::begin_load` and `install` in
-`lorica-waf/src/ip_blocklist.rs`). A manual reload that loses that race
-answers 409 `blocklist_fetch_superseded`.
+**Between a start and the first fetch.** The process that fetches (the
+supervisor, or the single process) saves every list it installs in the
+data directory, `ip-blocklist.saved` (written whole or not at all,
+mode `0600`), and puts it back at the next start, a hot upgrade
+included, before the first fetch is spawned. Until that fetch lands the
+node enforces the list it had, and the status reports its age through
+`last_refreshed_at`; if the source is down at start, it keeps enforcing
+it, as after any failed refresh. Up to this release a start enforced an
+empty list until the first fetch landed, a whole interval when the
+source was down then. The saved list is put back only when the
+blocklist is on and the list was fetched for the source and the
+protected networks the settings hold now: a change of either leaves it
+aside, since it holds the old source's addresses or an address now
+trusted. The file names its source by a SHA-256 digest of the URL and
+the networks, not by the URL, which may carry a key. A missing,
+unreadable or foreign file is left aside (logged) and overwritten by
+the next fetch (`lorica/src/blocklist_share.rs`).
+
+A fetch that was in flight when the blocklist was turned off, when its
+source changed, or when `trusted_proxies` or
+`proxy_protocol_trusted_cidrs` changed, is dropped when it lands rather
+than installed: it neither turns the blocklist back on, nor puts the
+old source's list over the new one's, nor installs a list that still
+holds an address the operator just declared trusted
+(`IpBlocklist::begin_load` and `install` in
+`lorica-waf/src/ip_blocklist.rs`, checked against the `ListOrigin`
+of the fetch). A manual reload that loses that race answers 409
+`blocklist_fetch_superseded`.
 
 **Both settings are fleet policy.** They replicate with the enable
 flag, so the nodes behind one load balancer refuse the same addresses.

@@ -155,6 +155,19 @@ reason, from the old worker. At the deadline an old worker also logs
 one warning per stream with the count it closed, and one for the HTTP
 requests it cut.
 
+**The IP blocklist across the handover** (v1.11.2). The new supervisor
+does not wait for its first fetch to block anyone: it puts back the
+list the node last installed, which the old generation saved in
+`<data_dir>/ip-blocklist.saved`, before it starts fetching, and hands
+it to its new workers. Its workers so enforce the same list as the old
+ones from their first request, and keep it if the source is down at
+the handover. The list is put back only when the blocklist is on and
+the source and the trusted networks are those it was fetched for; the
+status shows its age until the first fetch replaces it. Up to 1.11.1
+the new generation enforced an empty list until its first fetch landed.
+A plain restart (`systemctl restart`) does the same. Details in
+[security.md](security.md), "IP blocklist source".
+
 ## The upgrade preview
 
 `GET /api/v1/system/upgrade/preview` (management API, SuperAdmin, the
@@ -393,6 +406,14 @@ ignores the contact column:
 A configuration import run under 1.11.1 deletes the certificates and
 recreates them through its own certificate model, which has no
 contact, so the stored contacts are gone after it.
+
+1.11.1 neither reads nor writes `<data_dir>/ip-blocklist.saved`, and it
+enforces an empty list until its first fetch, as it always did. Back
+on 1.11.2, the file still holds the list saved before the rollback,
+and it is put back until the first fetch if the source and the trusted
+networks have not changed meanwhile: an old list, whose age the status
+shows, for the few seconds a fetch takes. Deleting the file before
+upgrading again starts with none.
 
 ## Metrics to watch
 

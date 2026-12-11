@@ -174,6 +174,14 @@ pub(crate) fn run_single_process(cli: Cli) {
 
         // Restore WAF state (IP blocklist, disabled + custom rules) from settings
         restore_waf_state(&store, &waf_engine).await;
+        // The list this node last installed, until the first fetch
+        // lands, and every list fetched from here on saved for the next
+        // start.
+        lorica::blocklist_share::keep_across_restarts(
+            waf_engine.ip_blocklist(),
+            &lorica_api::waf::BlocklistSource::stored(&*store.lock().await),
+            &data_dir,
+        );
 
         // Tracker shared by every background task that must drain on
         // shutdown. The shutdown path below calls `close(); wait().

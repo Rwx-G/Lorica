@@ -835,6 +835,14 @@ pub(crate) fn run_supervisor(cli: Cli) {
 
         // Restore WAF state (IP blocklist flag and source, disabled + custom rules)
         supervisor_restore_waf_state(&store, &waf_engine).await;
+        // The list this node last installed, until the first fetch
+        // lands, and every list fetched from here on saved for the next
+        // start.
+        lorica::blocklist_share::keep_across_restarts(
+            waf_engine.ip_blocklist(),
+            &lorica_api::waf::BlocklistSource::stored(&*store.lock().await),
+            &data_dir,
+        );
 
         // Tracker shared by every background task that must drain on
         // shutdown (blocklist refresh, ACME polling, session GC,

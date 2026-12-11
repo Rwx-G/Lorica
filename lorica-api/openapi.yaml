@@ -3564,7 +3564,10 @@ paths:
                         description: >
                           When the list was last loaded, null before the
                           first load. A failed refresh keeps the previous
-                          list and leaves this time where it was.
+                          list and leaves this time where it was. After a
+                          start, until the first fetch lands, the list
+                          saved before it is enforced with the time it was
+                          loaded then.
         "401":
           $ref: "#/components/responses/Unauthorized"
     put:
