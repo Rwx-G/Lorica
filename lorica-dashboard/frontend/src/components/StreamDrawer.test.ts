@@ -234,6 +234,36 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(saved.type).toBe('success');
   });
 
+  it('asks before Escape, the backdrop or Cancel discard an edit', async () => {
+    const onclose = vi.fn();
+    const { container } = render(StreamDrawer, { props: props({ editing: stream(), onclose }) });
+    await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'pg-renamed' } });
+    const closers: [string, () => Promise<boolean>][] = [
+      ['Escape', () => fireEvent.keyDown(screen.getByRole('dialog', { name: 'Edit Stream' }), { key: 'Escape' })],
+      ['backdrop', () => fireEvent.click(container.querySelector('.drawer-backdrop') as HTMLElement)],
+      ['Cancel', () => fireEvent.click(within(screen.getByRole('dialog', { name: 'Edit Stream' })).getByRole('button', { name: 'Cancel' }))],
+    ];
+    for (const [how, close] of closers) {
+      await close();
+      const confirm = screen.getByRole('dialog', { name: 'Discard Unsaved Changes' });
+      expect(onclose, how).not.toHaveBeenCalled();
+      await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Discard Unsaved Changes' })).toBeNull());
+    }
+    await fireEvent.keyDown(screen.getByRole('dialog', { name: 'Edit Stream' }), { key: 'Escape' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes at once when nothing was edited', async () => {
+    const onclose = vi.fn();
+    render(StreamDrawer, { props: props({ editing: stream(), onclose }) });
+    await fireEvent.click(tab('Connection'));
+    await fireEvent.keyDown(screen.getByRole('dialog', { name: 'Edit Stream' }), { key: 'Escape' });
+    expect(onclose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: 'Discard Unsaved Changes' })).toBeNull();
+  });
+
   it('lets a Viewer read a stream but not save it', () => {
     signIn('viewer');
     render(StreamDrawer, { props: props({ editing: stream() }) });

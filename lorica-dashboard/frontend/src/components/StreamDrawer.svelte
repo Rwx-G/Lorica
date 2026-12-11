@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     api,
     type BackendResponse,
@@ -25,6 +26,7 @@
   } from '../lib/stream-form';
   import { streamBadges, streamEndpoint } from '../lib/streams';
   import { showToast } from '../lib/toast';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import Drawer from './Drawer.svelte';
   import GeneralTab from './stream-tabs/GeneralTab.svelte';
   import BackendsTab from './stream-tabs/BackendsTab.svelte';
@@ -53,14 +55,34 @@
   let refusal: { tab: StreamTab; message: string } | null = $state(null);
   let submitting = $state(false);
   let drawerEl: HTMLElement | undefined = $state();
+  /** The draft as the drawer opened, to tell an edit from none. */
+  let initialDraftJson = $state('');
+  let showUnsavedConfirm = $state(false);
 
   // A fresh draft each time the drawer opens or turns to another stream.
   $effect(() => {
     if (!open) return;
-    draft = editing ? draftOf(editing) : newDraft();
-    activeTab = 'general';
-    refusal = null;
+    const fresh = editing ? draftOf(editing) : newDraft();
+    untrack(() => {
+      draft = fresh;
+      initialDraftJson = JSON.stringify(fresh);
+      activeTab = 'general';
+      refusal = null;
+      showUnsavedConfirm = false;
+    });
   });
+
+  const hasUnsavedChanges = $derived(open && initialDraftJson !== '' && JSON.stringify(draft) !== initialDraftJson);
+
+  // Escape, the backdrop and Cancel all come here: an edit is not lost
+  // to a stray key or click.
+  function handleClose() {
+    if (hasUnsavedChanges) {
+      showUnsavedConfirm = true;
+      return;
+    }
+    onclose();
+  }
 
   const creating = $derived(editing === null);
   const shape = $derived(shapeOf(draft));
@@ -121,7 +143,7 @@
     tabs={drawerTabs}
     bind:activeTab={() => shownTab, (id) => { activeTab = id as StreamTab; }}
     bind:panel={drawerEl}
-    {onclose}
+    onclose={handleClose}
   >
     {#if shownTab === 'general'}
       <GeneralTab bind:draft {fields} protocol={shape.protocol} {creating} />
@@ -149,7 +171,7 @@
     {/snippet}
 
     {#snippet actions()}
-      <button class="btn btn-cancel" onclick={onclose}>{$canWrite ? 'Cancel' : 'Close'}</button>
+      <button class="btn btn-cancel" onclick={handleClose}>{$canWrite ? 'Cancel' : 'Close'}</button>
       {#if $canWrite}
         <button class="btn btn-primary" disabled={submitting} onclick={() => void save()}>
           {submitting ? 'Saving...' : creating ? 'Create' : 'Update'}
@@ -157,6 +179,17 @@
       {/if}
     {/snippet}
   </Drawer>
+{/if}
+
+{#if showUnsavedConfirm}
+  <ConfirmDialog
+    title="Discard Unsaved Changes"
+    message="You have unsaved edits in this drawer. Closing now will lose them."
+    confirmLabel="Discard"
+    confirmStyle="danger"
+    onconfirm={() => { showUnsavedConfirm = false; onclose(); }}
+    oncancel={() => { showUnsavedConfirm = false; }}
+  />
 {/if}
 
 {#snippet streamBadgeList()}
