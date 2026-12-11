@@ -1574,6 +1574,10 @@ export interface UpdateSettingsRequest {
   management_key_pem_path?: string;
   password_min_length?: number;
   password_require_complexity?: boolean;
+  // Issue #74. "" returns to the built-in feed. Never in an automation
+  // write: the server refuses both keys to every token.
+  ip_blocklist_source_url?: string;
+  ip_blocklist_refresh_interval_s?: number;
 }
 
 /**
@@ -3063,6 +3067,8 @@ export interface BlocklistToggleResult {
   ip_count: number;
   /** Why the list could not be fetched when it was turned on. */
   load_error?: string;
+  /** The class of that failure, as `BlocklistLoadError.class`. */
+  load_error_class?: string;
 }
 
 /** Body of `POST /api/v1/cluster/bans`. */
@@ -3172,10 +3178,28 @@ export interface AcmeDnsManualResponse {
   message: string;
 }
 
+/**
+ * Why a blocklist fetch failed. Nothing the source answered ever reaches
+ * the dashboard: `class` is a short name from the server's closed
+ * vocabulary (`BlocklistFetchError::CLASSES`), shown as is.
+ */
+export interface BlocklistLoadError {
+  class: string;
+  /** A sentence of the server's, never text the source answered. */
+  message: string;
+}
+
 export interface BlocklistStatus {
   enabled: boolean;
   ip_count: number;
+  /** The URL the list is fetched from: the stored one or the default. */
   source: string;
+  /** The built-in feed, fetched when no source is stored. */
+  default_source?: string;
+  /** Seconds between two fetches by one process. */
+  refresh_interval_s?: number;
+  /** Why the last fetch failed, null once a fetch loaded the list. */
+  last_error?: BlocklistLoadError | null;
 }
 
 export interface WorkerStatus {

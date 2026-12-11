@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../lib/auth';
 import { toasts } from '../lib/toast';
-import { api, type NodeVerifyResult, type WafEvent } from '../lib/api';
+import { api, type BlocklistStatus, type GlobalSettingsResponse, type NodeVerifyResult, type WafEvent } from '../lib/api';
 import {
   ALL_FOLLOWERS,
   clusterStatus,
@@ -76,6 +76,21 @@ function fanInWafRow(id: number, nodeId: string, matched: string): FleetWafRow {
   return { ...wafEvent(matched), id, node_id: nodeId };
 }
 
+const DEFAULT_FEED = 'https://feed.example.com/v4.txt';
+
+/** A blocklist status on the built-in feed, with `over` laid on top. */
+function blocklistStatus(over: Partial<BlocklistStatus> = {}): BlocklistStatus {
+  return {
+    enabled: false,
+    ip_count: 0,
+    source: DEFAULT_FEED,
+    default_source: DEFAULT_FEED,
+    refresh_interval_s: 21600,
+    last_error: null,
+    ...over,
+  };
+}
+
 /** Render the page, open the audit tab and verify, with `chain` as the one follower verdict. */
 async function verifyWith(chain: NodeVerifyResult) {
   vi.spyOn(api, 'verifyAudit').mockResolvedValue({
@@ -111,8 +126,9 @@ beforeEach(() => {
   vi.spyOn(api, 'getWafRules').mockResolvedValue({
     data: { rules: [], total: 0, enabled: 0, categories: ['sql_injection', 'SSRF', 'ip_blocklist'] },
   });
-  vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({
-    data: { enabled: false, ip_count: 0, source: '' },
+  vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: blocklistStatus() });
+  vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({
+    data: { ip_blocklist_refresh_interval_s: { type: 'integer', min: 900, max: 604800, default: 21600 } },
   });
   vi.spyOn(api, 'listCustomRules').mockResolvedValue({
     data: { rules: [], total: 0, categories: ['sql_injection', 'SSRF', 'XXE'] },
@@ -438,6 +454,107 @@ describe('Security page, failures are said, never shown as success (G1)', () => 
     expect(lastToast()?.message).toContain('failed to fetch blocklist');
     // The server fetched on enable; the page no longer fires a second one.
     expect(reload).not.toHaveBeenCalled();
+  });
+});
+
+describe('Security page, blocklist source (issue #74)', () => {
+  async function openBlocklist() {
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+    await screen.findByLabelText('IP blocklist enabled');
+  }
+
+  it('lets a super admin point the blocklist at another source and interval', async () => {
+    const update = vi
+      .spyOn(api, 'updateSettings')
+      .mockResolvedValue({ data: {} as GlobalSettingsResponse });
+    await openBlocklist();
+
+    const source = (await screen.findByLabelText('Source URL')) as HTMLInputElement;
+    expect(source.value).toBe('');
+    expect(source.placeholder).toBe(DEFAULT_FEED);
+    expect(screen.getByText(/every node must reach this URL/)).toBeInTheDocument();
+    expect(screen.getByText(/http or https URL/)).toBeInTheDocument();
+    const interval = screen.getByLabelText('Refresh interval (seconds)') as HTMLInputElement;
+    await waitFor(() => expect(interval.min).toBe('900'));
+    expect(interval.max).toBe('604800');
+    expect(screen.getByText(/6 h by default/)).toBeInTheDocument();
+
+    const save = screen.getByRole('button', { name: 'Save source' }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    await fireEvent.input(source, { target: { value: ' https://mirror.example.com/v4.txt ' } });
+    await fireEvent.input(interval, { target: { value: '3600' } });
+    expect(save.disabled).toBe(false);
+    await fireEvent.click(save);
+
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith({
+        ip_blocklist_source_url: 'https://mirror.example.com/v4.txt',
+        ip_blocklist_refresh_interval_s: 3600,
+      }),
+    );
+    await waitFor(() => expect(lastToast()?.type).toBe('success'));
+  });
+
+  it('resets the source to the default feed and the interval to the published default', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({ source: 'https://mirror.example.com/v4.txt', refresh_interval_s: 3600 }),
+    });
+    const update = vi
+      .spyOn(api, 'updateSettings')
+      .mockResolvedValue({ data: {} as GlobalSettingsResponse });
+    await openBlocklist();
+
+    const source = (await screen.findByLabelText('Source URL')) as HTMLInputElement;
+    expect(source.value).toBe('https://mirror.example.com/v4.txt');
+    const interval = screen.getByLabelText('Refresh interval (seconds)') as HTMLInputElement;
+    await waitFor(() => expect(interval.min).toBe('900'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Reset to default' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save source' }));
+
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith({
+        ip_blocklist_source_url: '',
+        ip_blocklist_refresh_interval_s: 21600,
+      }),
+    );
+  });
+
+  it('says why a source was refused and keeps what was typed', async () => {
+    vi.spyOn(api, 'updateSettings').mockResolvedValue({
+      error: { code: 'bad_request', message: 'ip_blocklist_source_url must be http or https' },
+    });
+    await openBlocklist();
+    const source = (await screen.findByLabelText('Source URL')) as HTMLInputElement;
+    await fireEvent.input(source, { target: { value: 'ftp://mirror.example.com/v4.txt' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save source' }));
+
+    await waitFor(() => expect(lastToast()?.type).toBe('error'));
+    expect(lastToast()?.message).toContain('must be http or https');
+    expect(source.value).toBe('ftp://mirror.example.com/v4.txt');
+  });
+
+  it('shows the source read-only to an operator', async () => {
+    auth.set({ status: 'authenticated', username: 'ops', role: 'operator' });
+    const schema = vi.mocked(api.getSettingsSchema);
+    await openBlocklist();
+    expect(screen.getByText(DEFAULT_FEED)).toBeInTheDocument();
+    expect(screen.queryByLabelText('Source URL')).toBeNull();
+    expect(schema).not.toHaveBeenCalled();
+  });
+
+  it('shows the class and the sentence of the last failed fetch', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({
+        enabled: true,
+        ip_count: 12,
+        last_error: { class: 'too_large', message: 'the blocklist source is larger than the cap' },
+      }),
+    });
+    await openBlocklist();
+    const alert = await screen.findByText(/Last fetch failed \(too_large\)/);
+    expect(alert.textContent).toContain('the blocklist source is larger than the cap');
+    expect(alert.textContent).toContain('The list in place stays');
   });
 });
 

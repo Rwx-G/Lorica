@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type WafEvent, type WafStatsResponse, type WafRuleSummary, type BlocklistStatus, type CustomWafRule, type BanEntry, type AuditRecord, type AuditVerifyReport, type AuditQuery } from '../lib/api';
+  import { api, type WafEvent, type WafStatsResponse, type WafRuleSummary, type BlocklistStatus, type SettingsFieldSchema, type CustomWafRule, type BanEntry, type AuditRecord, type AuditVerifyReport, type AuditQuery } from '../lib/api';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import NodeFilter from '../components/NodeFilter.svelte';
   import { showToast } from '../lib/toast';
@@ -50,8 +50,22 @@
   );
   let rules: WafRuleSummary[] = $state([]);
   let rulesEnabled = $state(0);
-  let blocklist: BlocklistStatus = $state({ enabled: false, ip_count: 0, source: '' });
+  let blocklist: BlocklistStatus = $state({
+    enabled: false,
+    ip_count: 0,
+    source: '',
+    default_source: '',
+    refresh_interval_s: 0,
+    last_error: null,
+  });
   let blocklistLoading = $state(false);
+  /** The source field: empty stands for the built-in feed. */
+  let blocklistSourceDraft = $state('');
+  let blocklistIntervalDraft: number | null = $state(null);
+  /** The interval's bounds and default, as the settings schema publishes them. */
+  let blocklistIntervalSchema: SettingsFieldSchema | null = $state(null);
+  let blocklistSchemaRequested = false;
+  let blocklistSaving = $state(false);
   let customRules: CustomWafRule[] = $state([]);
   /** Every category an event can carry, as `GET /waf/rules` publishes it. */
   let eventCategories: string[] = $state([]);
@@ -214,7 +228,9 @@
     }
 
     if (blRes.data) {
+      const editing = blocklistDirty;
       blocklist = blRes.data;
+      if (!editing) syncBlocklistDrafts();
     }
 
     if (crRes.data) {
@@ -387,6 +403,71 @@
     }
   }
 
+  /** What the source field shows for `status`: empty when it is the built-in feed. */
+  function sourceDraftOf(status: BlocklistStatus): string {
+    return status.source === status.default_source ? '' : status.source;
+  }
+
+  let blocklistDirty = $derived(
+    blocklistSourceDraft.trim() !== sourceDraftOf(blocklist) ||
+      blocklistIntervalDraft !== (blocklist.refresh_interval_s ?? null),
+  );
+
+  function syncBlocklistDrafts() {
+    blocklistSourceDraft = sourceDraftOf(blocklist);
+    blocklistIntervalDraft = blocklist.refresh_interval_s ?? null;
+  }
+
+  /** `seconds` in the largest whole unit that holds it. */
+  function formatInterval(seconds: number): string {
+    if (seconds % 3600 === 0) return `${seconds / 3600} h`;
+    if (seconds % 60 === 0) return `${seconds / 60} min`;
+    return `${seconds} s`;
+  }
+
+  async function refreshBlocklistStatus() {
+    const res = await api.getBlocklistStatus();
+    if (res.data) {
+      blocklist = res.data;
+      syncBlocklistDrafts();
+    }
+  }
+
+  // The settings write is the super admin's, so only that session needs
+  // the bounds the interval field is held to.
+  $effect(() => {
+    if (activeTab === 'blocklist' && $isSuperAdmin && !blocklistSchemaRequested) {
+      blocklistSchemaRequested = true;
+      void api.getSettingsSchema().then((res) => {
+        const field = res.data?.ip_blocklist_refresh_interval_s;
+        if (field && typeof field === 'object' && !Array.isArray(field)) {
+          blocklistIntervalSchema = field;
+        }
+      });
+    }
+  });
+
+  function resetBlocklistSource() {
+    blocklistSourceDraft = '';
+    const fallback = blocklistIntervalSchema?.default;
+    if (typeof fallback === 'number') blocklistIntervalDraft = fallback;
+  }
+
+  async function saveBlocklistSource() {
+    blocklistSaving = true;
+    const res = await api.updateSettings({
+      ip_blocklist_source_url: blocklistSourceDraft.trim(),
+      ...(blocklistIntervalDraft !== null ? { ip_blocklist_refresh_interval_s: blocklistIntervalDraft } : {}),
+    });
+    blocklistSaving = false;
+    if (res.error) {
+      showToast(`Blocklist source not saved: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast('Blocklist source saved. Every node applies it on the reload it triggers.', 'success');
+    await refreshBlocklistStatus();
+  }
+
   async function toggleBlocklist(input: HTMLInputElement) {
     const newState = !blocklist.enabled;
     blocklistLoading = true;
@@ -406,6 +487,7 @@
       } else {
         showToast(`Blocklist ${newState ? 'enabled' : 'disabled'}`, 'success');
       }
+      await refreshBlocklistStatus();
     }
   }
 
@@ -483,6 +565,7 @@
     } else if (res.error) {
       showToast(`Blocklist not reloaded: ${res.error.message}`, 'error');
     }
+    await refreshBlocklistStatus();
   }
 
   function severityClass(s: number): string {
@@ -900,7 +983,13 @@
         <div class="blocklist-header">
           <div>
             <h3>IPv4 Blocklist</h3>
-            <p class="text-muted">Blocks known malicious IP addresses from accessing the proxy. Sourced from Data-Shield and refreshed every 6 hours.</p>
+            <p class="text-muted">
+              Blocks known malicious IP addresses from accessing the proxy.
+              {#if blocklist.refresh_interval_s}
+                Fetched from {blocklist.source === blocklist.default_source ? 'the Data-Shield feed' : 'the configured source'}
+                every {formatInterval(blocklist.refresh_interval_s)}.
+              {/if}
+            </p>
           </div>
           <label class="toggle">
             <input type="checkbox" checked={blocklist.enabled} disabled={!$canWrite || blocklistLoading} aria-label="IP blocklist enabled" onchange={(e) => toggleBlocklist(e.currentTarget)} />
@@ -922,7 +1011,62 @@
         <div class="blocklist-source">
           <span class="source-label">Source:</span>
           <a href={blocklist.source} target="_blank" rel="noopener noreferrer" class="mono">{blocklist.source}</a>
+          {#if blocklist.default_source && blocklist.source === blocklist.default_source}
+            <span class="text-muted">(default)</span>
+          {/if}
         </div>
+
+        {#if blocklist.last_error}
+          <div class="error-banner blocklist-error" role="alert">
+            Last fetch failed ({blocklist.last_error.class}): {blocklist.last_error.message}. The list in place stays.
+          </div>
+        {/if}
+
+        {#if $isSuperAdmin}
+          <form class="blocklist-config" onsubmit={(e) => { e.preventDefault(); void saveBlocklistSource(); }}>
+            <label class="blocklist-field">
+              <span class="source-label">Source URL</span>
+              <input
+                type="text"
+                class="mono"
+                bind:value={blocklistSourceDraft}
+                placeholder={blocklist.default_source}
+                aria-describedby="blocklist-source-hint"
+                disabled={blocklistSaving}
+              />
+            </label>
+            <p id="blocklist-source-hint" class="text-muted blocklist-hint">
+              An http or https URL serving one IP address per line, with no user:password@ in it.
+              Each node fetches the list itself, from its own network, so every node must reach this URL.
+              No redirect is followed, the answer is size-capped, and nothing it returns is ever shown.
+              Leave empty for the default feed.
+            </p>
+            <label class="blocklist-field">
+              <span class="source-label">Refresh interval (seconds)</span>
+              <input
+                type="number"
+                bind:value={blocklistIntervalDraft}
+                min={blocklistIntervalSchema?.min}
+                max={blocklistIntervalSchema?.max}
+                step="1"
+                disabled={blocklistSaving}
+              />
+            </label>
+            {#if blocklistIntervalSchema && typeof blocklistIntervalSchema.min === 'number' && typeof blocklistIntervalSchema.max === 'number'}
+              <p class="text-muted blocklist-hint">
+                From {formatInterval(blocklistIntervalSchema.min)} to {formatInterval(blocklistIntervalSchema.max)}{#if typeof blocklistIntervalSchema.default === 'number'}, {formatInterval(blocklistIntervalSchema.default)} by default{/if}.
+              </p>
+            {/if}
+            <div class="blocklist-actions">
+              <button type="submit" class="btn btn-primary" disabled={blocklistSaving || !blocklistDirty}>
+                {blocklistSaving ? 'Saving...' : 'Save source'}
+              </button>
+              <button type="button" class="btn btn-secondary" onclick={resetBlocklistSource} disabled={blocklistSaving}>
+                Reset to default
+              </button>
+            </div>
+          </form>
+        {/if}
 
         {#if $canWrite}
           <div class="blocklist-actions">
@@ -1581,6 +1725,35 @@
   .blocklist-actions {
     display: flex;
     gap: var(--space-3);
+  }
+
+  .blocklist-error {
+    margin-bottom: var(--space-5);
+  }
+
+  .blocklist-config {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-bottom: var(--space-5);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .blocklist-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .blocklist-field input {
+    width: 100%;
+  }
+
+  .blocklist-hint {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
   }
 
   /* Custom rules */
