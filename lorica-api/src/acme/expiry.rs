@@ -66,6 +66,54 @@ pub fn expiry_tier(
     }
 }
 
+/// `n` and `day`, plural unless `n` is one.
+fn days(n: i64) -> String {
+    if n == 1 {
+        "1 day".to_string()
+    } else {
+        format!("{n} days")
+    }
+}
+
+/// The summary of the reminder for a certificate of `domain` that
+/// expires at `not_after`, in `tier`, seen at `now`.
+///
+/// An expired certificate is said to have expired, never to expire in a
+/// negative count of days; a critical or expired one is flagged
+/// `CRITICAL`, as the reminder always flagged both.
+pub(super) fn reminder_summary(
+    domain: &str,
+    tier: ExpiryTier,
+    not_after: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    match tier {
+        ExpiryTier::Expired => {
+            let ago = (now - not_after).num_days();
+            let when = if ago == 0 {
+                "less than a day ago".to_string()
+            } else {
+                format!("{} ago", days(ago))
+            };
+            format!("CRITICAL: Certificate for {domain} expired {when}")
+        }
+        ExpiryTier::Critical | ExpiryTier::Warning => {
+            let left = (not_after - now).num_days();
+            let when = if left == 0 {
+                "less than a day".to_string()
+            } else {
+                days(left)
+            };
+            let flag = if tier == ExpiryTier::Critical {
+                "CRITICAL: "
+            } else {
+                ""
+            };
+            format!("{flag}Certificate for {domain} expires in {when}")
+        }
+    }
+}
+
 /// The least time between two reminders of one sweep, for a dispatcher
 /// limited by `rate`.
 ///
@@ -146,18 +194,7 @@ async fn due_reminders(state: &AppState) -> Vec<lorica_notify::AlertEvent> {
             continue;
         };
         let days_remaining = (cert.not_after - now).num_days();
-
-        let summary = if tier != ExpiryTier::Warning {
-            format!(
-                "CRITICAL: Certificate for {} expires in {} days",
-                cert.domain, days_remaining
-            )
-        } else {
-            format!(
-                "Certificate for {} expires in {} days",
-                cert.domain, days_remaining
-            )
-        };
+        let summary = reminder_summary(&cert.domain, tier, cert.not_after, now);
 
         info!(
             domain = %cert.domain,
