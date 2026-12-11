@@ -17,6 +17,7 @@
   } from '../../lib/route-bounds.generated';
   import { api, type AiCrawlerTestResponse, type AiCrawlerStatEntry, type AiCrawlerVerificationKind } from '../../lib/api';
   import { verificationKindLabel } from '../../lib/ai-crawlers';
+  import { GEOIP_MODE_LABELS } from '../../lib/proxy-wording';
   import CountryPicker from '../CountryPicker.svelte';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
@@ -351,8 +352,9 @@
         <label for="geoip-mode">Mode</label>
         {#if isImported('geoip_mode')}<span class="imported-badge">imported</span>{/if}
         <select id="geoip-mode" bind:value={form.geoip_mode}>
-          <option value="denylist">Denylist (block listed countries)</option>
-          <option value="allowlist">Allowlist (block everything except listed)</option>
+          {#each Object.entries(GEOIP_MODE_LABELS) as [mode, label] (mode)}
+            <option value={mode}>{label}</option>
+          {/each}
         </select>
         <span class="hint">Empty list + denylist = filter off. Empty list + allowlist = rejected by API.</span>
       </div>
