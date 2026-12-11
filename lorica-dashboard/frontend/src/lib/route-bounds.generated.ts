@@ -1,0 +1,88 @@
+// Rendered from lorica-config's `validation::route` bounds and lorica-waf's
+// `SEVERITY_SCALE` by lorica-api/tests/route_bounds_fixture.rs, which prints the
+// whole file as it must read when the committed one differs. Replace the file with
+// that output; never edit it by hand.
+
+/** The range a route field accepts, both ends inclusive. */
+export interface RouteFieldBound {
+  readonly min: number;
+  readonly max: number;
+}
+
+/** A route field the API holds to a range. */
+export type RouteBoundedField =
+  | 'connect_timeout_s'
+  | 'read_timeout_s'
+  | 'send_timeout_s'
+  | 'cache_ttl_s'
+  | 'cache_max_bytes'
+  | 'max_connections'
+  | 'slowloris_threshold_ms'
+  | 'auto_ban_threshold'
+  | 'auto_ban_duration_s'
+  | 'return_status'
+  | 'retry_attempts'
+  | 'stale_while_revalidate_s'
+  | 'stale_if_error_s'
+  | 'cors_max_age_s'
+  | 'max_request_body_bytes'
+  | 'rate_limit_rps'
+  | 'rate_limit_burst'
+  | 'waf_body_scan_max_bytes';
+
+/**
+ * Every bounded numeric field of a route, by its name on the route
+ * (`ROUTE_FIELD_BOUNDS`). A few also take a 0 below the range that clears
+ * them; the form says which.
+ */
+export const ROUTE_FIELD_BOUNDS: Readonly<Record<RouteBoundedField, RouteFieldBound>> = {
+  connect_timeout_s: { min: 1, max: 3600 },
+  read_timeout_s: { min: 1, max: 3600 },
+  send_timeout_s: { min: 1, max: 3600 },
+  cache_ttl_s: { min: 0, max: 31536000 },
+  cache_max_bytes: { min: 0, max: 137438953472 },
+  max_connections: { min: 0, max: 1000000 },
+  slowloris_threshold_ms: { min: 100, max: 600000 },
+  auto_ban_threshold: { min: 0, max: 10000 },
+  auto_ban_duration_s: { min: 1, max: 31536000 },
+  return_status: { min: 100, max: 599 },
+  retry_attempts: { min: 0, max: 10 },
+  stale_while_revalidate_s: { min: 0, max: 86400 },
+  stale_if_error_s: { min: 0, max: 86400 },
+  cors_max_age_s: { min: 0, max: 86400 },
+  max_request_body_bytes: { min: 0, max: 137438953472 },
+  rate_limit_rps: { min: 0, max: 1000000 },
+  rate_limit_burst: { min: 0, max: 1000000 },
+  waf_body_scan_max_bytes: { min: 4096, max: 67108864 },
+};
+
+/** `RATE_LIMIT_MAX` of lorica-config's `validation::route`. */
+export const RATE_LIMIT_MAX = 1000000;
+
+/** `BOT_COOKIE_TTL_MAX` of lorica-config's `validation::route`. */
+export const BOT_COOKIE_TTL_MAX = 604800;
+
+/** `BOT_POW_DIFFICULTY_MIN` of lorica-config's `validation::route`. */
+export const BOT_POW_DIFFICULTY_MIN = 14;
+
+/** `BOT_POW_DIFFICULTY_MAX` of lorica-config's `validation::route`. */
+export const BOT_POW_DIFFICULTY_MAX = 22;
+
+/** `MIRROR_TIMEOUT_MS_MAX` of lorica-config's `validation::route`. */
+export const MIRROR_TIMEOUT_MS_MAX = 60000;
+
+/** `MIRROR_MAX_BODY_BYTES_MAX` of lorica-config's `validation::route`. */
+export const MIRROR_MAX_BODY_BYTES_MAX = 134217728;
+
+/** `RESPONSE_REWRITE_MAX_BODY_CEILING` of lorica-config's `validation::route`. */
+export const RESPONSE_REWRITE_MAX_BODY_CEILING = 134217728;
+
+/** `RESPONSE_REWRITE_PATTERN_MAX_LEN` of lorica-config's `validation::route`. */
+export const RESPONSE_REWRITE_PATTERN_MAX_LEN = 4096;
+
+/** `RESPONSE_REWRITE_REPLACEMENT_MAX_LEN` of lorica-config's `validation::route`. */
+export const RESPONSE_REWRITE_REPLACEMENT_MAX_LEN = 4096;
+
+/** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */
+export const WAF_SEVERITY_MIN = 1;
+export const WAF_SEVERITY_MAX = 5;

@@ -1,8 +1,3 @@
-// @vitest-environment node
-/// <reference types="node" />
-// The node environment gives `import.meta.url` the file: scheme the read
-// of the Rust source below needs; nothing here touches the DOM.
-import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import {
   PATH_RULE_RATE_LIMIT_MAX,
@@ -12,20 +7,7 @@ import {
   type PathRuleFormState,
   type RouteFormState,
 } from './route-form';
-
-// The API's validator is the authority; the form's bound only spares a
-// round trip. Reading the Rust source keeps them equal: a ceiling moved
-// in `validation/route.rs` turns this test red until the form follows.
-const source = readFileSync(
-  new URL('../../../../lorica-config/src/validation/route.rs', import.meta.url),
-  'utf8',
-);
-
-function ceiling(name: string): number {
-  const m = source.match(new RegExp(`pub const ${name}: u32 = ([0-9_]+);`));
-  if (!m) throw new Error(`${name} not found in validation/route.rs`);
-  return Number(m[1].replace(/_/g, ''));
-}
+import { ROUTE_FIELD_BOUNDS } from './route-bounds.generated';
 
 function formWithRule(overrides: Partial<PathRuleFormState>): RouteFormState {
   const rule: PathRuleFormState = {
@@ -46,8 +28,10 @@ function formWithRule(overrides: Partial<PathRuleFormState>): RouteFormState {
 }
 
 describe('path rule rate-limit bounds', () => {
-  it('hold the RPS and burst to the API ceiling', () => {
-    expect(PATH_RULE_RATE_LIMIT_MAX).toBe(ceiling('LEGACY_RATE_LIMIT_MAX'));
+  it('hold the RPS and burst to the route-level bounds the API states', () => {
+    expect(PATH_RULE_RATE_LIMIT_MAX).toBe(ROUTE_FIELD_BOUNDS.rate_limit_rps.max);
+    expect(PATH_RULE_RATE_LIMIT_MAX).toBe(ROUTE_FIELD_BOUNDS.rate_limit_burst.max);
+    expect(ROUTE_FIELD_BOUNDS.rate_limit_rps.min).toBe(ROUTE_FIELD_BOUNDS.rate_limit_burst.min);
   });
 
   it('accept 0 and the ceiling, refuse below, above and fractions', () => {

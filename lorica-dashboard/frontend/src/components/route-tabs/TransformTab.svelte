@@ -8,6 +8,7 @@
     validateCompressionSettings,
   } from '../../lib/route-form';
   import { COMPRESSION_ENCODINGS, type CompressionEncodingSpec } from '../../lib/compression.generated';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -117,12 +118,13 @@
   function checkRespHeadersRemove() { respHeadersRemoveError = validateHttpHeaderNameList(form.response_headers_remove); }
   function checkCorsOrigins() { corsOriginsError = validateCorsOriginList(form.cors_allowed_origins); }
   function checkCorsMethods() { corsMethodsError = validateHttpMethodList(form.cors_allowed_methods); }
+  const corsMaxAgeBound = ROUTE_FIELD_BOUNDS.cors_max_age_s;
   function checkCorsMaxAge() {
     const raw = form.cors_max_age_s.trim();
     if (raw === '') { corsMaxAgeError = null; return; }
     const n = Number(raw);
-    if (!Number.isInteger(n) || n < 0 || n > 86_400) {
-      corsMaxAgeError = 'must be an integer in 0..86400 (1 day)';
+    if (!Number.isInteger(n) || n < corsMaxAgeBound.min || n > corsMaxAgeBound.max) {
+      corsMaxAgeError = `must be an integer in ${corsMaxAgeBound.min}..${corsMaxAgeBound.max}`;
     } else {
       corsMaxAgeError = null;
     }
@@ -231,7 +233,7 @@
         <div class="form-group" class:modified={isModified('cors_max_age_s')}>
           <label for="cors-max-age">Max age (s)</label>
           {#if isImported('cors_max_age_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="cors-max-age" type="number" min="0" max="86400" bind:value={() => form.cors_max_age_s, (v) => { form.cors_max_age_s = numberInputText(v); }} placeholder="Not sent" onblur={checkCorsMaxAge} oninput={checkCorsMaxAge} />
+          <input id="cors-max-age" type="number" min={corsMaxAgeBound.min} max={corsMaxAgeBound.max} bind:value={() => form.cors_max_age_s, (v) => { form.cors_max_age_s = numberInputText(v); }} placeholder="Not sent" onblur={checkCorsMaxAge} oninput={checkCorsMaxAge} />
           {#if corsMaxAgeError}<span class="field-error" role="alert">{corsMaxAgeError}</span>{/if}
           <span class="hint">0 = preflight not cached. Empty = header not sent.</span>
         </div>

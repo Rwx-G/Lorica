@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { CACHE_MAX_MB_MAX, ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -50,10 +51,13 @@
   let staleRevalError = $state<string | null>(null);
   let staleErrorError = $state<string | null>(null);
   let varyError = $state<string | null>(null);
-  function checkTtl() { ttlError = numErr(form.cache_ttl_s, 0, 31_536_000, 'value'); }
-  function checkMaxMb() { maxMbError = numErr(form.cache_max_mb, 0, 131_072, 'value', false); }
-  function checkStaleReval() { staleRevalError = numErr(form.stale_while_revalidate_s, 0, 86_400, 'value'); }
-  function checkStaleError() { staleErrorError = numErr(form.stale_if_error_s, 0, 86_400, 'value'); }
+  const ttlBound = ROUTE_FIELD_BOUNDS.cache_ttl_s;
+  const staleRevalBound = ROUTE_FIELD_BOUNDS.stale_while_revalidate_s;
+  const staleErrorBound = ROUTE_FIELD_BOUNDS.stale_if_error_s;
+  function checkTtl() { ttlError = numErr(form.cache_ttl_s, ttlBound.min, ttlBound.max, 'value'); }
+  function checkMaxMb() { maxMbError = numErr(form.cache_max_mb, 0, CACHE_MAX_MB_MAX, 'value', false); }
+  function checkStaleReval() { staleRevalError = numErr(form.stale_while_revalidate_s, staleRevalBound.min, staleRevalBound.max, 'value'); }
+  function checkStaleError() { staleErrorError = numErr(form.stale_if_error_s, staleErrorBound.min, staleErrorBound.max, 'value'); }
   function checkVary() { varyError = validateHttpHeaderNameList(form.cache_vary_headers); }
 
   let activeHelp = $state<
@@ -124,7 +128,7 @@
             <FieldHelpButton fieldLabel="Cache TTL" onhelp={() => { activeHelp = 'cache_ttl_s'; }} />
           </label>
           {#if isImported('cache_ttl_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="cache-ttl" type="number" min="0" max="31536000" bind:value={form.cache_ttl_s} placeholder="300" onblur={checkTtl} oninput={checkTtl} />
+          <input id="cache-ttl" type="number" min={ttlBound.min} max={ttlBound.max} bind:value={form.cache_ttl_s} placeholder="300" onblur={checkTtl} oninput={checkTtl} />
           {#if ttlError}<span class="field-error" role="alert">{ttlError}</span>{/if}
           <span class="hint">How long a response stays fresh before re-fetching.</span>
         </div>
@@ -134,7 +138,7 @@
             <FieldHelpButton fieldLabel="Cache max size" onhelp={() => { activeHelp = 'cache_max_mb'; }} />
           </label>
           {#if isImported('cache_max_mb')}<span class="imported-badge">imported</span>{/if}
-          <input id="cache-max-mb" type="number" min="0" max="131072" step="any" bind:value={form.cache_max_mb} placeholder="50" onblur={checkMaxMb} oninput={checkMaxMb} />
+          <input id="cache-max-mb" type="number" min="0" max={CACHE_MAX_MB_MAX} step="any" bind:value={form.cache_max_mb} placeholder="50" onblur={checkMaxMb} oninput={checkMaxMb} />
           {#if maxMbError}<span class="field-error" role="alert">{maxMbError}</span>{/if}
           <span class="hint">Largest single response cached; a bigger one is passed through uncached. 0 = no per-response cap.</span>
         </div>
@@ -146,7 +150,7 @@
             Stale-while-revalidate (s)
             <FieldHelpButton fieldLabel="Stale-while-revalidate" onhelp={() => { activeHelp = 'stale_while_revalidate_s'; }} />
           </label>
-          <input id="stale-revalidate" type="number" min="0" max="86400" bind:value={form.stale_while_revalidate_s} placeholder="10" onblur={checkStaleReval} oninput={checkStaleReval} />
+          <input id="stale-revalidate" type="number" min={staleRevalBound.min} max={staleRevalBound.max} bind:value={form.stale_while_revalidate_s} placeholder="10" onblur={checkStaleReval} oninput={checkStaleReval} />
           {#if staleRevalError}<span class="field-error" role="alert">{staleRevalError}</span>{/if}
           <span class="hint">Serve stale content while refreshing in the background. 0 = off.</span>
         </div>
@@ -155,7 +159,7 @@
             Stale-if-error (s)
             <FieldHelpButton fieldLabel="Stale-if-error" onhelp={() => { activeHelp = 'stale_if_error_s'; }} />
           </label>
-          <input id="stale-error" type="number" min="0" max="86400" bind:value={form.stale_if_error_s} placeholder="60" onblur={checkStaleError} oninput={checkStaleError} />
+          <input id="stale-error" type="number" min={staleErrorBound.min} max={staleErrorBound.max} bind:value={form.stale_if_error_s} placeholder="60" onblur={checkStaleError} oninput={checkStaleError} />
           {#if staleErrorError}<span class="field-error" role="alert">{staleErrorError}</span>{/if}
           <span class="hint">Serve stale content when the upstream returns an error. 0 = off.</span>
         </div>

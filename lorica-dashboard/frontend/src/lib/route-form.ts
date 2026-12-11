@@ -23,6 +23,19 @@ import {
   DEFAULT_COMPRESSION_LEVEL,
   type CompressionEncoding,
 } from './compression.generated';
+import {
+  BOT_COOKIE_TTL_MAX,
+  MIRROR_MAX_BODY_BYTES_MAX,
+  MIRROR_TIMEOUT_MS_MAX,
+  RESPONSE_REWRITE_MAX_BODY_CEILING,
+  RESPONSE_REWRITE_PATTERN_MAX_LEN,
+  RESPONSE_REWRITE_REPLACEMENT_MAX_LEN,
+  ROUTE_FIELD_BOUNDS,
+  type RouteBoundedField,
+} from './route-bounds.generated';
+
+/** Bytes in a MiB, the unit the form's size inputs are denominated in. */
+const MIB = 1024 * 1024;
 
 /**
  * The text a numeric form field holds, from what a `type="number"`
@@ -42,12 +55,44 @@ export function numberInputText(value: number | string | null | undefined): stri
  * is answered 422, so the form converts its MB value to bytes and
  * checks the result against these before a save is attempted.
  */
-export const WAF_BODY_SCAN_MIN_BYTES = 4_096;
-export const WAF_BODY_SCAN_MAX_BYTES = 67_108_864;
+export const WAF_BODY_SCAN_MIN_BYTES = ROUTE_FIELD_BOUNDS.waf_body_scan_max_bytes.min;
+export const WAF_BODY_SCAN_MAX_BYTES = ROUTE_FIELD_BOUNDS.waf_body_scan_max_bytes.max;
 
 /** The same bounds in the MB unit the form input is denominated in. */
 export const WAF_BODY_SCAN_MIN_MB = WAF_BODY_SCAN_MIN_BYTES / (1024 * 1024);
 export const WAF_BODY_SCAN_MAX_MB = WAF_BODY_SCAN_MAX_BYTES / (1024 * 1024);
+
+/** The largest `max_body_mb` the form takes: the API's byte ceiling in MiB. */
+export const MAX_BODY_MB_MAX = ROUTE_FIELD_BOUNDS.max_request_body_bytes.max / MIB;
+
+/** The largest `cache_max_mb` the form takes: the API's byte ceiling in MiB. */
+export const CACHE_MAX_MB_MAX = ROUTE_FIELD_BOUNDS.cache_max_bytes.max / MIB;
+
+/**
+ * Whether a number-typed form field is out of the API's range for
+ * `field` or not an integer. A cleared `type="number"` input binds to
+ * `null`, which is not a value either.
+ */
+function outsideBound(value: number | null, field: RouteBoundedField): boolean {
+  const { min, max } = ROUTE_FIELD_BOUNDS[field];
+  return intOutside(value, min, max);
+}
+
+/**
+ * Whether the text of an optional numeric field ('' when unset) is not
+ * an integer in the API's range for `field`.
+ */
+function textOutsideBound(text: string, field: RouteBoundedField): boolean {
+  const { min, max } = ROUTE_FIELD_BOUNDS[field];
+  const n = Number(text);
+  return !Number.isInteger(n) || n < min || n > max;
+}
+
+/** `"<min> and <max>"` of `field`'s range, for a message. */
+function boundRange(field: RouteBoundedField): string {
+  const { min, max } = ROUTE_FIELD_BOUNDS[field];
+  return `${min} and ${max}`;
+}
 
 /**
  * Convert the MB-denominated form value to the byte value the API
@@ -80,7 +125,7 @@ export function validateWafBodyScanMb(mb: string): string | null {
   if (n === 0) return null;
   const bytes = Math.round(n * 1024 * 1024);
   if (bytes < WAF_BODY_SCAN_MIN_BYTES || bytes > WAF_BODY_SCAN_MAX_BYTES) {
-    return `WAF body scan limit must be between ${WAF_BODY_SCAN_MIN_MB} MB (4 KiB) and ${WAF_BODY_SCAN_MAX_MB} MB (64 MiB)`;
+    return `WAF body scan limit must be between ${WAF_BODY_SCAN_MIN_MB} MB (${WAF_BODY_SCAN_MIN_BYTES / 1024} KiB) and ${WAF_BODY_SCAN_MAX_MB} MB`;
   }
   return null;
 }
@@ -1259,26 +1304,25 @@ export const FORWARD_AUTH_VERDICT_CACHE_MAX_MS = 60_000;
 export const FORWARD_AUTH_TIMEOUT_MAX_MS = 60_000;
 
 /**
- * Upper bound of a path rule's `rate_limit_rps` and `rate_limit_burst`.
- * The API refuses more (`LEGACY_RATE_LIMIT_MAX` in
- * `lorica-config/src/validation/route.rs`); `path-rule-bounds.test.ts`
- * reads that file to hold the two equal. The floor is 0, which the
- * runtime reads as a value, not as "unset": an RPS of 0 lifts the
- * route's limit on the rule's paths, a burst of 0 sizes the bucket to
- * the RPS.
+ * Upper bound of a path rule's `rate_limit_rps` and `rate_limit_burst`,
+ * the route-level fields' (`route-bounds.generated.ts`). The floor,
+ * the route-level one too, is 0, which the runtime reads as a value,
+ * not as "unset": an RPS of 0 lifts the route's limit on the rule's
+ * paths, a burst of 0 sizes the bucket to the RPS.
  */
-export const PATH_RULE_RATE_LIMIT_MAX = 1_000_000;
+export const PATH_RULE_RATE_LIMIT_MAX = ROUTE_FIELD_BOUNDS.rate_limit_rps.max;
 
 /**
  * The refusal of a path rule's RPS or burst text, or null when it is
- * empty (inherit) or an integer in 0..=[`PATH_RULE_RATE_LIMIT_MAX`].
+ * empty (inherit) or an integer in the route-level field's range.
  */
 export function pathRuleRateLimitError(raw: string): string | null {
   const text = raw.trim();
   if (text === '') return null;
+  const { min, max } = ROUTE_FIELD_BOUNDS.rate_limit_rps;
   const n = Number(text);
-  if (!Number.isInteger(n) || n < 0 || n > PATH_RULE_RATE_LIMIT_MAX) {
-    return `must be an integer in 0..${PATH_RULE_RATE_LIMIT_MAX}`;
+  if (!Number.isInteger(n) || n < min || n > max) {
+    return `must be an integer in ${min}..${max}`;
   }
   return null;
 }
@@ -1406,11 +1450,9 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     const pr = form.path_rules[i];
     const prRedirErr = validateUrl(pr.redirect_to);
     if (prRedirErr !== null) return r(`Path rule #${i + 1} redirect: ${prRedirErr}`, 'routing');
-    if (pr.return_status) {
-      const s = Number(pr.return_status);
-      if (!Number.isInteger(s) || s < 100 || s > 599) {
-        return r(`Path rule #${i + 1} return status must be in 100..599`, 'routing');
-      }
+    if (pr.return_status && textOutsideBound(pr.return_status, 'return_status')) {
+      const { min, max } = ROUTE_FIELD_BOUNDS.return_status;
+      return r(`Path rule #${i + 1} return status must be in ${min}..${max}`, 'routing');
     }
     const rpsErr = pathRuleRateLimitError(pr.rate_limit_rps);
     if (rpsErr !== null) return r(`Path rule #${i + 1} RPS ${rpsErr}`, 'routing');
@@ -1455,13 +1497,13 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (corsOriginsErr) return r(`CORS allowed origins: ${corsOriginsErr}`, 'transform', 'cors-origins');
   const corsMethodsErr = validateHttpMethodList(form.cors_allowed_methods);
   if (corsMethodsErr) return r(`CORS allowed methods: ${corsMethodsErr}`, 'transform', 'cors-methods');
-  if (intOutside(form.connect_timeout_s, 1, 3600)) return r('Connect timeout must be between 1 and 3600', 'upstream', 'connect-timeout');
-  if (intOutside(form.read_timeout_s, 1, 3600)) return r('Read timeout must be between 1 and 3600', 'upstream', 'read-timeout');
-  if (intOutside(form.send_timeout_s, 1, 3600)) return r('Send timeout must be between 1 and 3600', 'upstream', 'send-timeout');
+  if (outsideBound(form.connect_timeout_s, 'connect_timeout_s')) return r(`Connect timeout must be between ${boundRange('connect_timeout_s')}`, 'upstream', 'connect-timeout');
+  if (outsideBound(form.read_timeout_s, 'read_timeout_s')) return r(`Read timeout must be between ${boundRange('read_timeout_s')}`, 'upstream', 'read-timeout');
+  if (outsideBound(form.send_timeout_s, 'send_timeout_s')) return r(`Send timeout must be between ${boundRange('send_timeout_s')}`, 'upstream', 'send-timeout');
   if (form.max_body_mb.trim() !== '') {
     const n = Number(form.max_body_mb);
-    if (!Number.isInteger(n) || n < 0 || n > 131_072) {
-      return r('Max body size must be an integer in 0..131072 MB (0 = no limit)', 'protection', 'max-body');
+    if (!Number.isInteger(n) || n < 0 || n > MAX_BODY_MB_MAX) {
+      return r(`Max body size must be an integer in 0..${MAX_BODY_MB_MAX} MB (0 = no limit)`, 'protection', 'max-body');
     }
   }
   const wafBodyScanErr = validateWafBodyScanMb(form.waf_body_scan_max_mb);
@@ -1471,43 +1513,40 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   // Cache TTL / max size : 0 is a valid sentinel (always-
   // revalidate for TTL, no size cap for max_size). See the
   // matching backend comment in `validate_route_numeric_bounds`.
-  if (intOutside(form.cache_ttl_s, 0, 31_536_000)) return r('Cache TTL must be between 0 and 31536000 (1 year)', 'cache', 'cache-ttl');
-  if (!Number.isFinite(form.cache_max_mb) || form.cache_max_mb < 0 || form.cache_max_mb > 131_072) return r('Cache max size must be between 0 and 131072 MiB (128 GiB)', 'cache', 'cache-max-mb');
-  if (intOutside(form.stale_while_revalidate_s, 0, 86_400)) return r('Stale-while-revalidate must be between 0 and 86400 (1 day)', 'cache', 'stale-revalidate');
-  if (intOutside(form.stale_if_error_s, 0, 86_400)) return r('Stale-if-error must be between 0 and 86400 (1 day)', 'cache', 'stale-error');
-  if (form.max_connections) {
-    const n = Number(form.max_connections);
-    if (!Number.isInteger(n) || n < 1 || n > 1_000_000) return r('Max connections must be between 1 and 1000000', 'protection', 'max-connections');
+  if (outsideBound(form.cache_ttl_s, 'cache_ttl_s')) return r(`Cache TTL must be between ${boundRange('cache_ttl_s')}`, 'cache', 'cache-ttl');
+  if (!Number.isFinite(form.cache_max_mb) || form.cache_max_mb < 0 || form.cache_max_mb > CACHE_MAX_MB_MAX) return r(`Cache max size must be between 0 and ${CACHE_MAX_MB_MAX} MiB`, 'cache', 'cache-max-mb');
+  if (outsideBound(form.stale_while_revalidate_s, 'stale_while_revalidate_s')) return r(`Stale-while-revalidate must be between ${boundRange('stale_while_revalidate_s')}`, 'cache', 'stale-revalidate');
+  if (outsideBound(form.stale_if_error_s, 'stale_if_error_s')) return r(`Stale-if-error must be between ${boundRange('stale_if_error_s')}`, 'cache', 'stale-error');
+  if (form.max_connections && textOutsideBound(form.max_connections, 'max_connections')) {
+    return r(`Max connections must be between ${boundRange('max_connections')} (0 = no limit)`, 'protection', 'max-connections');
   }
-  if (intOutside(form.slowloris_threshold_ms, 100, 600_000)) {
-    return r('Slowloris threshold must be between 100 and 600000 ms', 'protection', 'slowloris-threshold');
+  if (outsideBound(form.slowloris_threshold_ms, 'slowloris_threshold_ms')) {
+    return r(`Slowloris threshold must be between ${boundRange('slowloris_threshold_ms')} ms`, 'protection', 'slowloris-threshold');
   }
-  if (form.auto_ban_threshold.trim() !== '') {
-    const n = Number(form.auto_ban_threshold);
-    if (!Number.isInteger(n) || n < 0 || n > 10_000) return r('Auto-ban threshold must be between 0 and 10000 (0 = disabled)', 'protection', 'auto-ban-threshold');
+  if (form.auto_ban_threshold.trim() !== '' && textOutsideBound(form.auto_ban_threshold, 'auto_ban_threshold')) {
+    return r(`Auto-ban threshold must be between ${boundRange('auto_ban_threshold')} (0 = disabled)`, 'protection', 'auto-ban-threshold');
   }
-  if (intOutside(form.auto_ban_duration_s, 1, 31_536_000)) {
-    return r('Auto-ban duration must be between 1 and 31536000 (1 year)', 'protection', 'auto-ban-duration');
+  if (outsideBound(form.auto_ban_duration_s, 'auto_ban_duration_s')) {
+    return r(`Auto-ban duration must be between ${boundRange('auto_ban_duration_s')}`, 'protection', 'auto-ban-duration');
   }
-  if (form.retry_attempts) {
-    const n = Number(form.retry_attempts);
-    if (!Number.isInteger(n) || n < 0 || n > 10) return r('Retry attempts must be between 0 and 10', 'upstream', 'retry-attempts');
+  if (form.retry_attempts && textOutsideBound(form.retry_attempts, 'retry_attempts')) {
+    return r(`Retry attempts must be between ${boundRange('retry_attempts')}`, 'upstream', 'retry-attempts');
   }
-  if (form.return_status) {
-    const n = Number(form.return_status);
-    if (!Number.isInteger(n) || n < 100 || n > 599) return r('Return status must be an HTTP code in 100..599', 'general', 'return-status');
+  if (form.return_status && textOutsideBound(form.return_status, 'return_status')) {
+    const { min, max } = ROUTE_FIELD_BOUNDS.return_status;
+    return r(`Return status must be an HTTP code in ${min}..${max}`, 'general', 'return-status');
   }
-  if (form.cors_max_age_s.trim() !== '') {
-    const n = Number(form.cors_max_age_s);
-    if (!Number.isInteger(n) || n < 0 || n > 86_400) return r('CORS max age must be an integer in 0..86400 (1 day)', 'transform', 'cors-max-age');
+  if (form.cors_max_age_s.trim() !== '' && textOutsideBound(form.cors_max_age_s, 'cors_max_age_s')) {
+    const { min, max } = ROUTE_FIELD_BOUNDS.cors_max_age_s;
+    return r(`CORS max age must be an integer in ${min}..${max}`, 'transform', 'cors-max-age');
   }
   const allowErr = validateIpList(form.ip_allowlist);
   if (allowErr) return r(`IP allowlist: ${allowErr}`, 'security', 'ip-allow');
   const denyErr = validateIpList(form.ip_denylist);
   if (denyErr) return r(`IP denylist: ${denyErr}`, 'security', 'ip-deny');
   if (form.bot_enabled) {
-    if (intOutside(form.bot_cookie_ttl_s, 1, 604_800)) {
-      return r('Bot protection cookie TTL must be between 1 and 604800 (7 days)', 'protection', 'bot-cookie-ttl');
+    if (intOutside(form.bot_cookie_ttl_s, 1, BOT_COOKIE_TTL_MAX)) {
+      return r(`Bot protection cookie TTL must be between 1 and ${BOT_COOKIE_TTL_MAX}`, 'protection', 'bot-cookie-ttl');
     }
     for (const token of form.bot_bypass_asns.split(/[,\s]+/).filter((t) => t !== '')) {
       const asnErr = validateAsn(token);
@@ -1550,29 +1589,37 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     if (intOutside(form.mirror_sample_percent, 0, 100)) {
       return r('Mirror sample percent must be 0..100', 'routing', 'mirror-sample');
     }
-    if (intOutside(form.mirror_timeout_ms, 1, 60_000)) {
-      return r('Mirror timeout must be 1..60000 ms', 'routing', 'mirror-timeout');
+    if (intOutside(form.mirror_timeout_ms, 1, MIRROR_TIMEOUT_MS_MAX)) {
+      return r(`Mirror timeout must be 1..${MIRROR_TIMEOUT_MS_MAX} ms`, 'routing', 'mirror-timeout');
     }
-    if (intOutside(form.mirror_max_body_bytes, 0, 128 * 1048576)) {
-      return r('Mirror max body bytes must be 0..134217728 (128 MiB; 0 = headers only)', 'routing', 'mirror-max-body');
+    if (intOutside(form.mirror_max_body_bytes, 0, MIRROR_MAX_BODY_BYTES_MAX)) {
+      return r(
+        `Mirror max body bytes must be 0..${MIRROR_MAX_BODY_BYTES_MAX} (${MIRROR_MAX_BODY_BYTES_MAX / MIB} MiB; 0 = headers only)`,
+        'routing',
+        'mirror-max-body',
+      );
     }
   }
   // Response rewrite
   if (form.response_rewrite_rules.length > 0) {
     const mb = Number(form.response_rewrite_max_body_bytes);
-    if (!Number.isInteger(mb) || mb < 1 || mb > 128 * 1048576) {
-      return r('Response rewrite max body bytes must be 1..134217728 (128 MiB)', 'transform', 'rr-max-body');
+    if (!Number.isInteger(mb) || mb < 1 || mb > RESPONSE_REWRITE_MAX_BODY_CEILING) {
+      return r(
+        `Response rewrite max body bytes must be 1..${RESPONSE_REWRITE_MAX_BODY_CEILING} (${RESPONSE_REWRITE_MAX_BODY_CEILING / MIB} MiB)`,
+        'transform',
+        'rr-max-body',
+      );
     }
     for (let i = 0; i < form.response_rewrite_rules.length; i++) {
       const rule = form.response_rewrite_rules[i];
       if (!rule.pattern.trim()) {
         return r(`Response rewrite rule ${i + 1}: pattern must not be empty`, 'transform', `rr-pattern-${i}`);
       }
-      if (rule.pattern.length > 4096) {
-        return r(`Response rewrite rule ${i + 1}: pattern must be <= 4096 characters`, 'transform', `rr-pattern-${i}`);
+      if (rule.pattern.length > RESPONSE_REWRITE_PATTERN_MAX_LEN) {
+        return r(`Response rewrite rule ${i + 1}: pattern must be <= ${RESPONSE_REWRITE_PATTERN_MAX_LEN} characters`, 'transform', `rr-pattern-${i}`);
       }
-      if (rule.replacement.length > 4096) {
-        return r(`Response rewrite rule ${i + 1}: replacement must be <= 4096 characters`, 'transform', `rr-replacement-${i}`);
+      if (rule.replacement.length > RESPONSE_REWRITE_REPLACEMENT_MAX_LEN) {
+        return r(`Response rewrite rule ${i + 1}: replacement must be <= ${RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} characters`, 'transform', `rr-replacement-${i}`);
       }
       if (rule.is_regex) {
         const patternErr = validateRegex(rule.pattern);

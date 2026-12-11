@@ -9,6 +9,7 @@
   import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
   import Modal from '../components/Modal.svelte';
+  import { WAF_SEVERITY_MAX, WAF_SEVERITY_MIN } from '../lib/route-bounds.generated';
 
   /**
    * The events table. On a control plane showing followers the rows
@@ -437,8 +438,8 @@
       crError = `Rule ID ${crId} is already a custom rule`;
       return;
     }
-    if (!Number.isInteger(crSeverity) || crSeverity < 1 || crSeverity > 5) {
-      crError = 'Severity must be a whole number from 1 to 5, the built-in scale';
+    if (!Number.isInteger(crSeverity) || crSeverity < WAF_SEVERITY_MIN || crSeverity > WAF_SEVERITY_MAX) {
+      crError = `Severity must be a whole number from ${WAF_SEVERITY_MIN} to ${WAF_SEVERITY_MAX}, the built-in scale`;
       return;
     }
     crSubmitting = true;
@@ -740,7 +741,7 @@
                 <td><span class="action-badge" class:action-blocked={event.action === 'blocked'} class:action-detected={event.action === 'detected'}>{event.action || '-'}</span></td>
                 <td class="mono">{event.rule_id}</td>
                 <td><span class="category-badge">{categoryLabel(event.category)}</span></td>
-                <td><span class={severityClass(event.severity)}>{event.severity}/5</span></td>
+                <td><span class={severityClass(event.severity)}>{event.severity}/{WAF_SEVERITY_MAX}</span></td>
                 <td class="mono">{event.matched_field}</td>
                 <td class="mono matched-value" title={event.matched_value}>{event.matched_value}</td>
                 <td>{event.description}</td>
@@ -771,7 +772,7 @@
               <tr class:disabled-rule={!rule.enabled}>
                 <td class="mono">{rule.id}</td>
                 <td><span class="category-badge">{categoryLabel(rule.category)}</span></td>
-                <td><span class={severityClass(rule.severity)}>{rule.severity}/5</span></td>
+                <td><span class={severityClass(rule.severity)}>{rule.severity}/{WAF_SEVERITY_MAX}</span></td>
                 <td>{rule.description}</td>
                 <td>
                   <label class="toggle">
@@ -818,7 +819,7 @@
               <tr>
                 <td class="mono">{rule.id}</td>
                 <td><span class="category-badge">{categoryLabel(rule.category)}</span></td>
-                <td><span class={severityClass(rule.severity)}>{rule.severity}/5</span></td>
+                <td><span class={severityClass(rule.severity)}>{rule.severity}/{WAF_SEVERITY_MAX}</span></td>
                 <td>{rule.description}</td>
                 <td class="mono matched-value" title={rule.pattern}>{rule.pattern}</td>
                 <td class="col-actions">
@@ -859,8 +860,8 @@
             <input id="custom-rule-id" type="number" bind:value={crId} min="10000" />
           </div>
           <div class="form-group">
-            <label for="custom-rule-severity">Severity (1-5)</label>
-            <input id="custom-rule-severity" type="number" bind:value={crSeverity} min="1" max="5" />
+            <label for="custom-rule-severity">Severity ({WAF_SEVERITY_MIN}-{WAF_SEVERITY_MAX})</label>
+            <input id="custom-rule-severity" type="number" bind:value={crSeverity} min={WAF_SEVERITY_MIN} max={WAF_SEVERITY_MAX} />
           </div>
         </div>
 
