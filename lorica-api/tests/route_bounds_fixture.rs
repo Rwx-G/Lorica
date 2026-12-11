@@ -24,9 +24,15 @@
 //! compared with the committed file
 //! byte for byte. A bound or a default moved in Rust turns this red
 //! until the file says the same. Nothing is auto-written.
+//!
+//! It also holds the defaults `openapi.yaml` states on the route schemas
+//! to the same constants.
+
+use std::collections::BTreeSet;
 
 use lorica_config::models::{
-    LoadBalancing, NamedDefault, RateLimitScope, WafMode, ROUTE_FLAG_DEFAULTS,
+    default_compression_encodings, HeaderMatchType, LoadBalancing, NamedDefault, PathMatchType,
+    RateLimitScope, ResponseRewriteRule, WafMode, DEFAULT_COMPRESSION_LEVEL, ROUTE_FLAG_DEFAULTS,
     ROUTE_NUMERIC_DEFAULTS, ROUTE_TEXT_DEFAULTS,
 };
 use lorica_config::validation::route::{
@@ -230,17 +236,9 @@ fn the_dashboard_route_bounds_module_is_what_rust_renders() {
 /// The lines describing `field` in the schema `schema` of `openapi.yaml`,
 /// empty when the schema does not document it.
 fn property_lines(schema: &str, field: &str) -> Vec<&'static str> {
-    let opening = format!("    {schema}:");
-    let mut schema_lines = OPENAPI
-        .lines()
-        .skip_while(|line| line.trim_end() != opening);
-    assert!(
-        schema_lines.next().is_some(),
-        "openapi.yaml has no schema `{schema}`"
-    );
     let property = format!("        {field}:");
-    schema_lines
-        .take_while(|line| line.trim_end().is_empty() || line.starts_with("      "))
+    schema_lines(schema)
+        .into_iter()
         .skip_while(|line| line.trim_end() != property)
         .skip(1)
         .take_while(|line| line.starts_with("          "))
@@ -392,6 +390,399 @@ fn every_flag_and_text_default_of_the_route_model_is_rendered() {
                  does not carry: add it so the dashboard's form starts from it"
             );
         }
+    }
+}
+
+/// Where each route default constant is documented in `openapi.yaml`:
+/// the constant, then the schema and the property whose `default:` must
+/// state it. A constant of `ROUTE_NUMERIC_DEFAULTS`, `ROUTE_FLAG_DEFAULTS`
+/// or `ROUTE_TEXT_DEFAULTS` missing here and from
+/// [`DEFAULTS_NOT_ON_THE_WIRE`] fails
+/// `every_route_default_constant_is_placed_in_the_schemas`.
+const DOCUMENTED_CONSTANTS: &[(&str, &str, &str)] = &[
+    ("PATH_PREFIX_DEFAULT", "CreateRouteRequest", "path_prefix"),
+    (
+        "SECURITY_HEADERS_DEFAULT",
+        "CreateRouteRequest",
+        "security_headers",
+    ),
+    (
+        "CONNECT_TIMEOUT_S_DEFAULT",
+        "CreateRouteRequest",
+        "connect_timeout_s",
+    ),
+    (
+        "READ_TIMEOUT_S_DEFAULT",
+        "CreateRouteRequest",
+        "read_timeout_s",
+    ),
+    (
+        "SEND_TIMEOUT_S_DEFAULT",
+        "CreateRouteRequest",
+        "send_timeout_s",
+    ),
+    ("CACHE_TTL_S_DEFAULT", "CreateRouteRequest", "cache_ttl_s"),
+    (
+        "CACHE_MAX_BYTES_DEFAULT",
+        "CreateRouteRequest",
+        "cache_max_bytes",
+    ),
+    (
+        "SLOWLORIS_THRESHOLD_MS_DEFAULT",
+        "CreateRouteRequest",
+        "slowloris_threshold_ms",
+    ),
+    (
+        "AUTO_BAN_DURATION_S_DEFAULT",
+        "CreateRouteRequest",
+        "auto_ban_duration_s",
+    ),
+    (
+        "STALE_WHILE_REVALIDATE_S_DEFAULT",
+        "CreateRouteRequest",
+        "stale_while_revalidate_s",
+    ),
+    (
+        "STALE_IF_ERROR_S_DEFAULT",
+        "CreateRouteRequest",
+        "stale_if_error_s",
+    ),
+    ("WAF_ENABLED_DEFAULT", "CreateRouteRequest", "waf_enabled"),
+    ("FORCE_HTTPS_DEFAULT", "CreateRouteRequest", "force_https"),
+    (
+        "ACCESS_LOG_ENABLED_DEFAULT",
+        "CreateRouteRequest",
+        "access_log_enabled",
+    ),
+    (
+        "WEBSOCKET_ENABLED_DEFAULT",
+        "CreateRouteRequest",
+        "websocket_enabled",
+    ),
+    (
+        "COMPRESSION_ENABLED_DEFAULT",
+        "CreateRouteRequest",
+        "compression_enabled",
+    ),
+    (
+        "CACHE_ENABLED_DEFAULT",
+        "CreateRouteRequest",
+        "cache_enabled",
+    ),
+    (
+        "STICKY_SESSION_DEFAULT",
+        "CreateRouteRequest",
+        "sticky_session",
+    ),
+    (
+        "SERVE_ROBOTS_TXT_DEFAULT",
+        "CreateRouteRequest",
+        "serve_robots_txt",
+    ),
+    (
+        "CASE_INSENSITIVE_PATHS_DEFAULT",
+        "CreateRouteRequest",
+        "case_insensitive_paths",
+    ),
+    (
+        "FORWARD_AUTH_TIMEOUT_MS_DEFAULT",
+        "ForwardAuthConfig",
+        "timeout_ms",
+    ),
+    (
+        "FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT",
+        "ForwardAuthConfig",
+        "verdict_cache_ttl_ms",
+    ),
+    (
+        "MIRROR_SAMPLE_PERCENT_DEFAULT",
+        "MirrorConfig",
+        "sample_percent",
+    ),
+    ("MIRROR_TIMEOUT_MS_DEFAULT", "MirrorConfig", "timeout_ms"),
+    (
+        "MIRROR_MAX_BODY_BYTES_DEFAULT",
+        "MirrorConfig",
+        "max_body_bytes",
+    ),
+    (
+        "RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT",
+        "ResponseRewriteConfig",
+        "max_body_bytes",
+    ),
+    ("MTLS_REQUIRED_DEFAULT", "MtlsConfig", "required"),
+    (
+        "BOT_COOKIE_TTL_S_DEFAULT",
+        "BotProtectionConfig",
+        "cookie_ttl_s",
+    ),
+    (
+        "BOT_POW_DIFFICULTY_DEFAULT",
+        "BotProtectionConfig",
+        "pow_difficulty",
+    ),
+    (
+        "BOT_CAPTCHA_ALPHABET_DEFAULT",
+        "BotProtectionConfig",
+        "captcha_alphabet",
+    ),
+];
+
+/// Route default constants with no `default:` in the schemas, and why:
+/// what a client leaves out is not filled in with them on the wire.
+const DEFAULTS_NOT_ON_THE_WIRE: &[(&str, &str)] = &[
+    (
+        "WAF_BODY_SCAN_MAX_BYTES_DEFAULT",
+        "an unset waf_body_scan_max_bytes stays null; the proxy applies the value at request time",
+    ),
+    (
+        "RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT",
+        "an empty content_type_prefixes stays empty; the proxy matches the prefix at response time",
+    ),
+];
+
+/// The defaults the schemas state that no constant names, each read
+/// from the Rust type the API deserialises or builds the value with.
+fn documented_model_defaults() -> Vec<(&'static str, &'static str, Value)> {
+    let rule: ResponseRewriteRule =
+        serde_json::from_value(serde_json::json!({"pattern": "a", "replacement": "b"}))
+            .expect("a minimal rewrite rule");
+    let level = Value::from(DEFAULT_COMPRESSION_LEVEL);
+    let to_value = |value: Result<Value, serde_json::Error>| value.expect("serialises");
+    vec![
+        (
+            "CreateRouteRequest",
+            "load_balancing",
+            to_value(serde_json::to_value(LoadBalancing::default())),
+        ),
+        (
+            "CreateRouteRequest",
+            "waf_mode",
+            to_value(serde_json::to_value(WafMode::default())),
+        ),
+        (
+            "CreateRouteRequest",
+            "compression_encodings",
+            to_value(serde_json::to_value(default_compression_encodings())),
+        ),
+        (
+            "CreateRouteRequest",
+            "compression_gzip_level",
+            level.clone(),
+        ),
+        (
+            "CreateRouteRequest",
+            "compression_brotli_level",
+            level.clone(),
+        ),
+        ("CreateRouteRequest", "compression_zstd_level", level),
+        (
+            "HeaderRule",
+            "match_type",
+            to_value(serde_json::to_value(HeaderMatchType::default())),
+        ),
+        (
+            "PathRule",
+            "match_type",
+            to_value(serde_json::to_value(PathMatchType::default())),
+        ),
+        (
+            "RateLimitConfig",
+            "scope",
+            to_value(serde_json::to_value(RateLimitScope::default())),
+        ),
+        (
+            "ResponseRewriteRule",
+            "is_regex",
+            Value::from(rule.is_regex),
+        ),
+    ]
+}
+
+/// The value of route default constant `name`, from the model's tables.
+fn constant_value(name: &str) -> Value {
+    ROUTE_NUMERIC_DEFAULTS
+        .iter()
+        .find(|d| d.name == name)
+        .map(|d| Value::from(d.value))
+        .or_else(|| {
+            ROUTE_FLAG_DEFAULTS
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| Value::from(d.value))
+        })
+        .or_else(|| {
+            ROUTE_TEXT_DEFAULTS
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| Value::from(d.value))
+        })
+        .unwrap_or_else(|| panic!("`{name}` is no route default constant of lorica-config"))
+}
+
+/// The schemas of `openapi.yaml` that describe a route: the three route
+/// schemas and every schema they reach through a `$ref`.
+fn route_family_schemas() -> BTreeSet<String> {
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut pending: Vec<String> = ROUTE_SCHEMAS.iter().map(|s| s.to_string()).collect();
+    while let Some(schema) = pending.pop() {
+        if !found.insert(schema.clone()) {
+            continue;
+        }
+        for line in schema_lines(&schema) {
+            if let Some(target) = line
+                .trim()
+                .strip_prefix("$ref: ")
+                .map(|reference| reference.trim_matches(['"', '\'']))
+                .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
+            {
+                pending.push(target.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The lines of the schema `schema` of `openapi.yaml`, its heading
+/// excluded.
+fn schema_lines(schema: &str) -> Vec<&'static str> {
+    let opening = format!("    {schema}:");
+    let mut lines = OPENAPI
+        .lines()
+        .skip_while(|line| line.trim_end() != opening);
+    assert!(
+        lines.next().is_some(),
+        "openapi.yaml has no schema `{schema}`"
+    );
+    lines
+        .take_while(|line| line.trim_end().is_empty() || line.starts_with("      "))
+        .collect()
+}
+
+/// Each `default:` the schema `schema` states, by property, read as the
+/// JSON value it spells.
+fn stated_defaults(schema: &str) -> Vec<(String, Value)> {
+    let mut property: Option<String> = None;
+    let mut out = Vec::new();
+    for line in schema_lines(schema) {
+        if let Some(name) = line
+            .strip_prefix("        ")
+            .filter(|rest| !rest.starts_with(' '))
+            .and_then(|rest| rest.trim_end().strip_suffix(':'))
+        {
+            property = Some(name.to_string());
+        } else if let (Some(name), Some(value)) = (
+            &property,
+            line.strip_prefix("          default:").map(str::trim),
+        ) {
+            out.push((name.clone(), yaml_scalar(value)));
+        }
+    }
+    out
+}
+
+/// The JSON value of a YAML scalar or flow sequence as `openapi.yaml`
+/// writes a default: an integer, a boolean, a list of plain words, or a
+/// string, plain or quoted.
+fn yaml_scalar(text: &str) -> Value {
+    if let Ok(integer) = text.parse::<i64>() {
+        return Value::from(integer);
+    }
+    if let Ok(flag) = text.parse::<bool>() {
+        return Value::from(flag);
+    }
+    if let Some(items) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        return Value::Array(
+            items
+                .split(',')
+                .map(|item| yaml_scalar(item.trim()))
+                .collect(),
+        );
+    }
+    let unquoted = text
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .or_else(|| text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')))
+        .unwrap_or(text);
+    Value::from(unquoted)
+}
+
+/// The value Rust applies for `schema.property`, when a constant or a
+/// model type names it.
+fn rust_default(schema: &str, property: &str) -> Option<Value> {
+    DOCUMENTED_CONSTANTS
+        .iter()
+        .find(|(_, s, p)| *s == schema && *p == property)
+        .map(|(name, _, _)| constant_value(name))
+        .or_else(|| {
+            documented_model_defaults()
+                .into_iter()
+                .find(|(s, p, _)| *s == schema && *p == property)
+                .map(|(_, _, value)| value)
+        })
+}
+
+/// Every `default:` stated on a route schema is the value the API
+/// applies, read from the constant or the type that applies it; a
+/// default stated with nothing to hold it to is refused, as is a default
+/// written as prose in a description, which nothing can check.
+#[test]
+fn the_openapi_route_schemas_state_the_applied_defaults() {
+    let mut checked = 0;
+    for schema in route_family_schemas() {
+        for line in schema_lines(&schema) {
+            assert!(
+                !line.contains(" Default "),
+                "{schema}: a default written as prose, state it as `default:` instead: {line}"
+            );
+        }
+        for (property, stated) in stated_defaults(&schema) {
+            let applied = rust_default(&schema, &property).unwrap_or_else(|| {
+                panic!(
+                    "{schema}.{property} states `default: {stated}` that no constant or model \
+                     type is mapped to: map it in DOCUMENTED_CONSTANTS or \
+                     documented_model_defaults"
+                )
+            });
+            assert_eq!(stated, applied, "{schema}.{property} default");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "the scan reads the schemas' defaults");
+}
+
+/// Each route default constant is either stated where the mapping puts
+/// it, or named as one the wire never carries; and each mapping points at
+/// a property that states it, so the table cannot go stale.
+#[test]
+fn every_route_default_constant_is_placed_in_the_schemas() {
+    let constants = ROUTE_NUMERIC_DEFAULTS
+        .iter()
+        .map(|d| d.name)
+        .chain(ROUTE_FLAG_DEFAULTS.iter().map(|d| d.name))
+        .chain(ROUTE_TEXT_DEFAULTS.iter().map(|d| d.name));
+    for name in constants {
+        let documented = DOCUMENTED_CONSTANTS.iter().any(|(n, _, _)| *n == name);
+        let exempt = DEFAULTS_NOT_ON_THE_WIRE.iter().any(|(n, _)| *n == name);
+        assert!(
+            documented != exempt,
+            "`{name}` must be in exactly one of DOCUMENTED_CONSTANTS and DEFAULTS_NOT_ON_THE_WIRE"
+        );
+    }
+    let model = documented_model_defaults();
+    let placements = DOCUMENTED_CONSTANTS
+        .iter()
+        .map(|(_, schema, property)| (*schema, *property))
+        .chain(
+            model
+                .iter()
+                .map(|(schema, property, _)| (*schema, *property)),
+        );
+    for (schema, property) in placements {
+        assert!(
+            stated_defaults(schema).iter().any(|(p, _)| p == property),
+            "{schema}.{property} is mapped to a default but states none"
+        );
     }
 }
 

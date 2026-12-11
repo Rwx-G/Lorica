@@ -8837,11 +8837,12 @@ components:
             (400). On an update, checked only when the hostname changes.
         path_prefix:
           type: string
+          default: /
           description: >-
             URL path prefix the route matches; the longest prefix wins among the routes of a hostname.
-            Default `/`.
         case_insensitive_paths:
           type: boolean
+          default: false
           description: >-
             Match `path_prefix` and each path rule's `path` with ASCII case
             folded, for a backend that treats paths case-insensitively. On
@@ -8861,15 +8862,16 @@ components:
         load_balancing:
           type: string
           enum: [round_robin, consistent_hash, random, peak_ewma]
-          description: >-
-            Default `round_robin`.
+          default: round_robin
         waf_enabled:
           type: boolean
+          default: false
           description: >-
             Inspect requests with the WAF rule set.
         waf_mode:
           type: string
           enum: [detection, blocking]
+          default: detection
           description: >-
             Detection logs a finding; blocking also refuses the request.
         waf_body_scan_max_bytes:
@@ -8883,6 +8885,7 @@ components:
             other value outside 4096..=67108864 is refused with 422.
         force_https:
           type: boolean
+          default: false
           description: >-
             Answer a plain-HTTP request with a 301 to its HTTPS URL.
         redirect_hostname:
@@ -8913,30 +8916,31 @@ components:
             Headers set on the response sent to the client.
         security_headers:
           type: string
+          default: moderate
           description: >-
             The security header preset the response carries: a built-in one (`GET /api/v1/settings/schema` lists them) or a custom one from the settings.
-            Default `moderate`. A name that is no built-in or custom preset is refused with 400.
+            A name that is no built-in or custom preset is refused with 400.
         connect_timeout_s:
           type: integer
           minimum: 1
           maximum: 3600
+          default: 5
           description: >-
             Seconds to open the connection to a backend.
-            Default 5.
         read_timeout_s:
           type: integer
           minimum: 1
           maximum: 3600
+          default: 60
           description: >-
             Seconds between two reads from the backend.
-            Default 60.
         send_timeout_s:
           type: integer
           minimum: 1
           maximum: 3600
+          default: 60
           description: >-
             Seconds between two writes to the backend.
-            Default 60.
         strip_path_prefix:
           type: string
           description: >-
@@ -8955,9 +8959,9 @@ components:
             Replacement for `path_rewrite_pattern`; `$1`... name its groups.
         access_log_enabled:
           type: boolean
+          default: true
           description: >-
             Write this route's requests to the access log and the dashboard's log. The external log sinks receive them either way.
-            Default true.
         proxy_headers_remove:
           type: array
           items:
@@ -8978,9 +8982,9 @@ components:
             `0` or absent = no limit.
         websocket_enabled:
           type: boolean
+          default: true
           description: >-
             Let a WebSocket upgrade through; off, an upgrade request is answered 403.
-            Default true.
         rate_limit_rps:
           type: integer
           description: >-
@@ -9026,43 +9030,46 @@ components:
             `Access-Control-Max-Age`; `0` = the preflight is not cached, `null` = the header is not sent.
         compression_enabled:
           type: boolean
+          default: false
           description: >-
             Compress eligible responses with one of `compression_encodings`, at
             that encoding's level (`docs/tuning.md`).
-            Default false.
         compression_encodings:
           type: array
           minItems: 1
           uniqueItems: true
           items:
             $ref: '#/components/schemas/CompressionEncoding'
+          default: [gzip, br, zstd]
           description: >-
             The codings compression may use, most preferred first. A response is
             encoded with the first of them the client accepts with a quality
-            above zero, whatever order the client lists them in.
-            Default `[gzip, br, zstd]`. An empty list, or a coding listed
-            twice, is refused with 422.
+            above zero, whatever order the client lists them in. An empty
+            list, or a coding listed twice, is refused with 422.
         compression_gzip_level:
           type: integer
           minimum: 1
           maximum: 9
+          default: 6
           description: >-
             The gzip level, from fastest to smallest output.
-            Default 6. Any other value is refused with 422.
+            A value outside this range is refused with 422.
         compression_brotli_level:
           type: integer
           minimum: 1
           maximum: 11
+          default: 6
           description: >-
             The Brotli quality level, from fastest to smallest output.
-            Default 6. Any other value is refused with 422.
+            A value outside this range is refused with 422.
         compression_zstd_level:
           type: integer
           minimum: 1
           maximum: 19
+          default: 6
           description: >-
             The zstd level, from fastest to smallest output.
-            Default 6. Any other value is refused with 422.
+            A value outside this range is refused with 422.
         retry_attempts:
           type: integer
           minimum: 0
@@ -9082,24 +9089,24 @@ components:
             The methods `retry_attempts` applies to; a method not listed is never retried. Empty lists every method.
         cache_enabled:
           type: boolean
+          default: false
           description: >-
             Cache responses in memory.
-            Default false.
         cache_ttl_s:
           type: integer
           minimum: 0
           maximum: 31536000
+          default: 300
           description: >-
             Seconds a cached response stays fresh; `0` stores it already expired, so every hit revalidates.
-            Default 300.
         cache_max_bytes:
           type: integer
           format: int64
           minimum: 0
           maximum: 137438953472
+          default: 52428800
           description: >-
             Largest single response cached; a bigger one is served but not stored. `0` = no per-response cap. Not a budget for the route: every route shares one cache.
-            Default 52428800.
         max_connections:
           type: integer
           description: >-
@@ -9109,9 +9116,9 @@ components:
           type: integer
           minimum: 100
           maximum: 600000
+          default: 5000
           description: >-
             Milliseconds a client may take to send its request headers.
-            Default 5000.
         auto_ban_threshold:
           type: integer
           description: >-
@@ -9121,9 +9128,9 @@ components:
           type: integer
           minimum: 1
           maximum: 31536000
+          default: 3600
           description: >-
             Seconds an auto-ban lasts. A ban refuses the client on every route.
-            Default 3600.
         path_rules:
           type: array
           items:
@@ -9137,9 +9144,9 @@ components:
             `0` or absent = none.
         sticky_session:
           type: boolean
+          default: false
           description: >-
             Pin a client to a backend with a cookie.
-            Default false.
         basic_auth_username:
           type: string
           description: >-
@@ -9155,16 +9162,16 @@ components:
           type: integer
           minimum: 0
           maximum: 86400
+          default: 10
           description: >-
             Seconds a stale cached response is served while it is refreshed.
-            Default 10.
         stale_if_error_s:
           type: integer
           minimum: 0
           maximum: 86400
+          default: 60
           description: >-
             Seconds a stale cached response is served when the backend fails.
-            Default 60.
         maintenance_mode:
           type: boolean
           description: >-
@@ -9249,9 +9256,9 @@ components:
             What to do with a client claiming an AI crawler it cannot be verified as. `null` = the global default.
         serve_robots_txt:
           type: boolean
+          default: false
           description: >-
             Answer `/robots.txt` from the AI crawler registry instead of the backend.
-            Default false.
         managed_by:
           allOf:
             - $ref: "#/components/schemas/ManagedBy"
@@ -9849,6 +9856,7 @@ components:
           type: integer
           minimum: 1
           maximum: 134217728
+          default: 1048576
         content_type_prefixes:
           type: array
           items:
@@ -9926,10 +9934,13 @@ components:
           enum: [cookie, javascript, captcha]
         cookie_ttl_s:
           type: integer
+          default: 86400
         pow_difficulty:
           type: integer
+          default: 18
         captcha_alphabet:
           type: string
+          default: 23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ
         bypass:
           type: object
           properties:
