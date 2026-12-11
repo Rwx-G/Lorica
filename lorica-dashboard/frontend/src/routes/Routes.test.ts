@@ -2,7 +2,7 @@ import { render, screen, fireEvent } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../lib/auth';
-import { api, type RouteResponse } from '../lib/api';
+import { api, type CertificateResponse, type RouteResponse } from '../lib/api';
 import { clusterStatus } from '../lib/cluster';
 import Routes from './Routes.svelte';
 
@@ -220,5 +220,24 @@ describe('Routes page rows', () => {
     expect(off).toHaveClass('row-disabled');
     expect(on).not.toHaveClass('row-disabled');
     expect(screen.getByTitle('Group: infra')).toHaveTextContent('infra');
+  });
+
+  it('shows TLS, WAF and maintenance as the shared badges', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue({
+      data: {
+        routes: [
+          route({ certificate_id: 'cert-1', waf_enabled: true, waf_mode: 'blocking', maintenance_mode: true }),
+        ],
+      },
+    });
+    vi.mocked(api.listCertificates).mockResolvedValue({
+      data: { certificates: [{ id: 'cert-1', domain: 'shop.example.com' } as CertificateResponse] },
+    });
+    render(Routes);
+    const tls = await screen.findByTitle('shop.example.com');
+    expect(tls).toHaveTextContent('TLS');
+    expect(tls).toHaveClass('badge', 'badge-green');
+    expect(screen.getByText('Block')).toHaveClass('badge', 'badge-orange');
+    expect(screen.getByText('MAINT')).toHaveClass('badge', 'badge-orange');
   });
 });

@@ -302,7 +302,7 @@
                   <GroupPill name={route.group_name} />
                 {/if}
                 {#if route.maintenance_mode}
-                  <span class="maintenance-badge" title="Route is in maintenance: all requests return 503">MAINT</span>
+                  <span class="badge badge-orange name-badge" title="Route is in maintenance: all requests return 503">MAINT</span>
                 {/if}
                 {#if route.managed_by}
                   <AutomationBadge managedBy={route.managed_by} />
@@ -318,16 +318,16 @@
               </td>
               <td>
                 {#if route.certificate_id}
-                  <span class="tls-on" title={certLabel(route.certificate_id)}>TLS</span>
+                  <span class="badge badge-green" title={certLabel(route.certificate_id)}>TLS</span>
                 {:else}
-                  <span class="tls-off">-</span>
+                  <span class="text-muted">-</span>
                 {/if}
               </td>
               <td>
                 {#if route.waf_enabled}
-                  <span class="waf-on" title={route.waf_mode === 'blocking' ? 'Blocking' : 'Detection'}>{route.waf_mode === 'blocking' ? 'Block' : 'Detect'}</span>
+                  <span class="badge badge-orange" title={route.waf_mode === 'blocking' ? 'Blocking' : 'Detection'}>{route.waf_mode === 'blocking' ? 'Block' : 'Detect'}</span>
                 {:else}
-                  <span class="waf-off">-</span>
+                  <span class="text-muted">-</span>
                 {/if}
               </td>
               <td><StatusBadge status={resolveHealthStatus(route)} /></td>
@@ -446,34 +446,6 @@
     color: var(--color-text);
   }
 
-  .tls-on {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    border-radius: var(--radius-full);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    background: var(--color-green-subtle);
-    color: var(--color-green);
-  }
-
-  .tls-off {
-    color: var(--color-text-muted);
-  }
-
-  .waf-on {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    border-radius: var(--radius-full);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    background: var(--color-orange-subtle);
-    color: var(--color-orange);
-  }
-
-  .waf-off {
-    color: var(--color-text-muted);
-  }
-
   /* Whole-row visual: tint + left border accent so the operator
      sees at a glance which routes are serving 503. Applies to every
      <td> so the background covers the full row edge-to-edge even
@@ -485,16 +457,10 @@
     box-shadow: inset 3px 0 0 0 var(--color-orange, #f59e0b);
   }
 
-  .maintenance-badge {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
+  /* A badge beside the hostname, as small as the group pill next to it. */
+  .name-badge {
     margin-left: var(--space-2);
-    border-radius: var(--radius-full);
     font-size: var(--text-xs);
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    background: var(--color-orange-subtle);
-    color: var(--color-orange-text);
     cursor: help;
   }
 </style>

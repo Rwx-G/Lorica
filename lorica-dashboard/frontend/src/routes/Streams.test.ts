@@ -118,6 +118,17 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     expect(order()).toEqual(['Edit pg', 'Edit dns']);
   });
 
+  it('shows the TLS mode as a badge beside the protocol', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...PG, tls_mode: 'passthrough' }, DNS] } });
+    render(Streams);
+    await screen.findByText('[::]:53');
+    const tls = within(rowOf('pg')).getByText('TLS passthrough');
+    expect(tls).toHaveClass('badge', 'badge-green');
+    expect(tls.getAttribute('title')).toContain('SNI');
+    expect(within(rowOf('pg')).getByText('TCP')).toBeInTheDocument();
+    expect(within(rowOf('dns')).queryByText(/^TLS /)).toBeNull();
+  });
+
   it('dims a disabled stream', async () => {
     vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...PG, enabled: false }, DNS] } });
     render(Streams);

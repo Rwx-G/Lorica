@@ -6,6 +6,7 @@
     type CertificateResponse,
     type StreamReadResponse,
     type StreamStatus,
+    type StreamTlsMode,
   } from '../lib/api';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import StreamDrawer from '../components/StreamDrawer.svelte';
@@ -191,6 +192,12 @@
       : 'Enable';
   }
 
+  /** The tooltip of a TLS stream's badge in the Protocol column. */
+  const TLS_MODE_HELP: Record<Exclude<StreamTlsMode, 'none'>, string> = {
+    terminate: 'Lorica terminates TLS with a stored certificate',
+    passthrough: 'TLS passes through untouched, routed on the SNI the client sends',
+  };
+
   function endpointOf(s: StreamReadResponse): string {
     return streamEndpoint(s.listen_address, s.port_first, s.port_last);
   }
@@ -343,7 +350,12 @@
                   {/each}
                 </div>
               </td>
-              <td>{stream.protocol.toUpperCase()}{stream.tls_mode !== 'none' ? ` / TLS ${stream.tls_mode}` : ''}</td>
+              <td>
+                <span>{stream.protocol.toUpperCase()}</span>
+                {#if stream.tls_mode !== 'none'}
+                  <span class="badge badge-green" title={TLS_MODE_HELP[stream.tls_mode]}>TLS {stream.tls_mode}</span>
+                {/if}
+              </td>
               <td class="mono">{endpointOf(stream)}</td>
               <td>
                 {#if counts.primaries + counts.backups === 0}
