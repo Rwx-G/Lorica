@@ -18,6 +18,8 @@ import {
   validateHttpHeaderName,
 } from './validators';
 import { hostShape } from './cert-san-match';
+import type { DrawerChip } from './drawer';
+import { geoipChipLabel, loadBalancingLabel } from './proxy-wording';
 import {
   COMPRESSION_ENCODINGS,
   DEFAULT_COMPRESSION_LEVEL,
@@ -1656,4 +1658,85 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
  */
 export function validateRouteForm(form: RouteFormState): string {
   return validateRouteFormWithTab(form).message;
+}
+
+/**
+ * The drawer header's chips for a route form as it stands: one derived
+ * fact each, so an operator can tell which features are armed without
+ * clicking through the tabs. Tones follow the subsection accents.
+ */
+export function routeSummaryChips(form: RouteFormState): DrawerChip[] {
+  const chips: DrawerChip[] = [];
+  if (form.certificate_id) chips.push({ label: form.force_https ? 'TLS (forced)' : 'TLS', tone: 'green' });
+
+  // Terminal responses: the proxy answers without a backend.
+  if (form.redirect_to || form.redirect_hostname) chips.push({ label: 'Redirect', tone: 'pink' });
+  if (form.return_status) chips.push({ label: `Returns ${form.return_status}`, tone: 'pink' });
+
+  if (form.sticky_session) chips.push({ label: 'Sticky', tone: 'cyan' });
+  if (form.traffic_splits.length > 0) {
+    const total = form.traffic_splits.reduce((sum, split) => sum + (split.weight_percent || 0), 0);
+    chips.push({ label: `Split ${total}%`, tone: 'cyan' });
+  }
+  if (form.header_rules.length > 0) {
+    chips.push({ label: `${form.header_rules.length} header rule${form.header_rules.length > 1 ? 's' : ''}`, tone: 'purple' });
+  }
+  if (form.path_rules.length > 0) {
+    chips.push({ label: `${form.path_rules.length} path rule${form.path_rules.length > 1 ? 's' : ''}`, tone: 'orange' });
+  }
+  if (form.mirror_backend_ids.length > 0) chips.push({ label: `Mirror ${form.mirror_sample_percent}%`, tone: 'slate' });
+
+  if (form.waf_enabled) chips.push({ label: form.waf_mode === 'blocking' ? 'WAF blocking' : 'WAF detect', tone: 'red' });
+  if (form.basic_auth_username && (form.basic_auth_password || form.basic_auth_has_password)) {
+    chips.push({ label: 'Basic auth', tone: 'cyan' });
+  }
+  if (form.forward_auth_address) chips.push({ label: 'Forward auth', tone: 'teal' });
+  if (form.mtls_ca_cert_pem.trim()) chips.push({ label: form.mtls_required ? 'mTLS required' : 'mTLS optional', tone: 'slate' });
+
+  if (form.rate_limit_capacity && Number(form.rate_limit_capacity) > 0) {
+    chips.push({ label: `Rate ${form.rate_limit_refill_per_sec}/s`, tone: 'blue' });
+  }
+  if (form.geoip_mode && form.geoip_countries.trim()) {
+    const countries = form.geoip_countries.split(/[,\s]+/).filter((country) => country.length > 0);
+    chips.push({ label: geoipChipLabel(form.geoip_mode, countries), tone: 'orange' });
+  }
+  if (form.bot_enabled) {
+    const mode =
+      form.bot_mode === 'javascript' ? `JS(${form.bot_pow_difficulty})` : form.bot_mode === 'captcha' ? 'Captcha' : 'Cookie';
+    chips.push({ label: `Bot ${mode}`, tone: 'pink' });
+  }
+
+  if (form.cache_enabled) chips.push({ label: `Cache ${form.cache_ttl_s}s`, tone: 'cyan' });
+  // Compression is the smallest Transform flag worth surfacing.
+  if (form.compression_enabled) chips.push({ label: form.compression_encodings.join(' / ') || 'compression', tone: 'teal' });
+  return chips;
+}
+
+/**
+ * The changes from `saved` to `form` with a large blast radius if saved
+ * by mistake, worded for the warn note above the drawer's Save button.
+ * Empty when none, and for a route not yet created.
+ */
+export function riskyRouteChanges(saved: RouteResponse | null, form: RouteFormState): string[] {
+  if (!saved) return [];
+  const risks: string[] = [];
+  if (form.load_balancing !== saved.load_balancing) {
+    risks.push(
+      `Load balancing algorithm: ${loadBalancingLabel(saved.load_balancing)} -> ${loadBalancingLabel(form.load_balancing)}. Breaks sticky affinity for existing sessions.`,
+    );
+  }
+  if ((form.certificate_id || '') !== (saved.certificate_id || '')) {
+    const before = saved.certificate_id ? 'a TLS cert' : 'HTTP only';
+    const after = form.certificate_id ? 'a different TLS cert' : 'HTTP only';
+    risks.push(`TLS certificate: ${before} -> ${after}. Clients may see a handshake error during rollout.`);
+  }
+  if (saved.waf_enabled && !form.waf_enabled) {
+    risks.push(
+      'WAF disabled: incoming traffic is no longer inspected against the rule set, and its findings stop feeding the global WAF auto-ban.',
+    );
+  }
+  if (!saved.mtls?.required && form.mtls_required && form.mtls_ca_cert_pem.trim()) {
+    risks.push('mTLS required just turned on: clients without a valid client certificate will be rejected with 496.');
+  }
+  return risks;
 }

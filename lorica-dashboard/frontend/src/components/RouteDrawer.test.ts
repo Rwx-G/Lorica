@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { api, type RouteResponse, type RouteProtectionRecord, type GlobalSettingsResponse } from '../lib/api';
 import { auth } from '../lib/auth';
+import { clusterStatus, type ClusterStatus } from '../lib/cluster';
 import RouteDrawer from './RouteDrawer.svelte';
 
 function route(overrides: Partial<RouteResponse> = {}): RouteResponse {
@@ -121,6 +122,7 @@ beforeEach(() => {
 
 afterEach(() => {
   auth.set({ status: 'unauthenticated' });
+  clusterStatus.set(null);
 });
 
 // RouteDrawer opens the Drawer shell, a listed exception in
@@ -145,6 +147,33 @@ describe('RouteDrawer read-only view', () => {
 
   it('does not read the protection records for a read-only view', () => {
     drawer({ readOnly: true });
+    expect(api.listRouteProtectionRecords).not.toHaveBeenCalled();
+  });
+
+  it('locks itself for a session that cannot write, whatever the caller passed', () => {
+    auth.set({ status: 'authenticated', username: 'viewer', role: 'viewer' });
+    drawer({ readOnly: false });
+    expect(screen.getByRole('heading', { name: 'Route' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Update' })).not.toBeInTheDocument();
+    expect(document.getElementById('hostname')).toBeDisabled();
+  });
+
+  it('locks itself on a follower, even for an Operator', () => {
+    const follower: ClusterStatus = {
+      role: 'follower',
+      build_version: '1.11.2',
+      node_id: 'n2',
+      node_name: 'edge-02',
+      control_plane: 'cp.example.com:8444',
+      connection_state: 'connected',
+      applied_config_generation: 1,
+      applied_config_hash: 'abc',
+      break_glass_until: null,
+      fleet: [],
+    };
+    clusterStatus.set(follower);
+    drawer({ readOnly: false });
+    expect(screen.getByRole('note')).toHaveTextContent('Read-only');
     expect(api.listRouteProtectionRecords).not.toHaveBeenCalled();
   });
 });

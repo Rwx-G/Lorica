@@ -23,6 +23,8 @@ import {
   numberInputText,
   protectionRecordsNaming,
   validateNodeSelectorText,
+  riskyRouteChanges,
+  routeSummaryChips,
   type RouteFormState,
 } from './route-form';
 import {
@@ -2540,3 +2542,54 @@ function baseRoute(): RouteResponse {
     updated_at: '2026-01-01T00:00:00Z',
   };
 }
+
+describe('route drawer header and save note', () => {
+  const labels = (form: RouteFormState) => routeSummaryChips(form).map((chip) => chip.label);
+
+  it('chips nothing on a plain route and each armed feature once', () => {
+    expect(routeSummaryChips(routeToFormState(baseRoute()))).toEqual([]);
+    const armed: RouteFormState = {
+      ...routeToFormState(baseRoute()),
+      certificate_id: 'c1',
+      force_https: true,
+      waf_enabled: true,
+      waf_mode: 'blocking',
+      cache_enabled: true,
+      cache_ttl_s: 60,
+      geoip_mode: 'denylist',
+      geoip_countries: 'RU, CN KP',
+    };
+    expect(labels(armed)).toEqual(['TLS (forced)', 'WAF blocking', 'GeoIP deny RU,CN+1', 'Cache 60s']);
+  });
+
+  it('chips Basic auth only with a password stored or entered', () => {
+    const named = { ...routeToFormState(baseRoute()), basic_auth_username: 'alice' };
+    expect(labels({ ...named, basic_auth_has_password: false, basic_auth_password: '' })).not.toContain('Basic auth');
+    expect(labels({ ...named, basic_auth_password: 'secret' })).toContain('Basic auth');
+  });
+
+  it('notes no risk on a route not yet created nor on an unchanged one', () => {
+    const saved = baseRoute();
+    expect(riskyRouteChanges(null, routeToFormState(saved))).toEqual([]);
+    expect(riskyRouteChanges(saved, routeToFormState(saved))).toEqual([]);
+  });
+
+  it('notes a load balancing change, a certificate change, the WAF turned off and mTLS turned required', () => {
+    const saved: RouteResponse = { ...baseRoute(), waf_enabled: true };
+    const form: RouteFormState = {
+      ...routeToFormState(saved),
+      load_balancing: saved.load_balancing === 'random' ? 'round_robin' : 'random',
+      certificate_id: 'c1',
+      waf_enabled: false,
+      mtls_required: true,
+      mtls_ca_cert_pem: '-----BEGIN CERTIFICATE-----',
+    };
+    const risks = riskyRouteChanges(saved, form);
+    expect(risks.map((risk) => risk.split(':')[0])).toEqual([
+      'Load balancing algorithm',
+      'TLS certificate',
+      'WAF disabled',
+      'mTLS required just turned on',
+    ]);
+  });
+});

@@ -15,11 +15,12 @@
     validateRouteFormWithTab,
     inferTabFromBackendError,
     protectionRecordsNaming,
+    riskyRouteChanges,
+    routeSummaryChips,
   } from '../lib/route-form';
   import { showToast } from '../lib/toast';
   import { managedEditHint } from '../lib/managed-by';
-  import { geoipChipLabel, loadBalancingLabel } from '../lib/proxy-wording';
-  import { readOnlyHint, revealField, type DrawerChip, type DrawerTab } from '../lib/drawer';
+  import { readOnlyHint, revealField, type DrawerTab } from '../lib/drawer';
   import Drawer from './Drawer.svelte';
   import GeneralTab from './route-tabs/GeneralTab.svelte';
   import RoutingTab from './route-tabs/RoutingTab.svelte';
@@ -29,20 +30,13 @@
   import ProtectionTab from './route-tabs/ProtectionTab.svelte';
   import UpstreamTab from './route-tabs/UpstreamTab.svelte';
 
-  // Former standalone tabs (HeadersTab, CorsTab, TimeoutsTab) have
-  // been absorbed as inline subsections and their files deleted.
-  // Still-alive tab components that live as embedded panels inside
-  // RoutingTab / TransformTab: CanaryTab, HeaderRulesTab, PathRulesTab,
-  // ResponseRewriteTab. They are imported by their parent tab, not
-  // registered here.
-
   interface Props {
     open: boolean;
     editing: RouteResponse | null;
     backends: BackendResponse[];
     certificates: CertificateResponse[];
     importedFields?: Set<string>;
-    /** Open the route to read it: every control disabled, no Save. */
+    /** Open the route to read it: every control disabled, no Save. A session that cannot write always reads. */
     readOnly?: boolean;
     /** Reloads the list; awaited before the drawer closes, so the list it reveals is the saved one. */
     onsave: () => void | Promise<void>;
@@ -77,13 +71,17 @@
   // and the inline banner above the footer actions.
   let liveValidation = $derived(validateRouteFormWithTab(form));
 
+  // The drawer decides read-only itself, as the stream drawer does, so a
+  // caller that forgets cannot open an editable form to a session that
+  // cannot save it.
+  const locked = $derived(readOnly || !$canWrite);
   // A route the automation API owns opens read-only: every control
   // inside the body is disabled through the fieldset and Save is
   // refused, whatever path opened the drawer (Story 10.4 AC #8).
   let managedHint: string = $derived(editing?.managed_by ? managedEditHint(editing.managed_by) : '');
   // Why the controls are disabled, when they are.
   let lockedHint: string = $derived(
-    managedHint || (readOnly ? readOnlyHint('routes') : ''),
+    managedHint || (locked ? readOnlyHint('routes') : ''),
   );
 
   // The automation route protection records this save would clear or
@@ -141,7 +139,7 @@
         // Records are an Operator read; a session that cannot write
         // cannot save either, so it has nothing to be warned about.
         protectionRecords = [];
-        if (!readOnly && $canWrite) {
+        if (!locked) {
           api.listRouteProtectionRecords().then((res) => {
             protectionRecords = res.data?.records ?? [];
           });
@@ -154,142 +152,8 @@
 
   let modifiedFields: Set<string> = $derived(getModifiedFields(form));
 
-  /**
-   * Flag changes that have a large blast radius if saved by mistake.
-   * Displayed as a warn banner above the footer's Save button so the
-   * operator reads "you are about to do X to a live route" before
-   * clicking. Empty list (or create mode) = no banner.
-   *
-   * Resolves UXUI.md finding #18.
-   */
-  let riskyChanges: string[] = $derived.by(() => {
-    if (!editing) return [];
-    const warnings: string[] = [];
-
-    if (form.load_balancing !== editing.load_balancing) {
-      warnings.push(
-        `Load balancing algorithm: ${loadBalancingLabel(editing.load_balancing)} -> ${loadBalancingLabel(form.load_balancing)}. Breaks sticky affinity for existing sessions.`,
-      );
-    }
-    if ((form.certificate_id || '') !== (editing.certificate_id || '')) {
-      const before = editing.certificate_id ? 'a TLS cert' : 'HTTP only';
-      const after = form.certificate_id ? 'a different TLS cert' : 'HTTP only';
-      warnings.push(
-        `TLS certificate: ${before} -> ${after}. Clients may see a handshake error during rollout.`,
-      );
-    }
-    if (editing.waf_enabled && !form.waf_enabled) {
-      warnings.push(
-        'WAF disabled: incoming traffic is no longer inspected against the rule set, and its findings stop feeding the global WAF auto-ban.',
-      );
-    }
-    const initialMtlsRequired = Boolean(editing.mtls?.required);
-    if (!initialMtlsRequired && form.mtls_required && form.mtls_ca_cert_pem.trim()) {
-      warnings.push(
-        'mTLS required just turned on: clients without a valid client certificate will be rejected with 496.',
-      );
-    }
-    return warnings;
-  });
-
-  /**
-   * Summary chips rendered in the drawer header, right under the
-   * hostname preview. Each chip is one derived fact about the route
-   * so an operator can tell at a glance which features are armed
-   * without clicking into the tabs. Resolves finding #14.
-   *
-   * Tones map to the palette used for subsection accents elsewhere
-   * in the drawer so the header picks up the same colour language.
-   */
-  let summaryChips: DrawerChip[] = $derived.by(() => {
-    const chips: DrawerChip[] = [];
-
-    // TLS
-    if (form.certificate_id) {
-      chips.push({ label: form.force_https ? 'TLS (forced)' : 'TLS', tone: 'green' });
-    }
-
-    // Terminal responses (short-circuit proxy)
-    if (form.redirect_to || form.redirect_hostname) {
-      chips.push({ label: 'Redirect', tone: 'pink' });
-    }
-    if (form.return_status) {
-      chips.push({ label: `Returns ${form.return_status}`, tone: 'pink' });
-    }
-
-    // Routing decorations
-    if (form.sticky_session) {
-      chips.push({ label: 'Sticky', tone: 'cyan' });
-    }
-    if (form.traffic_splits.length > 0) {
-      const total = form.traffic_splits.reduce((s, t) => s + (t.weight_percent || 0), 0);
-      chips.push({ label: `Split ${total}%`, tone: 'cyan' });
-    }
-    if (form.header_rules.length > 0) {
-      chips.push({ label: `${form.header_rules.length} header rule${form.header_rules.length > 1 ? 's' : ''}`, tone: 'purple' });
-    }
-    if (form.path_rules.length > 0) {
-      chips.push({ label: `${form.path_rules.length} path rule${form.path_rules.length > 1 ? 's' : ''}`, tone: 'orange' });
-    }
-    if (form.mirror_backend_ids.length > 0) {
-      chips.push({ label: `Mirror ${form.mirror_sample_percent}%`, tone: 'slate' });
-    }
-
-    // Security
-    if (form.waf_enabled) {
-      chips.push({
-        label: form.waf_mode === 'blocking' ? 'WAF blocking' : 'WAF detect',
-        tone: 'red',
-      });
-    }
-    if (form.basic_auth_username && (form.basic_auth_password || form.basic_auth_has_password)) {
-      chips.push({ label: 'Basic auth', tone: 'cyan' });
-    }
-    if (form.forward_auth_address) {
-      chips.push({ label: 'Forward auth', tone: 'teal' });
-    }
-    if (form.mtls_ca_cert_pem.trim()) {
-      chips.push({
-        label: form.mtls_required ? 'mTLS required' : 'mTLS optional',
-        tone: 'slate',
-      });
-    }
-
-    // Protection
-    if (form.rate_limit_capacity && Number(form.rate_limit_capacity) > 0) {
-      chips.push({
-        label: `Rate ${form.rate_limit_refill_per_sec}/s`,
-        tone: 'blue',
-      });
-    }
-    if (form.geoip_mode && form.geoip_countries.trim()) {
-      const countries = form.geoip_countries
-        .split(/[,\s]+/)
-        .filter((c) => c.length > 0);
-      chips.push({ label: geoipChipLabel(form.geoip_mode, countries), tone: 'orange' });
-    }
-    if (form.bot_enabled) {
-      const mode =
-        form.bot_mode === 'javascript'
-          ? `JS(${form.bot_pow_difficulty})`
-          : form.bot_mode === 'captcha'
-            ? 'Captcha'
-            : 'Cookie';
-      chips.push({ label: `Bot ${mode}`, tone: 'pink' });
-    }
-
-    // Cache
-    if (form.cache_enabled) {
-      chips.push({ label: `Cache ${form.cache_ttl_s}s`, tone: 'cyan' });
-    }
-
-    // Transform (compression is the smallest flag worth surfacing)
-    if (form.compression_enabled) {
-      chips.push({ label: form.compression_encodings.join(' / ') || 'compression', tone: 'teal' });
-    }
-
-    return chips;
-  });
+  let riskyChanges: string[] = $derived(riskyRouteChanges(editing, form));
+  let summaryChips = $derived(routeSummaryChips(form));
 
   function tabHasModifiedFields(tabId: string): boolean {
     const fields = TAB_FIELDS[tabId];
@@ -299,7 +163,7 @@
 
   // The tab holding an error: the server's refusal once a save is
   // refused, otherwise the live validation's.
-  let errorTab: string | null = $derived(refusedTab ?? (readOnly ? null : liveValidation.tab));
+  let errorTab: string | null = $derived(refusedTab ?? (locked ? null : liveValidation.tab));
 
   let drawerTabs: DrawerTab[] = $derived(
     TABS.map((t) => ({
@@ -333,34 +197,21 @@
     formError = '';
     refusedTab = null;
 
-    if (editing) {
-      const body = formStateToUpdateRequest(form);
-      const res = await api.updateRoute(editing.id, body);
-      if (res.error) {
-        formError = res.error.message;
-        // Route the operator to the offending tab when the backend
-        // gives us an identifiable field name. Falls back to staying
-        // put when the message doesn't map to a known field.
-        const inferredTab = inferTabFromBackendError(res.error.message);
-        refusedTab = inferredTab;
-        if (inferredTab) jumpToError(inferredTab, null);
-        formSubmitting = false;
-        return;
-      }
-      showToast('Route updated', 'success');
-    } else {
-      const body = formStateToCreateRequest(form);
-      const res = await api.createRoute(body);
-      if (res.error) {
-        formError = res.error.message;
-        const inferredTab = inferTabFromBackendError(res.error.message);
-        refusedTab = inferredTab;
-        if (inferredTab) jumpToError(inferredTab, null);
-        formSubmitting = false;
-        return;
-      }
-      showToast('Route created', 'success');
+    const res = editing
+      ? await api.updateRoute(editing.id, formStateToUpdateRequest(form))
+      : await api.createRoute(formStateToCreateRequest(form));
+    if (res.error) {
+      formError = res.error.message;
+      // Route the operator to the offending tab when the backend
+      // gives us an identifiable field name. Falls back to staying
+      // put when the message doesn't map to a known field.
+      const inferredTab = inferTabFromBackendError(res.error.message);
+      refusedTab = inferredTab;
+      if (inferredTab) jumpToError(inferredTab, null);
+      formSubmitting = false;
+      return;
     }
+    showToast(editing ? 'Route updated' : 'Route created', 'success');
 
     await onsave();
     formSubmitting = false;
@@ -370,7 +221,7 @@
 
 {#if open}
   <Drawer
-    title={readOnly ? 'Route' : editing ? 'Edit Route' : 'New Route'}
+    title={locked ? 'Route' : editing ? 'Edit Route' : 'New Route'}
     preview={hostnamePreview}
     chips={summaryChips}
     {lockedHint}
@@ -389,7 +240,7 @@
     {:else if activeTab === 'transform'}
       <TransformTab bind:form={form} {importedFields} />
     {:else if activeTab === 'cache'}
-      <CachingTab bind:form={form} {importedFields} routeId={readOnly ? null : editing?.id ?? null} />
+      <CachingTab bind:form={form} {importedFields} routeId={locked ? null : editing?.id ?? null} />
     {:else if activeTab === 'security'}
       <SecurityTab bind:form={form} {importedFields} {customPresets} {builtinPresetNames} {backends} initialMtlsCaCertPem={editing?.mtls?.ca_cert_pem ?? ''} />
     {:else if activeTab === 'protection'}
@@ -409,7 +260,7 @@
           <button type="button" class="link-button" onclick={() => { onclose(); navigate('/settings'); }}>Review in Settings</button>
         </div>
       {/if}
-      {#if liveValidation.message && !readOnly}
+      {#if liveValidation.message && !locked}
         <div class="validation-banner" role="alert">
           <strong>Fix before saving:</strong>
           <span>{liveValidation.message}</span>
@@ -425,8 +276,8 @@
     {/snippet}
 
     {#snippet actions(close: () => void)}
-      <button class="btn btn-cancel" onclick={close}>{readOnly ? 'Close' : 'Cancel'}</button>
-      {#if !readOnly}
+      <button class="btn btn-cancel" onclick={close}>{locked ? 'Close' : 'Cancel'}</button>
+      {#if !locked}
         <button
           class="btn btn-primary"
           disabled={formSubmitting || liveValidation.message !== '' || managedHint !== ''}

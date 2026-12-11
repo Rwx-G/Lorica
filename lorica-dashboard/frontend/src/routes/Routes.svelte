@@ -29,12 +29,10 @@
   /** When the route list on screen was read. */
   let lastRefresh: Date | null = $state(null);
 
-  // Drawer state
+  // Drawer state. A session that cannot write (a Viewer, or any role on
+  // a follower) opens a route to read it: the drawer locks itself.
   let showDrawer = $state(false);
   let editingRoute: RouteResponse | null = $state(null);
-  // A session that cannot write (a Viewer, or any role on a follower)
-  // opens a route to read it, with every control disabled.
-  let drawerReadOnly = $state(false);
 
   // Nginx import wizard state
   let showImportWizard = $state(false);
@@ -141,7 +139,6 @@
 
   function openCreateForm() {
     editingRoute = null;
-    drawerReadOnly = false;
     showDrawer = true;
   }
 
@@ -150,13 +147,11 @@
     // keyboard or scripted click that bypasses the attribute.
     if (route.managed_by) return;
     editingRoute = route;
-    drawerReadOnly = false;
     showDrawer = true;
   }
 
   function openViewForm(route: RouteResponse) {
     editingRoute = route;
-    drawerReadOnly = true;
     showDrawer = true;
   }
 
@@ -360,11 +355,10 @@
 <RouteDrawer
   open={showDrawer}
   editing={editingRoute}
-  readOnly={drawerReadOnly}
   {backends}
   bind:certificates
   onsave={loadData}
-  onclose={() => { showDrawer = false; editingRoute = null; drawerReadOnly = false; }}
+  onclose={() => { showDrawer = false; editingRoute = null; }}
 />
 
 <NginxImportWizard
