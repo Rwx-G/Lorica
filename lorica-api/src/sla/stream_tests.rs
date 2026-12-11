@@ -469,7 +469,7 @@ async fn the_stream_overview_lists_every_held_stream_with_a_target_or_data_and_n
         .map(|stream| stream.id)
         .filter(|id| *id == node.stream_id || *id == targeted)
         .collect();
-    let windows: Vec<&str> = super::STREAM_OVERVIEW_WINDOWS
+    let windows: Vec<&str> = super::OVERVIEW_WINDOWS
         .iter()
         .map(lorica_bench::results::SlaWindow::label)
         .collect();
@@ -495,6 +495,70 @@ async fn the_stream_overview_lists_every_held_stream_with_a_target_or_data_and_n
         json["data"][0].get("stream_name").is_none(),
         "a row names its stream by id only: {json}"
     );
+}
+
+/// `?window=` on both overviews answers that window's rows of the whole
+/// overview and no other, and refuses a label the overview does not have.
+#[tokio::test]
+async fn both_overviews_answer_one_window_alone_on_request() {
+    let node = Node::with_a_stream().await;
+    node.seed_bucket(10).await;
+    let (status, json) = node
+        .call(
+            "POST",
+            "/api/v1/routes",
+            Some(json!({ "hostname": "sla-window.example.com" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{json}");
+
+    for path in ["/api/v1/sla/overview", "/api/v1/sla/streams"] {
+        let (status, whole) = node.call("GET", path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {whole}");
+        let whole = whole["data"].as_array().expect("rows").clone();
+        assert!(!whole.is_empty(), "{path}");
+        for period in &super::OVERVIEW_WINDOWS {
+            let label = period.label();
+            let (status, json) = node
+                .call("GET", &format!("{path}?window={label}"), None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{path} {label}: {json}");
+            let expected: Vec<&Value> = whole.iter().filter(|row| row["window"] == label).collect();
+            let answered: Vec<&Value> = json["data"].as_array().expect("rows").iter().collect();
+            assert_eq!(answered, expected, "{path} {label}");
+        }
+        let (status, json) = node.call("GET", &format!("{path}?window="), None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {json}");
+        assert_eq!(json["data"].as_array().expect("rows"), &whole, "{path}");
+
+        let unknown = lorica_bench::results::SlaWindow::ThirtyDays.label();
+        let (status, json) = node
+            .call("GET", &format!("{path}?window={unknown}"), None)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {json}");
+    }
+}
+
+/// The labels `openapi.yaml` lists for `?window=` are the overview's.
+#[test]
+fn the_documented_overview_windows_are_the_overviews() {
+    const OPENAPI: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.yaml"));
+    let documented: Vec<String> = OPENAPI
+        .lines()
+        .skip_while(|line| line.trim_end() != "    SlaOverviewWindow:")
+        .find_map(|line| line.trim().strip_prefix("enum:"))
+        .expect("openapi.yaml documents SlaOverviewWindow with an enum")
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|label| label.trim().trim_matches('"').to_string())
+        .collect();
+    let overview: Vec<String> = super::OVERVIEW_WINDOWS
+        .iter()
+        .map(|period| period.label().to_string())
+        .collect();
+    assert_eq!(documented, overview);
 }
 
 #[tokio::test]

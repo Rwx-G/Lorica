@@ -3672,13 +3672,14 @@ paths:
         percentiles.
       parameters:
         - $ref: "#/components/parameters/SlaNode"
+        - $ref: "#/components/parameters/SlaOverviewWindow"
       security:
         - sessionCookie: []
       responses:
         "200":
           description: >-
             The 1h and 24h passive summaries of every route, two rows per
-            route.
+            route; with `?window=`, that window's row of every route.
           content:
             application/json:
               schema:
@@ -3688,6 +3689,8 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/SlaSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -3979,11 +3982,14 @@ paths:
         stream SLA.
       parameters:
         - $ref: "#/components/parameters/SlaNode"
+        - $ref: "#/components/parameters/SlaOverviewWindow"
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: Stream SLA overview
+          description: >-
+            Stream SLA overview; with `?window=`, that window's row of
+            every stream listed.
           content:
             application/json:
               schema:
@@ -3993,6 +3999,8 @@ paths:
                     type: array
                     items:
                       type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -7371,6 +7379,18 @@ components:
       description: >-
         A follower's node id, on a control plane: the figures are then
         that node's own (Story 9.7 AC #5). Absent or empty: this node.
+    SlaOverviewWindow:
+      name: window
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: ["1h", "24h"]
+      description: >-
+        Only the rows of this window, the label each row carries in
+        `window`. Absent or empty: every window of the overview. Any
+        other value is a 400. A caller that shows one window spares the
+        node computing the other: each row is computed on request.
     ResourceId:
       name: id
       in: path

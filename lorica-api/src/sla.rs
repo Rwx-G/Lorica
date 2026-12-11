@@ -152,7 +152,8 @@ fn answer_stream_sla_pull(
         ..SlaPullAck::default()
     };
     if pull.stream_id.is_empty() {
-        let overview = stream_sla_overview_rows(store, 0, usize::MAX).map_err(|e| e.to_string())?;
+        let overview = stream_sla_overview_rows(store, &OVERVIEW_WINDOWS, 0, usize::MAX)
+            .map_err(|e| e.to_string())?;
         return Ok(answer(
             overview.iter().map(stream_summary_to_wire).collect(),
             Vec::new(),
@@ -882,8 +883,8 @@ pub async fn clear_route_sla(
 /// acquisition of the process-wide config-store mutex, so computing
 /// every route's figures to answer `?limit=1` held that lock against
 /// configuration writes and the replication round for `2R` queries.
-/// `None` asks for all of them and is what the management overview
-/// wants. `Some(SlaWindow { skip, take })` is a paginating caller's:
+/// `None` asks for all of them. `Some(SlaWindow { skip, take })` is a
+/// paginating caller's:
 /// the rows at positions `skip..skip + take` of the full overview and
 /// no other, the routes before `skip` never computed, so neither a deep
 /// offset nor a large one costs a summary it does not answer. A caller
@@ -895,6 +896,17 @@ pub async fn clear_route_sla(
 pub(crate) async fn local_sla_overview(
     state: &AppState,
     window: Option<SlaWindow>,
+) -> Result<Vec<SlaSummary>, ApiError> {
+    local_sla_overview_over(state, window, &OVERVIEW_WINDOWS).await
+}
+
+/// [`local_sla_overview`] over `periods` only, one row per route and
+/// period, in the order of `periods`. The skipped rows are never
+/// computed: the iterator is lazy up to the `map` that computes.
+async fn local_sla_overview_over(
+    state: &AppState,
+    window: Option<SlaWindow>,
+    periods: &'static [lorica_bench::results::SlaWindow],
 ) -> Result<Vec<SlaSummary>, ApiError> {
     let SlaWindow { skip, take } = window.unwrap_or(SlaWindow {
         skip: 0,
@@ -908,31 +920,23 @@ pub(crate) async fn local_sla_overview(
             .list_routes()
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         let now = Utc::now();
-        let from = now - Duration::hours(24);
-        let from_1h = now - Duration::hours(1);
-
-        // Row `2i` is route `i`'s 1h summary and row `2i + 1` its 24h.
-        let mut overview = Vec::new();
-        for (position, route) in routes.iter().enumerate().skip(skip / 2) {
-            let first_row = position * 2;
-            if first_row >= skip && overview.len() < take {
-                overview.push(
-                    store
-                        .compute_sla_summary(&route.id, &from_1h, &now, "1h", "passive")
-                        .map_err(|e| ApiError::Internal(e.to_string()))?,
-                );
-            }
-            if overview.len() >= take {
-                break;
-            }
-            overview.push(
+        routes
+            .iter()
+            .flat_map(|route| periods.iter().map(move |period| (route, period)))
+            .skip(skip)
+            .take(take)
+            .map(|(route, period)| {
                 store
-                    .compute_sla_summary(&route.id, &from, &now, "24h", "passive")
-                    .map_err(|e| ApiError::Internal(e.to_string()))?,
-            );
-        }
-
-        Ok::<_, ApiError>(overview)
+                    .compute_sla_summary(
+                        &route.id,
+                        &(now - period.duration()),
+                        &now,
+                        period.label(),
+                        "passive",
+                    )
+                    .map_err(|e| ApiError::Internal(e.to_string()))
+            })
+            .collect()
     })
     .await
 }
@@ -946,23 +950,86 @@ pub(crate) struct SlaWindow {
     pub(crate) take: usize,
 }
 
-/// GET /api/v1/sla/overview - return 1h and 24h passive SLA summaries for every route.
+/// The windows of the two SLA overviews, shortest first: one row per
+/// route (or stream) and window. A `static` so that one of them can be
+/// lent out alone for `?window=`.
+static OVERVIEW_WINDOWS: [lorica_bench::results::SlaWindow; 2] = [
+    lorica_bench::results::SlaWindow::OneHour,
+    lorica_bench::results::SlaWindow::TwentyFourHours,
+];
+
+/// `?node=` and `?window=` on the two SLA overviews.
+#[derive(Deserialize)]
+pub struct OverviewQuery {
+    /// A follower's node id, on a control plane; see [`NodeQuery`].
+    pub node: Option<String>,
+    /// Only the rows of this window, named by the label the rows carry
+    /// in `window`. Absent or empty: every window of the overview.
+    ///
+    /// The dashboard's Overview reads the shortest window alone: each
+    /// row is two SQL passes under the config-store mutex, so the rows
+    /// it never shows were held against every configuration write on
+    /// each of its refreshes.
+    pub window: Option<String>,
+}
+
+/// The overview windows `window` asks for.
+///
+/// # Errors
+///
+/// `BadRequest` naming the windows the overview has, for any other label.
+fn overview_periods(
+    window: Option<&str>,
+) -> Result<&'static [lorica_bench::results::SlaWindow], ApiError> {
+    let Some(label) = window.filter(|label| !label.is_empty()) else {
+        return Ok(&OVERVIEW_WINDOWS);
+    };
+    OVERVIEW_WINDOWS
+        .iter()
+        .find(|period| period.label() == label)
+        .map(std::slice::from_ref)
+        .ok_or_else(|| {
+            let labels: Vec<&str> = OVERVIEW_WINDOWS
+                .iter()
+                .map(lorica_bench::results::SlaWindow::label)
+                .collect();
+            ApiError::BadRequest(format!("window must be one of {}", labels.join(", ")))
+        })
+}
+
+/// Whether `window`, a row's label, is one of `periods`. A follower
+/// computes every window of the overview, so a proxied answer is cut
+/// here rather than there.
+fn in_periods(periods: &[lorica_bench::results::SlaWindow], window: &str) -> bool {
+    periods.iter().any(|period| period.label() == window)
+}
+
+/// GET /api/v1/sla/overview - return the 1h and 24h passive SLA
+/// summaries for every route, or one window's with `?window=`.
 /// With `?node=`, one follower's overview (Story 9.7 AC #5).
 pub async fn get_sla_overview(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Query(node): Query<NodeQuery>,
+    Query(query): Query<OverviewQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if let Some(node) = foreign_node(&node.node) {
+    let periods = overview_periods(query.window.as_deref())?;
+    if let Some(node) = foreign_node(&query.node) {
         let pull = SlaPull {
             source: "passive".to_string(),
             ..SlaPull::default()
         };
         let ack = pull_from_node(&state, &session, node, pull).await?;
-        let summaries: Vec<SlaSummary> = ack.summaries.into_iter().map(summary_from_wire).collect();
+        let summaries: Vec<SlaSummary> = ack
+            .summaries
+            .into_iter()
+            .map(summary_from_wire)
+            .filter(|summary| in_periods(periods, &summary.window))
+            .collect();
         return Ok(json_data(summaries));
     }
-    Ok(json_data(local_sla_overview(&state, None).await?))
+    Ok(json_data(
+        local_sla_overview_over(&state, None, periods).await?,
+    ))
 }
 
 // ---- Stream SLA (Story 12.9) ----
@@ -1025,14 +1092,7 @@ pub async fn get_stream_sla(
     Ok(json_data(local_stream_sla(&state, stream_id).await?))
 }
 
-/// The windows of the stream SLA overview, shortest first: the two the
-/// route overview answers per route.
-const STREAM_OVERVIEW_WINDOWS: [lorica_bench::results::SlaWindow; 2] = [
-    lorica_bench::results::SlaWindow::OneHour,
-    lorica_bench::results::SlaWindow::TwentyFourHours,
-];
-
-/// This node's passive summaries over [`STREAM_OVERVIEW_WINDOWS`] for
+/// This node's passive summaries over [`OVERVIEW_WINDOWS`] for
 /// every stream it holds that has a stored target or recorded buckets,
 /// one row per window, streams in the store's order; or only the rows
 /// of `window`.
@@ -1054,21 +1114,31 @@ pub(crate) async fn local_stream_sla_overview(
     state: &AppState,
     window: Option<SlaWindow>,
 ) -> Result<Vec<StreamSlaSummary>, ApiError> {
+    local_stream_sla_overview_over(state, window, &OVERVIEW_WINDOWS).await
+}
+
+/// [`local_stream_sla_overview`] over `periods` only.
+async fn local_stream_sla_overview_over(
+    state: &AppState,
+    window: Option<SlaWindow>,
+    periods: &'static [lorica_bench::results::SlaWindow],
+) -> Result<Vec<StreamSlaSummary>, ApiError> {
     let SlaWindow { skip, take } = window.unwrap_or(SlaWindow {
         skip: 0,
         take: usize::MAX,
     });
     db_blocking(&state.store, move |store| {
-        stream_sla_overview_rows(store, skip, take)
+        stream_sla_overview_rows(store, periods, skip, take)
     })
     .await
 }
 
-/// The rows `skip..skip + take` of this node's stream overview, the
-/// computation [`local_stream_sla_overview`] runs and a follower runs
-/// for the control plane's stream overview pull.
+/// The rows `skip..skip + take` of this node's stream overview over
+/// `periods`, the computation [`local_stream_sla_overview`] runs and a
+/// follower runs for the control plane's stream overview pull.
 fn stream_sla_overview_rows(
     store: &lorica_config::ConfigStore,
+    periods: &[lorica_bench::results::SlaWindow],
     skip: usize,
     take: usize,
 ) -> Result<Vec<StreamSlaSummary>, ApiError> {
@@ -1083,11 +1153,7 @@ fn stream_sla_overview_rows(
     streams
         .iter()
         .filter(|stream| targeted.contains(&stream.id) || recorded.contains(&stream.id))
-        .flat_map(|stream| {
-            STREAM_OVERVIEW_WINDOWS
-                .iter()
-                .map(move |period| (stream, period))
-        })
+        .flat_map(|stream| periods.iter().map(move |period| (stream, period)))
         .skip(skip)
         .take(take)
         .map(|(stream, period)| {
@@ -1105,14 +1171,15 @@ fn stream_sla_overview_rows(
 }
 
 /// GET /api/v1/sla/streams - the passive 1h and 24h summaries of every
-/// stream this node holds with a target or data, two rows per stream.
-/// With `?node=`, one follower's (Lot G).
+/// stream this node holds with a target or data, two rows per stream,
+/// or one window's with `?window=`. With `?node=`, one follower's (Lot G).
 pub async fn get_stream_sla_overview(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Query(node): Query<NodeQuery>,
+    Query(query): Query<OverviewQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if let Some(node) = foreign_node(&node.node) {
+    let periods = overview_periods(query.window.as_deref())?;
+    if let Some(node) = foreign_node(&query.node) {
         let pull = SlaPull {
             source: "passive".to_string(),
             ..SlaPull::default()
@@ -1122,10 +1189,13 @@ pub async fn get_stream_sla_overview(
             .stream_summaries
             .into_iter()
             .map(stream_summary_from_wire)
+            .filter(|summary| in_periods(periods, &summary.window))
             .collect();
         return Ok(json_data(summaries));
     }
-    Ok(json_data(local_stream_sla_overview(&state, None).await?))
+    Ok(json_data(
+        local_stream_sla_overview_over(&state, None, periods).await?,
+    ))
 }
 
 /// Query parameters for stream bucket queries: `?from=&to=&source=&node=`.
