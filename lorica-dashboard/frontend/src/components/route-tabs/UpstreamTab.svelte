@@ -5,6 +5,7 @@
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
   import { validateHttpMethodList } from '../../lib/validators';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
 
   interface Props {
     form: RouteFormState;
@@ -24,15 +25,16 @@
     }
     return null;
   }
+  const { connect_timeout_s: connectBound, read_timeout_s: readBound, send_timeout_s: sendBound, retry_attempts: retryBound } = ROUTE_FIELD_BOUNDS;
   let connectErr = $state<string | null>(null);
   let readErr = $state<string | null>(null);
   let sendErr = $state<string | null>(null);
   let retryAttemptsErr = $state<string | null>(null);
   let retryMethodsErr = $state<string | null>(null);
-  function checkConnect() { connectErr = numErr(form.connect_timeout_s, 1, 3600, 'value', true); }
-  function checkRead() { readErr = numErr(form.read_timeout_s, 1, 3600, 'value', true); }
-  function checkSend() { sendErr = numErr(form.send_timeout_s, 1, 3600, 'value', true); }
-  function checkRetryAttempts() { retryAttemptsErr = numErr(form.retry_attempts, 0, 10, 'value'); }
+  function checkConnect() { connectErr = numErr(form.connect_timeout_s, connectBound.min, connectBound.max, 'value', true); }
+  function checkRead() { readErr = numErr(form.read_timeout_s, readBound.min, readBound.max, 'value', true); }
+  function checkSend() { sendErr = numErr(form.send_timeout_s, sendBound.min, sendBound.max, 'value', true); }
+  function checkRetryAttempts() { retryAttemptsErr = numErr(form.retry_attempts, retryBound.min, retryBound.max, 'value'); }
   function checkRetryMethods() { retryMethodsErr = validateHttpMethodList(form.retry_on_methods); }
 
   let activeHelp = $state<
@@ -73,7 +75,7 @@
             <FieldHelpButton fieldLabel="Connect timeout" onhelp={() => { activeHelp = 'connect_timeout_s'; }} />
           </label>
           {#if isImported('connect_timeout_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="connect-timeout" type="number" min="1" max="3600" bind:value={form.connect_timeout_s} onblur={checkConnect} oninput={checkConnect} />
+          <input id="connect-timeout" type="number" min={connectBound.min} max={connectBound.max} bind:value={form.connect_timeout_s} onblur={checkConnect} oninput={checkConnect} />
           {#if connectErr}<span class="field-error" role="alert">{connectErr}</span>{/if}
           <span class="hint">Max time to establish the TCP / TLS connection to a backend.</span>
         </div>
@@ -83,7 +85,7 @@
             <FieldHelpButton fieldLabel="Read timeout" onhelp={() => { activeHelp = 'read_timeout_s'; }} />
           </label>
           {#if isImported('read_timeout_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="read-timeout" type="number" min="1" max="3600" bind:value={form.read_timeout_s} onblur={checkRead} oninput={checkRead} />
+          <input id="read-timeout" type="number" min={readBound.min} max={readBound.max} bind:value={form.read_timeout_s} onblur={checkRead} oninput={checkRead} />
           {#if readErr}<span class="field-error" role="alert">{readErr}</span>{/if}
           <span class="hint">Max time between bytes received from the backend.</span>
         </div>
@@ -93,7 +95,7 @@
             <FieldHelpButton fieldLabel="Send timeout" onhelp={() => { activeHelp = 'send_timeout_s'; }} />
           </label>
           {#if isImported('send_timeout_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="send-timeout" type="number" min="1" max="3600" bind:value={form.send_timeout_s} onblur={checkSend} oninput={checkSend} />
+          <input id="send-timeout" type="number" min={sendBound.min} max={sendBound.max} bind:value={form.send_timeout_s} onblur={checkSend} oninput={checkSend} />
           {#if sendErr}<span class="field-error" role="alert">{sendErr}</span>{/if}
           <span class="hint">Max time between bytes sent to the backend.</span>
         </div>
@@ -117,7 +119,7 @@
             <FieldHelpButton fieldLabel="Retry attempts" onhelp={() => { activeHelp = 'retry_attempts'; }} />
           </label>
           {#if isImported('retry_attempts')}<span class="imported-badge">imported</span>{/if}
-          <input id="retry-attempts" type="number" min="0" max="10" bind:value={() => form.retry_attempts, (v) => { form.retry_attempts = numberInputText(v); }} placeholder="Default" onblur={checkRetryAttempts} oninput={checkRetryAttempts} />
+          <input id="retry-attempts" type="number" min={retryBound.min} max={retryBound.max} bind:value={() => form.retry_attempts, (v) => { form.retry_attempts = numberInputText(v); }} placeholder="Default" onblur={checkRetryAttempts} oninput={checkRetryAttempts} />
           {#if retryAttemptsErr}<span class="field-error" role="alert">{retryAttemptsErr}</span>{/if}
           <span class="hint">Retries after the first attempt: 2 = up to 3 attempts. 0 = never retry. Empty = the proxy default.</span>
         </div>

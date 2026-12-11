@@ -3,18 +3,27 @@
   import {
     MAX_BODY_MB_MAX,
     ROUTE_DEFAULTS,
+    WAF_BODY_SCAN_MAX_BYTES,
     WAF_BODY_SCAN_MAX_MB,
+    WAF_BODY_SCAN_MIN_BYTES,
     WAF_BODY_SCAN_MIN_MB,
     numberInputText,
     validateWafBodyScanMb,
   } from '../../lib/route-form';
   import {
+    BOT_CAPTCHA_ALPHABET_MAX,
+    BOT_CAPTCHA_ALPHABET_MIN,
     BOT_COOKIE_TTL_MAX,
+    BOT_COOKIE_TTL_S_DEFAULT,
+    BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY,
     BOT_POW_DIFFICULTY_MAX,
     BOT_POW_DIFFICULTY_MIN,
+    GEOIP_COUNTRIES_MAX,
     RATE_LIMIT_MAX,
     ROUTE_FIELD_BOUNDS,
+    WAF_BODY_SCAN_MAX_BYTES_DEFAULT,
   } from '../../lib/route-bounds.generated';
+  import { formatByteLimit } from '../../lib/format';
   import { api, type AiCrawlerTestResponse, type AiCrawlerStatEntry, type AiCrawlerVerificationKind } from '../../lib/api';
   import { verificationKindLabel } from '../../lib/ai-crawlers';
   import { GEOIP_MODE_LABELS } from '../../lib/proxy-wording';
@@ -252,7 +261,7 @@
         <div class="form-group" class:modified={isModified('slowloris_threshold_ms')}>
           <label for="slowloris-threshold">Slowloris threshold (ms)</label>
           {#if isImported('slowloris_threshold_ms')}<span class="imported-badge">imported</span>{/if}
-          <input id="slowloris-threshold" type="number" min={slowlorisBound.min} max={slowlorisBound.max} bind:value={form.slowloris_threshold_ms} placeholder="5000" onblur={checkSlowloris} oninput={checkSlowloris} />
+          <input id="slowloris-threshold" type="number" min={slowlorisBound.min} max={slowlorisBound.max} bind:value={form.slowloris_threshold_ms} placeholder={String(ROUTE_DEFAULTS.slowloris_threshold_ms)} onblur={checkSlowloris} oninput={checkSlowloris} />
           {#if slowlorisError}<span class="field-error" role="alert">{slowlorisError}</span>{/if}
           <span class="hint">Abort a client that has not finished sending headers within this window.</span>
         </div>
@@ -308,7 +317,7 @@
         <div class="form-group" class:modified={isModified('auto_ban_duration_s')}>
           <label for="auto-ban-duration">Duration (s)</label>
           {#if isImported('auto_ban_duration_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="auto-ban-duration" type="number" min={autoBanDurationBound.min} max={autoBanDurationBound.max} bind:value={form.auto_ban_duration_s} placeholder="3600" onblur={checkAutoBanDuration} oninput={checkAutoBanDuration} />
+          <input id="auto-ban-duration" type="number" min={autoBanDurationBound.min} max={autoBanDurationBound.max} bind:value={form.auto_ban_duration_s} placeholder={String(ROUTE_DEFAULTS.auto_ban_duration_s)} onblur={checkAutoBanDuration} oninput={checkAutoBanDuration} />
           {#if autoBanDurationError}<span class="field-error" role="alert">{autoBanDurationError}</span>{/if}
           <span class="hint">Ban duration after the threshold is hit.</span>
         </div>
@@ -328,10 +337,10 @@
       <div class="form-group" class:modified={isModified('waf_body_scan_max_mb')}>
         <label for="waf-body-scan-max">Scan limit (MB)</label>
         {#if isImported('waf_body_scan_max_mb')}<span class="imported-badge">imported</span>{/if}
-        <input id="waf-body-scan-max" type="number" min={WAF_BODY_SCAN_MIN_MB} max={WAF_BODY_SCAN_MAX_MB} step="any" bind:value={() => form.waf_body_scan_max_mb, (v) => { form.waf_body_scan_max_mb = numberInputText(v); }} placeholder="1 (default)" onblur={checkWafBodyScan} oninput={checkWafBodyScan} />
+        <input id="waf-body-scan-max" type="number" min={WAF_BODY_SCAN_MIN_MB} max={WAF_BODY_SCAN_MAX_MB} step="any" bind:value={() => form.waf_body_scan_max_mb, (v) => { form.waf_body_scan_max_mb = numberInputText(v); }} placeholder={`${WAF_BODY_SCAN_MAX_BYTES_DEFAULT / (1024 * 1024)} (default)`} onblur={checkWafBodyScan} oninput={checkWafBodyScan} />
         {#if wafBodyScanError}<span class="field-error" role="alert">{wafBodyScanError}</span>{/if}
         <span class="hint">
-          Empty = the 1 MB engine default. Accepted range 4 KiB to 64 MiB.
+          Empty = the {formatByteLimit(WAF_BODY_SCAN_MAX_BYTES_DEFAULT)} engine default. Accepted range {formatByteLimit(WAF_BODY_SCAN_MIN_BYTES)} to {formatByteLimit(WAF_BODY_SCAN_MAX_BYTES)}.
           Only bodies the WAF can parse are buffered, so the memory cost is
           this value times the concurrent requests on this route.
         </span>
@@ -363,7 +372,7 @@
         <CountryPicker
           label="Countries"
           bind:value={form.geoip_countries}
-          hint="Click a country on the map to toggle. Codes normalised to uppercase, duplicates collapsed. Max 300 entries."
+          hint="Click a country on the map to toggle. Codes normalised to uppercase, duplicates collapsed. Max {GEOIP_COUNTRIES_MAX} entries."
         />
       </div>
     </div>
@@ -399,17 +408,17 @@
             </select>
           </div>
           <div class="form-group" class:modified={isModified('bot_cookie_ttl_s')}>
-            <label for="bot-cookie-ttl">Cookie TTL (seconds, 1..604800)</label>
+            <label for="bot-cookie-ttl">Cookie TTL (seconds, 1..{BOT_COOKIE_TTL_MAX})</label>
             {#if isImported('bot_cookie_ttl_s')}<span class="imported-badge">imported</span>{/if}
             <input id="bot-cookie-ttl" type="number" min="1" max={BOT_COOKIE_TTL_MAX} bind:value={form.bot_cookie_ttl_s} onblur={checkBotCookieTtl} oninput={checkBotCookieTtl} />
             {#if botCookieTtlError}<span class="field-error" role="alert">{botCookieTtlError}</span>{/if}
-            <span class="hint">Default 86400 (24 h). API caps at 604800 = 7 days.</span>
+            <span class="hint">Default {BOT_COOKIE_TTL_S_DEFAULT} ({BOT_COOKIE_TTL_S_DEFAULT / 3600} h). API caps at {BOT_COOKIE_TTL_MAX} = {BOT_COOKIE_TTL_MAX / 86400} days.</span>
           </div>
         </div>
 
         {#if form.bot_mode === 'javascript'}
           <div class="form-group" class:modified={isModified('bot_pow_difficulty')}>
-            <label for="bot-pow">PoW difficulty (leading zero bits, 14..22)</label>
+            <label for="bot-pow">PoW difficulty (leading zero bits, {BOT_POW_DIFFICULTY_MIN}..{BOT_POW_DIFFICULTY_MAX})</label>
             {#if isImported('bot_pow_difficulty')}<span class="imported-badge">imported</span>{/if}
             <input id="bot-pow" type="range" min={BOT_POW_DIFFICULTY_MIN} max={BOT_POW_DIFFICULTY_MAX} bind:value={form.bot_pow_difficulty} />
             <span class="hint">
@@ -442,7 +451,7 @@
             <label for="bot-alphabet">Captcha alphabet</label>
             {#if isImported('bot_captcha_alphabet')}<span class="imported-badge">imported</span>{/if}
             <input id="bot-alphabet" type="text" bind:value={form.bot_captcha_alphabet} autocomplete="off" spellcheck="false" />
-            <span class="hint">Default excludes confusables (<code>0/O/1/l/I</code>) and glyphs the bundled font cannot render (<code>L/o</code>). Min 10, max 128 ASCII printable, no duplicates.</span>
+            <span class="hint">Default excludes confusables (<code>0/O/1/l/I</code>) and glyphs the bundled font cannot render (<code>L/o</code>). Min {BOT_CAPTCHA_ALPHABET_MIN}, max {BOT_CAPTCHA_ALPHABET_MAX} ASCII printable, no duplicates.</span>
           </div>
         {:else}
           <div class="form-group ghost-hint" aria-hidden="true">
@@ -465,7 +474,7 @@
             placeholder="e.g. 10.0.0.0/8, 2001:db8::/32"
             ariaLabel="Bot bypass IP CIDR list"
           />
-          <span class="hint">Office subnets, health-check probes. Press Enter or comma to add. Max 500 entries.</span>
+          <span class="hint">Office subnets, health-check probes. Press Enter or comma to add. Max {BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY} entries.</span>
         </div>
 
         <div class="form-group" class:modified={isModified('bot_bypass_asns')}>
@@ -764,7 +773,7 @@
       decides which requests the proxy accepts at all, this one decides
       how much of an accepted body the WAF reads. The memory cost is
       this value times the concurrent inspectable requests on the
-      route, which is why the accepted range stops at 64 MiB and why a
+      route, which is why the accepted range stops at {formatByteLimit(WAF_BODY_SCAN_MAX_BYTES)} and why a
       process-wide budget
       (<code>waf_body_scan_max_inflight_bytes</code>) backs it in
       Settings.

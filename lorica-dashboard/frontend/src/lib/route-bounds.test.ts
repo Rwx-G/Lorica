@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { ROUTE_DEFAULTS, validateRouteFormWithTab, type RouteFormState } from './route-form';
 import {
+  BOT_CAPTCHA_ALPHABET_DEFAULT,
+  BOT_CAPTCHA_ALPHABET_MAX,
+  BOT_CAPTCHA_ALPHABET_MIN,
   BOT_COOKIE_TTL_MAX,
   MIRROR_MAX_BODY_BYTES_MAX,
   MIRROR_TIMEOUT_MS_MAX,
@@ -82,5 +85,21 @@ describe('route form bounds rendered from the API', () => {
         response_rewrite_max_body_bytes: RESPONSE_REWRITE_MAX_BODY_CEILING + 1,
       }),
     ).toContain('Response rewrite max body bytes');
+  });
+});
+
+describe('the default captcha alphabet the Protection tab describes', () => {
+  // The tab's hint says the default leaves out the confusable glyphs and
+  // the ones the bundled font cannot render; this holds it to that.
+  it('holds none of the glyphs the hint names', () => {
+    for (const glyph of '0O1lILo') {
+      expect(BOT_CAPTCHA_ALPHABET_DEFAULT, glyph).not.toContain(glyph);
+    }
+  });
+
+  it('is an alphabet the API accepts', () => {
+    expect(BOT_CAPTCHA_ALPHABET_DEFAULT.length).toBeGreaterThanOrEqual(BOT_CAPTCHA_ALPHABET_MIN);
+    expect(BOT_CAPTCHA_ALPHABET_DEFAULT.length).toBeLessThanOrEqual(BOT_CAPTCHA_ALPHABET_MAX);
+    expect(new Set(BOT_CAPTCHA_ALPHABET_DEFAULT).size).toBe(BOT_CAPTCHA_ALPHABET_DEFAULT.length);
   });
 });

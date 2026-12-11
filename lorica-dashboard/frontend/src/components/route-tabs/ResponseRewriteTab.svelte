@@ -1,6 +1,11 @@
 <script lang="ts">
   import type { RouteFormState, ResponseRewriteRuleFormState } from '../../lib/route-form';
   import Icon from '../Icon.svelte';
+  import { formatByteLimit } from '../../lib/format';
+  import {
+    RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
+    RESPONSE_REWRITE_MAX_BODY_CEILING,
+  } from '../../lib/route-bounds.generated';
 
   interface Props {
     form: RouteFormState;
@@ -104,10 +109,10 @@
           id="rr-max-body"
           type="number"
           min="1"
-          max="134217728"
+          max={RESPONSE_REWRITE_MAX_BODY_CEILING}
           bind:value={form.response_rewrite_max_body_bytes}
         />
-        <span class="hint">Responses larger than this stream through unchanged. Default 1 MiB, max 128 MiB.</span>
+        <span class="hint">Responses larger than this stream through unchanged. Default {formatByteLimit(RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT)}, max {formatByteLimit(RESPONSE_REWRITE_MAX_BODY_CEILING)}.</span>
       </div>
       <div class="form-group">
         <label for="rr-ct">Content-Type prefixes (CSV)</label>

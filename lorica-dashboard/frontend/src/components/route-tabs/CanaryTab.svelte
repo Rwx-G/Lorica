@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { RouteFormState, TrafficSplitFormState } from '../../lib/route-form';
   import type { BackendResponse } from '../../lib/api';
+  import { TRAFFIC_SPLIT_NAME_MAX } from '../../lib/route-bounds.generated';
   import BackendCheckboxList from '../BackendCheckboxList.svelte';
   import Icon from '../Icon.svelte';
 
@@ -81,13 +82,14 @@
   }
 
   /**
-   * Per-split field errors. Matches `build_traffic_split` server-side
-   * rules (name <= 128 chars, no control chars; weight 0..100).
+   * Per-split field errors. Matches the server-side rules of
+   * `validate_traffic_split` (trimmed name at most
+   * `TRAFFIC_SPLIT_NAME_MAX`, no control chars; weight 0..100).
    */
   function splitErrors(split: TrafficSplitFormState) {
-    const name = split.name;
+    const name = split.name.trim();
     let nameErr: string | null = null;
-    if (name.length > 128) nameErr = 'name longer than 128 characters';
+    if (name.length > TRAFFIC_SPLIT_NAME_MAX) nameErr = `name longer than ${TRAFFIC_SPLIT_NAME_MAX} characters`;
     else {
       for (const c of name) {
         const code = c.codePointAt(0) ?? 0;

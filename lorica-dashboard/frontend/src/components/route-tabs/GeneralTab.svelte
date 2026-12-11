@@ -9,6 +9,7 @@
   } from '../../lib/route-form';
   import { validateUrl, validateRoutePath, validateHostnameAliasList, validateErrorPageHtml, validateGroupName } from '../../lib/validators';
   import { GROUP_PLACEHOLDER, groupHint } from '../../lib/proxy-wording';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -56,12 +57,14 @@
     groupNameError = validateGroupName(form.group_name);
   }
 
+  const returnStatusBound = ROUTE_FIELD_BOUNDS.return_status;
+
   function handleReturnStatusBlur() {
     const raw = numberInputText(form.return_status).trim();
     if (raw === '') { returnStatusError = null; return; }
     const n = Number(raw);
-    if (!Number.isInteger(n) || n < 100 || n > 599) {
-      returnStatusError = 'must be an HTTP code in 100..599';
+    if (!Number.isInteger(n) || n < returnStatusBound.min || n > returnStatusBound.max) {
+      returnStatusError = `must be an HTTP code in ${returnStatusBound.min}..${returnStatusBound.max}`;
     } else {
       returnStatusError = null;
     }
@@ -231,7 +234,7 @@
           <FieldHelpButton fieldLabel="Return status" onhelp={() => { activeHelp = 'return_status'; }} />
         </label>
         {#if isImported('return_status')}<span class="imported-badge">imported</span>{/if}
-        <input id="return-status" type="number" min="100" max="599" bind:value={() => form.return_status, (v) => { form.return_status = numberInputText(v); }} placeholder="e.g. 403, 404, 410" onblur={handleReturnStatusBlur} oninput={handleReturnStatusBlur} />
+        <input id="return-status" type="number" min={returnStatusBound.min} max={returnStatusBound.max} bind:value={() => form.return_status, (v) => { form.return_status = numberInputText(v); }} placeholder="e.g. 403, 404, 410" onblur={handleReturnStatusBlur} oninput={handleReturnStatusBlur} />
         {#if returnStatusError}<span class="field-error" role="alert">{returnStatusError}</span>{/if}
         <span class="hint">Respond with this status instead of proxying.</span>
       </div>

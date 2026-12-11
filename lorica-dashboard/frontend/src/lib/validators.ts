@@ -10,7 +10,13 @@
  * per-chip validation inside `ChipListInput` (#8).
  */
 
+import { formatByteLimit } from './format';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+import {
+  MTLS_ALLOWED_ORGANIZATIONS_MAX,
+  MTLS_CA_PEM_MAX_BYTES,
+  MTLS_ORGANIZATION_MAX_LEN,
+} from './route-bounds.generated';
 
 const HEADER_VALUE_REFUSED = new Set(HEADER_VALUE_REFUSED_BYTES);
 const UTF8 = new TextEncoder();
@@ -332,7 +338,7 @@ export function validateRoutePath(input: string): string | null {
 export function validateMtlsOrganization(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return 'must not be empty';
-  if (s.length > 256) return 'longer than 256 characters';
+  if (s.length > MTLS_ORGANIZATION_MAX_LEN) return `longer than ${MTLS_ORGANIZATION_MAX_LEN} characters`;
   for (const c of s) {
     const code = c.codePointAt(0) ?? 0;
     if (code < 0x20 || code === 0x7f) return 'contains a control character';
@@ -343,14 +349,15 @@ export function validateMtlsOrganization(input: string): string | null {
 /**
  * Validate the one-per-line textarea `mtls_allowed_organizations`. A
  * comma belongs to the organization (`Example, Inc.`), never separates
- * two. Caps the entry count at 100, matches `build_mtls_config` in
- * lorica-api.
+ * two. Caps the entry count as `build_mtls_config` in lorica-api does.
  */
 export function validateMtlsOrganizationList(input: string): string | null {
   const raw = input.trim();
   if (raw === '') return null;
   const parts = raw.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0);
-  if (parts.length > 100) return 'at most 100 organizations allowed';
+  if (parts.length > MTLS_ALLOWED_ORGANIZATIONS_MAX) {
+    return `at most ${MTLS_ALLOWED_ORGANIZATIONS_MAX} organizations allowed`;
+  }
   const seen = new Set<string>();
   for (let i = 0; i < parts.length; i++) {
     const err = validateMtlsOrganization(parts[i]);
@@ -366,12 +373,14 @@ export function validateMtlsOrganizationList(input: string): string | null {
  * the PEM and each CERTIFICATE block as DER); this shape check
  * catches the common mistakes before the operator clicks Save:
  * missing markers, missing END, empty body, or a bundle larger
- * than the 1 MiB server-side cap.
+ * than the server-side cap.
  */
 export function validateMtlsPemShape(input: string): string | null {
   const pem = input.trim();
   if (pem === '') return null;
-  if (pem.length > 1_048_576) return 'bundle is larger than 1 MiB; trim to issuing CAs only';
+  if (pem.length > MTLS_CA_PEM_MAX_BYTES) {
+    return `bundle is larger than ${formatByteLimit(MTLS_CA_PEM_MAX_BYTES)}; trim to issuing CAs only`;
+  }
   const begin = /-----BEGIN CERTIFICATE-----/.test(pem);
   const end = /-----END CERTIFICATE-----/.test(pem);
   if (!begin) return 'must contain at least one `-----BEGIN CERTIFICATE-----` block';

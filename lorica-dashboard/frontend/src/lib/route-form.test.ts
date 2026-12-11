@@ -48,7 +48,13 @@ import {
   validateGroupName,
 } from './validators';
 import { COMPRESSION_ENCODINGS, DEFAULT_COMPRESSION_LEVEL } from './compression.generated';
+import { formatByteLimit } from './format';
 import { HOST_SHAPE_VECTORS } from './ip-literal.generated';
+import {
+  MTLS_ALLOWED_ORGANIZATIONS_MAX,
+  MTLS_CA_PEM_MAX_BYTES,
+  MTLS_ORGANIZATION_MAX_LEN,
+} from './route-bounds.generated';
 
 // ---------------------------------------------------------------------------
 // validateHostname
@@ -421,8 +427,8 @@ describe('validateMtlsPemShape', () => {
   });
 
   it('rejects oversize bundle', () => {
-    const big = '-----BEGIN CERTIFICATE-----\n' + 'A'.repeat(1_048_600) + '\n-----END CERTIFICATE-----\n';
-    expect(validateMtlsPemShape(big)).toMatch(/1 MiB/);
+    const big = '-----BEGIN CERTIFICATE-----\n' + 'A'.repeat(MTLS_CA_PEM_MAX_BYTES) + '\n-----END CERTIFICATE-----\n';
+    expect(validateMtlsPemShape(big)).toContain(formatByteLimit(MTLS_CA_PEM_MAX_BYTES));
   });
 });
 
@@ -430,14 +436,15 @@ describe('validateMtlsOrganization(List)', () => {
   it('accepts valid orgs and flags empty / oversize / control char', () => {
     expect(validateMtlsOrganization('Acme')).toBeNull();
     expect(validateMtlsOrganization('')).toMatch(/empty/);
-    expect(validateMtlsOrganization('a'.repeat(300))).toMatch(/256/);
+    expect(validateMtlsOrganization('a'.repeat(MTLS_ORGANIZATION_MAX_LEN))).toBeNull();
+    expect(validateMtlsOrganization('a'.repeat(MTLS_ORGANIZATION_MAX_LEN + 1))).toContain(String(MTLS_ORGANIZATION_MAX_LEN));
     expect(validateMtlsOrganization('Acme\nInc')).toMatch(/control/);
   });
 
-  it('list validator caps at 100 entries', () => {
-    const many = Array.from({ length: 101 }, (_, i) => `Org${i}`).join('\n');
-    expect(validateMtlsOrganizationList(many)).toMatch(/100/);
-    const ok = Array.from({ length: 50 }, (_, i) => `Org${i}`).join('\n');
+  it('list validator caps the entry count at the API bound', () => {
+    const many = Array.from({ length: MTLS_ALLOWED_ORGANIZATIONS_MAX + 1 }, (_, i) => `Org${i}`).join('\n');
+    expect(validateMtlsOrganizationList(many)).toContain(String(MTLS_ALLOWED_ORGANIZATIONS_MAX));
+    const ok = Array.from({ length: MTLS_ALLOWED_ORGANIZATIONS_MAX }, (_, i) => `Org${i}`).join('\n');
     expect(validateMtlsOrganizationList(ok)).toBeNull();
   });
 
@@ -446,8 +453,9 @@ describe('validateMtlsOrganization(List)', () => {
   });
 
   it('list validator counts a comma as part of the organization', () => {
-    // 100 entries that each hold a comma are 100, not 200.
-    const commas = Array.from({ length: 100 }, (_, i) => `Org${i}, Inc.`).join('\n');
+    // As many entries as the bound allows, each holding a comma, are
+    // that many, not twice as many.
+    const commas = Array.from({ length: MTLS_ALLOWED_ORGANIZATIONS_MAX }, (_, i) => `Org${i}, Inc.`).join('\n');
     expect(validateMtlsOrganizationList(commas)).toBeNull();
   });
 });

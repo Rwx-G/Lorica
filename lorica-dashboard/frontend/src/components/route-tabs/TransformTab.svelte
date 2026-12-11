@@ -7,7 +7,11 @@
     toggleCompressionEncoding,
     validateCompressionSettings,
   } from '../../lib/route-form';
-  import { COMPRESSION_ENCODINGS, type CompressionEncodingSpec } from '../../lib/compression.generated';
+  import {
+    COMPRESSION_ENCODINGS,
+    DEFAULT_COMPRESSION_LEVEL,
+    type CompressionEncodingSpec,
+  } from '../../lib/compression.generated';
   import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
@@ -578,8 +582,8 @@
     <p>
       Each encoding has its own scale: gzip and zstd levels and Brotli
       quality do not cost the same at the same number. Higher means
-      smaller responses for more CPU per response. The default is 6 for
-      all three, what Lorica used before levels were a setting.
+      smaller responses for more CPU per response. The default is
+      {DEFAULT_COMPRESSION_LEVEL} for all three, what Lorica used before levels were a setting.
     </p>
   </HelpModal>
 {:else if activeHelp === 'path_rewrite_regex'}

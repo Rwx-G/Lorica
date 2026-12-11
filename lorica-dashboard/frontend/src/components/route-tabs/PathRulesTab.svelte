@@ -2,6 +2,7 @@
   import type { RouteFormState, PathRuleFormState } from '../../lib/route-form';
   import { numberInputText, pathRuleRateLimitError, PATH_RULE_RATE_LIMIT_MAX } from '../../lib/route-form';
   import type { BackendResponse } from '../../lib/api';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
   import BackendCheckboxList from '../BackendCheckboxList.svelte';
   import {
     validateRoutePath,
@@ -10,6 +11,10 @@
     validateHttpHeaderNameList,
   } from '../../lib/validators';
   import Icon from '../Icon.svelte';
+
+  // A path rule's TTL and status take the route-level fields' ranges.
+  const cacheTtlBound = ROUTE_FIELD_BOUNDS.cache_ttl_s;
+  const returnStatusBound = ROUTE_FIELD_BOUNDS.return_status;
 
   /**
    * Compute per-field errors for a given path rule. Returns `null`
@@ -24,8 +29,8 @@
         const raw = rule.return_status.trim();
         if (raw === '') return null;
         const n = Number(raw);
-        if (!Number.isInteger(n) || n < 100 || n > 599) {
-          return 'must be an HTTP code in 100..599';
+        if (!Number.isInteger(n) || n < returnStatusBound.min || n > returnStatusBound.max) {
+          return `must be an HTTP code in ${returnStatusBound.min}..${returnStatusBound.max}`;
         }
         return null;
       })(),
@@ -237,7 +242,8 @@
                   <input
                     id="pr-cache-ttl-{index}"
                     type="number"
-                    min="1"
+                    min={cacheTtlBound.min}
+                    max={cacheTtlBound.max}
                     bind:value={rule.cache_ttl_s}
                     placeholder="Inherit"
                     onchange={() => { form.path_rules = [...form.path_rules]; }}
@@ -325,8 +331,8 @@
               <span class="override-title">Return status</span>
               <input
                 type="number"
-                min="100"
-                max="599"
+                min={returnStatusBound.min}
+                max={returnStatusBound.max}
                 bind:value={() => rule.return_status, (v) => { rule.return_status = numberInputText(v); }}
                 placeholder="e.g. 403, 404"
                 onchange={() => { form.path_rules = [...form.path_rules]; }}

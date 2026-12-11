@@ -1,6 +1,13 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
+  import { ROUTE_DEFAULTS } from '../../lib/route-form';
   import type { BackendResponse } from '../../lib/api';
+  import { formatByteLimit } from '../../lib/format';
+  import {
+    MIRROR_MAX_BODY_BYTES_DEFAULT,
+    MIRROR_MAX_BODY_BYTES_MAX,
+    MIRROR_TIMEOUT_MS_MAX,
+  } from '../../lib/route-bounds.generated';
   import BackendCheckboxList from '../BackendCheckboxList.svelte';
 
   interface Props {
@@ -31,8 +38,8 @@
   let timeoutErr = $state<string | null>(null);
   let maxBodyErr = $state<string | null>(null);
   function checkSample() { sampleErr = numErr(form.mirror_sample_percent, 0, 100); }
-  function checkTimeout() { timeoutErr = numErr(form.mirror_timeout_ms, 1, 60_000); }
-  function checkMaxBody() { maxBodyErr = numErr(form.mirror_max_body_bytes, 0, 128 * 1_048_576); }
+  function checkTimeout() { timeoutErr = numErr(form.mirror_timeout_ms, 1, MIRROR_TIMEOUT_MS_MAX); }
+  function checkMaxBody() { maxBodyErr = numErr(form.mirror_max_body_bytes, 0, MIRROR_MAX_BODY_BYTES_MAX); }
 </script>
 
 <div class="mirror-panel">
@@ -66,7 +73,7 @@
   </div>
 
   <div class="form-row">
-    <div class="form-group" class:modified={form.mirror_sample_percent !== 100}>
+    <div class="form-group" class:modified={form.mirror_sample_percent !== ROUTE_DEFAULTS.mirror_sample_percent}>
       <label for="mirror-sample">Sample percent</label>
       <input
         id="mirror-sample"
@@ -81,13 +88,13 @@
       {#if sampleErr}<span class="field-error" role="alert">{sampleErr}</span>{/if}
       <span class="hint">0..100. Sticky per X-Request-Id so retries of the same request stay in or out.</span>
     </div>
-    <div class="form-group" class:modified={form.mirror_timeout_ms !== 5000}>
+    <div class="form-group" class:modified={form.mirror_timeout_ms !== ROUTE_DEFAULTS.mirror_timeout_ms}>
       <label for="mirror-timeout">Timeout (ms)</label>
       <input
         id="mirror-timeout"
         type="number"
         min="1"
-        max="60000"
+        max={MIRROR_TIMEOUT_MS_MAX}
         bind:value={form.mirror_timeout_ms}
         disabled={form.mirror_backend_ids.length === 0}
         title={form.mirror_backend_ids.length === 0 ? 'Select at least one shadow backend to enable this option' : ''}
@@ -98,13 +105,13 @@
     </div>
   </div>
 
-  <div class="form-group" class:modified={form.mirror_max_body_bytes !== 1048576}>
+  <div class="form-group" class:modified={form.mirror_max_body_bytes !== ROUTE_DEFAULTS.mirror_max_body_bytes}>
     <label for="mirror-max-body">Max body bytes</label>
     <input
       id="mirror-max-body"
       type="number"
       min="0"
-      max="134217728"
+      max={MIRROR_MAX_BODY_BYTES_MAX}
       bind:value={form.mirror_max_body_bytes}
       disabled={form.mirror_backend_ids.length === 0}
       title={form.mirror_backend_ids.length === 0 ? 'Select at least one shadow backend to enable this option' : ''}
@@ -114,8 +121,9 @@
     <span class="hint">
       Max body size buffered for mirror sub-requests. Requests with a body
       larger than this are sent to the primary normally but NOT mirrored
-      (a truncated body would mislead the shadow). Default 1 MiB
-      (1048576). Set to 0 for headers-only mirroring. Max 128 MiB.
+      (a truncated body would mislead the shadow). Default
+      {formatByteLimit(MIRROR_MAX_BODY_BYTES_DEFAULT)} ({MIRROR_MAX_BODY_BYTES_DEFAULT}). Set to 0 for
+      headers-only mirroring. Max {formatByteLimit(MIRROR_MAX_BODY_BYTES_MAX)}.
     </span>
   </div>
 </div>

@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
   import { FORWARD_AUTH_TIMEOUT_MAX_MS, FORWARD_AUTH_VERDICT_CACHE_MAX_MS, ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { formatByteLimit } from '../../lib/format';
+  import { MTLS_CA_PEM_MAX_BYTES } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import ChipListInput from '../ChipListInput.svelte';
   import {
@@ -350,7 +352,7 @@
   </div>
 
   <div class="form-row">
-    <div class="form-group" class:modified={form.forward_auth_timeout_ms !== 5000}>
+    <div class="form-group" class:modified={form.forward_auth_timeout_ms !== ROUTE_DEFAULTS.forward_auth_timeout_ms}>
       <label for="fa-timeout">Timeout (ms)</label>
       <input
         id="fa-timeout"
@@ -363,7 +365,7 @@
         onblur={checkForwardAuthTimeout} oninput={checkForwardAuthTimeout}
       />
       {#if forwardAuthTimeoutError}<span class="field-error" role="alert">{forwardAuthTimeoutError}</span>{/if}
-      <span class="hint">Per-request total timeout. 1..{FORWARD_AUTH_TIMEOUT_MAX_MS} ms. Default 5000.</span>
+      <span class="hint">Per-request total timeout. 1..{FORWARD_AUTH_TIMEOUT_MAX_MS} ms. Default {ROUTE_DEFAULTS.forward_auth_timeout_ms}.</span>
     </div>
     <div class="form-group" class:modified={form.forward_auth_response_headers !== ''}>
       <label for="fa-response-headers">Response headers to inject</label>
@@ -422,7 +424,7 @@
     {#if mtlsPemError}<span class="field-error" role="alert">{mtlsPemError}</span>{/if}
     <span class="hint">
       One or more <code>-----BEGIN CERTIFICATE-----</code> blocks. Empty = feature
-      disabled. Max 1 MiB. Every certificate pasted here is trusted on its
+      disabled. Max {formatByteLimit(MTLS_CA_PEM_MAX_BYTES)}. Every certificate pasted here is trusted on its
       own: paste the issuing CAs this route accepts, not their root, since
       a root trusts every CA it signed.
     </span>
