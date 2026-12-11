@@ -134,7 +134,7 @@ enum ChannelType {
 /// The budget is per channel AND per alert type: a type that fires
 /// often spends its own budget, never the one a rare and critical type
 /// (`log_store_unavailable`, `ip_banned`) needs on the same channel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitConfig {
     /// Maximum number of notifications of one alert type per channel
     /// within the window.
@@ -206,6 +206,11 @@ impl NotifyDispatcher {
             rate_limit,
             ..Self::new()
         }
+    }
+
+    /// The rate limit this dispatcher holds each channel to.
+    pub fn rate_limit(&self) -> &RateLimitConfig {
+        &self.rate_limit
     }
 
     /// Return the cumulative number of notifications suppressed by the

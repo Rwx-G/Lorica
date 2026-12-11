@@ -463,16 +463,16 @@ fn certificate_expiring_in(id: &str, left: chrono::Duration) -> lorica_config::m
     }
 }
 
-/// More certificates inside the warning window than one channel may
-/// send reminders for in one rate-limit window: every one still gets
-/// its reminder, and no window of the dispatcher's limiter ever holds
-/// as many as it refuses at. A sweep used to send them in a burst, and
-/// the dispatcher silently dropped every one past its budget.
-#[tokio::test(start_paused = true)]
-async fn a_sweep_reminds_every_certificate_within_the_channel_budget() {
-    let rate = lorica_notify::RateLimitConfig::default();
+/// A state whose store holds `due` certificates inside the warning
+/// window and one far from it, alerting on a sender the caller listens
+/// to.
+async fn sweep_fixture(
+    due: usize,
+) -> (
+    crate::server::AppState,
+    tokio::sync::broadcast::Receiver<lorica_notify::AlertEvent>,
+) {
     let (mut state, _, _) = crate::tests::test_state().await;
-    let due = rate.max_per_window * 2 + 1;
     {
         let store = state.store.lock().await;
         for n in 0..due {
@@ -487,40 +487,72 @@ async fn a_sweep_reminds_every_certificate_within_the_channel_budget() {
             .create_certificate(&certificate_expiring_in("far", chrono::Duration::days(365)))
             .expect("certificate stored");
     }
-    let alert_sender = lorica_notify::AlertSender::new(due * 2);
-    let mut rx = alert_sender.subscribe();
+    let alert_sender = lorica_notify::AlertSender::new(due * 2 + 1);
+    let rx = alert_sender.subscribe();
     state.alerts = Some(alert_sender);
-    let sweep = tokio::spawn({
-        let state = state.clone();
-        async move { check_cert_expiry(&state).await }
+    (state, rx)
+}
+
+/// What a sweep's sender has sent and, one window later, the digests
+/// it owes: everything that reaches the dispatcher for this sweep.
+async fn sweep_outcome(
+    state: &crate::server::AppState,
+    rx: &mut tokio::sync::broadcast::Receiver<lorica_notify::AlertEvent>,
+) -> Vec<lorica_notify::AlertEvent> {
+    check_cert_expiry(state).await;
+    let sender = state.alerts.as_ref().expect("the fixture alerts");
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        out.push(event);
+    }
+    let window = sender.digest_rate_limit().window;
+    out.extend(sender.ledger().due_summaries_at(Instant::now() + window));
+    out
+}
+
+/// A sweep with no more certificates due than a channel's share of its
+/// rate limit reminds each one on its own, the far certificate not at
+/// all.
+#[tokio::test]
+async fn a_sweep_within_the_share_reminds_each_certificate() {
+    let due = lorica_notify::digest::share_per_window(&lorica_notify::RateLimitConfig::default());
+    let (state, mut rx) = sweep_fixture(due).await;
+    let reminders = sweep_outcome(&state, &mut rx).await;
+    let ids: std::collections::BTreeSet<String> = reminders
+        .iter()
+        .map(|event| event.details.get("cert_id").expect("cert_id").clone())
+        .collect();
+    let expected: std::collections::BTreeSet<String> =
+        (0..due).map(|n| format!("due-{n}")).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(reminders.len(), due);
+}
+
+/// A sweep with more certificates due than one channel may send
+/// reminders for in a window: what reaches the dispatcher stays within
+/// the share, so its limiter refuses none, and every certificate is
+/// either reminded on its own or counted in the digest. A sweep used
+/// to send them in a burst, and the dispatcher dropped every one past
+/// its budget.
+#[tokio::test]
+async fn a_sweep_past_the_share_counts_the_rest_in_one_digest() {
+    let rate = lorica_notify::RateLimitConfig::default();
+    let due = rate.max_per_window * 10;
+    let (state, mut rx) = sweep_fixture(due).await;
+    let reminders = sweep_outcome(&state, &mut rx).await;
+    assert!(reminders.len() <= lorica_notify::digest::share_per_window(&rate));
+    assert!(reminders.len() < rate.max_per_window);
+    let (digests, alone): (Vec<_>, Vec<_>) = reminders.iter().partition(|event| {
+        event
+            .details
+            .contains_key(lorica_notify::coalesce::EVENTS_DETAIL)
     });
-
-    let mut received: Vec<(tokio::time::Instant, String)> = Vec::new();
-    while received.len() < due {
-        let event = rx.recv().await.expect("a reminder");
-        let cert_id = event.details.get("cert_id").expect("cert_id").clone();
-        received.push((tokio::time::Instant::now(), cert_id));
-    }
-    sweep.await.expect("the sweep ends");
-    assert!(
-        rx.try_recv().is_err(),
-        "the far certificate is not reminded"
-    );
-
-    let ids: std::collections::BTreeSet<&str> =
-        received.iter().map(|(_, id)| id.as_str()).collect();
-    assert_eq!(ids.len(), due, "one reminder per certificate");
-    for (at, _) in &received {
-        let in_window = received
-            .iter()
-            .filter(|(other, _)| *other <= *at && at.duration_since(*other) <= rate.window)
-            .count();
-        assert!(
-            in_window < rate.max_per_window,
-            "{in_window} reminders inside one window of {:?}",
-            rate.window
-        );
-    }
+    assert_eq!(digests.len(), 1);
+    let counted: usize = digests[0].details[lorica_notify::coalesce::EVENTS_DETAIL]
+        .parse()
+        .expect("a count");
+    assert_eq!(alone.len() + counted, due, "no certificate is lost");
+    assert!(alone.iter().all(|event| event.details["cert_id"] != "far"));
 }
 
 // --- is_valid_dns_server ---

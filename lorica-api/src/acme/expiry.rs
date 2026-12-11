@@ -20,8 +20,6 @@
 //! window and sends none, so a threshold saved on the Certificates page
 //! is the one every reminder follows.
 
-use std::time::Duration;
-
 use tracing::{info, warn};
 
 use crate::db::db_blocking;
@@ -114,43 +112,21 @@ pub(super) fn reminder_summary(
     }
 }
 
-/// The least time between two reminders of one sweep, for a dispatcher
-/// limited by `rate`.
-///
-/// The dispatcher drops an event of a type a channel already sent
-/// `max_per_window` of within `window`, and a sweep sends one event of
-/// one type per certificate: sent in a burst, every reminder past the
-/// budget was lost, on every sweep. One reminder per
-/// `window / max_per_window` would sit exactly on the limit, which
-/// counts an event sent one full window earlier as still inside it, so
-/// any delivery jitter would tip it over. Twice that interval holds the
-/// channel at half its budget for the type, whatever the jitter up to
-/// one interval.
-pub fn reminder_interval(rate: &lorica_notify::RateLimitConfig) -> Duration {
-    let per_window = u32::try_from(rate.max_per_window.max(1)).unwrap_or(u32::MAX);
-    rate.window * 2 / per_window
-}
-
 /// Check all certificates for upcoming expiration and dispatch alerts
 /// on `AppState::alerts` (none when it is `None`).
 ///
 /// It reads `cert_warning_days` and `cert_critical_days` from
 /// `GlobalSettings` and sends one `CertExpiring` alert for every
-/// certificate within the warning threshold, paced by
-/// [`reminder_interval`] for the dispatcher's own rate limit
-/// (`NotifyDispatcher::new` holds `RateLimitConfig::default()`). The
-/// pacing ends early, sending nothing more, once the process's shutdown
-/// begins.
+/// certificate within the warning threshold, all at once, each built
+/// as it is sent. The sender holds those past their share of the
+/// dispatcher's rate limit and counts them in a digest
+/// (`lorica_notify::digest`), so a sweep of any size neither loses a
+/// reminder to the limiter nor spreads over hours.
 pub async fn check_cert_expiry(state: &AppState) {
     let Some(alert_sender) = &state.alerts else {
         return;
     };
-    let reminders = due_reminders(state).await;
-    let pace = reminder_interval(&lorica_notify::RateLimitConfig::default());
-    for (sent, reminder) in reminders.into_iter().enumerate() {
-        if sent > 0 && !crate::shutdown::sleep(pace).await {
-            return;
-        }
+    for reminder in due_reminders(state).await {
         alert_sender.send(reminder);
     }
 }

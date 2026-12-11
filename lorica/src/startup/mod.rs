@@ -102,10 +102,9 @@ pub(crate) async fn start_alerting_stack(
     alert_sender: &lorica_notify::AlertSender,
     log_store: lorica_api::server::LogStoreSlot,
 ) -> AlertingStack {
-    // Create notification dispatcher from DB configs
     let notify_dispatcher = {
         let s = store.lock().await;
-        build_notify_dispatcher(&s)
+        alert_dispatcher_for(&s, alert_sender)
     };
     let notification_history = notify_dispatcher.history();
     let notify_dispatcher = Arc::new(Mutex::new(notify_dispatcher));
@@ -1137,6 +1136,20 @@ async fn persist_notification(
     }
 }
 
+/// The dispatcher `alert_sender`'s events go through, built from the
+/// stored notification channels, with the sender holding its
+/// certificate alerts to that dispatcher's own rate limit
+/// (`lorica_notify::digest`): one built on a different limit would hold
+/// them to a budget the channels do not have.
+fn alert_dispatcher_for(
+    store: &lorica_config::ConfigStore,
+    alert_sender: &lorica_notify::AlertSender,
+) -> lorica_notify::NotifyDispatcher {
+    let dispatcher = build_notify_dispatcher(store);
+    alert_sender.follow_rate_limit_of(&dispatcher);
+    dispatcher
+}
+
 /// Build a NotifyDispatcher from database notification configs.
 pub(crate) fn build_notify_dispatcher(
     store: &lorica_config::ConfigStore,
@@ -1809,6 +1822,24 @@ mod tests {
             config: r#"{"url":"https://hooks.example.com/alerts","auth_header":null}"#.to_string(),
             alert_types: vec!["backend_down".to_string()],
         }
+    }
+
+    /// The certificate alerts are held to the limit of the dispatcher
+    /// startup builds for them, whatever that limit is.
+    #[test]
+    fn the_alert_sender_follows_the_dispatchers_rate_limit() {
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: config store");
+        let alert_sender = lorica_notify::AlertSender::new(4);
+        // Off the default first, so the assertion holds only if startup
+        // binds the sender, not because both sides start on the default.
+        alert_sender.follow_rate_limit_of(&lorica_notify::NotifyDispatcher::with_rate_limit(
+            lorica_notify::RateLimitConfig {
+                max_per_window: 1,
+                window: std::time::Duration::from_secs(1),
+            },
+        ));
+        let dispatcher = super::alert_dispatcher_for(&store, &alert_sender);
+        assert_eq!(&alert_sender.digest_rate_limit(), dispatcher.rate_limit());
     }
 
     /// The history ring is aliased by `AppState` at boot; a reload that
