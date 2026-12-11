@@ -210,7 +210,11 @@ fn alert_acme_renewal_failed(
         .with_detail("domain", cert.domain.clone())
         .with_detail("source", "acme")
         .with_detail("error_class", class)
-        .with_detail("message", err.to_string()),
+        .with_detail("message", err.to_string())
+        .with_detail(
+            lorica_notify::digest::NOT_AFTER_DETAIL,
+            cert.not_after.to_rfc3339(),
+        ),
     );
 }
 
@@ -513,6 +517,11 @@ pub(crate) async fn renewal_tick(state: &AppState, renewal_threshold_days: i64) 
     // decommissioned mid-cooldown is swept once its window ends).
     state.renewals.sweep_cooldowns(now);
 
+    // Soonest expiry first, in both arms: the failures a tick raises
+    // leave in that order, so the ones the alert digest lets through at
+    // once are the most urgent (`lorica_notify::digest`).
+    let mut certs = certs;
+    certs.sort_by_key(|cert| cert.not_after);
     for cert in &certs {
         // Skip certs not bound to any route. An unbound cert
         // is never served, so renewing it is pure quota waste

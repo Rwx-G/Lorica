@@ -329,7 +329,15 @@ mod tests {
             assert_eq!(outcome.delivered, 1, "{}", event.summary);
             sent_alone += 1;
         }
-        assert!(sent_alone < burst);
+        assert_eq!(
+            sent_alone,
+            digest::at_once_per_window(&rate),
+            "what leaves before the digest"
+        );
+        assert!(
+            sender.ledger().due_summaries().is_empty(),
+            "nothing more leaves before the window has passed"
+        );
 
         let digests = sender
             .ledger()

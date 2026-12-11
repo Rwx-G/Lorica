@@ -29,16 +29,28 @@
 //!
 //! - at most half the budget leaves per window, the other half kept for
 //!   the time an event spends between being raised and being sent;
-//! - of that half, every slot but one goes to events as they are raised;
+//! - of that half, every slot but one goes to events as they are raised
+//!   ([`at_once_per_window`]); the last is the digest's;
 //! - past them, events are held, and one digest leaves once the window
-//!   that held them has passed: it counts them and repeats the first
-//!   [`DIGEST_NAMED`] summaries. A digest holding one event is that
-//!   event, unchanged.
+//!   that held them has passed: it counts them, repeats the summaries of
+//!   the [`DIGEST_NAMED`] most urgent and lists the certificate ids of
+//!   up to [`DIGEST_CERT_IDS_MAX`] of them, most urgent first. A digest
+//!   holding one event is that event, unchanged.
+//!
+//! Urgency is the certificate's expiry ([`NOT_AFTER_DETAIL`]): an
+//! expired certificate first, then the one that expires soonest, for a
+//! reminder and a failed renewal alike, whichever source renews it. What
+//! an unnoticed alert costs is the time left before the certificate in
+//! service lapses, so arrival order would be the wrong rank: a critical
+//! certificate sorting after a run of others, or a set of fresh failing
+//! certificates an automation token created, kept the named slots. The
+//! sweeps raise their events soonest expiry first too, so the events
+//! that leave at once are the most urgent of each sweep.
 //!
 //! So these types never spend a channel's budget, and nothing a sweep
 //! raises is lost: what is not alerted on its own is counted in a digest.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::channels::RateLimitConfig;
@@ -52,9 +64,20 @@ pub const DIGESTED_TYPES: [AlertType; 2] = [AlertType::CertExpiring, AlertType::
 /// How many held events a digest repeats the summary of.
 pub const DIGEST_NAMED: usize = 5;
 
-/// The detail a digest carries the certificate ids of its named events
-/// in, comma separated.
+/// The detail a digest carries the certificate ids of its held events
+/// in, comma separated, most urgent first.
 pub const DIGEST_CERT_IDS_DETAIL: &str = "cert_ids";
+
+/// How many certificate ids [`DIGEST_CERT_IDS_DETAIL`] lists at most: a
+/// few kilobytes of ids, which a mail body or a webhook payload carries
+/// without trouble, and far more than an operator reads in one alert.
+/// The digest's event count says how many it stands for.
+pub const DIGEST_CERT_IDS_MAX: usize = 100;
+
+/// The detail a certificate alert carries the certificate's `not_after`
+/// in, RFC 3339: what a held event's urgency is read from. An event
+/// without it ranks after every event with it, in arrival order.
+pub const NOT_AFTER_DETAIL: &str = "not_after";
 
 /// What leaves per window, derived from a dispatcher's rate limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,23 +97,78 @@ impl Pacing {
 }
 
 /// How many events of one type in [`DIGESTED_TYPES`] leave per window of
-/// `rate`, a digest included: a burst of up to that many arrives whole,
-/// each event on its own.
+/// `rate`, a digest included: a burst of up to that many reaches the
+/// channel whole, each event on its own, the last one a window later.
 pub fn share_per_window(rate: &RateLimitConfig) -> usize {
     (rate.max_per_window / 2).max(1)
+}
+
+/// How many events of one type in [`DIGESTED_TYPES`] leave as they are
+/// raised within one window of `rate`: the share but the slot kept for
+/// the digest ([`share_per_window`]).
+pub fn at_once_per_window(rate: &RateLimitConfig) -> usize {
+    share_per_window(rate) - 1
+}
+
+/// The number of events `event` stands for: the count a digest carries,
+/// one for any other event.
+pub fn events_in(event: &AlertEvent) -> u64 {
+    event
+        .details
+        .get(EVENTS_DETAIL)
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(1)
+}
+
+/// The rank of a held event, the lowest first: its certificate's
+/// `not_after` as a Unix time (`i64::MAX` without one), then its arrival.
+type Urgency = (i64, u64);
+
+fn urgency(event: &AlertEvent, arrival: u64) -> Urgency {
+    let not_after = event
+        .details
+        .get(NOT_AFTER_DETAIL)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map_or(i64::MAX, |at| at.timestamp());
+    (not_after, arrival)
 }
 
 #[derive(Debug)]
 struct Held {
     since: Instant,
     events: u64,
-    named: Vec<AlertEvent>,
+    arrivals: u64,
+    /// The most urgent held events, most urgent first, at most
+    /// [`DIGEST_CERT_IDS_MAX`].
+    ranked: Vec<(Urgency, AlertEvent)>,
+}
+
+impl Held {
+    fn new(since: Instant) -> Held {
+        Held {
+            since,
+            events: 0,
+            arrivals: 0,
+            ranked: Vec::new(),
+        }
+    }
+
+    fn hold(&mut self, event: AlertEvent) {
+        self.events += 1;
+        let rank = urgency(&event, self.arrivals);
+        self.arrivals += 1;
+        let at = self.ranked.partition_point(|(held, _)| *held < rank);
+        if at < DIGEST_CERT_IDS_MAX {
+            self.ranked.insert(at, (rank, event));
+            self.ranked.truncate(DIGEST_CERT_IDS_MAX);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct TypeState {
     /// When each event of the current window left, oldest first.
-    left_at: VecDeque<Instant>,
+    left_at: std::collections::VecDeque<Instant>,
     held: Option<Held>,
 }
 
@@ -155,15 +233,7 @@ impl AlertDigester {
             state.left_at.push_back(now);
             return Some(event);
         }
-        let held = state.held.get_or_insert_with(|| Held {
-            since: now,
-            events: 0,
-            named: Vec::new(),
-        });
-        held.events += 1;
-        if held.named.len() < DIGEST_NAMED {
-            held.named.push(event);
-        }
+        state.held.get_or_insert_with(|| Held::new(now)).hold(event);
         None
     }
 
@@ -196,20 +266,25 @@ impl AlertDigester {
 /// The one event that stands for `held`.
 fn digest_of(mut held: Held, window: Duration) -> AlertEvent {
     if held.events == 1 {
-        return held.named.remove(0);
+        return held.ranked.remove(0).1;
     }
-    let alert_type = held.named[0].alert_type.clone();
-    let summaries: Vec<&str> = held.named.iter().map(|e| e.summary.as_str()).collect();
-    let cert_ids: Vec<&str> = held
-        .named
+    let alert_type = held.ranked[0].1.alert_type.clone();
+    let summaries: Vec<&str> = held
+        .ranked
         .iter()
-        .filter_map(|e| e.details.get("cert_id").map(String::as_str))
+        .take(DIGEST_NAMED)
+        .map(|(_, event)| event.summary.as_str())
+        .collect();
+    let cert_ids: Vec<&str> = held
+        .ranked
+        .iter()
+        .filter_map(|(_, event)| event.details.get("cert_id").map(String::as_str))
         .collect();
     let mut digest = AlertEvent::new(
         alert_type.clone(),
         format!(
             "{}: {} more alerts within {} s, held to stay within each channel's rate limit. \
-             The first {}: {}",
+             The {} most urgent, soonest certificate expiry first: {}",
             alert_type.label(),
             held.events,
             window.as_secs(),
@@ -233,17 +308,37 @@ mod tests {
         RateLimitConfig::default()
     }
 
-    fn expiring(n: usize) -> AlertEvent {
+    /// A reminder for certificate `c<n>`, which expires `days` from now.
+    fn expiring_in(n: usize, days: i64) -> AlertEvent {
+        let not_after = chrono::Utc::now() + chrono::Duration::days(days);
         AlertEvent::new(
             AlertType::CertExpiring,
-            format!("Certificate for c{n}.example.com expires in 3 days"),
+            format!("Certificate for c{n}.example.com expires in {days} days"),
         )
         .with_detail("cert_id", format!("c{n}"))
+        .with_detail(NOT_AFTER_DETAIL, not_after.to_rfc3339())
     }
 
-    /// The events of one type that leave at once, before any is held.
-    fn at_once(rate: &RateLimitConfig) -> usize {
-        Pacing::of(rate).per_window - 1
+    fn expiring(n: usize) -> AlertEvent {
+        expiring_in(n, 3)
+    }
+
+    fn failed(n: usize, source: &str, days: i64) -> AlertEvent {
+        let not_after = chrono::Utc::now() + chrono::Duration::days(days);
+        AlertEvent::new(
+            AlertType::CertIssuanceFailed,
+            format!("{source} renewal of c{n}.example.com failed"),
+        )
+        .with_detail("cert_id", format!("c{n}"))
+        .with_detail(NOT_AFTER_DETAIL, not_after.to_rfc3339())
+    }
+
+    fn cert_ids(digest: &AlertEvent) -> Vec<&str> {
+        digest
+            .details
+            .get(DIGEST_CERT_IDS_DETAIL)
+            .map(|ids| ids.split(',').collect())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -257,14 +352,25 @@ mod tests {
         assert!(digester.flush(start + rate().window).is_empty());
     }
 
+    /// Exactly [`at_once_per_window`] events leave as they are raised,
+    /// the next is held, and with the default limit that is four, the
+    /// fifth slot of the half budget being the digest's.
     #[test]
-    fn a_burst_within_the_share_leaves_whole() {
-        let mut digester = AlertDigester::new(&rate());
+    fn a_burst_within_the_share_leaves_at_once_but_for_the_digest_slot() {
+        let rate = rate();
+        assert_eq!(at_once_per_window(&rate), 4, "with the default limit");
+        let mut digester = AlertDigester::new(&rate);
         let start = Instant::now();
-        for n in 0..at_once(&rate()) {
+        for n in 0..at_once_per_window(&rate) {
             assert!(digester.admit(expiring(n), start).is_some(), "{n}");
         }
-        assert!(digester.flush(start + rate().window).is_empty());
+        assert!(digester.flush(start + rate.window).is_empty());
+        assert!(
+            digester
+                .admit(expiring(at_once_per_window(&rate)), start)
+                .is_none(),
+            "the next one is held"
+        );
     }
 
     #[test]
@@ -276,7 +382,7 @@ mod tests {
         let left: usize = (0..burst)
             .map(|n| usize::from(digester.admit(expiring(n), start).is_some()))
             .sum();
-        assert_eq!(left, at_once(&rate));
+        assert_eq!(left, at_once_per_window(&rate));
         assert!(digester.flush(start + rate.window / 2).is_empty());
 
         let digests = digester.flush(start + rate.window);
@@ -284,23 +390,78 @@ mod tests {
         let digest = &digests[0];
         assert_eq!(digest.alert_type, AlertType::CertExpiring);
         assert_eq!(
-            digest.details.get(EVENTS_DETAIL).map(String::as_str),
-            Some((burst - left).to_string().as_str()),
+            events_in(digest),
+            (burst - left) as u64,
             "every held event is counted"
         );
-        let named: Vec<String> = (left..left + DIGEST_NAMED)
-            .map(|n| format!("c{n}"))
-            .collect();
         assert_eq!(
-            digest.details.get(DIGEST_CERT_IDS_DETAIL),
-            Some(&named.join(","))
-        );
-        assert!(
-            digest.summary.contains(&format!("c{left}.example.com")),
-            "{}",
-            digest.summary
+            cert_ids(digest).len(),
+            DIGEST_CERT_IDS_MAX,
+            "the ids up to the cap"
         );
         assert!(digester.flush(start + rate.window * 2).is_empty());
+    }
+
+    /// The certificate that expires soonest is named and listed first
+    /// whatever its place in the burst, the expired one before any.
+    #[test]
+    fn the_digest_names_the_soonest_expiry_whatever_the_arrival_order() {
+        let rate = rate();
+        let mut digester = AlertDigester::new(&rate);
+        let start = Instant::now();
+        let burst = DIGEST_CERT_IDS_MAX * 3;
+        for n in 0..burst {
+            digester.admit(expiring_in(n, 20), start);
+        }
+        digester.admit(expiring_in(burst, 1), start);
+        digester.admit(expiring_in(burst + 1, -2), start);
+        for n in burst + 2..burst + 20 {
+            digester.admit(expiring_in(n, 20), start);
+        }
+
+        let digests = digester.flush(start + rate.window);
+        let digest = &digests[0];
+        let ids = cert_ids(digest);
+        assert_eq!(ids[..2], [format!("c{}", burst + 1), format!("c{burst}")]);
+        assert!(digest
+            .summary
+            .contains(&format!("c{}.example.com", burst + 1)));
+        assert!(digest.summary.contains(&format!("c{burst}.example.com")));
+    }
+
+    /// An AD CS failure raised after a run of ACME ones is named when its
+    /// certificate expires first, and the ACME arrivals cannot keep it
+    /// out of the list.
+    #[test]
+    fn a_late_ad_cs_failure_is_named_by_its_expiry() {
+        let rate = rate();
+        let mut digester = AlertDigester::new(&rate);
+        let start = Instant::now();
+        for n in 0..DIGEST_CERT_IDS_MAX * 2 {
+            digester.admit(failed(n, "ACME", 25), start);
+        }
+        digester.admit(failed(9_999, "AD CS", 4), start);
+        let digests = digester.flush(start + rate.window);
+        assert_eq!(cert_ids(&digests[0])[0], "c9999");
+        assert!(digests[0]
+            .summary
+            .contains("AD CS renewal of c9999.example.com failed"));
+    }
+
+    #[test]
+    fn an_event_without_an_expiry_ranks_after_those_with_one() {
+        let rate = rate();
+        let mut digester = AlertDigester::new(&rate);
+        let start = Instant::now();
+        for n in 0..at_once_per_window(&rate) {
+            digester.admit(expiring(n), start);
+        }
+        let undated =
+            AlertEvent::new(AlertType::CertExpiring, "undated").with_detail("cert_id", "undated");
+        digester.admit(undated, start);
+        digester.admit(expiring_in(100, 30), start);
+        let digests = digester.flush(start + rate.window);
+        assert_eq!(cert_ids(&digests[0]), ["c100", "undated"]);
     }
 
     #[test]
@@ -308,14 +469,16 @@ mod tests {
         let rate = rate();
         let mut digester = AlertDigester::new(&rate);
         let start = Instant::now();
-        let share = at_once(&rate);
-        for n in 0..=share {
+        let share = at_once_per_window(&rate);
+        let last = expiring(share);
+        for n in 0..share {
             digester.admit(expiring(n), start);
         }
+        digester.admit(last.clone(), start);
         let digests = digester.flush(start + rate.window);
         assert_eq!(digests.len(), 1);
-        assert_eq!(digests[0].summary, expiring(share).summary);
-        assert_eq!(digests[0].details, expiring(share).details);
+        assert_eq!(digests[0].summary, last.summary);
+        assert_eq!(digests[0].details, last.details);
     }
 
     /// Whatever the timing of the events, no window holds more of one
@@ -355,7 +518,7 @@ mod tests {
         let rate = rate();
         let mut digester = AlertDigester::new(&rate);
         let start = Instant::now();
-        for n in 0..at_once(&rate) * 3 {
+        for n in 0..at_once_per_window(&rate) * 3 {
             digester.admit(expiring(n), start);
         }
         let failed = AlertEvent::new(AlertType::CertIssuanceFailed, "AD CS issuance failed");
@@ -374,6 +537,7 @@ mod tests {
         };
         digester.follow(&tight);
         assert_eq!(digester.rate_limit(), &tight);
+        assert_eq!(at_once_per_window(&tight), 0);
         let start = Instant::now();
         assert!(
             digester.admit(expiring(0), start).is_none(),

@@ -528,6 +528,9 @@ struct Attempt {
     template: String,
     key_type: AdcsKeyType,
     replace: Option<String>,
+    /// The `not_after` of the certificate replaced, read when the
+    /// replacement was checked: the urgency its failure alert carries.
+    replaced_not_after: Option<chrono::DateTime<Utc>>,
 }
 
 impl Attempt {
@@ -612,6 +615,7 @@ fn alert_issuance_failed(
         authority_id,
         &attempt.sans,
         attempt.replace.as_deref(),
+        attempt.replaced_not_after,
         step,
         message,
         request_id,
@@ -626,11 +630,17 @@ fn alert_issuance_failed(
 /// same way on every loop tick alerts once, and a different step or a
 /// renewal in between re-arms it. A new certificate has no state to
 /// repeat and always alerts.
+///
+/// A renewal's alert carries `not_after`, the expiry of the certificate
+/// in service, which ranks it among the held alerts of a digest
+/// (`lorica_notify::digest`) as an ACME failure is ranked.
+#[allow(clippy::too_many_arguments)] // each is one field of the alert; a struct would only rename them
 pub(super) fn send_issuance_failed(
     state: &AppState,
     authority_id: &str,
     sans: &[String],
     cert_id: Option<&str>,
+    not_after: Option<chrono::DateTime<Utc>>,
     step: &str,
     message: &str,
     request_id: Option<&str>,
@@ -659,6 +669,12 @@ pub(super) fn send_issuance_failed(
     }
     if let Some(request_id) = request_id {
         event = event.with_detail("request_id", request_id);
+    }
+    if let Some(not_after) = not_after {
+        event = event.with_detail(
+            lorica_notify::digest::NOT_AFTER_DETAIL,
+            not_after.to_rfc3339(),
+        );
     }
     alerts.send(event);
 }
@@ -895,14 +911,15 @@ async fn prepare_attempt(
 ) -> Result<(Attempt, AdcsSubjectDefaults), IssueError> {
     let target_id: String = request.replace.clone().unwrap_or_default();
 
+    let mut replaced_not_after: Option<chrono::DateTime<Utc>> = None;
     if let Some(id) = request.replace.clone() {
-        let exists = db_blocking(&state.store, move |store| {
-            Ok::<bool, ApiError>(store.get_certificate(&id)?.is_some())
+        let replaced = db_blocking(&state.store, move |store| {
+            Ok::<_, ApiError>(store.get_certificate(&id)?.map(|cert| cert.not_after))
         })
         .await;
-        match exists {
-            Ok(true) => {}
-            Ok(false) => {
+        match replaced {
+            Ok(Some(not_after)) => replaced_not_after = Some(not_after),
+            Ok(None) => {
                 refused(state, ctx, "not_found", &target_id, None).await;
                 return Err(IssueError::Api(ApiError::NotFound(format!(
                     "certificate {target_id}"
@@ -948,6 +965,7 @@ async fn prepare_attempt(
         template,
         key_type: request.key_type.unwrap_or(authority.default_key_type),
         replace: request.replace.clone(),
+        replaced_not_after,
     };
     Ok((attempt, assemble_subject(authority, &request.subject)))
 }

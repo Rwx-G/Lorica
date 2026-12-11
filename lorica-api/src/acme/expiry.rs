@@ -118,10 +118,11 @@ pub(super) fn reminder_summary(
 /// It reads `cert_warning_days` and `cert_critical_days` from
 /// `GlobalSettings` and sends one `CertExpiring` alert for every
 /// certificate within the warning threshold, all at once, each built
-/// as it is sent. The sender holds those past their share of the
-/// dispatcher's rate limit and counts them in a digest
-/// (`lorica_notify::digest`), so a sweep of any size neither loses a
-/// reminder to the limiter nor spreads over hours.
+/// as it is sent, the soonest expiry first. The sender holds those past
+/// their share of the dispatcher's rate limit and counts them in a
+/// digest (`lorica_notify::digest`), so a sweep of any size neither
+/// loses a reminder to the limiter nor spreads over hours, and the
+/// reminders that leave at once are the most urgent ones.
 pub async fn check_cert_expiry(state: &AppState) {
     let Some(alert_sender) = &state.alerts else {
         return;
@@ -131,7 +132,8 @@ pub async fn check_cert_expiry(state: &AppState) {
     }
 }
 
-/// One `CertExpiring` event per certificate inside the warning window.
+/// One `CertExpiring` event per certificate inside the warning window,
+/// the soonest expiry first.
 async fn due_reminders(state: &AppState) -> Vec<lorica_notify::AlertEvent> {
     // Single store acquisition for both reads, as before; the inner
     // Results come back out so each failure keeps its own log line.
@@ -166,6 +168,8 @@ async fn due_reminders(state: &AppState) -> Vec<lorica_notify::AlertEvent> {
 
     let now = chrono::Utc::now();
 
+    let mut certs = certs;
+    certs.sort_by_key(|cert| cert.not_after);
     let mut reminders = Vec::new();
     for cert in &certs {
         let Some(tier) = expiry_tier(
@@ -191,7 +195,11 @@ async fn due_reminders(state: &AppState) -> Vec<lorica_notify::AlertEvent> {
                 .with_detail("domain", cert.domain.clone())
                 .with_detail("days_remaining", days_remaining.to_string())
                 .with_detail("cert_id", cert.id.clone())
-                .with_detail("is_acme", cert.is_acme.to_string()),
+                .with_detail("is_acme", cert.is_acme.to_string())
+                .with_detail(
+                    lorica_notify::digest::NOT_AFTER_DETAIL,
+                    cert.not_after.to_rfc3339(),
+                ),
         );
     }
     reminders

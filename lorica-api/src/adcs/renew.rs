@@ -301,6 +301,7 @@ fn alert_unsent_failure(state: &AppState, cert: &Certificate, step: &str, messag
         cert.adcs_authority_id.as_deref().unwrap_or_default(),
         &renewal_names(cert),
         Some(&cert.id),
+        Some(cert.not_after),
         step,
         message,
         None,
