@@ -56,6 +56,15 @@ pub mod stream_report;
 
 pub use lorica_core::*;
 
+/// The `User-Agent` of every outbound HTTP request the `lorica` binary
+/// makes, and of its HTTP health checks: `Lorica/` and the product
+/// version, so a proxy or a firewall in front of the node can tell its
+/// traffic apart (issue #74). Installed by `main` through
+/// [`lorica_tls::http_client::set_user_agent`], which every client built
+/// from `lorica_tls::http_client` then sends; a mirrored or forward-auth
+/// request keeps the client's own when it carried one.
+pub const OUTBOUND_USER_AGENT: &str = concat!("Lorica/", env!("CARGO_PKG_VERSION"));
+
 /// HTTP header objects that preserve http header cases
 pub mod http {
     pub use lorica_http::*;
@@ -101,4 +110,50 @@ pub mod prelude {
     #[cfg(feature = "proxy")]
     #[cfg_attr(docsrs, doc(cfg(feature = "proxy")))]
     pub use lorica_proxy::prelude::*;
+}
+
+#[cfg(test)]
+mod outbound_user_agent_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A client built from the shared builder, once the binary installed
+    /// the product's name, sends it with the version this build carries.
+    #[tokio::test]
+    async fn an_outbound_request_names_the_product_and_its_version() {
+        lorica_tls::http_client::set_user_agent(super::OUTBOUND_USER_AGENT);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut head = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.expect("read");
+                assert!(read > 0, "the request ended before its head");
+                head.extend_from_slice(&buffer[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("answer");
+            String::from_utf8(head).expect("an ASCII head")
+        });
+        let client = lorica_tls::http_client::client_builder(lorica_tls::http_client::unverified())
+            .build()
+            .expect("client");
+        client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .expect("request");
+        let head = server.await.expect("server");
+        let expected = format!("user-agent: Lorica/{}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            head.lines()
+                .any(|line| line.eq_ignore_ascii_case(&expected)),
+            "{head}"
+        );
+    }
 }

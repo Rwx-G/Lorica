@@ -823,6 +823,7 @@ async fn http_status(
     let (mut session, _reused) = HEALTH_HTTP_CONNECTOR.get_http_session(peer).await?;
     let mut request = RequestHeader::build("GET", check.path.as_bytes(), None)?;
     request.insert_header(http::header::HOST, check.host.as_str())?;
+    request.insert_header(http::header::USER_AGENT, lorica::OUTBOUND_USER_AGENT)?;
     session.write_request_header(Box::new(request)).await?;
     session.finish_request_body().await?;
     session.read_response_header().await?;
