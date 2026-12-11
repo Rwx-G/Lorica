@@ -33,7 +33,7 @@
 //! is engaged is [`flood_defence_engaged`], the one the proxy's admission
 //! path applies.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -81,22 +81,30 @@ pub struct SecurityTotals {
     /// Requests a route's GeoIP list refused (`lorica_geoip_block_total`).
     pub geoip_blocked_requests: u64,
     /// Stream connections or sessions a stream's GeoIP list refused
-    /// (`lorica_stream_refused_total{reason="geoip"}`), over the streams
-    /// that exist.
+    /// (`lorica_stream_refused_total{reason="geoip"}`), deleted streams
+    /// included: see [`StreamRefusalTotal`].
     pub geoip_refused_stream_connections: u64,
 }
 
 impl SecurityTotals {
-    /// The totals this process's counters hold now.
-    pub fn read() -> Self {
+    /// The totals this process's counters hold now, the stream refusals
+    /// folded into `stream_refusals` first.
+    fn read(stream_refusals: &mut StreamRefusalTotal) -> Self {
         let geoip_refusal: &'static str = StreamRefusal::Geoip.into();
-        let geoip_refused_stream_connections = crate::stream_metrics::stream_metrics()
+        let live_by_stream = crate::stream_metrics::stream_metrics()
             .live_counters()
-            .values()
-            .flat_map(|stream| &stream.refused)
-            .filter(|refused| refused.reason == geoip_refusal)
-            .map(|refused| refused.count)
-            .sum();
+            .into_iter()
+            .map(|(stream_id, stream)| {
+                let refused = stream
+                    .refused
+                    .iter()
+                    .filter(|refused| refused.reason == geoip_refusal)
+                    .map(|refused| refused.count)
+                    .sum();
+                (stream_id, refused)
+            })
+            .collect();
+        let geoip_refused_stream_connections = stream_refusals.advance(live_by_stream);
         Self {
             bot_challenges_shown: crate::metrics::bot_challenge_total("shown"),
             bot_challenges_solved: crate::metrics::bot_challenge_solved_total(),
@@ -108,9 +116,9 @@ impl SecurityTotals {
         }
     }
 
-    /// What was counted between `earlier` and `self`. A counter that
-    /// went down (the series of a deleted stream leave the stream
-    /// collector) reads as zero rather than wrapping.
+    /// What was counted between `earlier` and `self`. Every total is
+    /// monotone; a counter that went down anyway reads as zero rather
+    /// than wrapping.
     fn since(&self, earlier: &Self) -> Self {
         Self {
             bot_challenges_shown: self
@@ -190,7 +198,45 @@ impl SampleRing {
     }
 }
 
-static SAMPLES: LazyLock<Mutex<SampleRing>> = LazyLock::new(Mutex::default);
+/// The stream GeoIP refusals as a total that only grows.
+///
+/// The stream collector drops a deleted stream's series, so the sum of
+/// the live per-stream counters goes down by that stream's whole count.
+/// Subtracted as one sum against a window's base sample, that drop
+/// would cancel every other stream's new refusals until the base sample
+/// ages past the deletion, up to a whole day. The total therefore adds
+/// what each stream gained since the previous reading, and a stream
+/// that left takes nothing back.
+#[derive(Debug, Default)]
+struct StreamRefusalTotal {
+    /// The previous reading, by stream id.
+    last_by_stream: BTreeMap<String, u64>,
+    /// Every refusal counted so far.
+    total: u64,
+}
+
+impl StreamRefusalTotal {
+    /// Fold in a reading of the live per-stream counters and answer the
+    /// total. A stream absent from the previous reading started from
+    /// zero: it is new, or nothing had counted it yet.
+    fn advance(&mut self, live_by_stream: BTreeMap<String, u64>) -> u64 {
+        for (stream_id, count) in &live_by_stream {
+            let seen = self.last_by_stream.get(stream_id).copied().unwrap_or(0);
+            self.total = self.total.saturating_add(count.saturating_sub(seen));
+        }
+        self.last_by_stream = live_by_stream;
+        self.total
+    }
+}
+
+/// The sample ring, with the stream refusal total its samples read.
+#[derive(Debug, Default)]
+struct Sampler {
+    ring: SampleRing,
+    stream_refusals: StreamRefusalTotal,
+}
+
+static SAMPLER: LazyLock<Mutex<Sampler>> = LazyLock::new(Mutex::default);
 
 /// Start the sampler of this process: a sample now, then one every
 /// [`SAMPLE_INTERVAL`], until the process's shutdown begins
@@ -199,7 +245,11 @@ static SAMPLES: LazyLock<Mutex<SampleRing>> = LazyLock::new(Mutex::default);
 pub fn spawn_sampler(tracker: &tokio_util::task::TaskTracker) -> tokio::task::JoinHandle<()> {
     tracker.spawn(async move {
         loop {
-            SAMPLES.lock().push(Instant::now(), SecurityTotals::read());
+            {
+                let mut sampler = SAMPLER.lock();
+                let totals = SecurityTotals::read(&mut sampler.stream_refusals);
+                sampler.ring.push(Instant::now(), totals);
+            }
             if !crate::shutdown::sleep(SAMPLE_INTERVAL).await {
                 break;
             }
@@ -313,13 +363,13 @@ pub async fn get_security_summary(
         .then(|| FLOOD_PROBE.get().map(|probe| probe()))
         .flatten();
 
-    let now = Instant::now();
-    let current = SecurityTotals::read();
     let (last_hour, last_24h) = {
-        let samples = SAMPLES.lock();
+        let mut sampler = SAMPLER.lock();
+        let now = Instant::now();
+        let current = SecurityTotals::read(&mut sampler.stream_refusals);
         (
-            samples.window(now, current, LAST_HOUR),
-            samples.window(now, current, LAST_DAY),
+            sampler.ring.window(now, current, LAST_HOUR),
+            sampler.ring.window(now, current, LAST_DAY),
         )
     };
 
@@ -396,6 +446,57 @@ mod tests {
         );
     }
 
+    fn by_stream(counts: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        counts
+            .iter()
+            .map(|(stream_id, count)| ((*stream_id).to_string(), *count))
+            .collect()
+    }
+
+    /// Deleting a stream with refusals before a window's base sample
+    /// used to hide the other streams' new refusals: the live sum went
+    /// down by the deleted stream's count, and the window subtracted
+    /// sums with saturation.
+    #[test]
+    fn a_deleted_stream_hides_no_other_streams_refusals() {
+        let start = Instant::now();
+        let mut ring = SampleRing::default();
+        let mut refusals = StreamRefusalTotal::default();
+        let geoip = |total: u64| SecurityTotals {
+            geoip_refused_stream_connections: total,
+            ..SecurityTotals::default()
+        };
+        ring.push(
+            start,
+            geoip(refusals.advance(by_stream(&[("busy", 1_000), ("quiet", 5)]))),
+        );
+
+        // `busy` is deleted, then `quiet` refuses 3 more and a new
+        // stream refuses 2.
+        let now = start + SAMPLE_INTERVAL;
+        let current = geoip(refusals.advance(by_stream(&[("quiet", 8), ("new", 2)])));
+
+        assert_eq!(
+            ring.window(now, current, LAST_HOUR)
+                .counts
+                .geoip_refused_stream_connections,
+            5
+        );
+    }
+
+    #[test]
+    fn the_stream_refusal_total_only_grows() {
+        let mut refusals = StreamRefusalTotal::default();
+        assert_eq!(refusals.advance(by_stream(&[("a", 4)])), 4);
+        assert_eq!(refusals.advance(by_stream(&[("a", 4)])), 4, "nothing new");
+        assert_eq!(refusals.advance(by_stream(&[])), 4, "a left");
+        assert_eq!(
+            refusals.advance(by_stream(&[("a", 1)])),
+            5,
+            "a stream seen again starts from zero"
+        );
+    }
+
     #[test]
     fn the_ring_keeps_no_sample_older_than_the_longest_window() {
         let start = Instant::now();
@@ -429,7 +530,8 @@ mod tests {
     /// solves add up in the totals.
     #[test]
     fn the_totals_carry_every_workers_report() {
-        let before = SecurityTotals::read();
+        let mut refusals = StreamRefusalTotal::default();
+        let before = SecurityTotals::read(&mut refusals);
         for (worker_id, solved) in [(9_101u32, 2u64), (9_102, 3)] {
             crate::metrics::apply_worker_generic_counters(
                 worker_id,
@@ -443,7 +545,7 @@ mod tests {
                 )],
             );
         }
-        let after = SecurityTotals::read();
+        let after = SecurityTotals::read(&mut refusals);
         assert_eq!(
             after.bot_challenges_solved - before.bot_challenges_solved,
             5

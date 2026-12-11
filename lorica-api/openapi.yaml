@@ -7479,8 +7479,8 @@ components:
           type: integer
           description: >
             Stream connections or sessions a stream's GeoIP list refused
-            (`lorica_stream_refused_total{reason="geoip"}`), over the streams
-            that exist.
+            (`lorica_stream_refused_total{reason="geoip"}`), streams deleted
+            since included.
     GeoDatabaseFreshness:
       type: object
       description: How old a loaded `.mmdb` database is. Its path is not answered.
