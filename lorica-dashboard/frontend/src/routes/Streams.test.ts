@@ -115,11 +115,25 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     expect(within(rowOf('dns')).getByRole('link', { name: 'SLA of dns' })).toHaveAttribute('href', streamSlaHref('dns-id'));
   });
 
-  it('sends enabled alone to disable a stream', async () => {
+  it('confirms a disable, which drains the connections, then sends enabled alone', async () => {
     const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: { ...PG, enabled: false } });
     render(Streams);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     await fireEvent.click(await screen.findByRole('button', { name: 'Disable pg' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toContain('drain for 45 s');
+    expect(update).not.toHaveBeenCalled();
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Disable' }));
     expect(update).toHaveBeenCalledWith('pg-id', { enabled: false });
+  });
+
+  it('leaves a stream enabled when the disable is cancelled', async () => {
+    const update = vi.spyOn(api, 'updateStream');
+    render(Streams);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Disable pg' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('sends enabled alone to enable one', async () => {
@@ -195,6 +209,30 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
       expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('certificates'))).toBe(true),
     );
     expect(screen.queryByRole('heading', { name: 'New Stream' })).toBeNull();
+  });
+
+  it('shows the error alone when the streams cannot be read, not "no streams"', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({
+      error: { code: 'internal_error', message: 'store unavailable', status: 500 },
+    });
+    render(Streams);
+    expect(await screen.findByText(/Could not read the streams: store unavailable/)).toBeInTheDocument();
+    expect(screen.queryByText(/No streams configured yet/)).toBeNull();
+  });
+
+  it('toasts a failed delete and keeps the list', async () => {
+    vi.spyOn(api, 'deleteStream').mockResolvedValue({
+      error: { code: 'conflict', message: 'stream is busy', status: 409 },
+    });
+    toasts.set([]);
+    render(Streams);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete pg' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    await waitFor(() =>
+      expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('stream is busy'))).toBe(true),
+    );
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('0.0.0.0:5432')).toBeInTheDocument();
   });
 
   it('says the bind states could not be read rather than showing them unbound', async () => {

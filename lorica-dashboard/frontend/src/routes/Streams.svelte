@@ -39,7 +39,8 @@
   // The previous reading of each stream, for the rates; not rendered.
   let lastSamples: Record<string, CounterSample> = {};
   let drainTimeoutS: number | null = $state(null);
-  let error = $state('');
+  /** Why the stream list could not be read, if it could not. */
+  let loadError = $state('');
   /** Why the bind states and counters could not be read, if they could not. */
   let statusError = $state('');
   let loading = $state(true);
@@ -50,6 +51,9 @@
   let sortDirection: 'asc' | 'desc' = $state('asc');
 
   let deleting: StreamReadResponse | null = $state(null);
+  // Disabling drains every connection the stream holds, so it is
+  // confirmed; enabling only binds, so it is not.
+  let disabling: StreamReadResponse | null = $state(null);
 
   // The drawer: the backends and certificates it links are read when it opens.
   let showDrawer = $state(false);
@@ -76,10 +80,10 @@
   async function loadStreams() {
     const res = await api.listStreams();
     if (res.error) {
-      error = res.error.message;
+      loadError = res.error.message;
     } else if (res.data) {
       streams = res.data.streams;
-      error = '';
+      loadError = '';
     }
     loading = false;
   }
@@ -128,8 +132,19 @@
     return () => clearInterval(timer);
   });
 
-  async function toggleEnabled(stream: StreamReadResponse) {
+  function requestToggle(stream: StreamReadResponse) {
     if (togglingId === stream.id) return;
+    if (stream.enabled) disabling = stream;
+    else void applyEnabled(stream);
+  }
+
+  async function confirmDisable() {
+    const target = disabling;
+    disabling = null;
+    if (target) await applyEnabled(target);
+  }
+
+  async function applyEnabled(stream: StreamReadResponse) {
     togglingId = stream.id;
     const res = await api.updateStream(stream.id, { enabled: !stream.enabled });
     togglingId = null;
@@ -146,8 +161,9 @@
     deleting = null;
     if (!target) return;
     const res = await api.deleteStream(target.id);
+    // A toast, not the page banner, which reports the list's own read.
     if (res.error) {
-      error = res.error.message;
+      showToast(`Failed to delete ${target.name}: ${res.error.message}`, 'error');
       return;
     }
     showToast(`Stream ${target.name} deleted`, 'success');
@@ -156,8 +172,15 @@
 
   /** What a delete does to the connections the stream holds (Story 12.2 AC #8). */
   function deleteMessage(stream: StreamReadResponse): string {
-    const drain = drainTimeoutS === null ? 'the drain timeout (Settings)' : `${drainTimeoutS} s`;
-    return `Delete the stream ${stream.name}? Its listening ports close on every node. Established connections drain for ${drain}, then close with the end reason config_removed. This action cannot be undone.`;
+    return `Delete the stream ${stream.name}? Its listening ports close on every node. Established connections drain for ${drainDescription()}, then close with the end reason config_removed. This action cannot be undone.`;
+  }
+
+  function drainDescription(): string {
+    return drainTimeoutS === null ? 'the drain timeout (Settings)' : `${drainTimeoutS} s`;
+  }
+
+  function disableMessage(stream: StreamReadResponse): string {
+    return `Disable the stream ${stream.name}? Its listening ports close on every node and stay reserved. Established connections drain for ${drainDescription()}, then close with the end reason config_removed.`;
   }
 
   function disableHint(stream: StreamReadResponse): string {
@@ -263,8 +286,8 @@
     </p>
   {/if}
 
-  {#if error}
-    <div class="error-banner" role="alert">{error}</div>
+  {#if loadError}
+    <div class="error-banner" role="alert">Could not read the streams: {loadError}</div>
   {/if}
   {#if statusError}
     <div class="error-banner" role="alert">
@@ -275,6 +298,8 @@
 
   {#if loading}
     <p class="loading">Loading streams...</p>
+  {:else if streams.length === 0 && loadError}
+    <!-- The banner above says why; "no streams" would be a claim. -->
   {:else if streams.length === 0}
     <div class="empty-state">
       <p>No streams configured yet. A stream forwards TCP connections or UDP datagrams from a listening port to its backends.</p>
@@ -395,7 +420,7 @@
                       title={disableHint(stream)}
                       aria-label="{stream.enabled ? 'Disable' : 'Enable'} {stream.name}"
                       disabled={togglingId === stream.id}
-                      onclick={() => void toggleEnabled(stream)}
+                      onclick={() => requestToggle(stream)}
                     >
                       <Icon name="power" />
                     </button>
@@ -423,6 +448,17 @@
   onclose={() => { showDrawer = false; editing = null; }}
 />
 
+{#if disabling}
+  <ConfirmDialog
+    title="Disable Stream"
+    message={disableMessage(disabling)}
+    confirmLabel="Disable"
+    confirmStyle="warning"
+    onconfirm={() => void confirmDisable()}
+    oncancel={() => (disabling = null)}
+  />
+{/if}
+
 {#if deleting}
   <ConfirmDialog
     title="Delete Stream"
@@ -431,11 +467,6 @@
     oncancel={() => (deleting = null)}
   />
 {/if}
-
-<script lang="ts" module>
-  // The logs and SLA icons are the navigation's own, so a row's link
-  // shows the page it leads to.
-</script>
 
 <style>
   .streams-page { max-width: none; }
