@@ -3277,19 +3277,36 @@ export interface BlocklistLoadError {
   message: string;
 }
 
+/**
+ * The IP blocklist this node enforces. Under `--workers` the supervisor
+ * fetches the list and hands every worker a copy, so the counts describe
+ * every process of the node.
+ */
 export interface BlocklistStatus {
   enabled: boolean;
   ip_count: number;
-  /** The URL the list is fetched from: the stored one or the default. */
-  source: string;
+  /**
+   * How many addresses the source listed that this node never blocks
+   * (loopback, unspecified, link-local, the trusted proxies and PROXY
+   * protocol peers), left out of the list.
+   */
+  excluded_count: number;
+  /**
+   * The URL the list is fetched from: the stored one or the default.
+   * `null` for a Viewer when a source is configured: the server shows
+   * it to the roles that act on the blocklist only.
+   */
+  source: string | null;
+  /** The source is fetched over plaintext `http`. */
+  source_plaintext: boolean;
   /** The built-in feed, fetched when no source is stored. */
-  default_source?: string;
-  /** Seconds between two fetches by one process. */
-  refresh_interval_s?: number;
+  default_source: string;
+  /** Seconds between two fetches, as the refresh runs it: the stored interval held to its bounds. */
+  refresh_interval_s: number;
   /** Why the last fetch failed, null once a fetch loaded the list. */
-  last_error?: BlocklistLoadError | null;
-  /** When this process last loaded the list (RFC 3339), null before the first load; a failed refresh leaves it unchanged. */
-  last_refreshed_at?: string | null;
+  last_error: BlocklistLoadError | null;
+  /** When the list was last loaded (RFC 3339), null before the first load; a failed refresh leaves it unchanged. */
+  last_refreshed_at: string | null;
 }
 
 export interface WorkerStatus {

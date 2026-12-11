@@ -50,9 +50,19 @@
   );
   let rules: WafRuleSummary[] = $state([]);
   let rulesEnabled = $state(0);
-  // No source settings until the status lands, so the form's drafts
-  // read as untouched and the first load fills them.
-  let blocklist: BlocklistStatus = $state({ enabled: false, ip_count: 0, source: '', last_error: null });
+  let blocklist: BlocklistStatus = $state({
+    enabled: false,
+    ip_count: 0,
+    excluded_count: 0,
+    source: '',
+    source_plaintext: false,
+    default_source: '',
+    refresh_interval_s: 0,
+    last_error: null,
+    last_refreshed_at: null,
+  });
+  /** A status has landed: until then the form's drafts read as untouched, so the first load fills them. */
+  let blocklistRead = $state(false);
   let blocklistLoading = $state(false);
   /** The source field: empty stands for the built-in feed. */
   let blocklistSourceDraft = $state('');
@@ -225,6 +235,7 @@
     if (blRes.data) {
       const editing = blocklistDirty;
       blocklist = blRes.data;
+      blocklistRead = true;
       if (!editing) syncBlocklistDrafts();
     }
 
@@ -398,19 +409,23 @@
     }
   }
 
-  /** What the source field shows for `status`: empty when it is the built-in feed. */
+  /**
+   * What the source field shows for `status`: empty when it is the
+   * built-in feed, or withheld (a Viewer, who has no form anyway).
+   */
   function sourceDraftOf(status: BlocklistStatus): string {
-    return status.source === status.default_source ? '' : status.source;
+    return status.source === null || status.source === status.default_source ? '' : status.source;
   }
 
   let blocklistDirty = $derived(
-    blocklistSourceDraft.trim() !== sourceDraftOf(blocklist) ||
-      blocklistIntervalDraft !== (blocklist.refresh_interval_s ?? null),
+    blocklistRead &&
+      (blocklistSourceDraft.trim() !== sourceDraftOf(blocklist) ||
+        blocklistIntervalDraft !== blocklist.refresh_interval_s),
   );
 
   function syncBlocklistDrafts() {
     blocklistSourceDraft = sourceDraftOf(blocklist);
-    blocklistIntervalDraft = blocklist.refresh_interval_s ?? null;
+    blocklistIntervalDraft = blocklist.refresh_interval_s;
   }
 
   /** `seconds` in the largest whole unit that holds it. */
@@ -424,6 +439,7 @@
     const res = await api.getBlocklistStatus();
     if (res.data) {
       blocklist = res.data;
+      blocklistRead = true;
       syncBlocklistDrafts();
     }
   }
@@ -1001,15 +1017,31 @@
             <span class="blocklist-stat-value">{blocklist.enabled ? 'Active' : 'Disabled'}</span>
             <span class="blocklist-stat-label">Status</span>
           </div>
+          {#if blocklist.excluded_count > 0}
+            <div class="blocklist-stat" title="Loopback, unspecified and link-local addresses, and addresses inside the trusted proxies or the PROXY protocol peers, are never blocked: a broken or hostile feed must not cut the node off from what is in front of it">
+              <span class="blocklist-stat-value">{blocklist.excluded_count.toLocaleString()}</span>
+              <span class="blocklist-stat-label">Listed but never blocked</span>
+            </div>
+          {/if}
         </div>
 
         <div class="blocklist-source">
           <span class="source-label">Source:</span>
-          <a href={blocklist.source} target="_blank" rel="noopener noreferrer" class="mono">{blocklist.source}</a>
-          {#if blocklist.default_source && blocklist.source === blocklist.default_source}
-            <span class="text-muted">(default)</span>
+          {#if blocklist.source === null}
+            <span class="text-muted">a configured source, shown to operators and administrators</span>
+          {:else}
+            <a href={blocklist.source} target="_blank" rel="noopener noreferrer" class="mono">{blocklist.source}</a>
+            {#if blocklist.source === blocklist.default_source}
+              <span class="text-muted">(default)</span>
+            {/if}
           {/if}
         </div>
+
+        {#if blocklist.source_plaintext}
+          <div class="error-banner blocklist-error" role="alert">
+            The source is fetched over plaintext HTTP: anyone on the path can rewrite the list and choose who this node blocks. Use an https URL.
+          </div>
+        {/if}
 
         {#if blocklist.last_error}
           <div class="error-banner blocklist-error" role="alert">
@@ -1031,10 +1063,11 @@
               />
             </label>
             <p id="blocklist-source-hint" class="text-muted blocklist-hint">
-              An http or https URL serving one IP address per line, with no user:password@ in it.
-              Each node fetches the list itself, from its own network, so every node must reach this URL.
-              No redirect is followed, the answer is size-capped, and nothing it returns is ever shown.
-              Leave empty for the default feed.
+              An https URL serving one IP address per line, with no user:password@ in it; plain http is accepted
+              but lets anyone on the path rewrite the list. Each node fetches the list once per interval, from its own
+              network, so every node must reach this URL. No redirect is followed, the answer is capped in size and in
+              addresses, and nothing it returns is ever shown. The URL is stored and shown to operators and
+              administrators, so it is not a place for a secret. Leave empty for the default feed.
             </p>
             <label class="blocklist-field">
               <span class="source-label">Refresh interval (seconds)</span>

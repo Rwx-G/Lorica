@@ -83,10 +83,13 @@ function blocklistStatus(over: Partial<BlocklistStatus> = {}): BlocklistStatus {
   return {
     enabled: false,
     ip_count: 0,
+    excluded_count: 0,
     source: DEFAULT_FEED,
+    source_plaintext: false,
     default_source: DEFAULT_FEED,
     refresh_interval_s: 21600,
     last_error: null,
+    last_refreshed_at: null,
     ...over,
   };
 }
@@ -475,7 +478,7 @@ describe('Security page, blocklist source (issue #74)', () => {
     expect(source.value).toBe('');
     expect(source.placeholder).toBe(DEFAULT_FEED);
     expect(screen.getByText(/every node must reach this URL/)).toBeInTheDocument();
-    expect(screen.getByText(/http or https URL/)).toBeInTheDocument();
+    expect(screen.getByText(/An https URL/)).toBeInTheDocument();
     const interval = screen.getByLabelText('Refresh interval (seconds)') as HTMLInputElement;
     await waitFor(() => expect(interval.min).toBe('900'));
     expect(interval.max).toBe('604800');
@@ -556,6 +559,43 @@ describe('Security page, blocklist source (issue #74)', () => {
     const alert = await screen.findByText(/Last fetch failed \(too_large\)/);
     expect(alert.textContent).toContain('the blocklist source is larger than the cap');
     expect(alert.textContent).toContain('The list in place stays');
+  });
+
+  it('says a stored source is withheld from a Viewer rather than showing a blank link', async () => {
+    auth.set({ status: 'authenticated', username: 'view', role: 'viewer' });
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({ data: blocklistStatus({ source: null }) });
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+    expect(await screen.findByText(/a configured source, shown to operators/)).toBeInTheDocument();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByLabelText('Source URL')).toBeNull();
+  });
+
+  it('flags a plaintext source, and tells the operator the URL is not a place for a secret', async () => {
+    const mirror = 'http://mirror.example.com/v4.txt';
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({ source: mirror, source_plaintext: true }),
+    });
+    await openBlocklist(mirror);
+    expect(screen.getByText(/fetched over plaintext HTTP/)).toBeInTheDocument();
+    expect(screen.getByText(/not a place for a secret/)).toBeInTheDocument();
+  });
+
+  it('counts the listed addresses the node never blocks, and only when there are some', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({ enabled: true, ip_count: 1200, excluded_count: 3 }),
+    });
+    await openBlocklist();
+    expect(screen.getByText('Listed but never blocked')).toBeInTheDocument();
+    expect(screen.getByText('3')).toBeInTheDocument();
+  });
+
+  it('offers no source form on a follower outside break-glass, where the server answers 409', async () => {
+    clusterStatus.set({ ...controlPlane(), role: 'follower', control_plane: 'cp.example.com:9444' });
+    await openBlocklist();
+    expect(screen.queryByLabelText('Source URL')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Reload Now' })).toBeNull();
+    expect((screen.getByLabelText('IP blocklist enabled') as HTMLInputElement).disabled).toBe(true);
   });
 });
 
