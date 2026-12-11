@@ -71,6 +71,8 @@ import {
   MTLS_ORGANIZATION_MAX_LEN,
   PATH_REWRITE_REPLACEMENT_MAX_LEN,
   RESPONSE_REWRITE_MAX_BODY_CEILING,
+  RESPONSE_REWRITE_PATTERN_MAX_LEN,
+  RESPONSE_REWRITE_REPLACEMENT_MAX_LEN,
   ROUTE_FIELD_BOUNDS,
   ROUTE_PATH_MAX_LEN,
 } from './route-bounds.generated';
@@ -462,6 +464,12 @@ describe('validateMtlsOrganization(List)', () => {
     expect(validateMtlsOrganization('')).toMatch(/empty/);
     expect(validateMtlsOrganization('a'.repeat(MTLS_ORGANIZATION_MAX_LEN))).toBeNull();
     expect(validateMtlsOrganization('a'.repeat(MTLS_ORGANIZATION_MAX_LEN + 1))).toContain(String(MTLS_ORGANIZATION_MAX_LEN));
+    // The API counts bytes of UTF-8: half as many two-byte characters
+    // fill the bound, one more passes it.
+    expect(validateMtlsOrganization('é'.repeat(MTLS_ORGANIZATION_MAX_LEN / 2))).toBeNull();
+    expect(validateMtlsOrganization('é'.repeat(MTLS_ORGANIZATION_MAX_LEN / 2 + 1))).toBe(
+      `longer than ${MTLS_ORGANIZATION_MAX_LEN} bytes`,
+    );
     expect(validateMtlsOrganization('Acme\nInc')).toMatch(/control/);
   });
 
@@ -2464,6 +2472,19 @@ describe('route drawer contract fixes (1.11.0 audit)', () => {
       expect(formStateToCreateRequest(padded).path_rules?.[0].path).toBe('/api');
       expect(formStateToUpdateRequest(padded).path_rules?.[0].path).toBe('/api');
     });
+  });
+
+  it('counts a response rewrite pattern and replacement in bytes, as the API does', () => {
+    const withRule = (pattern: string, replacement: string) =>
+      form({ response_rewrite_rules: [{ pattern, replacement, is_regex: false, max_replacements: '' }] });
+    const twoBytes = (bound: number) => 'é'.repeat(bound / 2 + 1);
+    expect(validateRouteFormWithTab(withRule('a', 'b')).message).toBe('');
+    expect(validateRouteFormWithTab(withRule(twoBytes(RESPONSE_REWRITE_PATTERN_MAX_LEN), 'b')).message).toBe(
+      `Response rewrite rule 1: pattern must be <= ${RESPONSE_REWRITE_PATTERN_MAX_LEN} bytes`,
+    );
+    expect(validateRouteFormWithTab(withRule('a', twoBytes(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN))).message).toBe(
+      `Response rewrite rule 1: replacement must be <= ${RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} bytes`,
+    );
   });
 
   it('points a path-rule error at the Routing tab, which exists', () => {

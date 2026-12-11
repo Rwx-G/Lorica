@@ -629,9 +629,7 @@ pub fn validate_group_name(raw: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     if trimmed.len() > GROUP_NAME_MAX_LEN {
-        return Err(format!(
-            "group_name must be <= {GROUP_NAME_MAX_LEN} characters"
-        ));
+        return Err(format!("group_name must be <= {GROUP_NAME_MAX_LEN} bytes"));
     }
     if !trimmed
         .chars()
@@ -646,7 +644,7 @@ pub fn validate_group_name(raw: &str) -> Result<String, String> {
 
 /// Validate a `redirect_to` URL: empty (after trim) is "clear",
 /// anything else is an `http://` or `https://` URL with a host, no
-/// whitespace, at most 2048 characters. Returns it trimmed.
+/// whitespace, at most 2048 bytes. Returns it trimmed.
 ///
 /// # Errors
 ///
@@ -658,9 +656,7 @@ pub fn validate_redirect_to(raw: &str, field_label: &str) -> Result<String, Stri
         return Ok(String::new());
     }
     if trimmed.len() > MAX_URL_LEN {
-        return Err(format!(
-            "{field_label} is longer than {MAX_URL_LEN} characters"
-        ));
+        return Err(format!("{field_label} is longer than {MAX_URL_LEN} bytes"));
     }
     if trimmed.chars().any(|c| c.is_whitespace()) {
         return Err(format!("{field_label} must not contain whitespace"));
@@ -694,7 +690,7 @@ pub struct PathRewritePattern {
 
 /// Validate a `path_rewrite_pattern`: empty (`None`) is "clear",
 /// anything else a regex the `regex` crate compiles, at most 1024
-/// characters.
+/// bytes.
 ///
 /// # Errors
 ///
@@ -707,7 +703,7 @@ pub fn validate_path_rewrite_pattern(pattern: &str) -> Result<Option<PathRewrite
     }
     if trimmed.len() > MAX_PATTERN_LEN {
         return Err(format!(
-            "path_rewrite_pattern must be <= {MAX_PATTERN_LEN} characters"
+            "path_rewrite_pattern must be <= {MAX_PATTERN_LEN} bytes"
         ));
     }
     let compiled = regex::Regex::new(trimmed)
@@ -759,7 +755,7 @@ pub fn validate_path_rewrite_replacement(
 ) -> Result<String, String> {
     if replacement.len() > PATH_REWRITE_REPLACEMENT_MAX_LEN {
         return Err(format!(
-            "path_rewrite_replacement must be <= {PATH_REWRITE_REPLACEMENT_MAX_LEN} characters"
+            "path_rewrite_replacement must be <= {PATH_REWRITE_REPLACEMENT_MAX_LEN} bytes"
         ));
     }
     if let Some(captures) = captures_len {
@@ -785,7 +781,7 @@ pub fn validate_http_method(method: &str, field_label: &str) -> Result<(), Strin
     }
     if method.len() > HTTP_METHOD_MAX_LEN {
         return Err(format!(
-            "{field_label}: method {method:?} is longer than {HTTP_METHOD_MAX_LEN} characters"
+            "{field_label}: method {method:?} is longer than {HTTP_METHOD_MAX_LEN} bytes"
         ));
     }
     if !method.chars().all(|c| c.is_ascii_uppercase()) {
@@ -856,7 +852,7 @@ pub fn validate_cors_origin(origin: &str, field_label: &str) -> Result<(), Strin
     }
     if origin.len() > CORS_ORIGIN_MAX_LEN {
         return Err(format!(
-            "{field_label}: origin {origin:?} is longer than {CORS_ORIGIN_MAX_LEN} characters"
+            "{field_label}: origin {origin:?} is longer than {CORS_ORIGIN_MAX_LEN} bytes"
         ));
     }
     if origin.chars().any(|c| c.is_whitespace()) {
@@ -1220,7 +1216,7 @@ pub fn validate_header_rule(rule: &HeaderRule) -> Result<(), String> {
     }
     if name.len() > HEADER_NAME_MAX_LEN {
         return Err(format!(
-            "header_rules: header_name must be <= {HEADER_NAME_MAX_LEN} characters"
+            "header_rules: header_name must be <= {HEADER_NAME_MAX_LEN} bytes"
         ));
     }
     if let Some(c) = is_token(name) {
@@ -1285,13 +1281,13 @@ pub fn validate_response_rewrite(config: &ResponseRewriteConfig) -> Result<(), S
         if rule.pattern.len() > RESPONSE_REWRITE_PATTERN_MAX_LEN {
             return Err(format!(
                 "response_rewrite.rules[{i}]: pattern must be <= \
-                 {RESPONSE_REWRITE_PATTERN_MAX_LEN} characters"
+                 {RESPONSE_REWRITE_PATTERN_MAX_LEN} bytes"
             ));
         }
         if rule.replacement.len() > RESPONSE_REWRITE_REPLACEMENT_MAX_LEN {
             return Err(format!(
                 "response_rewrite.rules[{i}]: replacement must be <= \
-                 {RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} characters"
+                 {RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} bytes"
             ));
         }
         if rule.is_regex {
@@ -1342,7 +1338,7 @@ pub fn validate_traffic_split(split: &TrafficSplit) -> Result<(), String> {
     let name = split.name.trim();
     if name.len() > TRAFFIC_SPLIT_NAME_MAX {
         return Err(format!(
-            "traffic_splits: name must be <= {TRAFFIC_SPLIT_NAME_MAX} characters"
+            "traffic_splits: name must be <= {TRAFFIC_SPLIT_NAME_MAX} bytes"
         ));
     }
     if name.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {

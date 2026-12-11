@@ -94,7 +94,7 @@ pub(crate) fn build_mtls_config(
         }
         if t.len() > MTLS_ORGANIZATION_MAX_LEN {
             return Err(ApiError::BadRequest(format!(
-                "mtls.allowed_organizations[{i}] is longer than {MTLS_ORGANIZATION_MAX_LEN} characters"
+                "mtls.allowed_organizations[{i}] is longer than {MTLS_ORGANIZATION_MAX_LEN} bytes"
             )));
         }
         // The X.509 subject/issuer O= RDN is a utf8String or printableString

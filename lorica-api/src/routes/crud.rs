@@ -340,7 +340,7 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
     }
     if name.len() > HEADER_NAME_MAX_LEN {
         return Err(ApiError::BadRequest(format!(
-            "{field_label}: header name must be <= {HEADER_NAME_MAX_LEN} characters"
+            "{field_label}: header name must be <= {HEADER_NAME_MAX_LEN} bytes"
         )));
     }
     for c in name.chars() {

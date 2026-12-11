@@ -375,7 +375,7 @@ export function validateHealthCheckPath(input: string): string | null {
 export function validateMtlsOrganization(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return 'must not be empty';
-  if (s.length > MTLS_ORGANIZATION_MAX_LEN) return `longer than ${MTLS_ORGANIZATION_MAX_LEN} characters`;
+  if (utf8Length(s) > MTLS_ORGANIZATION_MAX_LEN) return `longer than ${MTLS_ORGANIZATION_MAX_LEN} bytes`;
   for (const c of s) {
     const code = c.codePointAt(0) ?? 0;
     if (code < 0x20 || code === 0x7f) return 'contains a control character';

@@ -16,6 +16,7 @@ import {
   validateCidr,
   validateAsn,
   validateHttpHeaderName,
+  utf8Length,
 } from './validators';
 import { hostShape } from './cert-san-match';
 import type { DrawerChip } from './drawer';
@@ -1649,11 +1650,11 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
       if (!rule.pattern.trim()) {
         return r(`Response rewrite rule ${i + 1}: pattern must not be empty`, 'transform', `rr-pattern-${i}`);
       }
-      if (rule.pattern.length > RESPONSE_REWRITE_PATTERN_MAX_LEN) {
-        return r(`Response rewrite rule ${i + 1}: pattern must be <= ${RESPONSE_REWRITE_PATTERN_MAX_LEN} characters`, 'transform', `rr-pattern-${i}`);
+      if (utf8Length(rule.pattern) > RESPONSE_REWRITE_PATTERN_MAX_LEN) {
+        return r(`Response rewrite rule ${i + 1}: pattern must be <= ${RESPONSE_REWRITE_PATTERN_MAX_LEN} bytes`, 'transform', `rr-pattern-${i}`);
       }
-      if (rule.replacement.length > RESPONSE_REWRITE_REPLACEMENT_MAX_LEN) {
-        return r(`Response rewrite rule ${i + 1}: replacement must be <= ${RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} characters`, 'transform', `rr-replacement-${i}`);
+      if (utf8Length(rule.replacement) > RESPONSE_REWRITE_REPLACEMENT_MAX_LEN) {
+        return r(`Response rewrite rule ${i + 1}: replacement must be <= ${RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} bytes`, 'transform', `rr-replacement-${i}`);
       }
       if (rule.is_regex) {
         const patternErr = validateRegex(rule.pattern);
