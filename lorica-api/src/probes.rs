@@ -58,13 +58,14 @@ impl From<ProbeResultRow> for ProbeLastResult {
 /// whether this node's probe scheduler runs it (enabled, and within
 /// `max_active_probes`; see `lorica_bench::active_probes::running_probe_ids`),
 /// and `last_result`, its newest stored run on this node or `null`,
-/// read for every probe in one query.
+/// read for the listed probes only.
 fn probe_views(
     store: &lorica_config::ConfigStore,
     probes: Vec<ProbeConfig>,
 ) -> Result<Vec<serde_json::Value>, ApiError> {
     let running = lorica_bench::active_probes::running_probe_ids(store)?;
-    let mut latest = store.latest_probe_results()?;
+    let probe_ids: Vec<&str> = probes.iter().map(|probe| probe.id.as_str()).collect();
+    let mut latest = store.latest_probe_results(&probe_ids)?;
     probes
         .into_iter()
         .map(|probe| {
