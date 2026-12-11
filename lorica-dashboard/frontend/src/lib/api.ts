@@ -1385,18 +1385,18 @@ export interface GlobalSettingsResponse {
   flood_threshold_rps: number;
   // Per-IP admission rate in flood mode; 0 = auto (half the threshold).
   flood_strict_rps: number;
-  // Global header-phase read timeout (s), 1 to 3600; never 0.
+  // Global header-phase read timeout (s); never 0.
   header_timeout_s: number;
-  // Downstream idle timeout (s), HTTP/1.1 keepalive and HTTP/2. Default 75; never 0.
+  // Downstream idle timeout (s), HTTP/1.1 keepalive and HTTP/2; never 0.
   downstream_idle_timeout_s: number;
-  // Drain given to connections a stop or a stream removal ends (s), 1 to 3600 (Story 12.2).
+  // Drain given to connections a stop or a stream removal ends (s) (Story 12.2).
   worker_drain_timeout_s: number;
-  // Listening sockets the streams of one node may hold, 1 to 16384 (Story 12.2).
+  // Listening sockets the streams of one node may hold (Story 12.2).
   stream_listen_socket_cap: number;
   waf_ban_threshold: number;
   waf_ban_duration_s: number;
   // Process-wide ceiling on the bytes the WAF holds in body-scan
-  // buffers at once (Story 10.6 AC #7). Default 268435456 (256 MiB).
+  // buffers at once (Story 10.6 AC #7).
   waf_body_scan_max_inflight_bytes: number;
   access_log_retention: number;
   waf_event_retention: number;
@@ -1427,21 +1427,21 @@ export interface GlobalSettingsResponse {
   automation_allowed_cidrs: string[];
   // Observability (v1.4.0 OTel). Empty endpoint = exporter off.
   otlp_endpoint?: string | null;
-  otlp_protocol?: string;
-  otlp_service_name?: string;
-  otlp_sampling_ratio?: number;
+  otlp_protocol: string;
+  otlp_service_name: string;
+  otlp_sampling_ratio: number;
   // GeoIP + ASN DBs. Empty path = feature off.
   geoip_db_path?: string | null;
-  geoip_auto_update_enabled?: boolean;
+  geoip_auto_update_enabled: boolean;
   asn_db_path?: string | null;
-  asn_auto_update_enabled?: boolean;
+  asn_auto_update_enabled: boolean;
   // Filesystem certificate export (v1.4.1).
-  cert_export_enabled?: boolean;
+  cert_export_enabled: boolean;
   cert_export_dir?: string | null;
   cert_export_owner_uid?: number | null;
   cert_export_group_gid?: number | null;
-  cert_export_file_mode?: number;
-  cert_export_dir_mode?: number;
+  cert_export_file_mode: number;
+  cert_export_dir_mode: number;
   // Defense-in-depth data-plane bounds (Story 8.9).
   audit_log_retention_days: number;
   connection_limits_per_ip: number | null;
@@ -1451,32 +1451,31 @@ export interface GlobalSettingsResponse {
   mirror_max_concurrent_global: number;
   // Log-export sinks (Story 9.8). Empty endpoint = syslog sink off.
   syslog_endpoint?: string | null;
-  syslog_transport?: string;
-  syslog_facility?: number;
-  syslog_severity_access?: number;
-  syslog_severity_waf?: number;
-  syslog_severity_audit?: number;
-  syslog_access_enabled?: boolean;
-  syslog_waf_enabled?: boolean;
-  syslog_audit_enabled?: boolean;
-  syslog_capture_enabled?: boolean;
+  syslog_transport: string;
+  syslog_facility: number;
+  syslog_severity_access: number;
+  syslog_severity_waf: number;
+  syslog_severity_audit: number;
+  syslog_access_enabled: boolean;
+  syslog_waf_enabled: boolean;
+  syslog_audit_enabled: boolean;
+  syslog_capture_enabled: boolean;
   syslog_tls_ca_pem?: string | null;
   syslog_tls_client_cert_pem?: string | null;
   // SECRET: GET returns "**REDACTED**" when a key is stored.
   syslog_tls_client_key_pem?: string | null;
   syslog_extra_sd?: string | null;
-  otlp_logs_enabled?: boolean;
+  otlp_logs_enabled: boolean;
   // SECRET: GET returns "**REDACTED**" when a header is stored.
   otlp_logs_auth_header?: string | null;
-  // Per-kind OTLP lane toggles (backlog #50); default true server-side.
-  otlp_logs_access_enabled?: boolean;
-  otlp_logs_waf_enabled?: boolean;
-  otlp_logs_audit_enabled?: boolean;
-  otlp_logs_capture_enabled?: boolean;
-  // Stream access-log rows on each sink (Story 12.9); node-local,
-  // default true server-side.
-  syslog_stream_enabled?: boolean;
-  otlp_logs_stream_enabled?: boolean;
+  // Per-kind OTLP lane toggles (backlog #50).
+  otlp_logs_access_enabled: boolean;
+  otlp_logs_waf_enabled: boolean;
+  otlp_logs_audit_enabled: boolean;
+  otlp_logs_capture_enabled: boolean;
+  // Stream access-log rows on each sink (Story 12.9); node-local.
+  syslog_stream_enabled: boolean;
+  otlp_logs_stream_enabled: boolean;
   // AI crawler global policy (Story 8.2): what a crawler whose
   // verification fails is answered, and whether a verified one is
   // announced to the backend in headers.

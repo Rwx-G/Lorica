@@ -30,6 +30,35 @@ describe('settings form sections', () => {
   });
 });
 
+describe('settingsToForm', () => {
+  it('shows the stored value of each field the server always sends, never a default of its own', () => {
+    const form = settingsToForm(
+      settingsDocument({
+        otlp_protocol: 'grpc',
+        otlp_sampling_ratio: 0.42,
+        syslog_transport: 'tcp',
+        syslog_facility: 21,
+        syslog_severity_waf: 2,
+        syslog_stream_enabled: false,
+        otlp_logs_capture_enabled: false,
+        cert_export_file_mode: 0o600,
+        cert_export_dir_mode: 0o700,
+      }),
+    );
+    expect(form).toMatchObject({
+      otlp_protocol: 'grpc',
+      otlp_sampling_ratio: 0.42,
+      syslog_transport: 'tcp',
+      syslog_facility: 21,
+      syslog_severity_waf: 2,
+      syslog_stream_enabled: false,
+      otlp_logs_capture_enabled: false,
+      cert_export_file_mode: '600',
+      cert_export_dir_mode: '700',
+    });
+  });
+});
+
 describe('settingsPatch', () => {
   it('sends nothing for a form nobody edited, in any section', () => {
     const baseline = settingsToForm(settingsDocument());
