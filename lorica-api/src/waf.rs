@@ -740,18 +740,31 @@ impl BlocklistSource {
 ///
 /// `source` and `refresh_interval_s` are the stored settings, the
 /// source resolved to `default_source` when none is stored. `enabled`,
-/// `ip_count` and `last_error` describe the copy of the list this
-/// process enforces: `last_error` is the class and the sentence of the
-/// last failed fetch, `null` once a fetch has loaded the list.
+/// `ip_count`, `last_refreshed_at` and `last_error` describe the copy of
+/// the list this process enforces: `last_error` is the class and the
+/// sentence of the last failed fetch, `null` once a fetch has loaded the
+/// list.
+///
+/// `last_refreshed_at` is when this process last loaded the list, null
+/// before the first load. A failed refresh keeps the previous list and
+/// does not move it, so a stale time is a refresh that keeps failing.
+/// Under `--workers` each worker fetches its own copy on the same
+/// schedule; the time answered is the supervisor's.
 pub async fn get_blocklist_status(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let settings = db_blocking(&state.store, |store| store.get_global_settings()).await?;
-    let (enabled, count, last_error) = if let Some(ref engine) = state.waf_engine {
+    let (enabled, count, last_refreshed_at, last_error) = if let Some(ref engine) = state.waf_engine
+    {
         let bl = engine.ip_blocklist();
-        (bl.is_enabled(), bl.len(), bl.last_load_failure())
+        (
+            bl.is_enabled(),
+            bl.len(),
+            bl.loaded_at(),
+            bl.last_load_failure(),
+        )
     } else {
-        (false, 0, None)
+        (false, 0, None, None)
     };
     Ok(json_data(serde_json::json!({
         "enabled": enabled,
@@ -759,6 +772,7 @@ pub async fn get_blocklist_status(
         "source": settings.ip_blocklist_source(),
         "default_source": lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL,
         "refresh_interval_s": settings.ip_blocklist_refresh_interval_s,
+        "last_refreshed_at": last_refreshed_at,
         "last_error": last_error.map(|failure| serde_json::json!({
             "class": failure.class,
             "message": failure.message,
@@ -1266,6 +1280,29 @@ mod tests {
 
         store.clear_waf_events().expect("clear");
         assert_eq!(dashboard_total(state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn the_blocklist_status_answers_when_the_list_was_last_loaded() {
+        let (mut state, _sessions, _limiter) = crate::tests::test_state().await;
+        let engine = Arc::new(lorica_waf::WafEngine::new());
+        state.waf_engine = Some(Arc::clone(&engine));
+        let status = |state: AppState| async move {
+            let Json(body) = get_blocklist_status(Extension(state))
+                .await
+                .expect("status");
+            body["data"].clone()
+        };
+
+        assert!(status(state.clone()).await["last_refreshed_at"].is_null());
+
+        engine.ip_blocklist().load_from_text("192.0.2.10\n");
+        let loaded = engine.ip_blocklist().loaded_at().expect("loaded");
+        let data = status(state).await;
+        assert_eq!(data["ip_count"], 1);
+        let answered: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(data["last_refreshed_at"].clone()).expect("a timestamp");
+        assert_eq!(answered, loaded);
     }
 
     /// A node whose API runs a WAF engine, and an operator's cookie.

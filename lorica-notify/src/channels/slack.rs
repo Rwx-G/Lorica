@@ -9,6 +9,7 @@
 //! Also supports Discord webhooks with Slack-compatible format.
 
 use super::{NotifyError, WebhookConfig};
+use crate::deliveries::{FailureClass, Undelivered};
 use crate::events::AlertEvent;
 
 /// Slack message payload.
@@ -28,6 +29,15 @@ struct SlackMessage {
 /// [`NotifyError::Webhook`] on transport failures or non-2xx responses,
 /// a redirect included.
 pub async fn send(config: &WebhookConfig, event: &AlertEvent) -> Result<(), NotifyError> {
+    deliver(config, event)
+        .await
+        .map_err(|undelivered| undelivered.error)
+}
+
+/// [`send`], with the class of a failure, for the dispatcher's
+/// [`crate::deliveries`] ledger. Counts exactly one
+/// `lorica_notification_dispatch_total{channel="slack"}` sample.
+pub(crate) async fn deliver(config: &WebhookConfig, event: &AlertEvent) -> Result<(), Undelivered> {
     let text = slack_text(event);
 
     let message = SlackMessage {
@@ -36,7 +46,9 @@ pub async fn send(config: &WebhookConfig, event: &AlertEvent) -> Result<(), Noti
         icon_emoji: ":shield:".to_string(),
     };
 
-    let mut request = super::http_client()?.post(&config.url).json(&message);
+    let client = super::http_client()
+        .map_err(|error| Undelivered::counted("slack", FailureClass::ConnectFailed, error))?;
+    let mut request = client.post(&config.url).json(&message);
 
     if let Some(ref auth) = config.auth_header {
         request = request.header("Authorization", auth);
@@ -45,27 +57,26 @@ pub async fn send(config: &WebhookConfig, event: &AlertEvent) -> Result<(), Noti
     let response = match request.send().await {
         Ok(response) => response,
         Err(e) => {
-            crate::metrics::record_notification_dispatch(
+            return Err(Undelivered::counted(
                 "slack",
                 crate::metrics::classify_reqwest_error(&e),
-            );
-            return Err(NotifyError::Webhook(format!("Slack webhook failed: {e}")));
+                NotifyError::Webhook(format!("Slack webhook failed: {e}")),
+            ));
         }
     };
 
     let status = response.status();
     if !status.is_success() {
-        crate::metrics::record_notification_dispatch(
-            "slack",
-            crate::metrics::classify_response_status(status),
-        );
+        let class = crate::metrics::classify_response_status(status);
         let body = response
             .text()
             .await
             .unwrap_or_else(|_| "<no body>".to_string());
-        return Err(NotifyError::Webhook(format!(
-            "Slack webhook returned {status}: {body}"
-        )));
+        return Err(Undelivered::counted(
+            "slack",
+            class,
+            NotifyError::Webhook(format!("Slack webhook returned {status}: {body}")),
+        ));
     }
 
     crate::metrics::record_notification_dispatch("slack", "ok");

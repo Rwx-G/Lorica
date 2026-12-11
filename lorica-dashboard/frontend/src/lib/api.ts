@@ -1687,6 +1687,26 @@ export interface CreateNotificationRequest {
   alert_types: string[];
 }
 
+/** What one configured channel's sends achieved on this node. */
+export interface ChannelDeliveries {
+  id: string;
+  channel: string;
+  enabled: boolean;
+  last_success_at: string | null;
+  last_failure_at: string | null;
+  /** The `outcome` word `lorica_notification_dispatch_total` files the last failure under. */
+  last_failure_class: string | null;
+  /** Failed sends within `window_seconds`. */
+  failures_in_window: number;
+}
+
+/** `GET /notifications/deliveries`. The record starts with the process (`since`). */
+export interface NotificationDeliveries {
+  since: string;
+  window_seconds: number;
+  channels: ChannelDeliveries[];
+}
+
 // ---- DNS Providers ----
 
 export interface DnsProviderResponse {
@@ -2416,6 +2436,9 @@ export const api = {
   notificationHistory: () =>
     request<{ events: { alert_type: string; summary: string; timestamp: string; details: Record<string, string> }[]; total: number }>('GET', '/notifications/history'),
 
+  notificationDeliveries: () =>
+    request<NotificationDeliveries>('GET', '/notifications/deliveries'),
+
   // DNS Providers
   listDnsProviders: () =>
     request<{ dns_providers: DnsProviderResponse[] }>('GET', '/dns-providers'),
@@ -2541,6 +2564,9 @@ export const api = {
     const qs = query.toString();
     return request<WafEventsResponse>('GET', `/waf/events${qs ? `?${qs}` : ''}`);
   },
+
+  getSecuritySummary: () =>
+    request<SecuritySummary>('GET', '/security/summary'),
 
   getWafStats: () =>
     request<WafStatsResponse>('GET', '/waf/stats'),
@@ -3032,6 +3058,47 @@ export interface WafStatsResponse {
   stored_in: WafEventStorage;
 }
 
+/** What was counted over one window of `GET /security/summary`. */
+export interface SecurityWindowCounts {
+  /** How much of the window the counts cover; less while the process is younger than it. */
+  covered_seconds: number;
+  bot_challenges_shown: number;
+  /** An answer that verified, or a cookie-mode page that issued its verdict. */
+  bot_challenges_solved: number;
+  bot_challenges_failed: number;
+  ai_crawlers_denied: number;
+  /** Refused or not as the route's spoofed fallback says. */
+  ai_crawlers_spoofed: number;
+  geoip_blocked_requests: number;
+  geoip_refused_stream_connections: number;
+}
+
+/** How old a loaded `.mmdb` database is. */
+export interface GeoDatabaseFreshness {
+  /** When this process loaded it (RFC 3339). */
+  loaded_at: string;
+  /** When its publisher built it (RFC 3339), null when its metadata holds no valid time. */
+  built_at: string | null;
+  node_count: number;
+}
+
+/** `GET /security/summary`: this node's security activity. */
+export interface SecuritySummary {
+  last_hour: SecurityWindowCounts;
+  last_24h: SecurityWindowCounts;
+  flood_defence: {
+    /** 0 is off. */
+    threshold_rps: number;
+    /** Null when the defence is off. */
+    proxy_rps: number | null;
+    /** Null when the rate is unknown. */
+    active: boolean | null;
+  };
+  /** Null when no database is loaded. */
+  geoip_database: GeoDatabaseFreshness | null;
+  asn_database: GeoDatabaseFreshness | null;
+}
+
 /**
  * `log_store`: the retained table, bounded by `waf_event_retention`.
  * `memory`: no log store is open; the in-memory ring of the most recent
@@ -3200,6 +3267,8 @@ export interface BlocklistStatus {
   refresh_interval_s?: number;
   /** Why the last fetch failed, null once a fetch loaded the list. */
   last_error?: BlocklistLoadError | null;
+  /** When this process last loaded the list (RFC 3339), null before the first load; a failed refresh leaves it unchanged. */
+  last_refreshed_at?: string | null;
 }
 
 export interface WorkerStatus {

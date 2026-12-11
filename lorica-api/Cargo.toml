@@ -33,6 +33,10 @@ lorica-fleet = { version = "1.11.1", path = "../lorica-fleet" }
 # the API reads the registry its reconcile driver writes and refuses
 # what the node would refuse at bind.
 lorica-stream = { version = "1.11.1", path = "../lorica-stream" }
+# The GeoIP and ASN resolvers the security summary reads the database
+# age from: the same instances the proxy side loads and refreshes,
+# registered at start.
+lorica-geoip = { version = "1.11.1", path = "../lorica-geoip" }
 # The shared MCP core (Story 11.1 AC #9 and AC #10). The Streamable
 # HTTP binding is a path on the automation listener rather than a
 # second process, so the adapter runs here and reaches the protocol

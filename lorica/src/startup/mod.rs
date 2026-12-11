@@ -987,6 +987,7 @@ pub(crate) fn init_geo_resolver_handles(
 ) {
     lorica::geoip::set_handle(Arc::clone(geoip));
     lorica::geoip::set_asn_handle(Arc::clone(asn));
+    lorica_api::security_summary::register_geo_resolvers(Arc::clone(geoip), Arc::clone(asn));
     let Some(prefix) = rdns_log_prefix else {
         return;
     };

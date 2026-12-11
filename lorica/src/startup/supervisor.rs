@@ -498,6 +498,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // No rDNS in the supervisor: it never evaluates
         // bot-protection bypasses.
         startup::init_geo_resolver_handles(&supervisor_geoip, &supervisor_asn, None);
+        // The workers count the proxy-wide rate in the shared region,
+        // which this process maps too.
+        lorica_api::security_summary::register_flood_probe(Box::new(move || {
+            lorica::proxy_wiring::filters::shared_proxy_rps(shmem_region, lorica_shmem::now_ns())
+        }));
         // `apply_supervisor_settings_from_store` boot call happens
         // below, AFTER `register_supervisor_reload_trigger`, so the
         // "is_supervisor" guard in `apply_auto_update_flip` sees the

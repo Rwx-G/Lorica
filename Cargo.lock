@@ -2894,6 +2894,7 @@ dependencies = [
  "lorica-config",
  "lorica-dashboard",
  "lorica-fleet",
+ "lorica-geoip",
  "lorica-mcp",
  "lorica-metrics",
  "lorica-notify",

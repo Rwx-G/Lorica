@@ -187,6 +187,9 @@ impl NotifyDispatcher {
     /// Create an empty dispatcher with default rate limiting and a
     /// 100-event history ring buffer.
     pub fn new() -> Self {
+        // The delivery ledger's `since` is its first use: taken here, it
+        // is the process's start rather than its first alert.
+        crate::deliveries::ledger();
         Self {
             channels: Vec::new(),
             history: Arc::new(Mutex::new(VecDeque::with_capacity(100))),
@@ -347,10 +350,17 @@ impl NotifyDispatcher {
             }
 
             let (kind, sent) = match &ch.channel_type {
-                ChannelType::Email(config) => ("email", email::send(config, event).await),
-                ChannelType::Webhook(config) => ("webhook", webhook::send(config, event).await),
-                ChannelType::Slack(config) => ("Slack", slack::send(config, event).await),
+                ChannelType::Email(config) => ("email", email::deliver(config, event).await),
+                ChannelType::Webhook(config) => ("webhook", webhook::deliver(config, event).await),
+                ChannelType::Slack(config) => ("Slack", slack::deliver(config, event).await),
             };
+            crate::deliveries::ledger().record(
+                &ch.id,
+                sent.as_ref()
+                    .map(|_| ())
+                    .map_err(|undelivered| undelivered.class),
+                chrono::Utc::now(),
+            );
             match sent {
                 Ok(()) => {
                     self.record_send(&ch.id, alert_str);
@@ -361,9 +371,10 @@ impl NotifyDispatcher {
                         "{kind} notification sent"
                     );
                 }
-                Err(e) => warn!(
+                Err(undelivered) => warn!(
                     channel_id = %ch.id,
-                    error = %e,
+                    error = %undelivered.error,
+                    class = undelivered.class.as_str(),
                     "failed to send {kind} notification"
                 ),
             }
@@ -477,6 +488,84 @@ mod tests {
             }
         });
         port
+    }
+
+    /// A listener on loopback that answers one request with `status`
+    /// (`"200 OK"`), on a thread of its own.
+    fn answering_once(status: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup: bind");
+        let port = listener.local_addr().expect("test setup: addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut scratch = [0u8; 4096];
+                let _ = stream.read(&mut scratch);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn each_attempted_send_lands_on_the_delivery_ledger_with_its_class() {
+        use crate::deliveries::{ledger, FailureClass};
+        let hook = |status| WebhookConfig {
+            url: format!("http://127.0.0.1:{}/hook", answering_once(status)),
+            auth_header: None,
+        };
+        let mut d = NotifyDispatcher::new();
+        d.add_webhook_channel("ledger-ok".into(), hook("200 OK"), vec![], true);
+        d.add_slack_channel(
+            "ledger-5xx".into(),
+            hook("503 Service Unavailable"),
+            vec![],
+            true,
+        );
+        let before = chrono::Utc::now();
+        let outcome = d
+            .dispatch(&AlertEvent::new(AlertType::BackendDown, "down"))
+            .await;
+        assert_eq!(
+            outcome,
+            DispatchOutcome {
+                subscribed: 2,
+                delivered: 1
+            }
+        );
+
+        let now = chrono::Utc::now();
+        let delivered = ledger().status("ledger-ok", now);
+        assert!(delivered.last_success_at.is_some_and(|at| at >= before));
+        assert_eq!(delivered.last_failure_at, None);
+        let failed = ledger().status("ledger-5xx", now);
+        assert_eq!(failed.last_success_at, None);
+        assert!(failed.last_failure_at.is_some_and(|at| at >= before));
+        assert_eq!(failed.last_failure_class, Some(FailureClass::Http5xx));
+        assert_eq!(failed.failures_in_window, 1);
+
+        // A send the rate limiter holds back is not an attempt.
+        let mut held = NotifyDispatcher::with_rate_limit(RateLimitConfig {
+            max_per_window: 0,
+            window: Duration::from_secs(60),
+        });
+        held.add_webhook_channel(
+            "ledger-held".into(),
+            WebhookConfig {
+                url: "http://192.0.2.1:1/hook".into(),
+                auth_header: None,
+            },
+            vec![],
+            true,
+        );
+        held.dispatch(&AlertEvent::new(AlertType::BackendDown, "down"))
+            .await;
+        assert_eq!(
+            ledger().status("ledger-held", chrono::Utc::now()),
+            Default::default()
+        );
     }
 
     #[tokio::test]

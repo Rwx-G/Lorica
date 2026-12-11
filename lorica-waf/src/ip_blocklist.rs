@@ -23,6 +23,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use tracing::info;
 
@@ -60,6 +61,7 @@ pub struct IpBlocklist {
     ips: RwLock<HashSet<IpAddr>>,
     enabled: RwLock<bool>,
     last_failure: RwLock<Option<LoadFailure>>,
+    loaded_at: RwLock<Option<DateTime<Utc>>>,
 }
 
 impl IpBlocklist {
@@ -69,6 +71,7 @@ impl IpBlocklist {
             ips: RwLock::new(HashSet::new()),
             enabled: RwLock::new(false),
             last_failure: RwLock::new(None),
+            loaded_at: RwLock::new(None),
         }
     }
 
@@ -107,6 +110,7 @@ impl IpBlocklist {
         *self.ips.write() = set;
         *self.enabled.write() = true;
         *self.last_failure.write() = None;
+        *self.loaded_at.write() = Some(Utc::now());
         info!(count = count, "IP blocklist loaded");
         count
     }
@@ -121,6 +125,13 @@ impl IpBlocklist {
     /// loaded the list or none was made.
     pub fn last_load_failure(&self) -> Option<LoadFailure> {
         self.last_failure.read().clone()
+    }
+
+    /// When the list was last loaded, `None` before the first load. A
+    /// refresh that fails leaves it where it was, so its age is the age
+    /// of the list being enforced.
+    pub fn loaded_at(&self) -> Option<DateTime<Utc>> {
+        *self.loaded_at.read()
     }
 
     /// Enable or disable the blocklist.
@@ -143,10 +154,12 @@ impl IpBlocklist {
         self.ips.read().is_empty()
     }
 
-    /// Clear the blocklist and disable it.
+    /// Clear the blocklist and disable it. An empty list has no age, so
+    /// [`Self::loaded_at`] goes back to `None`.
     pub fn clear(&self) {
         self.ips.write().clear();
         *self.enabled.write() = false;
+        *self.loaded_at.write() = None;
     }
 }
 
@@ -239,6 +252,20 @@ invalid-line
         assert_eq!(bl.load_from_text(SAMPLE_LIST), parsed.len());
         assert!(parsed.iter().all(|ip| bl.is_blocked(ip)));
         assert!(parse_addresses("<html>\n# not a list\n10.0.0.0/8\n").is_empty());
+    }
+
+    #[test]
+    fn a_load_stamps_its_time_a_toggle_keeps_it_and_a_clear_drops_it() {
+        let bl = IpBlocklist::new();
+        assert_eq!(bl.loaded_at(), None);
+        let before = Utc::now();
+        bl.load_from_text(SAMPLE_LIST);
+        let loaded = bl.loaded_at().expect("a load stamps its time");
+        assert!(loaded >= before);
+        bl.set_enabled(false);
+        assert_eq!(bl.loaded_at(), Some(loaded));
+        bl.clear();
+        assert_eq!(bl.loaded_at(), None);
     }
 
     #[test]
