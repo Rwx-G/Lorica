@@ -13220,6 +13220,16 @@ components:
             `certificates_warning` summed. Kept for existing readers;
             before 1.11.2 it counted a fixed 30 days instead of
             `cert_warning_days`.
+        cert_warning_days:
+          type: integer
+          description: >-
+            The setting `cert_warning_days` the tiers above were counted
+            on.
+        cert_critical_days:
+          type: integer
+          description: >-
+            The setting `cert_critical_days` the tiers above were counted
+            on.
         log_store:
           type: object
           description: >-

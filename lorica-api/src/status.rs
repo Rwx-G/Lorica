@@ -51,6 +51,12 @@ pub struct StatusResponse {
     /// threshold, expired ones included. Kept for the readers of the
     /// field from before the tiers; it counted a fixed 30 days then.
     pub certificates_expiring_soon: usize,
+    /// The setting `cert_warning_days`, the threshold the tiers above
+    /// were counted on, so a reader can say what they mean without a
+    /// second read.
+    pub cert_warning_days: i32,
+    /// The setting `cert_critical_days`, the other threshold.
+    pub cert_critical_days: i32,
     /// Whether this node is persisting its audit trail, access logs and
     /// WAF events; the dashboard shows a banner on every page while not.
     pub log_store: LogStoreStatus,
@@ -302,6 +308,8 @@ pub async fn get_status(
         certificates_critical: expiry.critical,
         certificates_warning: expiry.warning,
         certificates_expiring_soon: expiry.expired + expiry.critical + expiry.warning,
+        cert_warning_days: settings.cert_warning_days,
+        cert_critical_days: settings.cert_critical_days,
         log_store: log_store_status(
             session.role,
             own_log_store_failure(),
@@ -413,6 +421,8 @@ mod tests {
             "certificates_critical",
             "certificates_warning",
             "certificates_expiring_soon",
+            "cert_warning_days",
+            "cert_critical_days",
         ] {
             assert!(body["data"][field].is_u64(), "{field}");
         }
