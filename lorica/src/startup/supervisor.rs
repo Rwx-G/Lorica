@@ -2089,9 +2089,12 @@ fn spawn_worker_channel_task(
         // included, is sent the list in place first.
         blocklist_rx.mark_changed();
         let mut blocklist_open = true;
-        // A list whose parts did not all get through is sent again once
-        // a heartbeat shows the channel answers, rather than leaving the
-        // worker on its previous list until the next refresh.
+        // A list whose parts did not all get through, or one the worker
+        // refused a part of, is sent again from its first part once a
+        // heartbeat shows the channel answers, rather than leaving the
+        // worker on its previous list until the next refresh. The
+        // worker starts a list over on a first part, so the resend
+        // installs.
         let mut blocklist_resend = false;
 
         loop {
@@ -2107,7 +2110,7 @@ fn spawn_worker_channel_task(
                                 warn!(worker_id, error = %e, "BanIp send failed");
                                 continue;
                             }
-                            match channel.recv::<Response>().await {
+                            match channel.recv_response(seq).await {
                                 Ok(resp) => match resp.typed_status() {
                                     lorica_command::ResponseStatus::Ok => {
                                         info!(worker_id, ip = %ip, "worker applied BanIp");
@@ -2160,7 +2163,7 @@ fn spawn_worker_channel_task(
                         warn!(worker_id, ?directive, error = %e, "worker directive send failed");
                         continue;
                     }
-                    match channel.recv::<Response>().await {
+                    match channel.recv_response(seq).await {
                         Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
                             error!(worker_id, ?directive, message = %resp.message, "worker refused a directive");
                         }
@@ -2189,9 +2192,10 @@ fn spawn_worker_channel_task(
                             blocklist_resend = true;
                             break;
                         }
-                        match channel.recv::<Response>().await {
+                        match channel.recv_response(seq).await {
                             Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
                                 error!(worker_id, message = %resp.message, "worker refused an IP blocklist part");
+                                blocklist_resend = true;
                                 break;
                             }
                             Ok(_) => {}
@@ -2215,8 +2219,8 @@ fn spawn_worker_channel_task(
                 // zero notification (audit C-2 ; mirrors the BanIp
                 // arm above).
                 reload_result = reload_rx.recv() => {
-                    let seq = match reload_result {
-                        Ok(s) => s,
+                    let reload_seq = match reload_result {
+                        Ok(s) => Some(s),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             warn!(
                                 worker_id,
@@ -2227,25 +2231,28 @@ fn spawn_worker_channel_task(
                                 &worker_id.to_string(),
                                 n,
                             );
-                            // Synthesize a single catch-up reload with
-                            // a fresh sequence number from the per-
-                            // worker counter so the seq stays unique
-                            // on this command channel.
-                            hb_seq.fetch_add(1, Ordering::Relaxed)
+                            // A single catch-up reload brings the
+                            // worker to the latest state.
+                            None
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             break;
                         }
                     };
+                    // The command travels under this channel's own
+                    // sequence, like every other one, so its answer
+                    // cannot be confused with another command's; the
+                    // reload's number is for the log.
+                    let seq = hb_seq.fetch_add(1, Ordering::Relaxed);
                     let cmd = Command::new(CommandType::ConfigReload, seq);
                     if let Err(e) = channel.send(&cmd).await {
                         warn!(worker_id, error = %e, "config reload send failed");
                         continue;
                     }
-                    match channel.recv::<Response>().await {
+                    match channel.recv_response(seq).await {
                         Ok(resp) => match resp.typed_status() {
                             lorica_command::ResponseStatus::Ok => {
-                                info!(worker_id, seq, "worker applied config reload");
+                                info!(worker_id, reload_seq = ?reload_seq, "worker applied config reload");
                             }
                             lorica_command::ResponseStatus::Error => {
                                 error!(worker_id, message = %resp.message, "worker config reload failed");
@@ -2274,7 +2281,7 @@ fn spawn_worker_channel_task(
                         warn!(worker_id, error = %e, "heartbeat send failed");
                         continue;
                     }
-                    match channel.recv::<Response>().await {
+                    match channel.recv_response(seq).await {
                         Ok(_) => {
                             let latency_ms = start.elapsed().as_millis() as u64;
                             hb_metrics.record_heartbeat(worker_id, worker_pid, latency_ms).await;
@@ -2287,9 +2294,11 @@ fn spawn_worker_channel_task(
                             let m_cmd = Command::new(CommandType::MetricsRequest, m_seq);
                             if let Err(e) = channel.send(&m_cmd).await {
                                 warn!(worker_id, error = %e, "metrics request send failed");
-                            } else if let Ok(report) = channel.recv::<lorica_command::MetricsReport>().await {
-                                // Consume the Response::ok that follows the report
-                                let _ = channel.recv::<Response>().await;
+                            } else if let Ok(Response {
+                                payload: Some(lorica_command::response::Payload::MetricsReport(report)),
+                                ..
+                            }) = channel.recv_response(m_seq).await
+                            {
                                 let ewma: std::collections::HashMap<String, f64> = report
                                     .ewma_entries
                                     .iter()

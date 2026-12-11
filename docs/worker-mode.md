@@ -140,7 +140,11 @@ worker processes that the operator should be aware of when choosing
   worker on the command channel, and a worker started later receives
   the list in place. Every worker enforces the same list, the source
   sees one request per node per interval instead of one per process,
-  and the Security page's counts describe every worker.
+  and the Security page's counts describe every worker. A delivery cut
+  part way is sent again whole once the worker answers a heartbeat. The
+  supervisor saves the list for its next start, so a restart or a hot
+  upgrade enforces the last list from the start rather than none until
+  the first fetch ([security.md](security.md), "IP blocklist source").
 - **Auto-ban and flood counts are shared.** Since 1.11.0 the rate-limit
   auto-ban and the flood defence count every worker's traffic together
   in shared memory, as the WAF auto-ban already did, so a client whose

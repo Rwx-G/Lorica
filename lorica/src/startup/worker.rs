@@ -452,14 +452,18 @@ pub(crate) fn run_worker(
                                 Arc::clone(&cmd_cache_misses),
                                 Arc::clone(&cmd_active_conns),
                             );
-                        let report = metrics_ctx.build_report(id);
-
-                        if let Err(e) = channel.send(&report).await {
-                            warn!(error = %e, "failed to send metrics report");
-                        }
-                        let resp = Response::ok(cmd.sequence);
+                        // One frame, the report inside the answer, so
+                        // that every frame this worker sends is a
+                        // `Response` the supervisor matches to its
+                        // command by sequence.
+                        let resp = Response::ok_with(
+                            cmd.sequence,
+                            lorica_command::response::Payload::MetricsReport(
+                                metrics_ctx.build_report(id),
+                            ),
+                        );
                         if let Err(e) = channel.send(&resp).await {
-                            warn!(error = %e, "failed to send metrics response");
+                            warn!(error = %e, "failed to send metrics report");
                         }
                     }
                     CommandType::BanIp => {
@@ -514,7 +518,19 @@ pub(crate) fn run_worker(
                         }
                     }
                     CommandType::Unspecified => {
-                        warn!(worker_id = id, "received unspecified command");
+                        // Answered like any other command: the
+                        // supervisor waits for an answer to each, and
+                        // one left unanswered would be waited for in
+                        // vain.
+                        warn!(
+                            worker_id = id,
+                            command_type = cmd.command_type,
+                            "received a command of a type this worker does not know"
+                        );
+                        let resp = Response::error(cmd.sequence, "unknown command type");
+                        if let Err(e) = channel.send(&resp).await {
+                            warn!(error = %e, "failed to send unknown-command response");
+                        }
                     }
                     // Pipelined RPC command variants (Phase 1 framework,
                     // see docs/architecture/worker-shared-state.md § 4).

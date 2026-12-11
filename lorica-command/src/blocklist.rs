@@ -82,9 +82,11 @@ impl Assembly {
     /// Take one part. Answers the whole list when `chunk` is its last
     /// part, `None` while parts are still due.
     ///
-    /// A part of another list than the one in progress starts that list
-    /// over: the supervisor sends a newer list whole, so the older
-    /// one's missing parts never come.
+    /// A first part, or a part of another list than the one in
+    /// progress, starts that list over: the supervisor sends a list whole
+    /// from its first part, a newer one or the same one again after a
+    /// delivery that did not get through, so the missing parts of the
+    /// list in progress never come.
     ///
     /// # Errors
     ///
@@ -94,7 +96,7 @@ impl Assembly {
         &mut self,
         chunk: BlocklistChunk,
     ) -> Result<Option<HashSet<IpAddr>>, MalformedChunk> {
-        if self.list_id != Some(chunk.list_id) {
+        if chunk.index == 0 || self.list_id != Some(chunk.list_id) {
             *self = Self {
                 list_id: Some(chunk.list_id),
                 ..Self::default()
@@ -182,6 +184,24 @@ mod tests {
         let parts = chunks(1, &HashSet::new());
         assert_eq!(parts.len(), 1);
         assert_eq!(assemble(parts), Some(HashSet::new()));
+    }
+
+    /// A delivery cut after some parts, then sent again from its first
+    /// part, installs the list: the resend is not refused as out of
+    /// order.
+    #[test]
+    fn the_same_list_sent_again_from_its_first_part_installs() {
+        let list = addresses(300_000);
+        let parts = chunks(4, &list);
+        assert!(parts.len() > 2, "the test needs a delivery cut part way");
+        let mut assembly = Assembly::default();
+        assert_eq!(assembly.accept(parts[0].clone()), Ok(None));
+        assert_eq!(assembly.accept(parts[1].clone()), Ok(None));
+        let mut whole = None;
+        for part in parts {
+            whole = assembly.accept(part).expect("the resend is accepted");
+        }
+        assert_eq!(whole, Some(list));
     }
 
     #[test]

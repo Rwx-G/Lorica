@@ -766,11 +766,26 @@ at most half a frame per part). Each per-worker command task sends the
 parts in order and waits for each answer; the worker reassembles them
 and installs the list when the last part of one list arrives. Only the
 latest list matters: a task that falls behind sends the newest whole,
-and a worker drops a list whose parts stop for a newer one. A new
-command task, a respawned worker's included, starts by sending the
-list in place. Up to 1.11.1 each worker fetched its own copy, so a
-node sent the source one request per process and its workers could
-enforce different lists.
+and a worker drops a list whose parts stop for a newer one. A part
+that does not get through, or that the worker refuses, has the task
+send the list again from its first part once a heartbeat answers; a
+first part always starts a list over on the worker. A new command
+task, a respawned worker's included, starts by sending the list in
+place. Up to 1.11.1 each worker fetched its own copy, so a node sent
+the source one request per process and its workers could enforce
+different lists. The supervisor also saves each list it loads for its
+next start (`docs/security.md`, "IP blocklist source").
+
+The legacy command channel carries frames larger than a socket buffer
+since these parts. Its framing survives a timeout part way through a
+frame (`lorica-command/src/channel.rs`): a send that times out mid-frame
+is finished by the next send, a receive that times out keeps the bytes
+it read. Every frame a worker sends on it is a `Response`, the metrics
+report included (inside the answer to `MetricsRequest`), and the
+supervisor matches each answer to its command by sequence and drops a
+late answer to a command whose wait timed out, so a heartbeat is proven
+by its own answer only. A command type the worker does not know is
+answered with an error rather than left unanswered.
 
 ### Telemetry clear (v1.11.0)
 
