@@ -80,6 +80,13 @@ pub fn set_user_agent(value: &'static str) {
     let _ = USER_AGENT.set(value);
 }
 
+/// The value [`set_user_agent`] installed, `None` before it ran: for an
+/// outbound client that cannot start from [`client_builder`] (the ACME
+/// library takes a hyper client) and must name the product itself.
+pub fn user_agent() -> Option<&'static str> {
+    USER_AGENT.get().copied()
+}
+
 /// A `reqwest` client builder that verifies with `tls` and names the
 /// product ([`set_user_agent`]): where every asynchronous client of the
 /// workspace starts.
@@ -94,7 +101,7 @@ pub fn client_builder(tls: ClientConfig) -> reqwest::ClientBuilder {
     )]
     let builder: reqwest::ClientBuilder = reqwest::Client::builder();
     let builder = builder.tls_backend_preconfigured(tls);
-    match USER_AGENT.get().copied() {
+    match user_agent() {
         Some(value) => builder.user_agent(value),
         None => builder,
     }
@@ -110,7 +117,7 @@ pub fn blocking_client_builder(tls: ClientConfig) -> reqwest::blocking::ClientBu
     )]
     let builder: reqwest::blocking::ClientBuilder = reqwest::blocking::Client::builder();
     let builder = builder.tls_backend_preconfigured(tls);
-    match USER_AGENT.get().copied() {
+    match user_agent() {
         Some(value) => builder.user_agent(value),
         None => builder,
     }

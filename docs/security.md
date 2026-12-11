@@ -837,23 +837,27 @@ carries `User-Agent: Lorica/<version>`, the product version of the
 build, so a forward proxy, a firewall or the remote server can tell
 this traffic apart and audit it (issue #74): the IP blocklist and
 GeoIP downloads, notifications (webhook, Slack), AD CS enrollment, OCSP,
-OIDC key sets, DNS-01 provider APIs, the load test and active probes,
-OTLP export over HTTP, and the HTTP health checks of backends. The value
-is `lorica::OUTBOUND_USER_AGENT`, built from the crate version at
-compile time and installed once at start in the shared client builder
-(`lorica_tls::http_client::set_user_agent`), which every outbound
-`reqwest` client starts from; `lorica-mcp` sends the same value to the
-automation listener.
+OIDC key sets, the ACME client and the DNS-01 provider APIs, the load
+test and active probes, OTLP export over HTTP, and the HTTP health
+checks of backends. The value is `lorica::OUTBOUND_USER_AGENT`, built
+from the crate version at compile time and installed once at start in
+the shared client builder (`lorica_tls::http_client::set_user_agent`),
+which every outbound `reqwest` client starts from; `lorica-mcp` sends
+the same value to the automation listener.
+
+The ACME library (instant-acme) takes a hyper client rather than a
+`reqwest` one and writes its own `User-Agent` on every request it
+builds; the client Lorica hands it replaces that value with the same
+`Lorica/<version>` on the way out (`lorica-acme`, `driver.rs`), which
+also meets RFC 8555 section 6.1's requirement that an ACME client name
+itself.
 
 Two kinds of request keep another value:
 
 - a request made on a client's behalf, the forward-auth subrequest and
   a mirrored request, carries the client's own `User-Agent` when it sent
   one, and `Lorica/<version>` only when it sent none;
-- the ACME client sends instant-acme's own (`instant-acme/<version>`,
-  which RFC 8555 section 6.1 asks of an ACME client): the library sets
-  it on every request it builds, past the HTTP client Lorica hands it.
-  OTLP over gRPC goes through tonic rather than the shared builder and
+- OTLP over gRPC goes through tonic rather than the shared builder and
   sends the gRPC library's value.
 
 ### Database

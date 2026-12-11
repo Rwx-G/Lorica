@@ -24,16 +24,22 @@
 //! Every request to the CA goes through one HTTP client, which
 //! verifies the directory with the shared outbound TLS policy
 //! (`lorica_tls::http_client::public`) rather than with instant-acme's
-//! own client.
+//! own client, and names the product as every other outbound client
+//! does (`lorica_tls::http_client::user_agent`).
+
+use std::future::Future;
+use std::pin::Pin;
 
 use bytes::Bytes;
+use http::header::{HeaderValue, USER_AGENT};
+use http::Request;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::TokioExecutor;
 use instant_acme::{
-    Account, AccountBuilder, AccountCredentials, AuthorizationStatus, BodyWrapper, ChallengeType,
-    Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    Account, AccountBuilder, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse,
+    ChallengeType, HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use lorica_tls::ClientConfig;
 use tracing::info;
@@ -115,9 +121,8 @@ fn generate_csr(domains: &[String]) -> Result<(Vec<u8>, String), AcmeError> {
 /// The connector is assembled from its parts rather than through
 /// `HttpsConnectorBuilder`, which panics on a configuration that already
 /// carries ALPN and then rewrites it; the policy's `http/1.1` offer
-/// reaches the wire as the policy wrote it. No timeout and no user agent
-/// are set here, as with instant-acme's own client: instant-acme names
-/// itself on every request.
+/// reaches the wire as the policy wrote it. No timeout is set here, as
+/// with instant-acme's own client; [`ProductNamed`] sets the user agent.
 fn policy_http_client(
     tls: ClientConfig,
 ) -> HyperClient<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>> {
@@ -129,6 +134,42 @@ fn policy_http_client(
     HyperClient::builder(TokioExecutor::new()).build(https)
 }
 
+/// An ACME HTTP client whose every request carries the `User-Agent` the
+/// binary installed for all outbound traffic
+/// (`lorica_tls::http_client::user_agent`), so an egress proxy that lets
+/// `Lorica/<version>` through by name lets the CA through too.
+///
+/// instant-acme writes its own value (`instant-acme/<version>`) on each
+/// request it builds, past whatever client it is handed, so the value is
+/// replaced here, on the way out, rather than set on the client. Before
+/// the binary installed one (a library test), instant-acme's own stays.
+struct ProductNamed<C> {
+    inner: C,
+    user_agent: Option<HeaderValue>,
+}
+
+impl<C: HttpClient> HttpClient for ProductNamed<C> {
+    fn request(
+        &self,
+        mut request: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        if let Some(value) = &self.user_agent {
+            request.headers_mut().insert(USER_AGENT, value.clone());
+        }
+        self.inner.request(request)
+    }
+}
+
+/// `inner` wrapped in [`ProductNamed`] with the value installed for this
+/// process.
+fn product_named<C: HttpClient>(inner: C) -> Result<ProductNamed<C>, AcmeError> {
+    let user_agent: Option<HeaderValue> = lorica_tls::http_client::user_agent()
+        .map(HeaderValue::from_str)
+        .transpose()
+        .map_err(|e| AcmeError::Account(format!("the ACME client's User-Agent: {e}")))?;
+    Ok(ProductNamed { inner, user_agent })
+}
+
 /// An account builder on [`policy_http_client`] with the public trust
 /// (`lorica_tls::http_client::public`): the webpki bundle plus the
 /// platform store, which is where `SSL_CERT_FILE` points a private ACME
@@ -136,9 +177,9 @@ fn policy_http_client(
 fn account_builder() -> Result<AccountBuilder, AcmeError> {
     let tls: ClientConfig = lorica_tls::http_client::public()
         .map_err(|e| AcmeError::Account(format!("the ACME client's trust store: {e}")))?;
-    Ok(Account::builder_with_http(Box::new(policy_http_client(
-        tls,
-    ))))
+    Ok(Account::builder_with_http(Box::new(product_named(
+        policy_http_client(tls),
+    )?)))
 }
 
 /// Build (or load) an ACME account against the directory in `config`.
@@ -724,6 +765,57 @@ mod tests {
         assert!(matches!(err, AcmeError::DnsChallenge(_)), "{err}");
         assert_eq!(*challenger.created.lock(), ["example.com"]);
         assert_eq!(*challenger.deleted.lock(), ["example.com"]);
+    }
+
+    /// Every request the ACME client sends, from the directory read to the
+    /// order, carries the product's `User-Agent` once, in place of
+    /// instant-acme's own.
+    #[tokio::test]
+    async fn every_acme_request_names_the_product() {
+        lorica_tls::http_client::set_user_agent("Lorica/0.0.0-acme-test");
+        let expected = lorica_tls::http_client::user_agent().expect("installed above");
+        let ca = mock_ca(&["example.com"]).await;
+        let http: HyperClient<HttpConnector, BodyWrapper<Bytes>> =
+            HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let (account, _) = Account::builder_with_http(Box::new(
+            product_named(http).expect("a valid header value"),
+        ))
+        .create(
+            &NewAccount {
+                contact: &[],
+                terms_of_service_agreed: true,
+                only_return_existing: false,
+            },
+            format!("{}/directory", ca.uri()),
+            None,
+        )
+        .await
+        .expect("account");
+        account
+            .new_order(&NewOrder::new(&[Identifier::Dns("example.com".into())]))
+            .await
+            .expect("order");
+
+        let requests = ca.received_requests().await.expect("recording is on");
+        let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+        for wanted in ["/directory", "/nonce", "/account", "/order"] {
+            assert!(paths.contains(&wanted), "{wanted} never asked: {paths:?}");
+        }
+        for request in &requests {
+            let sent: Vec<&[u8]> = request
+                .headers
+                .get_all(USER_AGENT)
+                .iter()
+                .map(|value| value.as_bytes())
+                .collect();
+            assert_eq!(
+                sent,
+                [expected.as_bytes()],
+                "{} {}",
+                request.method,
+                request.url
+            );
+        }
     }
 
     #[test]

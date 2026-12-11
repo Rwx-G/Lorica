@@ -2826,6 +2826,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "http",
  "hyper-rustls",
  "hyper-util",
  "instant-acme",
