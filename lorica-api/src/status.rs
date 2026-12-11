@@ -5,7 +5,9 @@ use std::collections::HashSet;
 
 use axum::extract::Extension;
 use axum::Json;
-use lorica_config::models::{HealthStatus, LifecycleState, Role, RouteBackend, StreamBackend};
+use lorica_config::models::{
+    HealthStatus, LifecycleState, Role, Route, RouteBackend, StreamBackend,
+};
 use serde::Serialize;
 
 use crate::acme::ExpiryTier;
@@ -87,10 +89,13 @@ impl BackendHealthCounts {
     }
 }
 
-/// Every backend's health counts by what it serves, as the dashboard's
-/// Backends page joins it: a route's backend list (`route_backends`)
-/// and a stream's links (`stream_backends`, primaries, backups and TLS
-/// rules alike). The four sets partition the backends.
+/// Every backend's health counts by what it serves: a route serves the
+/// backends of its list (`route_backends`) and the ones its path rules,
+/// header rules, traffic splits and mirror name
+/// ([`Route::backend_references`], the list the fleet cut and the
+/// delete guard read), a stream the backends it links
+/// (`stream_backends`, primaries, backups and TLS rules alike). The
+/// four sets partition the backends.
 ///
 /// Counts, never names, so the split goes in the status every role
 /// reads: which streams use a backend stays with the stream reads.
@@ -107,14 +112,26 @@ pub struct BackendsByUse {
     pub unused: BackendHealthCounts,
 }
 
+/// The ids of every backend a route serves: the routes' backend lists
+/// and what each route's own fields name.
+pub fn backends_routes_serve<'a>(
+    route_links: &'a [RouteBackend],
+    routes: &'a [Route],
+) -> HashSet<&'a str> {
+    route_links
+        .iter()
+        .map(|link| link.backend_id.as_str())
+        .chain(routes.iter().flat_map(Route::backend_references))
+        .collect()
+}
+
 /// The overall counts and the split by use of `backends`, each given as
-/// `(id, health, lifecycle)`.
+/// `(id, health, lifecycle)`; `on_routes` is [`backends_routes_serve`].
 pub fn backend_counts<'a>(
     backends: impl IntoIterator<Item = (&'a str, &'a HealthStatus, &'a LifecycleState)>,
-    route_links: &[RouteBackend],
+    on_routes: &HashSet<&str>,
     stream_links: &[StreamBackend],
 ) -> (BackendHealthCounts, BackendsByUse) {
-    let on_routes: HashSet<&str> = route_links.iter().map(|l| l.backend_id.as_str()).collect();
     let on_streams: HashSet<&str> = stream_links.iter().map(|l| l.backend_id.as_str()).collect();
     let mut all = BackendHealthCounts::default();
     let mut by_use = BackendsByUse::default();
@@ -244,10 +261,10 @@ pub async fn get_status(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (routes_count, backends, route_links, stream_links, certs, settings) =
+    let (routes, backends, route_links, stream_links, certs, settings) =
         db_blocking(&state.store, move |store| {
             Ok::<_, ApiError>((
-                store.list_routes()?.len(),
+                store.list_routes()?,
                 store.list_backends()?,
                 store.list_route_backends()?,
                 store.list_stream_backends()?,
@@ -261,7 +278,7 @@ pub async fn get_status(
         backends
             .iter()
             .map(|b| (b.id.as_str(), &b.health_status, &b.lifecycle_state)),
-        &route_links,
+        &backends_routes_serve(&route_links, &routes),
         &stream_links,
     );
     let expiry = certificate_expiry_counts(
@@ -272,7 +289,7 @@ pub async fn get_status(
     );
 
     let response = StatusResponse {
-        routes_count,
+        routes_count: routes.len(),
         backends_count: all.total,
         backends_healthy: all.healthy,
         backends_degraded: all.degraded,
@@ -442,7 +459,7 @@ mod tests {
         ];
         let (all, by_use) = backend_counts(
             backends.iter().map(|(id, h, l)| (*id, h, l)),
-            &routes,
+            &backends_routes_serve(&routes, &[]),
             &streams,
         );
 
@@ -496,6 +513,68 @@ mod tests {
                 ..BackendHealthCounts::default()
             }
         );
+    }
+
+    /// A backend a route reaches only through a path rule is served by
+    /// that route, as the fleet cut and the delete guard count it, and
+    /// not unused.
+    #[tokio::test]
+    async fn a_backend_a_route_names_in_a_rule_counts_as_serving_routes() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        let (state, sessions, limiter) = crate::tests::test_state().await;
+        let cookie = crate::tests::setup_admin_and_login(&state, &sessions, &limiter).await;
+        let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+            let (state, sessions, limiter, cookie) = (&state, &sessions, &limiter, &cookie);
+            async move {
+                let response =
+                    crate::tests::send(state, sessions, limiter, method, &uri, cookie, body).await;
+                let status = response.status();
+                (status, crate::tests::body_json(response).await)
+            }
+        };
+        let mut backend_ids = Vec::new();
+        for octet in [30, 31] {
+            let (status, answer) = call(
+                "POST",
+                "/api/v1/backends".to_string(),
+                Some(json!({
+                    "address": format!("192.0.2.{octet}:8080"),
+                    "health_check_enabled": false,
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            backend_ids.push(answer["data"]["id"].as_str().expect("an id").to_string());
+        }
+        let (status, answer) = call(
+            "POST",
+            "/api/v1/routes".to_string(),
+            Some(json!({ "hostname": "app.example.com" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let route_id = answer["data"]["id"].as_str().expect("an id").to_string();
+        {
+            let store = state.store.lock().await;
+            let mut route = store
+                .get_route(&route_id)
+                .expect("store read")
+                .expect("the route is stored");
+            route.path_rules = vec![lorica_config::models::PathRule {
+                path: "/api".to_string(),
+                backend_ids: Some(vec![backend_ids[0].clone()]),
+                ..lorica_config::models::PathRule::default()
+            }];
+            store.update_route(&route).expect("store write");
+        }
+
+        let (status, answer) = call("GET", "/api/v1/status".to_string(), None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let by_use = &answer["data"]["backends_by_use"];
+        assert_eq!(by_use["routes"]["total"], 1, "{by_use}");
+        assert_eq!(by_use["unused"]["total"], 1, "{by_use}");
     }
 
     #[test]

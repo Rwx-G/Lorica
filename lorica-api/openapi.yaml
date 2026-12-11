@@ -13125,10 +13125,12 @@ components:
         backends_by_use:
           type: object
           description: >-
-            The same counts split by what each backend serves, joined
-            from the routes' backend lists and the streams' links
-            (primaries, backups and TLS rules alike), as the Backends
-            page joins them. The four sets partition the backends.
+            The same counts split by what each backend serves. A route
+            serves the backends of its list and the ones its path
+            rules, header rules, traffic splits and mirror name (the
+            list the fleet cut and the backend delete guard read); a
+            stream serves the backends it links (primaries, backups and
+            TLS rules alike). The four sets partition the backends.
             Counts only: which streams use a backend stays with the
             stream reads.
           required: [routes, streams, both, unused]
