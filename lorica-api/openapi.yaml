@@ -12619,6 +12619,8 @@ components:
     Certificate:
       type: object
       properties:
+        last_renewal:
+          $ref: "#/components/schemas/CertificateLastRenewal"
         id:
           type: string
           format: uuid
@@ -12989,6 +12991,39 @@ components:
           type: string
           format: date-time
           description: When the confirm step starts refusing the order.
+
+    CertificateLastRenewal:
+      type: object
+      description: >-
+        The last renewal attempt this node recorded for the certificate:
+        the background loop and the manual renewals, ACME (a manual
+        DNS-01 confirm included) and AD CS. Kept by the node that
+        renews, never replicated, so a follower shows none. On the list
+        and the detail reads, absent when no attempt is recorded and on
+        the answers of writes; the automation plane does not answer it.
+      required: [attempted_at, outcome, error_class]
+      properties:
+        attempted_at:
+          type: string
+          format: date-time
+          description: When the attempt ended.
+        outcome:
+          type: string
+          enum: [renewed, failed, pending]
+          description: >-
+            `pending` is an AD CS request the authority holds for a
+            certificate manager: nothing was stored. After `failed` and
+            `pending` the current certificate stays in service.
+        error_class:
+          type: string
+          nullable: true
+          description: >-
+            For `failed`, a closed word: `rate_limited` when the CA's
+            rate limit refused the order, else the step the renew
+            endpoint names in `error.step` (the ACME steps, and the AD
+            CS steps docs/adcs.md lists), else `configuration` for a
+            certificate that cannot be renewed as stored, or `internal`.
+            `null` otherwise.
 
     BackendHealthCounts:
       type: object

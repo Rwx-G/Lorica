@@ -64,7 +64,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use lorica_adcs::FailureScope;
 use lorica_config::models::{
-    AdcsAuthority, AdcsKeyType, AdcsSubjectDefaults, Certificate, CertificateSource,
+    AdcsAuthority, AdcsKeyType, AdcsSubjectDefaults, Certificate, CertificateSource, RenewalOutcome,
 };
 use parking_lot::Mutex;
 use tracing::{info, warn};
@@ -307,6 +307,56 @@ fn alert_unsent_failure(state: &AppState, cert: &Certificate, step: &str, messag
     );
 }
 
+/// The error class a failed AD CS renewal records
+/// (`CertificateRenewal::error_class`): the step word, as `error.step`
+/// and `cert_issuance_failed` carry it. `None` for an outcome that is no
+/// attempt on this certificate: the authority refused every operation,
+/// another operation held the guard, or the row is gone.
+fn failure_class(err: &IssueError) -> Option<String> {
+    match err {
+        IssueError::Failed { step, .. } => Some(step.clone()),
+        IssueError::Denied { .. } => Some(IssuanceStep::Denied.as_str().to_string()),
+        IssueError::SanRefused { .. } => Some(IssuanceStep::SanRefused.as_str().to_string()),
+        IssueError::TemplateRefused { .. } => {
+            Some(IssuanceStep::TemplateRefused.as_str().to_string())
+        }
+        IssueError::Api(ApiError::NotFound(_)) => None,
+        IssueError::Api(err) => Some(crate::acme::renewal_error_class(err)),
+        IssueError::Unavailable(_) | IssueError::Busy | IssueError::StillRunning => None,
+    }
+}
+
+/// Record the outcome of an AD CS renewal of `cert_id`
+/// ([`crate::acme::record_renewal`]); nothing for an outcome
+/// [`failure_class`] says is no attempt.
+async fn record_attempt(
+    state: &AppState,
+    cert_id: &str,
+    result: &Result<IssueOutcome, IssueError>,
+) {
+    let (outcome, class) = match result {
+        Ok(IssueOutcome::Issued(_)) => (RenewalOutcome::Renewed, None),
+        Ok(IssueOutcome::Pending { .. }) => (RenewalOutcome::Pending, None),
+        Err(err) => match failure_class(err) {
+            Some(class) => (RenewalOutcome::Failed, Some(class)),
+            None => return,
+        },
+    };
+    crate::acme::record_renewal(state, cert_id, outcome, class).await;
+}
+
+/// A renewal whose request could not be built from the stored
+/// certificate: a failure at [`IssuanceStep::Subject`].
+async fn record_unbuilt_request(state: &AppState, cert_id: &str) {
+    crate::acme::record_renewal(
+        state,
+        cert_id,
+        RenewalOutcome::Failed,
+        Some(IssuanceStep::Subject.as_str().to_string()),
+    )
+    .await;
+}
+
 /// Whether the loop goes on to the next certificate of the tick.
 enum Next {
     Continue,
@@ -503,11 +553,14 @@ async fn renew_one(
             let step: &str = IssuanceStep::Subject.as_str();
             audit_refusal(state, ctx, step, &cert.id, &message).await;
             alert_unsent_failure(state, cert, step, &message);
+            record_unbuilt_request(state, &cert.id).await;
             memory.back_off(&cert.id, now);
             return Next::Continue;
         }
     };
-    match issue_with(state, ctx, authority, session, request).await {
+    let result = issue_with(state, ctx, authority, session, request).await;
+    record_attempt(state, &cert.id, &result).await;
+    match result {
         Ok(IssueOutcome::Issued(_)) => {
             info!(domain = %cert.domain, cert_id = %cert.id, "AD CS certificate renewed");
             Next::Continue
@@ -624,13 +677,16 @@ pub(crate) async fn renew_manually(
                 &message,
             )
             .await;
+            record_unbuilt_request(state, &cert.id).await;
             return Err(ApiError::Unprocessable(format!(
                 "certificate `{}` cannot be renewed: {message}",
                 cert.id
             )));
         }
     };
-    match issue(state, actor, request).await? {
+    let result = issue(state, actor, request).await;
+    record_attempt(state, &cert.id, &result).await;
+    match result? {
         IssueOutcome::Issued(renewed) => {
             let payload = serde_json::json!({
                 "renewed": true,

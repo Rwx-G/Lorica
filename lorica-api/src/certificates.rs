@@ -64,6 +64,32 @@ pub struct CertificateResponse {
     /// The AD CS fields, `null` for every other source.
     #[serde(flatten)]
     pub adcs: AdcsCertificateFields,
+    /// The last renewal attempt this node recorded, on the list read;
+    /// absent when none is recorded, and on the answers of writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_renewal: Option<LastRenewal>,
+}
+
+/// A certificate's last renewal attempt, as the certificate views show
+/// it ([`lorica_config::models::CertificateRenewal`]).
+#[derive(Debug, Serialize)]
+pub struct LastRenewal {
+    /// RFC 3339 instant the attempt ended.
+    pub attempted_at: String,
+    /// What it came to.
+    pub outcome: lorica_config::models::RenewalOutcome,
+    /// For a failure, the closed word of what failed.
+    pub error_class: Option<String>,
+}
+
+impl From<lorica_config::models::CertificateRenewal> for LastRenewal {
+    fn from(renewal: lorica_config::models::CertificateRenewal) -> LastRenewal {
+        LastRenewal {
+            attempted_at: renewal.attempted_at.to_rfc3339(),
+            outcome: renewal.outcome,
+            error_class: renewal.error_class,
+        }
+    }
 }
 
 /// The `adcs_*` columns of a certificate as every certificate view
@@ -180,6 +206,9 @@ pub struct CertificateDetailResponse {
     /// The AD CS fields, `null` for every other source.
     #[serde(flatten)]
     pub adcs: AdcsCertificateFields,
+    /// The last renewal attempt this node recorded; absent when none is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_renewal: Option<LastRenewal>,
 }
 
 pub(crate) fn cert_to_response(c: &lorica_config::models::Certificate) -> CertificateResponse {
@@ -202,6 +231,7 @@ pub(crate) fn cert_to_response(c: &lorica_config::models::Certificate) -> Certif
         subject: leaf.subject,
         source: c.source(),
         adcs: AdcsCertificateFields::of(c),
+        last_renewal: None,
     }
 }
 
@@ -572,18 +602,28 @@ fn compute_fingerprint_from_pem(cert_pem: &str) -> String {
     hex
 }
 
-/// GET /api/v1/certificates - list every stored certificate (without PEM bodies).
+/// GET /api/v1/certificates - list every stored certificate (without PEM
+/// bodies), each with its last renewal attempt when one is recorded.
 pub async fn list_certificates(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let certs = db_blocking(&state.store, move |store| {
-        store.list_certificates_without_private_keys()
+    let (certs, mut renewals) = db_blocking(&state.store, move |store| {
+        Ok::<_, ApiError>((
+            store.list_certificates_without_private_keys()?,
+            store.list_certificate_renewals()?,
+        ))
     })
     .await?;
     // A certificate not seen yet is parsed for its leaf view: CPU work,
     // kept off the async workers.
     let responses: Vec<CertificateResponse> = tokio::task::spawn_blocking(move || {
-        let responses: Vec<CertificateResponse> = certs.iter().map(cert_to_response).collect();
+        let responses: Vec<CertificateResponse> = certs
+            .iter()
+            .map(|cert| CertificateResponse {
+                last_renewal: renewals.remove(&cert.id).map(LastRenewal::from),
+                ..cert_to_response(cert)
+            })
+            .collect();
         let live: HashSet<[u8; 32]> = certs
             .iter()
             .map(|cert| pem_digest(&cert.cert_pem))
@@ -673,12 +713,13 @@ pub async fn create_certificate(
     Ok(json_data_with_status(StatusCode::CREATED, response))
 }
 
-/// GET /api/v1/certificates/:id - return cert details, PEM body, and associated routes.
+/// GET /api/v1/certificates/:id - return cert details, PEM body,
+/// associated routes, and the last renewal attempt when one is recorded.
 pub async fn get_certificate(
     Extension(state): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (cert, associated_routes) = db_blocking(&state.store, move |store| {
+    let (cert, associated_routes, last_renewal) = db_blocking(&state.store, move |store| {
         let cert = store
             .get_certificate(&id)?
             .ok_or_else(|| ApiError::NotFound(format!("certificate {id}")))?;
@@ -690,7 +731,8 @@ pub async fn get_certificate(
             .filter(|r| r.certificate_id.as_deref() == Some(&id))
             .map(|r| r.id.clone())
             .collect();
-        Ok::<_, ApiError>((cert, associated_routes))
+        let last_renewal = store.get_certificate_renewal(&id)?;
+        Ok::<_, ApiError>((cert, associated_routes, last_renewal))
     })
     .await?;
 
@@ -715,6 +757,7 @@ pub async fn get_certificate(
         subject: leaf.subject,
         source: cert.source(),
         adcs: AdcsCertificateFields::of(&cert),
+        last_renewal: last_renewal.map(LastRenewal::from),
     };
 
     Ok(json_data(response))

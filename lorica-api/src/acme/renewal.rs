@@ -20,7 +20,7 @@ use axum::extract::{Extension, Path};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use lorica_config::models::CertificateSource;
+use lorica_config::models::{CertificateRenewal, CertificateSource, RenewalOutcome};
 use parking_lot::Mutex;
 use tracing::{error, info, warn};
 
@@ -125,6 +125,71 @@ pub struct InFlightRenewal<'a> {
 impl Drop for InFlightRenewal<'_> {
     fn drop(&mut self) {
         self.ledger.in_flight.lock().remove(&self.id);
+    }
+}
+
+/// The error class of a renewal the CA's rate limit refused.
+pub const RENEWAL_RATE_LIMITED: &str = "rate_limited";
+/// The error class of a certificate that cannot be renewed as stored:
+/// its method, its DNS provider, its request.
+pub const RENEWAL_CONFIGURATION: &str = "configuration";
+/// The error class of a failure that names no step and no cause above.
+pub const RENEWAL_INTERNAL: &str = "internal";
+
+/// The error class a failed renewal records
+/// ([`CertificateRenewal::error_class`]): [`RENEWAL_RATE_LIMITED`] when
+/// the CA's rate limit refused the order ([`cooldown_from_error`] reads
+/// one), else the step the error names, the word the renew endpoint
+/// answers in `error.step` (the ACME and the AD CS step words), else
+/// [`RENEWAL_CONFIGURATION`] for a refusal of the request and
+/// [`RENEWAL_INTERNAL`] for the rest.
+pub(crate) fn renewal_error_class(err: &ApiError) -> String {
+    if cooldown_from_error(&err.to_string(), Utc::now()).is_some() {
+        return RENEWAL_RATE_LIMITED.to_string();
+    }
+    match err {
+        ApiError::Coded {
+            step: Some(step), ..
+        } => step.clone(),
+        ApiError::BadRequest(_) | ApiError::NotFound(_) | ApiError::Unprocessable(_) => {
+            RENEWAL_CONFIGURATION.to_string()
+        }
+        _ => RENEWAL_INTERNAL.to_string(),
+    }
+}
+
+/// Record the renewal attempt on `cert_id` that just ended, for the
+/// certificate views and the Overview. Best effort: a store failure is
+/// logged and never fails the renewal it describes.
+pub(crate) async fn record_renewal(
+    state: &AppState,
+    cert_id: &str,
+    outcome: RenewalOutcome,
+    error_class: Option<String>,
+) {
+    let renewal = CertificateRenewal {
+        certificate_id: cert_id.to_string(),
+        attempted_at: Utc::now(),
+        outcome,
+        error_class,
+    };
+    if let Err(err) = db_blocking(&state.store, move |store| {
+        store.record_certificate_renewal(&renewal)
+    })
+    .await
+    {
+        warn!(cert_id = %cert_id, error = %err, "certificate renewal: the attempt could not be recorded");
+    }
+}
+
+/// [`record_renewal`] of the outcome of an ACME order.
+async fn record_acme_renewal<T>(state: &AppState, cert_id: &str, ordered: &Result<T, ApiError>) {
+    match ordered {
+        Ok(_) => record_renewal(state, cert_id, RenewalOutcome::Renewed, None).await,
+        Err(err) => {
+            let class = renewal_error_class(err);
+            record_renewal(state, cert_id, RenewalOutcome::Failed, Some(class)).await;
+        }
     }
 }
 
@@ -448,7 +513,9 @@ pub(crate) async fn renewal_tick(state: &AppState, renewal_threshold_days: i64) 
         // In-place renewal : the leaf is written back onto the
         // same row (`Some(cert.id)`), so the id and every route
         // binding survive. No reassign, no delete, no orphan.
-        match renew_with_method(state, cert, &config, &all_domains, Some(&cert.id)).await {
+        let ordered = renew_with_method(state, cert, &config, &all_domains, Some(&cert.id)).await;
+        record_acme_renewal(state, &cert.id, &ordered).await;
+        match ordered {
             Ok(_) => {
                 state.renewals.clear_cooldown(&cert.id);
                 state.rotate_bot_hmac_on_cert_event().await;
@@ -657,6 +724,7 @@ pub(crate) async fn renew_certificate_as(
         Some(&cert.id),
     )
     .await;
+    record_acme_renewal(state, &cert.id, &ordered).await;
     if let Err(e) = ordered {
         // The CA's refusal is the CA's, whoever asked: recording it
         // here is what keeps the loop and the next token away from

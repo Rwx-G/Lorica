@@ -446,7 +446,13 @@ pub const ADCS_INTERNAL_FIELDS: &[&str] = &[
 /// an ACME certificate (`POST /automation/v1/certificates/{id}/renew`),
 /// but the renewal orders with the contact stored on the row, and the
 /// automation plane has no write that sets one.
-pub const DASHBOARD_ONLY_CERTIFICATE_FIELDS: &[&str] = &["san_ips", "acme_contact_email"];
+///
+/// The last renewal attempt the node recorded: what the dashboard's
+/// Overview and certificate pages show an operator. No token caller was
+/// designed around it, and a token's own renewal answers with its
+/// outcome.
+pub const DASHBOARD_ONLY_CERTIFICATE_FIELDS: &[&str] =
+    &["san_ips", "acme_contact_email", "last_renewal"];
 
 /// A certificate row as the automation plane may answer it: without
 /// [`ADCS_INTERNAL_FIELDS`] and [`DASHBOARD_ONLY_CERTIFICATE_FIELDS`].
@@ -614,6 +620,11 @@ mod tests {
                 adcs_template_oid: Some("1.3.6.1.4.1.311.21.7".to_string()),
                 adcs_request_id: Some("4711".to_string()),
             },
+            last_renewal: Some(crate::certificates::LastRenewal {
+                attempted_at: "2026-12-01T00:00:00Z".to_string(),
+                outcome: lorica_config::models::RenewalOutcome::Failed,
+                error_class: Some("rate_limited".to_string()),
+            }),
         };
         let mut row = serde_json::to_value(&full).expect("the view serialises");
         let serialised: std::collections::BTreeSet<String> = row

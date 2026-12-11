@@ -554,13 +554,32 @@ pub async fn provision_dns_manual_confirm(
     // Drive the pure ACME core: restore the account + order from the pending
     // credentials, signal readiness for the operator-published challenges,
     // and poll to issuance.
-    let issued = lorica_acme::finalize_manual_dns01(
+    // A renewal's attempt is recorded like the loop's: confirming is
+    // how a manual DNS-01 certificate is renewed.
+    let issued = match lorica_acme::finalize_manual_dns01(
         &pending.account_credentials_json,
         &pending.order_url,
         &pending.challenge_urls,
         domains,
     )
-    .await?;
+    .await
+    {
+        Ok(issued) => issued,
+        Err(err) => {
+            let err = ApiError::from(err);
+            if let Some(renewed) = pending.certificate_id.as_deref() {
+                let class = super::renewal_error_class(&err);
+                super::record_renewal(
+                    &state,
+                    renewed,
+                    lorica_config::models::RenewalOutcome::Failed,
+                    Some(class),
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
 
     // Store certificate in database, on the row it renews when there is
     // one (`update_certificate` keeps `created_at`). Manual mode cannot
@@ -593,6 +612,15 @@ pub async fn provision_dns_manual_confirm(
         crate::cert_export::export_after_release(settings, acls, cert).await;
     }
     super::after_certificate_issued(&state, &cert_id).await;
+    if is_renewal {
+        super::record_renewal(
+            &state,
+            &cert_id,
+            lorica_config::models::RenewalOutcome::Renewed,
+            None,
+        )
+        .await;
+    }
 
     // Only remove the pending challenge after successful provisioning
     state.pending_dns_challenges.remove(&body.domain);

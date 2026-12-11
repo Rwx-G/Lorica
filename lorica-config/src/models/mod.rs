@@ -70,7 +70,7 @@ pub use capture::{
 pub use cert_export_acl::{resolve as resolve_cert_export_acl, CertExportAcl};
 pub use certificate::{
     resolve_certificate_for_hostname, wildcard_patterns_an_operator_could_provision, Certificate,
-    CertificateSource, DnsProvider,
+    CertificateRenewal, CertificateSource, DnsProvider, RenewalOutcome,
 };
 pub use cluster::{ClusterIdentity, ClusterNode, JoinToken, NodeStatus, RevokedSerial, TokenState};
 pub use compression::{

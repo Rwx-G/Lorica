@@ -960,6 +960,24 @@ export interface CertificateResponse {
   /** The template OID observed in the issued certificate. */
   adcs_template_oid: string | null;
   adcs_request_id: string | null;
+  /**
+   * The last renewal attempt this node recorded, on the list and detail
+   * reads; absent when none is recorded. Never replicated: a follower
+   * shows none.
+   */
+  last_renewal?: CertificateLastRenewal;
+}
+
+/** A certificate's last renewal attempt. */
+export interface CertificateLastRenewal {
+  attempted_at: string;
+  /** `pending`: an AD CS request the authority holds; nothing was stored. */
+  outcome: 'renewed' | 'failed' | 'pending';
+  /**
+   * For `failed`, a closed word: `rate_limited`, the step `error.step`
+   * names, `configuration` or `internal`; `null` otherwise.
+   */
+  error_class: string | null;
 }
 
 export interface CertificateDetailResponse extends CertificateResponse {

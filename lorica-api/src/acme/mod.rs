@@ -64,12 +64,13 @@ pub use expiry::{
 };
 pub use fleet::FleetHttp01Solver;
 pub use http01::{provision_certificate, serve_challenge, AcmeProvisionRequest};
-pub(crate) use renewal::renew_certificate_as;
 #[cfg(test)]
 pub(crate) use renewal::renewal_tick;
+pub(crate) use renewal::{record_renewal, renew_certificate_as, renewal_error_class};
 pub use renewal::{
     renew_certificate, spawn_renewal_task, superseded_orphans, InFlightRenewal, RenewalBudget,
     RenewalLedger, ADCS_NOT_ON_AUTOMATION_PLANE, MIN_TOKEN_RENEWAL_INTERVAL_HOURS,
+    RENEWAL_CONFIGURATION, RENEWAL_INTERNAL, RENEWAL_RATE_LIMITED,
 };
 pub use store::{AcmeChallengeStore, CHALLENGE_TTL};
 pub use types::{PendingDnsChallenge, PendingDnsChallenges};

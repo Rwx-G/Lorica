@@ -112,6 +112,57 @@ impl CertificateSource {
     }
 }
 
+/// What a certificate's last renewal attempt came to.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::EnumIter,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RenewalOutcome {
+    /// A new leaf was stored on the certificate's row.
+    Renewed,
+    /// No new leaf; the current certificate stays in service.
+    Failed,
+    /// The AD CS authority holds the request for a certificate manager;
+    /// nothing was stored and the current certificate stays in service.
+    Pending,
+}
+
+impl RenewalOutcome {
+    /// The stored and serialised spelling.
+    pub fn as_str(&self) -> &'static str {
+        self.into()
+    }
+}
+
+/// The last renewal attempt of one certificate, as the node that renews
+/// it recorded it: the background loop and the manual renew paths, ACME
+/// and AD CS. Kept by that node only (`certificate_renewals`), never
+/// replicated: the row is written on every attempt, and only the node
+/// that issues can act on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateRenewal {
+    /// The certificate the attempt was for.
+    pub certificate_id: String,
+    /// When the attempt ended.
+    pub attempted_at: DateTime<Utc>,
+    /// What it came to.
+    pub outcome: RenewalOutcome,
+    /// For a failure, the closed word of what failed: the step the
+    /// renew endpoint names in `error.step`, or `rate_limited`,
+    /// `configuration` or `internal`. `None` otherwise.
+    pub error_class: Option<String>,
+}
+
 impl Certificate {
     /// The derived source: ACME when `is_acme`, AD CS when
     /// `adcs_authority_id` is set, manual otherwise. `is_acme` wins

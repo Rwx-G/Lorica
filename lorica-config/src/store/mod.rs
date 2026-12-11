@@ -35,6 +35,7 @@ pub use backends::BackendDelete;
 pub mod bot_stash;
 mod capture;
 mod cert_export_acls;
+mod certificate_renewals;
 mod certs;
 mod cluster_ca;
 mod cluster_identity;
@@ -213,6 +214,7 @@ const MIGRATIONS: &[Migration] = &[
     (80, migrate_subscribe_stream_observability_alerts),
     (81, migrate_route_compression_settings),
     (82, migrate_certificate_acme_contact),
+    (83, migrate_certificate_renewals),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -1974,6 +1976,24 @@ fn migrate_certificate_acme_contact(conn: &Connection) -> rusqlite::Result<()> {
         "certificates",
         "acme_contact_email",
         "TEXT DEFAULT NULL",
+    )
+}
+
+/// The last renewal attempt of each certificate: when, what it came to,
+/// and for a failure the closed word of what failed. A table of its own
+/// rather than columns on `certificates`: that row is replicated to
+/// every follower and compared for drift, while an attempt is the
+/// issuing node's own state, written on every attempt. A certificate's
+/// row goes with it when it is deleted, whichever binary deletes it.
+fn migrate_certificate_renewals(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS certificate_renewals (
+            certificate_id TEXT PRIMARY KEY
+                REFERENCES certificates(id) ON DELETE CASCADE,
+            attempted_at TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            error_class TEXT
+        );",
     )
 }
 
