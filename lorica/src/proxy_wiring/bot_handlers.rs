@@ -146,7 +146,6 @@ pub async fn handle_solve(
         return write_plain(session, 403, "wrong answer").await;
     }
     lorica_api::metrics::inc_bot_challenge(&entry.route_id, entry.mode.as_str(), "passed");
-    lorica_api::metrics::inc_bot_challenge_solved(&entry.route_id, entry.mode.as_str());
 
     // Success: mint verdict cookie bound to the stashed route_id
     // and IP prefix. Use the stashed cookie_ttl_s so a per-route
@@ -172,6 +171,7 @@ pub async fn handle_solve(
         }
     };
     let set_cookie = build_set_cookie_header(&cookie_value, entry.cookie_ttl_s);
+    lorica_api::metrics::inc_bot_challenge_solved(&entry.route_id, entry.mode.as_str());
 
     info!(
         route_id = %entry.route_id,
@@ -677,6 +677,160 @@ impl PendingEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use lorica_core::protocols::l4::stream::Stream as L4Stream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The wall clock in seconds: the stash expires entries on it,
+    /// whatever `now` the handlers are given.
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    /// An HTTP/1 session reading `request` over a loopback socket. The
+    /// client half is returned so the answer can be read from it.
+    async fn open_session(request: &str) -> (Session, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: bind");
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("test setup: connect");
+        let (server, _peer) = listener.accept().await.expect("test setup: accept");
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("test setup: write");
+        let mut session = Session::new_h1(Box::new(L4Stream::from(server)));
+        assert!(session
+            .downstream_session
+            .read_request()
+            .await
+            .expect("test setup: a request"));
+        (session, client)
+    }
+
+    /// The status line of the answer the handler wrote.
+    async fn status_line(client: &mut tokio::net::TcpStream) -> String {
+        let mut answer = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !answer.windows(2).any(|w| w == b"\r\n") {
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut chunk))
+                    .await
+                    .expect("an answer within 5 s")
+                    .expect("the answer reads");
+            assert!(read > 0, "the connection closed before a status line");
+            answer.extend_from_slice(&chunk[..read]);
+        }
+        let answer = String::from_utf8_lossy(&answer);
+        answer.lines().next().unwrap_or_default().to_string()
+    }
+
+    /// This process's `lorica_bot_challenge_solved_total` for one route,
+    /// over every mode. Each test uses its own route so parallel tests
+    /// do not see each other's increments.
+    fn solved_on(route_id: &str) -> u64 {
+        lorica_api::metrics::snapshot_per_worker_counters()
+            .into_iter()
+            .filter(|(name, labels, _)| {
+                name == "lorica_bot_challenge_solved_total"
+                    && labels
+                        .iter()
+                        .any(|(label, value)| label == "route_id" && value == route_id)
+            })
+            .map(|(_, _, value)| value)
+            .sum()
+    }
+
+    /// A verified answer the node cannot answer with a cookie (no secret
+    /// installed, 503) used to count as solved, since the counter was
+    /// bumped before the secret was read.
+    #[tokio::test]
+    async fn a_solve_counts_as_solved_only_once_its_verdict_cookie_is_signed() {
+        let route_id = "bot-handlers-test-solve";
+        let client_ip: std::net::IpAddr = "192.0.2.10".parse().expect("literal");
+        let engine = BotEngine::new();
+        let now = now();
+        for (secret, status, solved) in [(None, " 503 ", 0), (Some([7u8; 32]), " 302 ", 1)] {
+            let nonce = format!("nonce{}", status.trim());
+            let stashed = engine
+                .insert(
+                    nonce.clone(),
+                    PendingEntry {
+                        kind: Pending::Captcha {
+                            expected_text: "abcde".to_string(),
+                            png_bytes: Vec::new(),
+                        },
+                        mode: Mode::Captcha,
+                        route_id: route_id.to_string(),
+                        ip_prefix: IpPrefix::from_ip(client_ip),
+                        return_url: "/".to_string(),
+                        cookie_ttl_s: 60,
+                        expires_at: now + 60,
+                    },
+                    0,
+                    0,
+                )
+                .await;
+            assert_eq!(stashed, lorica_config::BotStashInsertOutcome::Inserted);
+            let body = format!("nonce={nonce}&answer=abcde");
+            let request = format!(
+                "POST {BOT_SOLVE_PATH} HTTP/1.1\r\nHost: example.com\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let before = solved_on(route_id);
+            let (mut session, mut client) = open_session(&request).await;
+
+            handle_solve(&mut session, &engine, secret.as_ref(), client_ip, now)
+                .await
+                .expect("the solve is answered");
+
+            let line = status_line(&mut client).await;
+            assert!(line.contains(status), "expected {status}: {line}");
+            assert_eq!(solved_on(route_id) - before, solved, "{line}");
+        }
+    }
+
+    /// The cookie-mode page issues its verdict in the same answer, so
+    /// serving it is the solve; the plain-text fallback issues none.
+    #[tokio::test]
+    async fn a_cookie_mode_page_counts_as_solved_when_it_issues_its_verdict() {
+        if lorica_challenge::secret::handle().is_none() {
+            lorica_challenge::secret::install(lorica_challenge::secret::generate());
+        }
+        let route_id = "bot-handlers-test-cookie";
+        let client_ip: std::net::IpAddr = "192.0.2.10".parse().expect("literal");
+        let cfg: BotProtectionConfig =
+            serde_json::from_value(serde_json::json!({ "mode": "cookie" }))
+                .expect("a cookie-mode config");
+        let engine = Arc::new(BotEngine::new());
+        for (prefers_html, status, solved) in [(false, " 403 ", 0), (true, " 200 ", 1)] {
+            let before = solved_on(route_id);
+            let (mut session, mut client) =
+                open_session("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+
+            serve_challenge(
+                &mut session,
+                &engine,
+                &cfg,
+                route_id,
+                client_ip,
+                "/",
+                prefers_html,
+                now(),
+                (0, 0),
+            )
+            .await
+            .expect("the challenge is answered");
+
+            let line = status_line(&mut client).await;
+            assert!(line.contains(status), "expected {status}: {line}");
+            assert_eq!(solved_on(route_id) - before, solved, "{line}");
+        }
+    }
 
     #[test]
     fn form_parser_handles_basic_pairs() {

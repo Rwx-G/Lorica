@@ -1390,9 +1390,10 @@ static BOT_CHALLENGE_SOLVED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     )
 });
 
-/// Count one solved bot-protection challenge. Called where a verdict
-/// cookie is minted for a challenge: the solve handler, and the
-/// cookie-mode page.
+/// Count one solved bot-protection challenge. Called once a verdict
+/// cookie has been signed for a challenge, by the solve handler and by
+/// the cookie-mode page: an answer that verified but met no installed
+/// secret, and so was answered 503 without a cookie, is not counted.
 pub fn inc_bot_challenge_solved(route_id: &str, mode: &str) {
     BOT_CHALLENGE_SOLVED_TOTAL
         .with_label_values(&[route_id, mode])
