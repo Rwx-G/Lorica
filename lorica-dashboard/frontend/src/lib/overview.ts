@@ -431,11 +431,8 @@ export function databaseAgeMs(database: GeoDatabaseFreshness, now: number): numb
  * refreshed.
  */
 export function blocklistStaleFor(blocklist: BlocklistStatus, uptimeSeconds: number | null, now: number): number | null {
-  // A status from before the interval was reported carries none, and no
-  // interval means no judgement rather than a guessed one.
-  const intervalS = blocklist.refresh_interval_s ?? null;
-  if (!blocklist.enabled || intervalS === null) return null;
-  const limit = BLOCKLIST_STALE_INTERVALS * intervalS * 1000;
+  if (!blocklist.enabled) return null;
+  const limit = BLOCKLIST_STALE_INTERVALS * blocklist.refresh_interval_s * 1000;
   const since = blocklist.last_refreshed_at
     ? now - Date.parse(blocklist.last_refreshed_at)
     : uptimeSeconds === null
