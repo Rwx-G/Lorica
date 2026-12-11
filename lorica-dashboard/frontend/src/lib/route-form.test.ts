@@ -2435,6 +2435,37 @@ describe('route drawer contract fixes (1.11.0 audit)', () => {
     expect(created.cors_max_age_s).toBeUndefined();
   });
 
+  describe('a path rule path', () => {
+    const rule = (path: string) => ({
+      path,
+      match_type: 'prefix',
+      backend_ids: [],
+      cache_enabled: null,
+      cache_ttl_s: null,
+      response_headers: '',
+      response_headers_remove: '',
+      rate_limit_rps: '',
+      rate_limit_burst: '',
+      redirect_to: '',
+      return_status: '',
+    });
+
+    it('is required, as the API requires it', () => {
+      for (const path of ['', '   ']) {
+        const result = validateRouteFormWithTab(form({ path_rules: [rule(path)] }));
+        expect(result.message, JSON.stringify(path)).toBe('Path rule #1 path: required');
+        expect(result.tab).toBe('routing');
+      }
+    });
+
+    it('is sent trimmed, as it was checked', () => {
+      const padded = form({ path_rules: [rule('  /api  ')] });
+      expect(validateRouteFormWithTab(padded).message).toBe('');
+      expect(formStateToCreateRequest(padded).path_rules?.[0].path).toBe('/api');
+      expect(formStateToUpdateRequest(padded).path_rules?.[0].path).toBe('/api');
+    });
+  });
+
   it('points a path-rule error at the Routing tab, which exists', () => {
     const rule = {
       path: '/api',

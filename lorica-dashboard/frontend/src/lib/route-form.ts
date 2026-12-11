@@ -984,7 +984,7 @@ function trafficSplitFormToRequest(
 function pathRuleFormToRequest(rules: PathRuleFormState[]): PathRuleRequest[] | undefined {
   if (rules.length === 0) return undefined;
   return rules.map((r) => {
-    const req: PathRuleRequest = { path: r.path };
+    const req: PathRuleRequest = { path: r.path.trim() };
     if (r.match_type) req.match_type = r.match_type;
     if (r.backend_ids.length > 0) req.backend_ids = r.backend_ids;
     if (r.cache_enabled != null) req.cache_enabled = r.cache_enabled;
@@ -1498,7 +1498,10 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     if (hrErr !== null) return r(`Header rule #${i + 1}: ${hrErr}`, 'routing');
   }
   for (let i = 0; i < form.path_rules.length; i++) {
-    const prPathErr = validateRoutePath(form.path_rules[i].path);
+    // Unlike a path prefix, a rule's path has no "clear": the API
+    // refuses an empty one.
+    const prPath = form.path_rules[i].path;
+    const prPathErr = prPath.trim() === '' ? 'required' : validateRoutePath(prPath);
     if (prPathErr !== null) return r(`Path rule #${i + 1} path: ${prPathErr}`, 'routing');
   }
   const aliasErr = validateHostnameAliasList(form.hostname_aliases);
