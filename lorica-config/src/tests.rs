@@ -2573,7 +2573,8 @@ backend_id = "also-nonexistent"
         crate::export::export_to_file(&store1, tmp.path()).expect("test setup: value present");
 
         let store2 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
-        crate::import::import_from_file(&store2, tmp.path()).expect("test setup: value present");
+        let content = std::fs::read_to_string(tmp.path()).expect("test setup: file reads");
+        import_to_store(&store2, &parse_toml(&content).expect("parses")).expect("imports");
 
         let routes = store2.list_routes().expect("test setup: routes listed");
         assert_eq!(routes.len(), 1);
@@ -3290,7 +3291,7 @@ cert_critical_days = 3
             "error message must mention the redacted state, got: {msg}"
         );
         assert!(
-            msg.contains("Slack") || msg.contains("webhook"),
+            msg.contains(NotificationChannel::Slack.as_str()),
             "error message must name the channel kind, got: {msg}"
         );
     }
@@ -3775,8 +3776,8 @@ cert_critical_days = 3
         assert!(err.contains("hostname contains a character"), "{err}");
 
         let twin = exported.replace("\"b.example.com\"", "\"A.example.com\"");
-        let err = import_to_store(&target, &parse_toml(&twin).expect("parses"))
-            .expect_err("two spellings of one name are one name")
+        let err = parse_toml(&twin)
+            .expect_err("two spellings of one name are one name, refused before any write")
             .to_string();
         assert!(err.contains("already used"), "{err}");
     }

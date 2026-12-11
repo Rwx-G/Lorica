@@ -55,9 +55,11 @@ impl ConfigStore {
     /// dropped are deleted, and nothing else is touched (see the module
     /// doc).
     ///
-    /// The names of every route are made canonical and checked unique
-    /// once all of them are written, so a file that swaps two hostnames
-    /// is accepted as a cleared store accepted it.
+    /// The names of every route are made canonical. They are not checked
+    /// unique here: the caller's validation held the file's routes to it
+    /// before any write (`import::validate_structure`), and those are the
+    /// only routes the store keeps, so a file that swaps two hostnames is
+    /// accepted as a cleared store accepted it.
     pub(crate) fn apply_import(&self, rows: &ImportRows<'_>) -> Result<()> {
         self.update_global_settings(rows.settings)?;
 
@@ -128,15 +130,6 @@ impl ConfigStore {
                 self.update_route_row(route)?;
             } else {
                 self.insert_route_row(route)?;
-            }
-        }
-        for route in &routes {
-            if let Some(claim) = self.hostname_claimed_elsewhere(
-                &route.id,
-                &route.hostname,
-                &route.hostname_aliases,
-            )? {
-                return Err(super::routes::claim_refusal(claim));
             }
         }
         self.conn.execute("DELETE FROM route_backends", [])?;
