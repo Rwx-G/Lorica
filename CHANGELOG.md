@@ -25,6 +25,7 @@ Author: Rwx-G
 
 ### Changed
 
+- **The route drawer reads every limit and default it shows from what the server enforces**, rendered from the Rust source and checked in CI, where they were typed into the dashboard. A path rule's cache TTL input now accepts 0, as the API always did, and a traffic split name is measured trimmed, as the API measures it.
 - **The dashboard receives every bound of the route rules.** The captcha alphabet length, the bypass entries per category and the traffic split name length are exported with the other route bounds, and a test refuses a new public route bound that is not.
 - **The Overview makes two fewer requests per 30 s refresh for every role.** It reads the certificate expiry counts and thresholds from the node status and the alert channels from their delivery record, and asks the SLA overviews for the last hour only, so the node no longer computes an unused 24 h summary per route and stream on each refresh. `GET /api/v1/sla/overview` and `GET /api/v1/sla/streams` take an optional `?window=1h|24h`; `GET /api/v1/status` answers `cert_warning_days` and `cert_critical_days`.
 - **The System page titles its in-flight request count "HTTP Requests In Flight"**, as the Overview does.
