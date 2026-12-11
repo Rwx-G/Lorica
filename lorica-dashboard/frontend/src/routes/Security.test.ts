@@ -458,10 +458,11 @@ describe('Security page, failures are said, never shown as success (G1)', () => 
 });
 
 describe('Security page, blocklist source (issue #74)', () => {
-  async function openBlocklist() {
+  /** Render the page on the blocklist tab, once the status naming `source` has landed. */
+  async function openBlocklist(source = DEFAULT_FEED) {
     render(Security);
     (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
-    await screen.findByLabelText('IP blocklist enabled');
+    await screen.findByRole('link', { name: source });
   }
 
   it('lets a super admin point the blocklist at another source and interval', async () => {
@@ -503,7 +504,7 @@ describe('Security page, blocklist source (issue #74)', () => {
     const update = vi
       .spyOn(api, 'updateSettings')
       .mockResolvedValue({ data: {} as GlobalSettingsResponse });
-    await openBlocklist();
+    await openBlocklist('https://mirror.example.com/v4.txt');
 
     const source = (await screen.findByLabelText('Source URL')) as HTMLInputElement;
     expect(source.value).toBe('https://mirror.example.com/v4.txt');
@@ -538,7 +539,7 @@ describe('Security page, blocklist source (issue #74)', () => {
     auth.set({ status: 'authenticated', username: 'ops', role: 'operator' });
     const schema = vi.mocked(api.getSettingsSchema);
     await openBlocklist();
-    expect(screen.getByText(DEFAULT_FEED)).toBeInTheDocument();
+    expect(screen.getByText('(default)')).toBeInTheDocument();
     expect(screen.queryByLabelText('Source URL')).toBeNull();
     expect(schema).not.toHaveBeenCalled();
   });

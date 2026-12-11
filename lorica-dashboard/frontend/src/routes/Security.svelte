@@ -50,14 +50,9 @@
   );
   let rules: WafRuleSummary[] = $state([]);
   let rulesEnabled = $state(0);
-  let blocklist: BlocklistStatus = $state({
-    enabled: false,
-    ip_count: 0,
-    source: '',
-    default_source: '',
-    refresh_interval_s: 0,
-    last_error: null,
-  });
+  // No source settings until the status lands, so the form's drafts
+  // read as untouched and the first load fills them.
+  let blocklist: BlocklistStatus = $state({ enabled: false, ip_count: 0, source: '', last_error: null });
   let blocklistLoading = $state(false);
   /** The source field: empty stands for the built-in feed. */
   let blocklistSourceDraft = $state('');
