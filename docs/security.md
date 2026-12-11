@@ -855,8 +855,8 @@ later blocklist setting stays out too (`docs/mcp.md`).
 ### Outbound requests and their User-Agent (v1.11.2)
 
 Every HTTP request the `lorica` binary makes on its own initiative
-carries `User-Agent: Lorica/<version>`, the product version of the
-build, so a forward proxy, a firewall or the remote server can tell
+carries `User-Agent: Lorica/<major>.<minor>` (`Lorica/1.11` on any
+1.11.x), so a forward proxy, a firewall or the remote server can tell
 this traffic apart and audit it (issue #74): the IP blocklist and
 GeoIP downloads, notifications (webhook, Slack), AD CS enrollment, OCSP,
 OIDC key sets, the ACME client and the DNS-01 provider APIs, the load
@@ -864,14 +864,23 @@ test and active probes, OTLP export over HTTP, and the HTTP health
 checks of backends. The value is `lorica::OUTBOUND_USER_AGENT`, built
 from the crate version at compile time and installed once at start in
 the shared client builder (`lorica_tls::http_client::set_user_agent`),
-which every outbound `reqwest` client starts from; `lorica-mcp` sends
-the same value to the automation listener.
+which every outbound `reqwest` client starts from. `lorica-mcp` names
+itself `lorica-mcp/<major>.<minor>` to the automation listener, so the
+audit tells its requests apart.
+
+The patch number is left out on purpose. RFC 9110 section 10.1.5 asks
+a user agent not to send needlessly fine-grained detail, and Lorica's
+security fixes ship in patch releases: `Lorica/1.11.1` would tell a
+third-party feed, a webhook receiver or anyone on the path exactly
+which advisories the node has not applied. The major and minor version
+still say which line, and so which behaviour, a request comes from.
 
 The ACME library (instant-acme) takes a hyper client rather than a
 `reqwest` one and writes its own `User-Agent` on every request it
-builds. The client Lorica hands it puts `Lorica/<version>` in front of
-that value on the way out (`lorica-acme`, `driver.rs`), so an ACME
-request reads `Lorica/<version> instant-acme/<version>`: a rule matching
+builds. The client Lorica hands it puts `Lorica/<major>.<minor>` in
+front of that value on the way out (`lorica-acme`, `driver.rs`), so an
+ACME request reads `Lorica/<major>.<minor> instant-acme/<version>`: a
+rule matching
 `Lorica/` matches it, and RFC 8555 section 6.1, which asks an ACME
 client to name its software and the HTTP client under it, is met. The
 instant-acme version is the one the library itself sends.
@@ -880,7 +889,7 @@ Two kinds of request keep another value:
 
 - a request made on a client's behalf, the forward-auth subrequest and
   a mirrored request, carries the client's own `User-Agent` when it sent
-  one, and `Lorica/<version>` only when it sent none;
+  one, and `Lorica/<major>.<minor>` only when it sent none;
 - OTLP over gRPC goes through tonic rather than the shared builder and
   sends the gRPC library's value.
 

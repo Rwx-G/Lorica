@@ -57,13 +57,23 @@ pub mod stream_report;
 pub use lorica_core::*;
 
 /// The `User-Agent` of every outbound HTTP request the `lorica` binary
-/// makes, and of its HTTP health checks: `Lorica/` and the product
-/// version, so a proxy or a firewall in front of the node can tell its
-/// traffic apart (issue #74). Installed by `main` through
-/// [`lorica_tls::http_client::set_user_agent`], which every client built
-/// from `lorica_tls::http_client` then sends; a mirrored or forward-auth
-/// request keeps the client's own when it carried one.
-pub const OUTBOUND_USER_AGENT: &str = concat!("Lorica/", env!("CARGO_PKG_VERSION"));
+/// makes, and of its HTTP health checks: `Lorica/` and the product's
+/// major and minor version, so a proxy or a firewall in front of the
+/// node can tell its traffic apart (issue #74). Installed by `main`
+/// through [`lorica_tls::http_client::set_user_agent`], which every
+/// client built from `lorica_tls::http_client` then sends; a mirrored or
+/// forward-auth request keeps the client's own when it carried one.
+///
+/// No patch number (RFC 9110 section 10.1.5 asks a user agent not to
+/// send needlessly fine-grained detail): security fixes ship in patch
+/// releases, so the patch number would tell every feed and every
+/// server the node talks to which advisories it has not applied.
+pub const OUTBOUND_USER_AGENT: &str = concat!(
+    "Lorica/",
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
 
 /// HTTP header objects that preserve http header cases
 pub mod http {
@@ -117,7 +127,8 @@ mod outbound_user_agent_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A client built from the shared builder, once the binary installed
-    /// the product's name, sends it with the version this build carries.
+    /// the product's name, sends it with the major and minor version this
+    /// build carries, and not the patch number.
     #[tokio::test]
     async fn an_outbound_request_names_the_product_and_its_version() {
         lorica_tls::http_client::set_user_agent(super::OUTBOUND_USER_AGENT);
@@ -149,11 +160,23 @@ mod outbound_user_agent_tests {
             .await
             .expect("request");
         let head = server.await.expect("server");
-        let expected = format!("user-agent: Lorica/{}", env!("CARGO_PKG_VERSION"));
+        let expected = format!(
+            "user-agent: Lorica/{}.{}",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR")
+        );
         assert!(
             head.lines()
                 .any(|line| line.eq_ignore_ascii_case(&expected)),
             "{head}"
+        );
+        assert!(
+            env!("CARGO_PKG_VERSION").starts_with(&expected["user-agent: Lorica/".len()..]),
+            "the value is the product version, cut after the minor"
+        );
+        assert!(
+            !head.contains(env!("CARGO_PKG_VERSION")),
+            "the patch number stays home: {head}"
         );
     }
 }

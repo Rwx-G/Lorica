@@ -82,9 +82,17 @@ const EXIT_PLANE_UNREACHABLE: u8 = 69;
 const EXIT_SESSION_FAILED: u8 = 74;
 
 fn main() -> ExitCode {
-    // The automation listener's audit tells this bridge's requests apart
-    // by it, as a proxy in front of the node does (issue #74).
-    lorica_tls::http_client::set_user_agent(concat!("Lorica/", env!("CARGO_PKG_VERSION")));
+    // Every client this bridge builds names the product as the `lorica`
+    // binary does (issue #74), with the value `lorica::OUTBOUND_USER_AGENT`
+    // has: this crate follows the product version, cut to major and
+    // minor. The client to the automation listener sets its own on top
+    // (`http.rs`), so the audit tells this bridge's requests apart.
+    lorica_tls::http_client::set_user_agent(concat!(
+        "Lorica/",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR")
+    ));
     let config = match ServerConfig::from_process() {
         Ok(config) => config,
         Err(refused) => {

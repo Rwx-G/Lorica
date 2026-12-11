@@ -138,7 +138,7 @@ fn policy_http_client(
 /// An ACME HTTP client whose every request names the product first, with
 /// the `User-Agent` the binary installed for all outbound traffic
 /// (`lorica_tls::http_client::user_agent`), so an egress proxy that lets
-/// `Lorica/<version>` through by name lets the CA through too.
+/// `Lorica/<major>.<minor>` through by name lets the CA through too.
 ///
 /// instant-acme writes its own product token (`instant-acme/<version>`)
 /// on each request it builds, past whatever client it is handed. It is
