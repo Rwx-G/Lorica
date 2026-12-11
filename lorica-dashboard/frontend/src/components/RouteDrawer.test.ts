@@ -1,4 +1,4 @@
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen, fireEvent, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { api, type RouteResponse, type RouteProtectionRecord, type GlobalSettingsResponse } from '../lib/api';
@@ -146,6 +146,23 @@ describe('RouteDrawer read-only view', () => {
   it('does not read the protection records for a read-only view', () => {
     drawer({ readOnly: true });
     expect(api.listRouteProtectionRecords).not.toHaveBeenCalled();
+  });
+});
+
+describe('RouteDrawer unsaved edits', () => {
+  it('asks before Cancel discards an edit, and closes at once without one', async () => {
+    const onclose = vi.fn();
+    drawer({ onclose });
+    const dialog = screen.getByRole('dialog', { name: 'Edit Route' });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(onclose).toHaveBeenCalledTimes(1);
+
+    await fireEvent.input(document.getElementById('hostname') as HTMLInputElement, { target: { value: 'other.example.com' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    const confirm = screen.getByRole('dialog', { name: 'Discard Unsaved Changes' });
+    expect(onclose).toHaveBeenCalledTimes(1);
+    await fireEvent.click(within(confirm).getByRole('button', { name: 'Discard' }));
+    expect(onclose).toHaveBeenCalledTimes(2);
   });
 });
 

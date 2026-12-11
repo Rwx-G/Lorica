@@ -29,7 +29,6 @@
   } from '../lib/stream-form';
   import { streamBadges } from '../lib/streams';
   import { showToast } from '../lib/toast';
-  import ConfirmDialog from './ConfirmDialog.svelte';
   import Drawer from './Drawer.svelte';
   import GeneralTab from './stream-tabs/GeneralTab.svelte';
   import BackendsTab from './stream-tabs/BackendsTab.svelte';
@@ -62,7 +61,6 @@
   let drawerEl: HTMLElement | undefined = $state();
   /** The draft as the drawer opened, to tell an edit from none. */
   let initialDraftJson = $state('');
-  let showUnsavedConfirm = $state(false);
 
   // A fresh draft each time the drawer opens or turns to another stream.
   $effect(() => {
@@ -73,21 +71,10 @@
       initialDraftJson = JSON.stringify(fresh);
       activeTab = 'general';
       refusal = null;
-      showUnsavedConfirm = false;
     });
   });
 
   const hasUnsavedChanges = $derived(open && initialDraftJson !== '' && JSON.stringify(draft) !== initialDraftJson);
-
-  // Escape, the backdrop and Cancel all come here: an edit is not lost
-  // to a stray key or click.
-  function handleClose() {
-    if (hasUnsavedChanges) {
-      showUnsavedConfirm = true;
-      return;
-    }
-    onclose();
-  }
 
   const creating = $derived(editing === null);
   const shape = $derived(shapeOf(draft));
@@ -150,7 +137,8 @@
     {risks}
     bind:activeTab={() => shownTab, (id) => { activeTab = id as StreamTab; }}
     bind:panel={drawerEl}
-    onclose={handleClose}
+    dirty={hasUnsavedChanges}
+    {onclose}
   >
     {#if shownTab === 'general'}
       <GeneralTab bind:draft {fields} protocol={shape.protocol} {creating} />
@@ -179,8 +167,8 @@
       {/if}
     {/snippet}
 
-    {#snippet actions()}
-      <button class="btn btn-cancel" onclick={handleClose}>{locked ? 'Close' : 'Cancel'}</button>
+    {#snippet actions(close: () => void)}
+      <button class="btn btn-cancel" onclick={close}>{locked ? 'Close' : 'Cancel'}</button>
       {#if !locked}
         <button class="btn btn-primary" disabled={submitting} onclick={() => void save()}>
           {submitting ? 'Saving...' : creating ? 'Create' : 'Update'}
@@ -188,17 +176,6 @@
       {/if}
     {/snippet}
   </Drawer>
-{/if}
-
-{#if showUnsavedConfirm}
-  <ConfirmDialog
-    title="Discard Unsaved Changes"
-    message="You have unsaved edits in this drawer. Closing now will lose them."
-    confirmLabel="Discard"
-    confirmStyle="danger"
-    onconfirm={() => { showUnsavedConfirm = false; onclose(); }}
-    oncancel={() => { showUnsavedConfirm = false; }}
-  />
 {/if}
 
 {#snippet streamBadgeList()}

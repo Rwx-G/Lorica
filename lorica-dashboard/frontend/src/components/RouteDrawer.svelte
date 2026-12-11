@@ -20,7 +20,6 @@
   import { managedEditHint } from '../lib/managed-by';
   import { geoipChipLabel, loadBalancingLabel } from '../lib/proxy-wording';
   import { readOnlyHint, revealField, type DrawerChip, type DrawerTab } from '../lib/drawer';
-  import ConfirmDialog from './ConfirmDialog.svelte';
   import Drawer from './Drawer.svelte';
   import GeneralTab from './route-tabs/GeneralTab.svelte';
   import RoutingTab from './route-tabs/RoutingTab.svelte';
@@ -151,7 +150,6 @@
     }
   });
 
-  // Track unsaved changes (derived - no side effects)
   let hasUnsavedChanges = $derived(open && initialFormJson ? JSON.stringify(form) !== initialFormJson : false);
 
   let modifiedFields: Set<string> = $derived(getModifiedFields(form));
@@ -315,23 +313,6 @@
     form.hostname ? `${form.hostname}${form.path_prefix !== '/' ? form.path_prefix : ''}` : '',
   );
 
-  // Confirmation modal for discarding unsaved changes. Replaces the
-  // previous `window.confirm` which broke theming and A11y.
-  let showUnsavedConfirm = $state(false);
-
-  function handleClose() {
-    if (hasUnsavedChanges) {
-      showUnsavedConfirm = true;
-      return;
-    }
-    onclose();
-  }
-
-  function confirmDiscardAndClose() {
-    showUnsavedConfirm = false;
-    onclose();
-  }
-
   async function handleSubmit() {
     if (lockedHint) {
       formError = lockedHint;
@@ -398,7 +379,8 @@
     bind:activeTab
     risks={riskyChanges}
     bind:panel={drawerEl}
-    onclose={handleClose}
+    dirty={hasUnsavedChanges}
+    {onclose}
   >
     {#if activeTab === 'general'}
       <GeneralTab bind:form={form} editing={!!editing} {importedFields} />
@@ -442,8 +424,8 @@
       {/if}
     {/snippet}
 
-    {#snippet actions()}
-      <button class="btn btn-cancel" onclick={handleClose}>{readOnly ? 'Close' : 'Cancel'}</button>
+    {#snippet actions(close: () => void)}
+      <button class="btn btn-cancel" onclick={close}>{readOnly ? 'Close' : 'Cancel'}</button>
       {#if !readOnly}
         <button
           class="btn btn-primary"
@@ -456,17 +438,6 @@
       {/if}
     {/snippet}
   </Drawer>
-{/if}
-
-{#if showUnsavedConfirm}
-  <ConfirmDialog
-    title="Discard Unsaved Changes"
-    message="You have unsaved edits in this drawer. Closing now will lose them."
-    confirmLabel="Discard"
-    confirmStyle="danger"
-    onconfirm={confirmDiscardAndClose}
-    oncancel={() => { showUnsavedConfirm = false; }}
-  />
 {/if}
 
 <style>

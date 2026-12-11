@@ -1,14 +1,16 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { DrawerChip, DrawerTab } from '../lib/drawer';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
 
   /**
    * The editor drawer docked to the right edge, shared by the route and
    * stream editors: header (title, live preview, chips), tab bar, body,
-   * error zone and footer. The owner keeps the form and decides what
-   * closing means: Escape, the backdrop and the close button all call
-   * `onclose`, which is where an unsaved-changes guard goes.
+   * error zone and footer. The owner keeps the form and says whether it
+   * holds unsaved edits (`dirty`); the drawer guards every way out but a
+   * save: Escape, the backdrop, the close button and the `close` it
+   * hands to `actions` ask before discarding, then call `onclose`.
    */
   interface Props {
     title: string;
@@ -27,11 +29,15 @@
     risks?: string[];
     /** The drawer's panel, for the owner to find a field in. */
     panel?: HTMLElement;
+    /** The form differs from what the drawer opened with: closing asks first. */
+    dirty?: boolean;
+    /** Closes the drawer, once a dirty form's edits were confirmed discarded. */
     onclose: () => void;
     children: Snippet;
     /** Notes above the footer buttons. */
     footerNotes?: Snippet;
-    actions: Snippet;
+    /** The footer buttons; `close` is the guarded close, for a Cancel button. */
+    actions: Snippet<[close: () => void]>;
   }
 
   let {
@@ -45,6 +51,7 @@
     activeTab = $bindable(),
     risks = [],
     panel = $bindable(),
+    dirty = false,
     onclose,
     children,
     footerNotes,
@@ -54,8 +61,19 @@
   const titleId = $props.id();
   const tabId = (id: string) => `${titleId}-tab-${id}`;
 
+  let confirmingDiscard = $state(false);
+
+  /** Every close but a save's: an edit is not lost to a stray key or click. */
+  function requestClose() {
+    if (dirty) {
+      confirmingDiscard = true;
+      return;
+    }
+    onclose();
+  }
+
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onclose();
+    if (e.key === 'Escape') requestClose();
   }
 
   // The tab bar is one tab stop; the arrows move along it (WAI-ARIA tabs).
@@ -76,7 +94,7 @@
 
 <div class="drawer-overlay" onkeydown={handleKeydown} role="dialog" aria-labelledby={titleId} aria-modal="true" tabindex="-1">
   <!-- Backdrop: separate DOM branch so clicks don't interfere with drawer buttons (Svelte 5 event delegation) -->
-  <div class="drawer-backdrop" role="presentation" onclick={onclose}></div>
+  <div class="drawer-backdrop" role="presentation" onclick={requestClose}></div>
   <div class="drawer" role="document" bind:this={panel}>
     <div class="drawer-header">
       <div class="drawer-header-left">
@@ -99,7 +117,7 @@
           </div>
         {/if}
       </div>
-      <button class="btn-icon" onclick={onclose} title="Close" aria-label="Close drawer">
+      <button class="btn-icon" onclick={requestClose} title="Close" aria-label="Close drawer">
         <Icon name="x" size={20} />
       </button>
     </div>
@@ -157,11 +175,22 @@
       {/if}
       {@render footerNotes?.()}
       <div class="drawer-footer-actions">
-        {@render actions()}
+        {@render actions(requestClose)}
       </div>
     </div>
   </div>
 </div>
+
+{#if confirmingDiscard}
+  <ConfirmDialog
+    title="Discard Unsaved Changes"
+    message="You have unsaved edits in this drawer. Closing now will lose them."
+    confirmLabel="Discard"
+    confirmStyle="danger"
+    onconfirm={() => { confirmingDiscard = false; onclose(); }}
+    oncancel={() => { confirmingDiscard = false; }}
+  />
+{/if}
 
 <style>
   .drawer-overlay {
