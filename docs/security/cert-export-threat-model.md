@@ -100,14 +100,14 @@ service user (and root) can write into the export dir.
 |-|-|
 | **Scenario** | Operator enables the export but leaves the default file mode `0o644` or weaker. A colocated unprivileged user reads `privkey.pem`. |
 | **Mitigation** | Default `cert_export_file_mode = 0o640` and `cert_export_dir_mode = 0o750`. Per-pattern ACL rows override the `chown` target of a certificate's own directory and files, so Ansible / HAProxy sidecars land in a dedicated Unix group without opening the dir. The shared export root never takes a pattern's owner: it is owned by the global `cert_export_owner_uid` / `cert_export_group_gid` and carries `cert_export_dir_mode`. When at least one pattern names a uid or gid other than the global ones, the root also gets search for "other" (`o+x`, never `o+r`), so that pattern's readers can reach their own directory by name without being able to list the root; each per-host directory keeps `cert_export_dir_mode`, so it is the per-host directory and the file mode that keep one pattern's readers out of another pattern's keys. Since v1.11.2: before it, the root took the owner and group of whichever certificate was exported last (with `CAP_CHOWN`). The dashboard surfaces a red warning banner at the top of the settings tab before the operator flips the enable toggle. |
-| **Residual risk** | Operator deliberately weakens the modes (e.g. `0o666`). This is out of scope - the feature documents the safe default and the banner warns. |
+| **Residual risk** | Operator deliberately weakens the modes (e.g. `0o666`). This is out of scope - the feature documents the safe default and the banner warns. A per-host directory someone else controls is T9. |
 
 ### T2 - Path traversal via ACL pattern or export dir (A2, A4)
 
 | | |
 |-|-|
 | **Scenario** | Operator or attacker submits `cert_export_dir = /etc/../tmp/..` or an ACL pattern of `../etc/passwd` hoping the exporter writes outside the configured zone. |
-| **Mitigation** | Backend `validate_pattern` + `validate_absolute_path` reject any `/..`, trailing `/..`, leading dot, `*`-in-the-middle wildcard, or non-DNS character BEFORE the value is stored. The hostname sanitiser in `lorica-api::cert_export::sanitize_hostname` falls back to the opaque cert id when the domain contains unsafe bytes, so even a malformed row in the `certificates` table (e.g. a bad manual import) cannot produce a disk path containing `..`. Matching front-end validators mirror both checks at blur time. |
+| **Mitigation** | Backend `validate_pattern` + `validate_absolute_path` reject any `/..`, trailing `/..`, leading dot, `*`-in-the-middle wildcard, or non-DNS character BEFORE the value is stored. A certificate's directory is named by `lorica-api::cert_export::export_dir_name`: the domain exactly as stored when it is a safe name (ASCII letters, digits, `-`, `_`, `.`, no leading dot, no `..`), `cert-<id>` for a wildcard or IPv6 domain, and nothing at all for any other domain, which is refused and logged, so even a malformed row in the `certificates` table (e.g. one stored by an older release) cannot produce a disk path containing `..`. Since v1.11.2 the domain is never stripped down to a name that fits: before, `victim.example!` was exported into `victim.example/`, another certificate's directory, under the ACL that matched `victim.example!`, and the upload, replacement, self-signed and import paths now refuse a domain outside the hostname charset (`lorica-config::validation::certificate`). A domain shaped like an id directory (`cert-` and one label) takes its own `cert-<id>`, so no domain can name another certificate's id directory. Matching front-end validators mirror both checks at blur time. |
 | **Residual risk** | None identified for the write path. Read-side traversal on `GET /api/v1/certificates/:id/download` is prevented by `sanitize_filename` which rejects any filename starting with `.` or containing `..`. |
 
 ### T3 - Race between concurrent renewals + external readers (A2, A4)
@@ -166,6 +166,14 @@ service user (and root) can write into the export dir.
 | **Mitigation** | `export_certificate` is call-at-the-end-of-issuance and its failure is never propagated to the ACME caller. Every call path (`certificates::create_certificate`, `certificates::generate_self_signed`, `acme::http01`, `acme::dns01`, `acme::dns01_manual`) swallows the error into a `tracing::warn!` line. ENOSPC is surfaced as a dedicated `ExportError::DiskFull` variant so an operator grepping the journal can distinguish "quota ran out" from "unknown I/O error". |
 | **Residual risk** | The in-DB certificate is still the source of truth; the disk copy can always be regenerated via `POST /cert-export/reapply` after clearing space. |
 
+### T9 - A per-host directory someone else controls (A5, A1)
+
+| | |
+|-|-|
+| **Scenario** | A per-host directory exists before Lorica exports into it and belongs to another account: a former reader whose pattern the operator moved to another uid, or any account with write access to the export root that created the name first, root included. Its owner keeps control of the directory's entries and attributes: it can give the directory a default ACL that the next staged key inherits, readable by whoever it names whatever `cert_export_file_mode` says, or swap the files the current reader consumes for a certificate and key of its own. Separately, the file mode used to be applied before the group change, so a staged key was readable by Lorica's own group between the two calls. |
+| **Mitigation** | Since v1.11.2 the exporter refuses a per-host directory owned by anyone but Lorica's process user or the uid the certificate's pattern names (falling back to `cert_export_owner_uid`): the certificate is not exported and the refusal names the owner. A staged file (created `0600`) and a new per-host directory (created `0700`) take their group first, while still owner-only, then their mode, then their owner. |
+| **Residual risk** | A directory left by a former reader must be removed or chowned by the operator before exports resume there; that is the intended outcome, since the former reader could otherwise keep reading the new key. |
+
 ## 6. Explicit non-goals
 
 - **No PKCS#12 output.** v1.5.0 ships PEM only. Operators who need
@@ -186,7 +194,7 @@ service user (and root) can write into the export dir.
   `rm -rf /var/lib/lorica/exported-certs/<host>` on the shell.
   The API endpoints `GET /api/v1/cert-export/orphans` and
   `DELETE /api/v1/cert-export/orphans/{name}` re-validate the name
-  through the hostname sanitiser + the live-cert set before any
+  through the export's directory-name rule + the live-cert set before any
   filesystem write, so a stale or racy click cannot blow away a
   directory that still corresponds to an issued cert.
 - **No mirror to remote storage.** v1.5.0 writes locally. S3 /

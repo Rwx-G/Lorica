@@ -3,7 +3,7 @@
 //! When `GlobalSettings.cert_export_enabled` is on, every time Lorica
 //! issues or renews a certificate (ACME HTTP-01 / DNS-01 or self-signed
 //! generation) the PEM payload is mirrored to
-//! `<cert_export_dir>/<sanitised-hostname>/{cert,chain,fullchain,privkey}.pem`
+//! `<cert_export_dir>/<domain>/{cert,chain,fullchain,privkey}.pem`
 //! so external tooling (Ansible, a HAProxy sidecar, a backup job) can
 //! read the live bundle straight off disk without hitting the HTTP API.
 //! A certificate issued by the AD CS authority is exported without its
@@ -17,13 +17,23 @@
 //! - **Atomic writes**: every file is staged with a `.tmp` suffix in
 //!   its own directory and `renameat`'d into place on success, so a
 //!   reader sees the old file or the new one, never a partial one.
+//! - **A directory name is never rewritten**: a certificate exports into
+//!   a directory named after its domain exactly, or, for a wildcard or
+//!   an IPv6 domain, after its id ([`export_dir_name`]); any other
+//!   domain is refused, never stripped down to a name another
+//!   certificate's directory carries.
 //! - **No symlink is ever followed**: a per-host directory belongs to
 //!   the uid its pattern names, so that uid can plant links in it.
 //!   The export root and each per-host directory are opened with
 //!   `O_NOFOLLOW` and refused when they are not real directories,
 //!   every file operation resolves relative to those descriptors, the
 //!   staging file is created with `O_EXCL | O_NOFOLLOW`, and modes and
-//!   owners are applied to open descriptors, never to paths.
+//!   owners are applied to open descriptors, never to paths. A per-host
+//!   directory owned by anyone but Lorica or the reader its pattern
+//!   names is refused.
+//! - **The configured group comes before the configured mode**: a file
+//!   or directory takes its group while still owner-only, so the mode
+//!   never grants read to Lorica's own group on the way.
 //! - **Fail-soft**: any error writing to the export directory emits a
 //!   `tracing::warn!` but never propagates up to the ACME renewal
 //!   handler. The cert is still in the DB; a missing disk copy is an
@@ -41,7 +51,7 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
@@ -52,6 +62,7 @@ use nix::unistd::{unlinkat, UnlinkatFlags};
 use lorica_config::models::{
     resolve_cert_export_acl, CertExportAcl, Certificate, CertificateSource, GlobalSettings,
 };
+use lorica_config::route_selection::is_ip_literal;
 
 /// The file a certificate's private key is exported to.
 const PRIVKEY_FILE: &str = "privkey.pem";
@@ -93,8 +104,8 @@ pub enum ExportError {
     /// ENOSPC was detected ; surfaced separately so the caller can
     /// alert.
     DiskFull(std::io::Error),
-    /// Hostname sanitiser rejected the cert's domain (wildcards /
-    /// path traversal / non-ASCII).
+    /// The certificate's domain (or, for a fallback name, its id)
+    /// cannot name a directory as it is written ([`export_dir_name`]).
     InvalidHostname(String),
 }
 
@@ -122,22 +133,80 @@ impl From<std::io::Error> for ExportError {
     }
 }
 
-/// Sanitize a hostname into a filesystem-safe directory name. Keeps
-/// only ASCII alphanumeric + `-` / `_` / `.`. Rejects leading dot /
-/// empty result / `..`. Wildcard domains drop the `*` and inherit the
-/// leading-dot rejection, so `*.example.com` returns `None` and the
-/// caller can fall back to a stable opaque id.
-fn sanitize_hostname(hostname: &str) -> Option<String> {
-    let mut out = String::with_capacity(hostname.len());
-    for c in hostname.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-            out.push(c);
+/// Whether `name` can be a directory under the export root exactly as
+/// written: ASCII alphanumerics, `-`, `_` and `.` only, not empty, no
+/// leading dot, no `..`. Nothing is ever stripped to make a name fit:
+/// two names reduced to the same one would share a directory under two
+/// different ACL matches.
+fn is_safe_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The prefix of the directories named after a certificate's id.
+const ID_DIR_PREFIX: &str = "cert-";
+
+/// The directory `cert` exports into: its domain as written, or
+/// `cert-<id>` for a domain that is valid but cannot name a directory
+/// (a wildcard, an IPv6 address) or that has the shape of a `cert-<id>`
+/// name itself (one label under the prefix), so no domain can take
+/// another certificate's id directory. The export ACL is matched on the
+/// domain, which is therefore the directory's own name whenever the
+/// domain names it.
+///
+/// # Errors
+///
+/// [`ExportError::InvalidHostname`] for any other domain, and for an id
+/// that is not a safe name (a follower's rows arrive in a replicated
+/// blob, so the id is whatever the control plane put there).
+fn export_dir_name(cert: &Certificate) -> Result<String, ExportError> {
+    let domain = cert.domain.as_str();
+    let takes_an_id_name = domain.starts_with(ID_DIR_PREFIX) && !domain.contains('.');
+    if is_safe_dir_name(domain) && !takes_an_id_name {
+        return Ok(domain.to_string());
+    }
+    if !(domain.starts_with("*.") || is_ip_literal(domain) || takes_an_id_name) {
+        return Err(ExportError::InvalidHostname(domain.to_string()));
+    }
+    let by_id = format!("{ID_DIR_PREFIX}{}", cert.id);
+    if is_safe_dir_name(&by_id) {
+        Ok(by_id)
+    } else {
+        Err(ExportError::InvalidHostname(cert.id.clone()))
+    }
+}
+
+/// The directory names the live `certs` may export into: the one
+/// [`export_dir_name`] gives, and each one's `cert-<id>`, so a domain
+/// that moves between the two forms never shows a live directory as an
+/// orphan.
+fn live_dir_names(certs: &[Certificate]) -> std::collections::HashSet<String> {
+    let mut live = std::collections::HashSet::with_capacity(certs.len() * 2);
+    for cert in certs {
+        if let Ok(name) = export_dir_name(cert) {
+            live.insert(name);
         }
+        live.insert(format!("{ID_DIR_PREFIX}{}", cert.id));
     }
-    if out.is_empty() || out.starts_with('.') || out.contains("..") {
-        return None;
+    live
+}
+
+/// `fchown` that reads `EPERM` as "not allowed here" (`Ok(false)`):
+/// without CAP_CHOWN, or under the shipped unit's seccomp rule for the
+/// chown family, the export goes on with the process's own owner.
+fn try_fchown(file: &File, uid: Option<u32>, gid: Option<u32>) -> std::io::Result<bool> {
+    if uid.is_none() && gid.is_none() {
+        return Ok(true);
     }
-    Some(out)
+    match fchown(file, uid, gid) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(Errno::EPERM as i32) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Apply Unix owner/group/mode to an open file or directory. On a
@@ -146,25 +215,22 @@ fn sanitize_hostname(hostname: &str) -> Option<String> {
 /// `PermissionsSkipped` rather than failing hard. Working on the
 /// descriptor rather than a path is what keeps a symlink swapped in
 /// after the open from redirecting the chmod or the chown.
+///
+/// The group goes first, while the entry is still owner-only (a staged
+/// file is created `0600`, a new directory `0700`): the mode applied
+/// before it granted read to Lorica's own group until the chown. The
+/// owner goes last, because without CAP_FOWNER only the owner may
+/// change the mode.
 fn apply_permissions(
     file: &File,
     uid: Option<u32>,
     gid: Option<u32>,
     mode: u32,
 ) -> std::io::Result<bool> {
-    // chmod first - it works without CAP_CHOWN.
+    let group_applied = try_fchown(file, None, gid)?;
     file.set_permissions(fs::Permissions::from_mode(mode))?;
-
-    // Without CAP_CHOWN, or under the shipped unit's seccomp rule for
-    // the chown family, fchown returns EPERM.
-    if uid.is_some() || gid.is_some() {
-        match fchown(file, uid, gid) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(Errno::EPERM as i32) => return Ok(false),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
+    let owner_applied = try_fchown(file, uid, None)?;
+    Ok(group_applied && owner_applied)
 }
 
 /// Apply permissions to `file`, recording a skipped chown in
@@ -238,6 +304,40 @@ fn open_host_dir(root: &File, name: &str, host_dir: &Path) -> Result<File, Expor
     )
     .map(File::from)
     .map_err(|e| refuse_unless_real_directory(host_dir, e.into()))
+}
+
+/// Whether a per-host directory owned by `owner` may be exported into:
+/// only when it is Lorica's own (`euid`, the creator of every directory
+/// it makes) or the reader's its pattern names (`reader_uid`, which the
+/// export chowns it to). Anyone else who owns it, a former reader after
+/// its pattern moved or an account that created the name first, keeps
+/// control of its entries and attributes: a default ACL it sets is
+/// inherited by the next key staged there, and it can swap the files
+/// the current reader consumes.
+fn host_dir_owner_accepted(owner: u32, euid: u32, reader_uid: Option<u32>) -> bool {
+    owner == euid || reader_uid == Some(owner)
+}
+
+/// Refuse the open per-host directory `host` unless
+/// [`host_dir_owner_accepted`].
+fn check_host_dir_owner(
+    host: &File,
+    host_dir: &Path,
+    reader_uid: Option<u32>,
+) -> Result<(), ExportError> {
+    let owner = host.metadata()?.uid();
+    let euid = nix::unistd::geteuid().as_raw();
+    if host_dir_owner_accepted(owner, euid, reader_uid) {
+        return Ok(());
+    }
+    Err(ExportError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "refusing to export into {}: it is owned by uid {owner}, neither Lorica's nor the \
+             reader's its pattern names; remove it, or chown it to one of them",
+            host_dir.display()
+        ),
+    )))
 }
 
 /// Stage `content` to `<name>.tmp` inside `dir`, give it its final mode
@@ -323,26 +423,12 @@ pub fn export_certificate(
     };
     let root = PathBuf::from(dir);
 
-    // Sanitise hostname for the subdirectory name. A malformed domain
-    // (wildcard, pure-unicode, path-traversal) falls back to the cert
-    // id, and the id goes through the SAME sanitiser.
-    //
-    // It used to be interpolated raw, on the reasoning that an id is
-    // always a server-generated UUID. That stopped being true when
-    // Story 9.5 made a follower export certificates whose rows arrived
-    // in a replicated blob: the id is then whatever the control plane
-    // put there. A domain crafted to fail the sanitiser plus an id
-    // carrying `..` gave a write outside the export root on every
-    // follower. Both halves are sanitised now, and the last resort is
-    // a constant.
-    let subdir_name = sanitize_hostname(&cert.domain)
-        .or_else(|| sanitize_hostname(&cert.id).map(|id| format!("cert-{id}")))
-        .unwrap_or_else(|| "cert-unnamed".to_string());
+    let subdir_name = export_dir_name(cert)?;
     let host_dir = root.join(&subdir_name);
-    // Belt to the sanitiser's braces, and the same containment check
+    // Belt to the name rule's braces, and the same containment check
     // the orphan-removal path already applies before it deletes. A
     // single path component cannot escape, so this only fires if the
-    // sanitiser is ever weakened.
+    // name rule is ever weakened.
     if host_dir.parent() != Some(root.as_path()) {
         return Err(ExportError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -384,6 +470,7 @@ pub fn export_certificate(
     fs::create_dir_all(&root)?;
     let root_dir = open_export_root(&root)?;
     let host = open_host_dir(&root_dir, &subdir_name, &host_dir)?;
+    check_host_dir_owner(&host, &host_dir, effective_uid)?;
 
     // The root is shared by every certificate, so it takes the global
     // owner and group only. Giving it the matched pattern's owner made
@@ -586,7 +673,7 @@ pub fn snapshot_export_inputs(
 #[derive(Debug, PartialEq, Eq)]
 pub struct OrphanDir {
     /// Name of the subdirectory under `cert_export_dir`. Already
-    /// filtered through `sanitize_hostname`, so it is safe to
+    /// held to `is_safe_dir_name`, so it is safe to
     /// surface in the dashboard and to feed back into
     /// [`delete_orphan`].
     pub name: String,
@@ -602,10 +689,9 @@ pub struct OrphanDir {
 /// Walk the export directory and list subdirectories whose name does
 /// not correspond to any live certificate.
 ///
-/// "Live" means either the cert's sanitised hostname OR the
-/// `cert-{id}` fallback used when the hostname sanitizer rejected
-/// the domain (wildcards / pure-unicode). Both forms are covered so
-/// a cert with a wildcard domain does not get flagged as an orphan.
+/// "Live" means either the directory a cert exports into or its
+/// `cert-{id}` form, both covered so a cert with a wildcard domain
+/// does not get flagged as an orphan.
 ///
 /// Returns an empty list when the feature is disabled, when
 /// `cert_export_dir` is unset, or when the directory does not
@@ -626,21 +712,7 @@ pub fn scan_orphans(
         return Ok(Vec::new());
     }
 
-    // Build the set of "legitimate" directory names that SHOULD be
-    // on disk: each live cert's sanitised hostname AND the
-    // `cert-{id}` fallback for certs whose hostname was
-    // unsanitisable (wildcards). A cert can only ever land under
-    // one of those two names, but we include both so toggling the
-    // hostname's valid/invalid shape (ACME DNS-01 wildcard issued
-    // later, operator edits, ...) never produces a false positive.
-    let mut live: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(certs.len() * 2);
-    for c in certs {
-        if let Some(name) = sanitize_hostname(&c.domain) {
-            live.insert(name);
-        }
-        live.insert(format!("cert-{}", c.id));
-    }
+    let live = live_dir_names(certs);
 
     let mut orphans = Vec::new();
     let read_dir = fs::read_dir(&root).map_err(ExportError::from)?;
@@ -669,29 +741,22 @@ pub fn scan_orphans(
             // alone - orphans are specifically per-hostname subdirs.
             continue;
         }
-        let raw_name = match entry.file_name().to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                // Non-UTF-8 entry. Cannot be something Lorica
-                // created (sanitize_hostname keeps ASCII only), so
-                // skip rather than report.
-                continue;
-            }
+        // A name Lorica could not have written (non-UTF-8, spaces,
+        // non-ASCII, a leading dot) is the operator's, never an orphan.
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .filter(|name| is_safe_dir_name(name))
+            .map(str::to_string)
+        else {
+            continue;
         };
-        // Re-sanitise : a directory name that would not survive the
-        // sanitiser cannot have been created by Lorica, so skip it.
-        // This also protects against operator-created dirs with
-        // weird names (spaces, non-ASCII).
-        let sanitised = match sanitize_hostname(&raw_name) {
-            Some(s) if s == raw_name => s,
-            _ => continue,
-        };
-        if live.contains(&sanitised) {
+        if live.contains(&name) {
             continue;
         }
         let (modified_at, size_bytes) = dir_metadata(&entry.path());
         orphans.push(OrphanDir {
-            name: sanitised,
+            name,
             modified_at,
             size_bytes,
         });
@@ -719,7 +784,7 @@ fn dir_metadata(path: &Path) -> (String, u64) {
 /// Delete an orphan subdirectory by name.
 ///
 /// Safety rules :
-/// - `name` is re-validated through `sanitize_hostname` to reject
+/// - `name` is re-validated through `is_safe_dir_name` to reject
 ///   path-traversal (`..`, `/`, empty, leading dot).
 /// - The candidate path must be a direct child of
 ///   `cert_export_dir` (no nested subdirs), verified via parent
@@ -748,29 +813,18 @@ pub fn delete_orphan(
     };
     let root = PathBuf::from(dir);
 
-    // 1. Name must survive the sanitiser unchanged. This rejects
-    //    `..`, `.`, empty, leading dot, slashes, and any character
-    //    outside `[A-Za-z0-9._-]`.
-    let sanitised =
-        sanitize_hostname(name).ok_or_else(|| ExportError::InvalidHostname(name.to_string()))?;
-    if sanitised != name {
+    // 1. This rejects `..`, `.`, empty, leading dot, slashes, and any
+    //    character outside `[A-Za-z0-9._-]`.
+    if !is_safe_dir_name(name) {
         return Err(ExportError::InvalidHostname(name.to_string()));
     }
 
     // 2. Verify this name is NOT a live cert directory (defense in
     //    depth : the scanner should never return a live name, but
     //    a race between scan and delete could.
-    let mut live: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(certs.len() * 2);
-    for c in certs {
-        if let Some(n) = sanitize_hostname(&c.domain) {
-            live.insert(n);
-        }
-        live.insert(format!("cert-{}", c.id));
-    }
-    if live.contains(&sanitised) {
+    if live_dir_names(certs).contains(name) {
         return Err(ExportError::BadConfig(format!(
-            "refusing to delete {sanitised:?} : a live certificate still maps to this directory"
+            "refusing to delete {name:?} : a live certificate still maps to this directory"
         )));
     }
 
@@ -785,11 +839,11 @@ pub fn delete_orphan(
     //        defense-in-depth check makes the invariant explicit
     //        and portable across stdlib versions.
     let canon_root = fs::canonicalize(&root).map_err(ExportError::from)?;
-    let target = canon_root.join(&sanitised);
+    let target = canon_root.join(name);
     match target.parent() {
         Some(p) if p == canon_root => {}
         _ => {
-            return Err(ExportError::InvalidHostname(sanitised));
+            return Err(ExportError::InvalidHostname(name.to_string()));
         }
     }
 
@@ -801,12 +855,12 @@ pub fn delete_orphan(
     match fs::symlink_metadata(&target) {
         Ok(md) if md.file_type().is_symlink() => {
             return Err(ExportError::InvalidHostname(format!(
-                "{sanitised}: refusing to delete a symlink"
+                "{name}: refusing to delete a symlink"
             )));
         }
         Ok(md) if !md.file_type().is_dir() => {
             return Err(ExportError::InvalidHostname(format!(
-                "{sanitised}: refusing to delete a non-directory entry"
+                "{name}: refusing to delete a non-directory entry"
             )));
         }
         Ok(_) => {}
@@ -823,7 +877,7 @@ pub fn delete_orphan(
     if let Ok(canon_target) = fs::canonicalize(&target) {
         if !canon_target.starts_with(&canon_root) {
             return Err(ExportError::InvalidHostname(format!(
-                "{sanitised}: resolved path escapes the export directory"
+                "{name}: resolved path escapes the export directory"
             )));
         }
     }
@@ -930,25 +984,66 @@ mod tests {
         }
     }
 
+    fn dir_name_of(id: &str, domain: &str) -> Result<String, String> {
+        export_dir_name(&cert_with_id(id, domain)).map_err(|e| e.to_string())
+    }
+
     #[test]
-    fn sanitize_hostname_keeps_normal_names() {
-        assert_eq!(
-            sanitize_hostname("grafana.mibu.fr").as_deref(),
-            Some("grafana.mibu.fr")
-        );
-        assert_eq!(
-            sanitize_hostname("my_host-01.example.com").as_deref(),
-            Some("my_host-01.example.com")
+    fn a_domain_names_its_directory_as_written() {
+        for domain in [
+            "grafana.mibu.fr",
+            "my_host-01.example.com",
+            "192.0.2.10",
+            "cert-manager.example.com",
+        ] {
+            assert_eq!(dir_name_of("id-1", domain).as_deref(), Ok(domain));
+        }
+    }
+
+    #[test]
+    fn a_wildcard_an_ipv6_address_or_an_id_shaped_domain_names_the_id_directory() {
+        for domain in ["*.example.com", "2001:db8::1", "[2001:db8::1]", "cert-id-2"] {
+            assert_eq!(
+                dir_name_of("id-1", domain).as_deref(),
+                Ok("cert-id-1"),
+                "{domain}"
+            );
+        }
+    }
+
+    /// A domain is never stripped to fit: `victim.example!` used to land
+    /// in `victim.example/` under the ACL matched on `victim.example!`.
+    #[test]
+    fn any_other_domain_is_refused_rather_than_rewritten() {
+        for domain in [
+            "victim.example!",
+            "victim example.com",
+            "*victim.example",
+            "../etc",
+            "..",
+            ".hidden",
+            "",
+            "caf\u{e9}.example",
+        ] {
+            assert!(dir_name_of("id-1", domain).is_err(), "{domain:?}");
+        }
+        assert!(
+            dir_name_of("../escape", "*.example.com").is_err(),
+            "an id that is not a safe name is refused too"
         );
     }
 
     #[test]
-    fn sanitize_hostname_rejects_wildcard_and_traversal() {
-        // `*` is stripped but the leading dot then fails the guard.
-        assert_eq!(sanitize_hostname("*.example.com"), None);
-        assert_eq!(sanitize_hostname(".."), None);
-        assert_eq!(sanitize_hostname("../etc"), None);
-        assert_eq!(sanitize_hostname(""), None);
+    fn a_host_directory_is_accepted_from_lorica_or_the_reader_only() {
+        let (euid, reader, stranger) = (998, 1001, 1002);
+        assert!(host_dir_owner_accepted(euid, euid, Some(reader)));
+        assert!(host_dir_owner_accepted(reader, euid, Some(reader)));
+        assert!(host_dir_owner_accepted(euid, euid, None));
+        assert!(!host_dir_owner_accepted(stranger, euid, Some(reader)));
+        assert!(
+            !host_dir_owner_accepted(0, euid, None),
+            "root's own directory"
+        );
     }
 
     #[test]
@@ -1300,7 +1395,7 @@ mod tests {
     }
 
     #[test]
-    fn export_falls_back_to_cert_id_when_hostname_unsafe() {
+    fn a_wildcard_certificate_exports_into_its_id_directory() {
         let tmp = tempfile::tempdir().expect("test setup");
         let settings = GlobalSettings {
             cert_export_enabled: true,
@@ -1308,8 +1403,7 @@ mod tests {
             ..GlobalSettings::default()
         };
         // Catchall ACL so the no-ACL-match skip does not short
-        // circuit before we reach the sanitise-hostname fallback
-        // path we want to exercise here.
+        // circuit before the directory name is chosen.
         let acls = vec![catchall_acl("acl-all")];
         let cert = dummy_cert(
             "*.example.com",
@@ -1471,7 +1565,7 @@ mod tests {
     fn scan_orphans_ignores_non_sanitisable_entries() {
         let tmp = tempfile::tempdir().expect("test setup");
         // An operator-created dir with spaces cannot have been
-        // created by Lorica (sanitizer keeps ASCII only), so the
+        // created by Lorica (its names are ASCII only), so the
         // scanner must leave it alone.
         fs::create_dir_all(tmp.path().join("operator notes")).unwrap();
         fs::create_dir_all(tmp.path().join(".hidden")).unwrap();
@@ -1522,14 +1616,13 @@ mod tests {
     fn delete_orphan_rejects_path_traversal() {
         let tmp = tempfile::tempdir().expect("test setup");
         let settings = settings_with_dir(tmp.path());
-        // `..` must be blocked by the sanitiser (empty result).
+        // `..` must be blocked by the name rule.
         let err = delete_orphan(&settings, &[], "..").expect_err("must reject traversal");
         assert!(matches!(err, ExportError::InvalidHostname(_)));
         // Slash must also be blocked.
         let err = delete_orphan(&settings, &[], "foo/../bar").expect_err("must reject slash");
         assert!(matches!(err, ExportError::InvalidHostname(_)));
-        // Absolute path starting with `/` strips down to `tmp` but the
-        // name does not round-trip through the sanitiser.
+        // An absolute path is not a single safe name either.
         let err = delete_orphan(&settings, &[], "/etc").expect_err("must reject absolute path");
         assert!(matches!(err, ExportError::InvalidHostname(_)));
     }
@@ -1593,7 +1686,7 @@ mod tests {
     fn delete_orphan_refuses_regular_file() {
         // An operator-created README or stray `.pem` file at the
         // root is not a directory and must not be removed by the
-        // orphan sweep even if its name survives the sanitiser.
+        // orphan sweep even though its name is a safe one.
         let tmp = tempfile::tempdir().expect("test setup");
         let file_path = tmp.path().join("notes.txt");
         fs::write(&file_path, b"hand-written notes").expect("write failed");
