@@ -19,6 +19,7 @@ import {
   WAF_BODY_SCAN_MAX_BYTES,
   WAF_BODY_SCAN_MIN_BYTES,
   WAF_BODY_SCAN_MIN_MB,
+  MAX_BODY_MB_MAX,
   TAB_FIELDS,
   numberInputText,
   protectionRecordsNaming,
@@ -51,9 +52,27 @@ import { COMPRESSION_ENCODINGS, DEFAULT_COMPRESSION_LEVEL } from './compression.
 import { formatByteLimit } from './format';
 import { HOST_SHAPE_VECTORS } from './ip-literal.generated';
 import {
+  BOT_COOKIE_TTL_MAX,
+  DNS_LABEL_MAX_LEN,
+  ERROR_PAGE_HTML_MAX_BYTES,
+  FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
+  FORWARD_AUTH_TIMEOUT_MS_MAX,
+  FORWARD_AUTH_TIMEOUT_MS_MIN,
+  FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX,
+  GROUP_NAME_MAX_LEN,
+  HEADER_NAME_MAX_LEN,
+  HEADER_VALUE_MAX_BYTES,
+  MIRROR_MAX_BODY_BYTES_MAX,
+  MIRROR_SAMPLE_PERCENT_DEFAULT,
+  MIRROR_TIMEOUT_MS_DEFAULT,
+  MIRROR_TIMEOUT_MS_MAX,
   MTLS_ALLOWED_ORGANIZATIONS_MAX,
   MTLS_CA_PEM_MAX_BYTES,
   MTLS_ORGANIZATION_MAX_LEN,
+  PATH_REWRITE_REPLACEMENT_MAX_LEN,
+  RESPONSE_REWRITE_MAX_BODY_CEILING,
+  ROUTE_FIELD_BOUNDS,
+  ROUTE_PATH_MAX_LEN,
 } from './route-bounds.generated';
 
 // ---------------------------------------------------------------------------
@@ -269,8 +288,11 @@ describe('validateRewriteReplacement', () => {
     expect(validateRewriteReplacement('/v2/$99', '')).toBeNull();
   });
 
-  it('enforces 2048-char replacement cap', () => {
-    expect(validateRewriteReplacement('a'.repeat(3000), '')).toMatch(/2048/);
+  it('enforces the replacement cap', () => {
+    expect(validateRewriteReplacement('a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN), '')).toBeNull();
+    expect(validateRewriteReplacement('a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN + 1), '')).toContain(
+      String(PATH_REWRITE_REPLACEMENT_MAX_LEN),
+    );
   });
 
   it('counts Rust capture groups and skips flag groups', () => {
@@ -307,8 +329,9 @@ describe('validateHttpHeaderName', () => {
     expect(validateHttpHeaderName('')).not.toBeNull();
   });
 
-  it('rejects names longer than 256 chars', () => {
-    expect(validateHttpHeaderName('a'.repeat(300))).toMatch(/256/);
+  it('rejects names past the length cap', () => {
+    expect(validateHttpHeaderName('a'.repeat(HEADER_NAME_MAX_LEN))).toBeNull();
+    expect(validateHttpHeaderName('a'.repeat(HEADER_NAME_MAX_LEN + 1))).toContain(String(HEADER_NAME_MAX_LEN));
   });
 });
 
@@ -327,8 +350,9 @@ describe('validateHttpHeaderValue', () => {
     expect(validateHttpHeaderValue('foo\0')).not.toBeNull();
   });
 
-  it('rejects values longer than 4096 chars', () => {
-    expect(validateHttpHeaderValue('a'.repeat(5000))).toMatch(/4096/);
+  it('rejects values past the byte cap', () => {
+    expect(validateHttpHeaderValue('a'.repeat(HEADER_VALUE_MAX_BYTES))).toBeNull();
+    expect(validateHttpHeaderValue('a'.repeat(HEADER_VALUE_MAX_BYTES + 1))).toContain(String(HEADER_VALUE_MAX_BYTES));
   });
 });
 
@@ -483,8 +507,9 @@ describe('validateRoutePath', () => {
     expect(validateRoutePath('/foo\x01bar')).toMatch(/control/);
   });
 
-  it('rejects paths longer than 1024', () => {
-    expect(validateRoutePath('/' + 'a'.repeat(1100))).toMatch(/1024/);
+  it('rejects paths past the length cap', () => {
+    expect(validateRoutePath('/' + 'a'.repeat(ROUTE_PATH_MAX_LEN - 1))).toBeNull();
+    expect(validateRoutePath('/' + 'a'.repeat(ROUTE_PATH_MAX_LEN))).toContain(String(ROUTE_PATH_MAX_LEN));
   });
 });
 
@@ -518,7 +543,8 @@ describe('validateHostnameAliasList', () => {
   });
 
   it('rejects too-long label', () => {
-    expect(validateHostnameAliasList('a'.repeat(64) + '.com')).toMatch(/63/);
+    expect(validateHostnameAliasList('a'.repeat(DNS_LABEL_MAX_LEN) + '.com')).toBeNull();
+    expect(validateHostnameAliasList('a'.repeat(DNS_LABEL_MAX_LEN + 1) + '.com')).toContain(String(DNS_LABEL_MAX_LEN));
   });
 });
 
@@ -551,7 +577,8 @@ describe('validateGroupName', () => {
   });
 
   it('rejects oversize', () => {
-    expect(validateGroupName('a'.repeat(100))).toMatch(/64/);
+    expect(validateGroupName('a'.repeat(GROUP_NAME_MAX_LEN))).toBeNull();
+    expect(validateGroupName('a'.repeat(GROUP_NAME_MAX_LEN + 1))).toContain(String(GROUP_NAME_MAX_LEN));
   });
 });
 
@@ -561,8 +588,11 @@ describe('validateErrorPageHtml', () => {
     expect(validateErrorPageHtml('<h1>oops</h1>')).toBeNull();
   });
 
-  it('rejects pages over 128 KiB', () => {
-    expect(validateErrorPageHtml('a'.repeat(128 * 1024 + 1))).toMatch(/128 KiB/);
+  it('rejects pages past the byte cap', () => {
+    expect(validateErrorPageHtml('a'.repeat(ERROR_PAGE_HTML_MAX_BYTES))).toBeNull();
+    expect(validateErrorPageHtml('a'.repeat(ERROR_PAGE_HTML_MAX_BYTES + 1))).toContain(
+      formatByteLimit(ERROR_PAGE_HTML_MAX_BYTES),
+    );
   });
 });
 
@@ -589,7 +619,9 @@ describe('validateRouteForm', () => {
 
   it('returns error for connect timeout out of range', () => {
     expect(validateRouteForm(makeForm({ connect_timeout_s: 0 }))).toContain('Connect timeout');
-    expect(validateRouteForm(makeForm({ connect_timeout_s: 3601 }))).toContain('Connect timeout');
+    expect(validateRouteForm(makeForm({ connect_timeout_s: ROUTE_FIELD_BOUNDS.connect_timeout_s.max + 1 }))).toContain(
+      'Connect timeout',
+    );
   });
 
   it('returns error for read timeout out of range', () => {
@@ -1373,7 +1405,9 @@ describe('forward_auth', () => {
     const form = fa({ forward_auth_address: 'http://authelia/verify', forward_auth_verdict_cache_ttl_ms: 15000 });
     expect(formStateToUpdateRequest(form).forward_auth?.verdict_cache_ttl_ms).toBe(15000);
     expect(validateRouteForm(form)).toBe('');
-    expect(validateRouteForm({ ...form, forward_auth_verdict_cache_ttl_ms: 60001 })).toContain('verdict cache');
+    expect(
+      validateRouteForm({ ...form, forward_auth_verdict_cache_ttl_ms: FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX + 1 }),
+    ).toContain('verdict cache');
   });
 
   it('validateRouteForm rejects non-absolute URL', () => {
@@ -1393,7 +1427,7 @@ describe('forward_auth', () => {
         forward_auth_timeout_ms: 0,
       }),
     );
-    expect(err).toMatch(/timeout must be 1..60000/);
+    expect(err).toContain(`timeout must be ${FORWARD_AUTH_TIMEOUT_MS_MIN}..${FORWARD_AUTH_TIMEOUT_MS_MAX}`);
   });
 
   it('validateRouteForm accepts valid config', () => {
@@ -1482,7 +1516,7 @@ describe('forward_auth', () => {
       updated_at: '2026-01-01T00:00:00Z',
     });
     expect(form.forward_auth_address).toBe('');
-    expect(form.forward_auth_timeout_ms).toBe(5000);
+    expect(form.forward_auth_timeout_ms).toBe(FORWARD_AUTH_TIMEOUT_MS_DEFAULT);
     expect(form.forward_auth_response_headers).toBe('');
   });
 });
@@ -1514,15 +1548,15 @@ describe('mirror', () => {
     });
   });
 
-  it('validateRouteForm rejects max_body_bytes over 128 MiB', () => {
+  it('validateRouteForm rejects max_body_bytes past the API ceiling', () => {
     expect(
       validateRouteForm(
         mf({
           mirror_backend_ids: ['b'],
-          mirror_max_body_bytes: 200 * 1048576,
+          mirror_max_body_bytes: MIRROR_MAX_BODY_BYTES_MAX + 1,
         }),
       ),
-    ).toMatch(/128 MiB/);
+    ).toContain(formatByteLimit(MIRROR_MAX_BODY_BYTES_MAX));
   });
 
   it('validateRouteForm accepts max_body_bytes = 0 (headers-only)', () => {
@@ -1555,7 +1589,7 @@ describe('mirror', () => {
           mirror_timeout_ms: 0,
         }),
       ),
-    ).toMatch(/timeout must be 1\.\.60000/);
+    ).toContain(`timeout must be 1..${MIRROR_TIMEOUT_MS_MAX}`);
   });
 
   it('validateRouteForm accepts valid config', () => {
@@ -1653,8 +1687,8 @@ describe('mirror', () => {
       updated_at: '2026-01-01T00:00:00Z',
     });
     expect(form.mirror_backend_ids).toEqual([]);
-    expect(form.mirror_sample_percent).toBe(100);
-    expect(form.mirror_timeout_ms).toBe(5000);
+    expect(form.mirror_sample_percent).toBe(MIRROR_SAMPLE_PERCENT_DEFAULT);
+    expect(form.mirror_timeout_ms).toBe(MIRROR_TIMEOUT_MS_DEFAULT);
   });
 });
 
@@ -1746,10 +1780,10 @@ describe('response_rewrite', () => {
           response_rewrite_rules: [
             { pattern: 'p', replacement: 'r', is_regex: false, max_replacements: '' },
           ],
-          response_rewrite_max_body_bytes: 200 * 1048576,
+          response_rewrite_max_body_bytes: RESPONSE_REWRITE_MAX_BODY_CEILING + 1,
         }),
       ),
-    ).toMatch(/134217728/);
+    ).toContain(String(RESPONSE_REWRITE_MAX_BODY_CEILING));
   });
 
   it('validateRouteForm accepts valid config', () => {
@@ -1810,8 +1844,8 @@ describe('mtls', () => {
 
   it('validateRouteForm rejects oversize PEM', () => {
     expect(
-      validateRouteForm(mt({ mtls_ca_cert_pem: DUMMY_PEM + 'x'.repeat(1_048_600) })),
-    ).toMatch(/1 MiB/);
+      validateRouteForm(mt({ mtls_ca_cert_pem: DUMMY_PEM + 'x'.repeat(MTLS_CA_PEM_MAX_BYTES) })),
+    ).toContain(formatByteLimit(MTLS_CA_PEM_MAX_BYTES));
   });
 
   it('validateRouteForm tolerates blank lines in the org list', () => {
@@ -2006,14 +2040,14 @@ describe('validateRouteFormWithTab', () => {
     expect(r.tab).toBeNull();
   });
 
-  it('still rejects cache_ttl_s past the 1-year cap', () => {
-    const r = validateRouteFormWithTab(base({ cache_ttl_s: 40_000_000 }));
+  it('still rejects cache_ttl_s past its cap', () => {
+    const r = validateRouteFormWithTab(base({ cache_ttl_s: ROUTE_FIELD_BOUNDS.cache_ttl_s.max + 1 }));
     expect(r.message).toMatch(/Cache TTL/);
     expect(r.tab).toBe('cache');
   });
 
   it('attributes timeout errors to the upstream tab', () => {
-    const r = validateRouteFormWithTab(base({ connect_timeout_s: 9999 }));
+    const r = validateRouteFormWithTab(base({ connect_timeout_s: ROUTE_FIELD_BOUNDS.connect_timeout_s.max + 1 }));
     expect(r.message).toMatch(/Connect timeout/);
     // Timeouts tab renamed to Upstream in the v1.4.0 UX refactor.
     expect(r.tab).toBe('upstream');
@@ -2080,18 +2114,19 @@ describe('route form bounds held to the API', () => {
   // (`validate_route_numeric_bounds` and the sub-resource builders).
   const cases: [string, Partial<RouteFormState>, boolean][] = [
     ['max body 0 = no limit', { max_body_mb: '0' }, true],
-    ['max body at the API ceiling', { max_body_mb: '131072' }, true],
-    ['max body past the API ceiling', { max_body_mb: '131073' }, false],
+    ['max body at the API ceiling', { max_body_mb: String(MAX_BODY_MB_MAX) }, true],
+    ['max body past the API ceiling', { max_body_mb: String(MAX_BODY_MB_MAX + 1) }, false],
     ['max body fraction, refused inline too', { max_body_mb: '0.5' }, false],
     ['max body negative', { max_body_mb: '-1' }, false],
     ['auto-ban 0 = disabled', { auto_ban_threshold: '0' }, true],
-    ['auto-ban at the ceiling', { auto_ban_threshold: '10000' }, true],
-    ['auto-ban past the ceiling', { auto_ban_threshold: '10001' }, false],
-    ['CORS max age at one day', { cors_max_age_s: '86400' }, true],
-    ['CORS max age past one day', { cors_max_age_s: '90000' }, false],
+    ['auto-ban at the ceiling', { auto_ban_threshold: String(ROUTE_FIELD_BOUNDS.auto_ban_threshold.max) }, true],
+    ['auto-ban past the ceiling', { auto_ban_threshold: String(ROUTE_FIELD_BOUNDS.auto_ban_threshold.max + 1) }, false],
+    ['CORS max age at the ceiling', { cors_max_age_s: String(ROUTE_FIELD_BOUNDS.cors_max_age_s.max) }, true],
+    ['CORS max age past the ceiling', { cors_max_age_s: String(ROUTE_FIELD_BOUNDS.cors_max_age_s.max + 1) }, false],
     ['CORS max age 0', { cors_max_age_s: '0' }, true],
     ['bot cookie TTL cleared', { bot_enabled: true, bot_cookie_ttl_s: null as unknown as number }, false],
-    ['bot cookie TTL past 7 days', { bot_enabled: true, bot_cookie_ttl_s: 604_801 }, false],
+    ['bot cookie TTL at the ceiling', { bot_enabled: true, bot_cookie_ttl_s: BOT_COOKIE_TTL_MAX }, true],
+    ['bot cookie TTL past the ceiling', { bot_enabled: true, bot_cookie_ttl_s: BOT_COOKIE_TTL_MAX + 1 }, false],
     ['bot cookie TTL cleared with bot protection off', { bot_enabled: false, bot_cookie_ttl_s: null as unknown as number }, true],
     ['bypass ASNs, prefixed and bare', { bot_enabled: true, bot_bypass_asns: 'AS15169, 13335' }, true],
     ['bypass ASN with a typo', { bot_enabled: true, bot_bypass_asns: 'AS15169, foo' }, false],

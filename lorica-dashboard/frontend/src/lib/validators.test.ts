@@ -161,7 +161,7 @@ describe('validateAbsolutePath', () => {
   });
 
   it('rejects a path too long', () => {
-    const long = '/' + 'a'.repeat(4096);
+    const long = '/' + 'a'.repeat(ABSOLUTE_PATH_MAX_LEN);
     expect(validateAbsolutePath(long)).toMatch(/too long/);
   });
 
@@ -279,14 +279,14 @@ describe('validateCertExportPattern', () => {
     expect(validateCertExportPattern('café.com')).toMatch(/ASCII/);
   });
 
-  it('rejects labels past 63 characters', () => {
-    const long = 'a'.repeat(64);
-    expect(validateCertExportPattern(`*.${long}.com`)).toMatch(/63/);
+  it('rejects labels past the DNS label cap, naming it', () => {
+    const long = 'a'.repeat(DNS_LABEL_MAX_LEN + 1);
+    expect(validateCertExportPattern(`*.${long}.com`)).toContain(String(DNS_LABEL_MAX_LEN));
   });
 
-  it('rejects patterns past 253 characters', () => {
-    const long = 'a'.repeat(254);
-    expect(validateCertExportPattern(long)).toMatch(/253/);
+  it('rejects patterns past the DNS name cap, naming it', () => {
+    const long = 'a'.repeat(DNS_NAME_MAX_LEN + 1);
+    expect(validateCertExportPattern(long)).toContain(String(DNS_NAME_MAX_LEN));
   });
 });
 
