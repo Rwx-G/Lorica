@@ -3,37 +3,91 @@
   import { navigate } from '../lib/router';
   import {
     api,
-    type StatusResponse,
-    type SystemResponse,
-    type WafStatsResponse,
-    type SlaSummary,
-    type CacheStatsResponse,
+    type ApiResponse,
+    type AutomationTokenResponse,
     type BanListResponse,
-    type WorkerStatus,
+    type BlocklistStatus,
+    type CacheStatsResponse,
+    type CaptureRuleResponse,
+    type CertificateResponse,
+    type LoadTestProgress,
+    type NotificationConfigResponse,
     type ProbeConfigResponse,
     type RouteResponse,
-    type BlocklistStatus,
+    type SlaSummary,
+    type StatusResponse,
+    type StreamBudgetView,
+    type StreamSlaSummary,
+    type StreamStatus,
+    type SystemResponse,
+    type WafStatsResponse,
+    type WorkerStatus,
   } from '../lib/api';
+  import { canReadFleet, canWriteRole, isSuperAdminRole } from '../lib/auth';
+  import { countByTier, type CertThresholds } from '../lib/cert-tiers';
+  import { clusterStatus, versionSkew, type DriftReport, type ReplicationStatus } from '../lib/cluster';
+  import { formatBytes } from '../lib/format';
+  import {
+    armedCaptures,
+    backendHealth,
+    certificateSources,
+    liveTokens,
+    needsAttention,
+    plural,
+    routeSlaHour,
+    streamSamples,
+    streamSlaHour,
+    summedStreamRates,
+    TOKEN_EXPIRY_NOTICE_DAYS,
+    type AlertHistoryEntry,
+    type StreamRateTotals,
+  } from '../lib/overview';
+  import { bindSummary, type CounterSample } from '../lib/streams';
+  import { usageTone } from '../lib/usage-tiers';
   import Card from '../components/Card.svelte';
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import { visibleInterval } from '../lib/visible-interval';
   import RefreshControl from '../components/RefreshControl.svelte';
   import Icon from '../components/Icon.svelte';
 
-  let status: StatusResponse | null = $state(null);
-  let system: SystemResponse | null = $state(null);
-  let wafStats: WafStatsResponse | null = $state(null);
-  let slaSummaries: SlaSummary[] = $state([]);
-  let cacheStats: CacheStatsResponse | null = $state(null);
-  let bans: BanListResponse | null = $state(null);
-  let workers: WorkerStatus[] = $state([]);
-  let probes: ProbeConfigResponse[] = $state([]);
+  let status = $state<StatusResponse | null>(null);
+  let system = $state<SystemResponse | null>(null);
+  let wafStats = $state<WafStatsResponse | null>(null);
+  let routeSla = $state<SlaSummary[] | null>(null);
+  let streamSla = $state<StreamSlaSummary[] | null>(null);
+  let cacheStats = $state<CacheStatsResponse | null>(null);
+  let bans = $state<BanListResponse | null>(null);
+  let workers = $state<WorkerStatus[] | null>(null);
+  let probes = $state<ProbeConfigResponse[] | null>(null);
+  let streams = $state<StreamStatus[] | null>(null);
+  let certificates = $state<CertificateResponse[] | null>(null);
+  let certThresholds = $state<CertThresholds | null>(null);
+  let notifications = $state<NotificationConfigResponse[] | null>(null);
+  let alerts = $state<AlertHistoryEntry[] | null>(null);
+  let loadTest = $state<LoadTestProgress | null>(null);
+  let blocklist = $state<BlocklistStatus | null>(null);
+  /** Operator and above. */
+  let streamBudget = $state<StreamBudgetView | null>(null);
+  /** Operator and above. */
+  let captures = $state<CaptureRuleResponse[] | null>(null);
+  /** Operator and above, control plane only. */
+  let drift = $state<DriftReport | null>(null);
+  /** Operator and above, control plane only. */
+  let replication = $state<ReplicationStatus | null>(null);
+  /** SuperAdmin. */
+  let tokens = $state<AutomationTokenResponse[] | null>(null);
   /** Read only while the getting-started guide is on screen, which is all that uses them. */
   let routes: RouteResponse[] = $state([]);
-  let blocklist: BlocklistStatus | null = $state(null);
+  let streamRates: StreamRateTotals = $state({ acceptedPerS: null, bytesPerS: null });
   let error = $state('');
   let loading = $state(true);
-  let lastRefresh: Date | null = $state(null);
+  let lastRefresh = $state<Date | null>(null);
+  let now = $state(Date.now());
+
+  // The previous reading of the stream counters, which are totals since
+  // the process started: the rates shown are the difference between it
+  // and the next one.
+  let previousSamples = new Map<string, CounterSample>();
 
   /**
    * The reads that failed on the last refresh, by what they feed. A card
@@ -48,6 +102,10 @@
   let helperDismissed = $state(localStorage.getItem(HELPER_KEY) === 'true');
   let helperClosing = $state(false);
   let expandedHelpers: Record<string, boolean> = $state({});
+
+  // The guide walks through creating configuration, which a Viewer
+  // cannot do and a follower receives from its control plane.
+  const guideVisible = $derived(!helperDismissed && $canWriteRole && $clusterStatus?.role !== 'follower');
 
   function dismissHelper() {
     helperClosing = true;
@@ -71,15 +129,15 @@
         done: status.backends_count > 0,
         label: 'Add a backend',
         summary: 'Your application server that Lorica will forward traffic to.',
-        detail: 'A backend is the actual server running your application (e.g. 10.0.0.5:8080). Lorica acts as a middleman between your users and your backends, forwarding requests and returning responses. You can add multiple backends per route for load balancing and failover.',
+        detail: 'A backend is the actual server running your application (e.g. 10.0.0.5:8080). Lorica acts as a middleman between your users and your backends, forwarding requests and returning responses. You can add multiple backends per route or stream for load balancing and failover.',
         route: '/backends',
       },
       {
         key: 'route',
-        done: status.routes_count > 0,
-        label: 'Create a route',
-        summary: 'Map a hostname to one or more backends.',
-        detail: 'A route tells Lorica: "when someone visits app.example.com, send them to backend 10.0.0.5:8080". You define the hostname, path prefix, and which backends should receive traffic. Routes support load balancing strategies (round-robin, peak EWMA, consistent hash) and health-aware failover.',
+        done: status.routes_count > 0 || (streams?.length ?? 0) > 0,
+        label: 'Create a route or a stream',
+        summary: 'Map a hostname, or a TCP or UDP port, to one or more backends.',
+        detail: 'A route tells Lorica: "when someone visits app.example.com, send them to backend 10.0.0.5:8080". You define the hostname, path prefix, and which backends should receive traffic. A stream does the same for any TCP or UDP protocol on a port, without reading HTTP: a database, a message broker, DNS. Both support load balancing and health-aware failover.',
         route: '/routes',
       },
       {
@@ -87,7 +145,7 @@
         done: status.certificates_count > 0,
         label: 'Set up TLS certificates',
         summary: 'Enable HTTPS for your routes.',
-        detail: 'TLS certificates encrypt traffic between your users and Lorica (HTTPS). You can upload your own certificates, generate self-signed ones for testing, or provision free Let\'s Encrypt certificates automatically via HTTP-01 or DNS-01 challenges. Assign a certificate to a route to enable HTTPS.',
+        detail: 'TLS certificates encrypt traffic between your users and Lorica (HTTPS). You can upload your own certificates, generate self-signed ones for testing, provision them over ACME (Let\'s Encrypt or another ACME authority, through HTTP-01 or DNS-01 challenges), or issue them from an Active Directory Certificate Services authority. ACME and AD CS certificates renew themselves. Assign a certificate to a route to enable HTTPS.',
         route: '/certificates',
       },
       {
@@ -119,20 +177,20 @@
         done: true,
         label: 'Monitor access logs',
         summary: 'Watch real-time traffic flowing through Lorica.',
-        detail: 'The Logs page shows live access logs streamed via WebSocket. Each entry shows the client IP, method, path, status code, latency, and which route/backend handled the request. Use filters to find specific requests. In worker mode, logs are forwarded from all workers to the supervisor in real-time.',
+        detail: 'The Logs page shows live access logs streamed via WebSocket. Each entry shows the client IP, method, path, status code, latency, and which route/backend handled the request. Use filters to find specific requests. Its stream table lists each stream connection or UDP session as it ends: client, backend, bytes each way and why it ended. In worker mode, logs are forwarded from all workers to the supervisor in real-time.',
         route: '/logs',
       },
       {
         key: 'sla',
         done: true,
         label: 'Track SLA and performance',
-        summary: 'Monitor uptime, latency, and error rates per route.',
-        detail: 'SLA monitoring collects metrics from real traffic: success rate, average/p50/p95/p99 latency, and total requests. Data is aggregated in 1-minute buckets with rolling windows (1h, 24h, 7d, 30d). Set a target SLA per route and get alerted when it drops below. Export data as CSV or JSON.',
+        summary: 'Monitor uptime, latency, and error rates per route and stream.',
+        detail: 'SLA monitoring collects metrics from real traffic: success rate, average/p50/p95/p99 latency, and total requests per route, judged connections per stream. Data is aggregated in 1-minute buckets with rolling windows (1h, 24h, 7d, 30d). Set a target SLA per route or stream and get alerted when it drops below. Export data as CSV or JSON.',
         route: '/sla',
       },
       {
         key: 'probes',
-        done: probes.length > 0,
+        done: (probes?.length ?? 0) > 0,
         label: 'Set up active probes',
         summary: 'Synthetic health checks independent of real traffic.',
         detail: 'Active probes send HTTP requests to your backends at regular intervals (e.g. every 30s). Unlike passive SLA which only measures real user traffic, probes detect problems before users are affected - useful for low-traffic routes or scheduled maintenance windows.',
@@ -143,7 +201,7 @@
         done: true,
         label: 'Review system settings',
         summary: 'Workers, notifications, global limits, and more.',
-        detail: 'The Settings page lets you configure notification channels (email, webhook) for alerts like backend down or certificate expiring. Global settings include max connections and flood defense threshold. The System page shows worker health, CPU/memory, and process metrics.',
+        detail: 'The Settings page lets you configure the notification channels that receive alerts such as a backend down, a certificate expiring or a stream failing to bind. Global settings include max connections and flood defense threshold. The System page shows worker health, CPU/memory, and process metrics.',
         route: '/settings',
       },
     ];
@@ -156,35 +214,35 @@
   }
 
   const sectionHelpers: Record<string, HelperTip> = {
-    system: {
-      key: 'system',
-      title: 'System',
-      description: 'Real-time health of the Lorica process: uptime, active proxy connections, CPU and memory usage. In worker mode, each worker handles traffic independently for better performance on multi-core servers.',
+    traffic: {
+      key: 'traffic',
+      title: 'Traffic',
+      description: 'What this node serves right now and over the last hour. HTTP requests in flight are the ones being forwarded to a backend at this moment. Stream rates are measured between two refreshes of this page. The SLA counts real traffic: the share of requests (routes) and judged connections (streams) that succeeded, against each one\'s target.',
     },
-    routes: {
-      key: 'routes',
-      title: 'Routes & Backends',
-      description: 'Routes map incoming hostnames to backend servers. Backends are your application servers (IP:port). Health checks monitor backend availability - degraded means slow (>2s), down means unreachable. Lorica automatically excludes unhealthy backends from rotation.',
+    inventory: {
+      key: 'inventory',
+      title: 'Routes, streams and backends',
+      description: 'Routes map hostnames to backends; streams map TCP and UDP ports to backends. A backend is healthy, degraded (slow), down (unreachable) or unknown: not checked yet, or never checked actively (a backend only UDP streams use). Lorica takes unhealthy backends out of rotation.',
     },
     certificates: {
       key: 'certificates',
       title: 'Certificates',
-      description: 'TLS certificates for HTTPS. "Expiring Soon" warns you before certificates expire so you can renew them. Lorica supports automatic renewal via Let\'s Encrypt ACME protocol (HTTP-01 and DNS-01 challenges).',
+      description: 'TLS certificates, by where they come from. The expiry tiers follow the warning and critical thresholds of the settings, the ones the expiry alert uses. ACME and AD CS certificates renew themselves; an uploaded one is renewed by hand.',
     },
     security: {
       key: 'security',
       title: 'Security',
       description: 'WAF events show detected or blocked attacks. Active bans are IPs temporarily blocked by the auto-ban system (triggered when an IP exceeds the rate limit threshold repeatedly). You can configure per-route rate limiting, IP allowlists/denylists, and an IPv4 blocklist of known malicious IPs.',
     },
-    performance: {
-      key: 'performance',
-      title: 'Performance',
-      description: 'SLA monitoring tracks request success rate and latency from real traffic (passive) or synthetic probes (active). Cache hit rate shows how often Lorica serves responses from its built-in HTTP cache instead of hitting your backends. Higher is better - configure caching per route.',
+    fleet: {
+      key: 'fleet',
+      title: 'Fleet',
+      description: 'The cluster this node belongs to. A control plane replicates its configuration to every follower; a follower serves what it last applied and receives changes while it is connected.',
     },
-    monitoring: {
-      key: 'monitoring',
-      title: 'Monitoring',
-      description: 'Active probes are synthetic health checks that Lorica sends to your backends at regular intervals, independent of real traffic. Useful to detect issues before users are affected. Workers show the process isolation status in multi-worker mode.',
+    operations: {
+      key: 'operations',
+      title: 'Operations',
+      description: 'The machinery around the traffic: worker processes, active probes, the channels alerts are sent to, and, for the roles that hold them, traffic captures and automation tokens.',
     },
   };
 
@@ -197,110 +255,163 @@
     return `${m}m`;
   }
 
+  const attention = $derived(
+    needsAttention({
+      now,
+      status,
+      system,
+      workers,
+      routeSla,
+      streamSla,
+      streams,
+      certificates,
+      certThresholds,
+      cluster: $clusterStatus,
+      drift,
+      replication,
+      probes,
+      notifications,
+      alerts,
+      captures,
+      loadTest,
+      tokens,
+      streamBudget,
+    }),
+  );
 
-  function cpuColor(pct: number): 'default' | 'green' | 'orange' | 'red' {
-    if (pct >= 90) return 'red';
-    if (pct >= 70) return 'orange';
-    return 'green';
-  }
+  const routeHour = $derived(routeSla ? routeSlaHour(routeSla) : null);
+  const streamHour = $derived(streamSla ? streamSlaHour(streamSla) : null);
+  const health = $derived(status ? backendHealth(status) : null);
+  const hasStreams = $derived((streams?.length ?? 0) > 0);
+  const streamsBound = $derived((streams ?? []).filter((s) => bindSummary(s)?.state === 'bound').length);
+  const streamsFailed = $derived((streams ?? []).some((s) => bindSummary(s)?.state === 'failed'));
+  const streamActive = $derived((streams ?? []).reduce((sum, s) => sum + (s.counters?.active ?? 0), 0));
+  const certTiers = $derived(certificates && certThresholds ? countByTier(certificates, certThresholds, now) : null);
+  const workersUnhealthy = $derived((workers ?? []).filter((w) => !w.healthy).length);
+  const probesEnabled = $derived((probes ?? []).filter((p) => p.enabled).length);
+  const probesRunning = $derived((probes ?? []).filter((p) => p.running).length);
+  const channelsEnabled = $derived((notifications ?? []).filter((n) => n.enabled).length);
+  const capturesArmed = $derived(captures ? armedCaptures(captures, now).length : 0);
+  const tokensLive = $derived(tokens ? liveTokens(tokens, now) : []);
+  const tokensExpiring = $derived(
+    tokensLive.filter((t) => Date.parse(t.expires_at) - now <= TOKEN_EXPIRY_NOTICE_DAYS * 86_400_000).length,
+  );
+  const fleetNodes = $derived(($clusterStatus?.fleet ?? []).filter((n) => n.status === 'active'));
+  const fleetSkewed = $derived(fleetNodes.filter((n) => versionSkew(n.version, $clusterStatus?.build_version)).length);
 
-  function memColor(pct: number): 'default' | 'green' | 'orange' | 'red' {
-    if (pct >= 90) return 'red';
-    if (pct >= 80) return 'orange';
-    return 'default';
-  }
-
-  // The last hour over every route, each request weighing the same: a
-  // mean of per-route percentages would let a route that served ten
-  // requests weigh as much as one that served a million.
-  const hourly = $derived(slaSummaries.filter(s => s.window === '1h' && s.total_requests > 0));
-
-  let avgSla = $derived.by(() => {
-    if (hourly.length === 0) return null;
-    const total = hourly.reduce((sum, s) => sum + s.total_requests, 0);
-    const successful = hourly.reduce((sum, s) => sum + s.successful_requests, 0);
-    return (successful / total) * 100;
-  });
-
-  let avgLatency = $derived.by(() => {
-    if (hourly.length === 0) return null;
-    const total = hourly.reduce((sum, s) => sum + s.total_requests, 0);
-    return hourly.reduce((sum, s) => sum + s.avg_latency_ms * s.total_requests, 0) / total;
-  });
-
-  let slaBreaches = $derived.by(() => {
-    return slaSummaries.filter(s => s.window === '1h' && !s.meets_target && s.total_requests > 0).length;
-  });
-
-  let totalRequests1h = $derived.by(() => {
-    return slaSummaries
-      .filter(s => s.window === '1h')
-      .reduce((sum, s) => sum + s.total_requests, 0);
-  });
-
-  let workersHealthy = $derived(workers.filter(w => w.healthy).length);
-  let workersUnhealthy = $derived(workers.filter(w => !w.healthy).length);
-  let probesEnabled = $derived(probes.filter(p => p.enabled).length);
-
-  let wafTopCategory = $derived.by(() => {
+  const wafTopCategory = $derived.by(() => {
     if (!wafStats || wafStats.by_category_1h.length === 0) return null;
-    const sorted = [...wafStats.by_category_1h].sort((a, b) => b.count - a.count);
-    return sorted[0];
+    return [...wafStats.by_category_1h].sort((a, b) => b.count - a.count)[0];
   });
+
+  const bansByReason = $derived.by(() => {
+    const counts: Record<string, number> = {};
+    for (const ban of bans?.bans ?? []) counts[ban.reason] = (counts[ban.reason] ?? 0) + 1;
+    return Object.entries(counts).map(([reason, count]) => `${reason}: ${count}`).join(', ');
+  });
+
+  /** The worse of the two disks, the one the header line shows. */
+  const disk = $derived.by(() => {
+    const disks = [system?.host.disk_root, system?.host.disk_data].filter((d) => d != null);
+    return disks.length === 0 ? null : disks.reduce((worst, d) => (d.usage_percent > worst.usage_percent ? d : worst));
+  });
+
+  function detailOf(parts: [number, string][]): string {
+    return parts.filter(([count]) => count > 0).map(([count, label]) => `${count} ${label}`).join(', ');
+  }
+
+  function percent(value: number | null): string {
+    return value === null ? 'no traffic' : `${value.toFixed(2)}%`;
+  }
 
   /** Whether the read feeding `what` failed on the last refresh. */
   function failed(what: string): boolean {
     return what in failedReads;
   }
 
+  /** A read only this role may make, or none. */
+  const NOT_READ: Promise<null> = Promise.resolve(null);
+
+  async function settle<T extends Record<string, Promise<unknown>>>(reads: T): Promise<{ [K in keyof T]: Awaited<T[K]> }> {
+    const entries = await Promise.all(Object.entries(reads).map(async ([key, read]) => [key, await read] as const));
+    return Object.fromEntries(entries) as { [K in keyof T]: Awaited<T[K]> };
+  }
+
   async function fetchAll() {
     try {
-      const guide = !helperDismissed;
-      const [statusRes, systemRes, wafRes, slaRes, cacheRes, bansRes, workersRes, probesRes, routesRes, blocklistRes] =
-        await Promise.all([
-          api.getStatus(),
-          api.getSystem(),
-          api.getWafStats(),
-          api.getSlaOverview(),
-          api.getCacheStats(),
-          api.listBans(),
-          api.getWorkers(),
-          api.listProbes(),
-          guide ? api.listRoutes() : Promise.resolve({ data: undefined }),
-          guide ? api.getBlocklistStatus() : Promise.resolve({ data: undefined }),
-        ]);
+      const operator = $canWriteRole;
+      const r = await settle({
+        status: api.getStatus(),
+        system: api.getSystem(),
+        waf: api.getWafStats(),
+        routeSla: api.getSlaOverview(),
+        streamSla: api.getStreamSlaOverview(),
+        cache: api.getCacheStats(),
+        bans: api.listBans(),
+        workers: api.getWorkers(),
+        probes: api.listProbes(),
+        streams: api.getStreamStatus(),
+        certificates: api.listCertificates(),
+        settings: api.getSettings(),
+        notifications: api.listNotifications(),
+        alerts: api.notificationHistory(),
+        loadTest: api.getLoadTestStatus(),
+        blocklist: api.getBlocklistStatus(),
+        budget: operator ? api.getStreamBudget() : NOT_READ,
+        captures: operator ? api.listCaptureRules() : NOT_READ,
+        drift: $canReadFleet ? api.getClusterDrift() : NOT_READ,
+        replication: $canReadFleet ? api.getClusterReplication() : NOT_READ,
+        tokens: $isSuperAdminRole ? api.listAutomationTokens() : NOT_READ,
+        routes: guideVisible ? api.listRoutes() : NOT_READ,
+      });
 
-      if (statusRes.error) {
-        error = statusRes.error.message;
+      if (r.status.error) {
+        error = r.status.error.message;
         return;
       }
 
       const failures: Record<string, string> = {};
-      for (const [what, res] of [
-        ['system', systemRes],
-        ['WAF statistics', wafRes],
-        ['SLA overview', slaRes],
-        ['cache statistics', cacheRes],
-        ['bans', bansRes],
-        ['workers', workersRes],
-        ['probes', probesRes],
-      ] as const) {
-        if (res.error) failures[what] = res.error.message;
-      }
+      const take = <T,>(what: string, res: ApiResponse<T> | null): T | null => {
+        if (res?.error) failures[what] = res.error.message;
+        return res?.data ?? null;
+      };
+
+      const at = Date.now();
+      status = r.status.data ?? null;
+      system = take('system', r.system);
+      wafStats = take('WAF statistics', r.waf);
+      routeSla = take('SLA overview', r.routeSla);
+      streamSla = take('stream SLA overview', r.streamSla);
+      cacheStats = take('cache statistics', r.cache);
+      bans = take('bans', r.bans);
+      workers = take('workers', r.workers)?.workers ?? null;
+      probes = take('probes', r.probes);
+      streams = take('streams', r.streams)?.streams ?? null;
+      certificates = take('certificates', r.certificates)?.certificates ?? null;
+      const settings = take('settings', r.settings);
+      certThresholds = settings
+        ? { warningDays: settings.cert_warning_days, criticalDays: settings.cert_critical_days }
+        : null;
+      notifications = take('alert channels', r.notifications)?.notifications ?? null;
+      alerts = take('alert history', r.alerts)?.events ?? null;
+      loadTest = take('load test', r.loadTest);
+      blocklist = take('blocklist', r.blocklist);
+      streamBudget = take('stream budget', r.budget);
+      captures = take('capture rules', r.captures)?.rules ?? null;
+      drift = take('fleet drift', r.drift);
+      replication = take('replication', r.replication);
+      tokens = take('automation tokens', r.tokens)?.tokens ?? null;
+      const guideRoutes = take('routes', r.routes);
+      if (guideRoutes) routes = guideRoutes.routes;
       failedReads = failures;
 
-      status = statusRes.data ?? null;
-      system = systemRes.data ?? null;
-      wafStats = wafRes.data ?? null;
-      slaSummaries = slaRes.data ?? [];
-      cacheStats = cacheRes.data ?? null;
-      bans = bansRes.data ?? null;
-      workers = workersRes.data?.workers ?? [];
-      probes = probesRes.data ?? [];
-      if (routesRes.data) routes = routesRes.data.routes;
-      if (blocklistRes.data) blocklist = blocklistRes.data;
+      const samples = streamSamples(streams ?? [], at);
+      streamRates = summedStreamRates(previousSamples, samples);
+      previousSamples = samples;
+
+      now = at;
       error = '';
-      lastRefresh = new Date();
+      lastRefresh = new Date(at);
     } catch (e) {
       error = e instanceof Error ? e.message : 'Failed to load dashboard data';
     } finally {
@@ -314,7 +425,6 @@
   });
 
   const refreshedEvery = `every ${REFRESH_MS / 1000}s`;
-
 </script>
 
 <script lang="ts" module>
@@ -324,6 +434,10 @@
   /** What the passive SLA counts, said wherever its figures are. */
   export const SLA_SCOPE =
     'Requests the passive SLA counts: a backend that refused, timed out or broke off counts as a failure; requests the proxy refused itself (WAF, ban, rate limit, configured status), WebSocket upgrades and client aborts are left out.';
+
+  /** What the note on a control plane says is this node's. */
+  export const NODE_SCOPE =
+    "route, stream, backend and certificate counts and the fleet section are the fleet's; every traffic, health and usage figure is this node's.";
 </script>
 
 <div class="overview">
@@ -334,7 +448,18 @@
     </div>
   </div>
 
-  <ThisNodeNote />
+  {#if system}
+    <p class="node-line">
+      <a href="#/system">
+        Lorica {system.proxy.version}, up {formatUptime(system.proxy.uptime_seconds)},
+        CPU <span class="tone-{usageTone(system.host.cpu_usage_percent)}">{system.host.cpu_usage_percent.toFixed(0)}%</span>,
+        memory <span class="tone-{usageTone(system.host.memory_usage_percent)}">{system.host.memory_usage_percent.toFixed(0)}%</span>{#if disk},
+          disk <span class="tone-{usageTone(disk.usage_percent)}">{disk.usage_percent.toFixed(0)}%</span>{/if}
+      </a>
+    </p>
+  {/if}
+
+  <ThisNodeNote scope={NODE_SCOPE} />
 
   {#if error}
     <div class="error-banner">{error}</div>
@@ -348,8 +473,26 @@
       </div>
     {/if}
 
+    <!-- NEEDS ATTENTION -->
+    <section class="attention" aria-label="Needs attention">
+      <h2>Needs attention</h2>
+      {#if attention.length === 0}
+        <p class="all-clear">
+          {failedList.length > 0 ? 'Nothing to report in the figures that could be read' : 'Nothing to report'}
+        </p>
+      {:else}
+        <ul>
+          {#each attention as line (line.kind)}
+            <li>
+              <a class="attention-line {line.level}" href={line.href} title={line.detail ?? ''}>{line.text}</a>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+
     <!-- GETTING STARTED GUIDE -->
-    {#if !helperDismissed}
+    {#if guideVisible}
       <div class="helper-banner" class:closing={helperClosing}>
         <div class="helper-banner-header">
           <div>
@@ -362,7 +505,7 @@
           {#each setupSteps as step (step.key)}
             <li class="setup-step" class:done={step.done}>
               <div class="step-row">
-                <span class="step-check">{step.done ? '\u2713' : '\u25CB'}</span>
+                <span class="step-check">{step.done ? '✓' : '○'}</span>
                 <div class="step-content">
                   <button class="step-toggle" onclick={() => toggleHelperDetail(step.key)}>
                     <strong>{step.label}</strong>
@@ -385,234 +528,243 @@
       </div>
     {/if}
 
-    <!-- SYSTEM -->
-    <div class="section-group">
+    {#snippet sectionHeader(key: string)}
       <div class="section-header-row">
-        <button class="section-header" onclick={() => navigate('/system')}>
-          <h2>System</h2>
-          <span class="section-link">View details</span>
-        </button>
-        <button class="helper-toggle" class:active={expandedHelpers['section-system']} onclick={() => toggleHelperDetail('section-system')} title="What is this?">?</button>
+        <h2 class="section-header">{sectionHelpers[key].title}</h2>
+        <button class="helper-toggle" class:active={expandedHelpers[`section-${key}`]} onclick={() => toggleHelperDetail(`section-${key}`)} title="What is this?">?</button>
       </div>
-      <div class="detail-anim" class:open={expandedHelpers['section-system']}>
+      <div class="detail-anim" class:open={expandedHelpers[`section-${key}`]}>
         <div class="detail-anim-inner">
-          <p class="section-helper-text">{sectionHelpers.system.description}</p>
+          <p class="section-helper-text">{sectionHelpers[key].description}</p>
         </div>
       </div>
+    {/snippet}
+
+    <!-- TRAFFIC -->
+    <div class="section-group">
+      {@render sectionHeader('traffic')}
       <div class="card-grid">
-        {#if system}
-          <Card title="Uptime" value={formatUptime(system.proxy.uptime_seconds)} />
-          <Card title="Active Connections" value={system.proxy.active_connections} />
+        <Card
+          title="HTTP Requests In Flight"
+          value={system ? system.proxy.active_connections : '-'}
+          href="#/logs"
+          tooltip="HTTP requests being forwarded to a backend right now, on this node"
+        />
+        {#if hasStreams}
           <Card
-            title="CPU"
-            value="{system.host.cpu_usage_percent.toFixed(1)}%"
-            color={cpuColor(system.host.cpu_usage_percent)}
+            title="Stream Connections"
+            value={streamActive}
+            href="#/streams"
+            detail={streamRates.acceptedPerS === null
+              ? 'rates after the next refresh'
+              : `${streamRates.acceptedPerS.toFixed(1)} new/s, ${formatBytes(streamRates.bytesPerS ?? 0)}/s`}
+            tooltip="Open stream connections and UDP sessions on this node; the rates are measured between the last two refreshes ({refreshedEvery})"
           />
+        {/if}
+        <Card
+          title="Route SLA (1h)"
+          value={routeHour ? percent(routeHour.successPct) : '-'}
+          color={routeHour && routeHour.breaches > 0 ? 'red' : routeHour?.successPct != null ? 'green' : 'default'}
+          detail={routeHour ? `breaches ${routeHour.breaches}/${routeHour.routes}, ${plural(routeHour.requests, 'request')}` : undefined}
+          href="#/sla"
+          tooltip="Successful requests over SLA requests, every route together; a breach is a route below its own target. {SLA_SCOPE}"
+        />
+        {#if hasStreams}
           <Card
-            title="Memory"
-            value="{system.host.memory_usage_percent.toFixed(1)}%"
-            color={memColor(system.host.memory_usage_percent)}
+            title="Stream SLA (1h)"
+            value={streamHour ? percent(streamHour.successPct) : '-'}
+            color={streamHour && streamHour.breaches.length > 0 ? 'red' : streamHour?.successPct != null ? 'green' : 'default'}
+            detail={streamHour ? `breaches ${streamHour.breaches.length}/${streamHour.streams}, ${plural(streamHour.judged, 'connection')}` : undefined}
+            href="#/sla"
+            tooltip="Successful connections over judged connections, every stream together; a breach is a stream below its own target"
           />
-        {:else}
-          <Card title="System" value="-" />
+        {/if}
+        <Card
+          title="Avg Latency (1h)"
+          value={routeHour?.avgLatencyMs != null ? `${routeHour.avgLatencyMs.toFixed(0)} ms` : '-'}
+          href="#/sla"
+          tooltip="Mean latency of the SLA requests, every route together. {SLA_SCOPE}"
+        />
+        {#if cacheStats && cacheStats.total > 0}
+          <Card
+            title="Cache Hit Rate"
+            value="{cacheStats.hit_rate.toFixed(1)}%"
+            detail="since start, {plural(cacheStats.total, 'lookup')}"
+            href="#/routes"
+            tooltip="Responses served from the HTTP cache since this process started"
+          />
         {/if}
       </div>
     </div>
 
-    <!-- ROUTES & BACKENDS -->
+    <!-- ROUTES, STREAMS AND BACKENDS -->
     <div class="section-group">
-      <div class="section-header-row">
-        <button class="section-header" onclick={() => navigate('/routes')}>
-          <h2>Routes & Backends</h2>
-          <span class="section-link">Manage</span>
-        </button>
-        <button class="helper-toggle" class:active={expandedHelpers['section-routes']} onclick={() => toggleHelperDetail('section-routes')} title="What is this?">?</button>
-      </div>
-      <div class="detail-anim" class:open={expandedHelpers['section-routes']}>
-        <div class="detail-anim-inner">
-          <p class="section-helper-text">{sectionHelpers.routes.description}</p>
-        </div>
-      </div>
+      {@render sectionHeader('inventory')}
       <div class="card-grid">
-        {#if status}
-          <Card title="Routes" value={status.routes_count} color={status.routes_count === 0 ? 'orange' : 'default'} />
-          <Card title="Backends" value={status.backends_count} color={status.backends_count === 0 ? 'orange' : 'default'} />
+        <Card title="Routes" value={status?.routes_count ?? '-'} href="#/routes" />
+        {#if hasStreams && streams}
+          <Card
+            title="Streams"
+            value={streams.length}
+            detail="bound {streamsBound}/{streams.length}"
+            color={streamsFailed ? 'red' : 'default'}
+            href="#/streams"
+          />
+        {/if}
+        {#if health}
           <Card
             title="Backends Healthy"
-            value={status.backends_healthy}
-            color={status.backends_count > 0 ? (status.backends_healthy > 0 ? 'green' : 'red') : 'default'}
-          />
-          <Card
-            title="Backends Degraded"
-            value={status.backends_degraded}
-            color={status.backends_degraded > 0 ? 'orange' : 'default'}
-          />
-          <Card
-            title="Backends Down"
-            value={status.backends_down}
-            color={status.backends_count > 0 ? (status.backends_down > 0 ? 'red' : 'green') : 'default'}
+            value="{health.healthy}/{health.total}"
+            detail={detailOf([[health.degraded, 'degraded'], [health.down, 'down'], [health.unknown, 'unknown']])}
+            color={health.down > 0 ? 'red' : health.degraded > 0 ? 'orange' : health.total > 0 && health.healthy === health.total ? 'green' : 'default'}
+            href="#/backends"
           />
         {/if}
       </div>
     </div>
 
     <!-- CERTIFICATES -->
-    <div class="section-group">
-      <div class="section-header-row">
-        <button class="section-header" onclick={() => navigate('/certificates')}>
-          <h2>Certificates</h2>
-          <span class="section-link">Manage</span>
-        </button>
-        <button class="helper-toggle" class:active={expandedHelpers['section-certs']} onclick={() => toggleHelperDetail('section-certs')} title="What is this?">?</button>
-      </div>
-      <div class="detail-anim" class:open={expandedHelpers['section-certs']}>
-        <div class="detail-anim-inner">
-          <p class="section-helper-text">{sectionHelpers.certificates.description}</p>
+    {#if failed('certificates') || (certificates?.length ?? 0) > 0}
+      <div class="section-group">
+        {@render sectionHeader('certificates')}
+        <div class="card-grid">
+          <Card
+            title="Certificates"
+            value={certificates?.length ?? '-'}
+            detail={certificates ? certificateSources(certificates) : undefined}
+            href="#/certificates"
+          />
+          {#if certTiers && certThresholds}
+            <Card
+              title="Expiring"
+              value={certTiers.expired + certTiers.critical + certTiers.warning}
+              detail={detailOf([[certTiers.expired, 'expired'], [certTiers.critical, 'critical'], [certTiers.warning, 'warning']]) ||
+                `none within ${plural(certThresholds.warningDays, 'day')}`}
+              color={certTiers.expired + certTiers.critical > 0 ? 'red' : certTiers.warning > 0 ? 'orange' : 'green'}
+              href="#/certificates"
+              tooltip="Critical within {plural(certThresholds.criticalDays, 'day')}, warning within {plural(certThresholds.warningDays, 'day')}, the thresholds of the settings"
+            />
+          {:else}
+            <Card title="Expiring" value="-" href="#/certificates" tooltip="The certificates or the settings could not be read" />
+          {/if}
         </div>
       </div>
-      <div class="card-grid">
-        {#if status}
-          <Card title="Total" value={status.certificates_count} color={status.certificates_count === 0 ? 'orange' : 'default'} />
-          <Card
-            title="Expiring Soon"
-            value={status.certificates_expiring_soon}
-            color={status.certificates_expiring_soon > 0 ? 'orange' : 'green'}
-          />
-        {/if}
-      </div>
-    </div>
+    {/if}
 
     <!-- SECURITY -->
     <div class="section-group">
-      <div class="section-header-row">
-        <button class="section-header" onclick={() => navigate('/security')}>
-          <h2>Security</h2>
-          <span class="section-link">View details</span>
-        </button>
-        <button class="helper-toggle" class:active={expandedHelpers['section-security']} onclick={() => toggleHelperDetail('section-security')} title="What is this?">?</button>
-      </div>
-      <div class="detail-anim" class:open={expandedHelpers['section-security']}>
-        <div class="detail-anim-inner">
-          <p class="section-helper-text">{sectionHelpers.security.description}</p>
-        </div>
-      </div>
+      {@render sectionHeader('security')}
       <div class="card-grid">
         {#if wafStats}
           <Card
             title="WAF Events (1h)"
             value={wafStats.total_1h}
-            color={wafStats.total_1h > 0 ? 'orange' : 'green'}
-            tooltip="WAF events in the last hour, refreshed {refreshedEvery}"
+            detail={wafTopCategory ? `top: ${wafTopCategory.category} (${wafTopCategory.count})` : undefined}
+            href="#/security"
+            tooltip="WAF events in the last hour on this node, refreshed {refreshedEvery}"
           />
         {:else}
-          <Card title="WAF Events (1h)" value="-" tooltip="The WAF statistics could not be read" />
-        {/if}
-        {#if wafTopCategory}
-          <Card title="Top Category (1h)" value="{wafTopCategory.category} ({wafTopCategory.count})" tooltip="{wafTopCategory.category}: {wafTopCategory.count} events in the last hour" />
+          <Card title="WAF Events (1h)" value="-" href="#/security" tooltip="The WAF statistics could not be read" />
         {/if}
         <Card
           title="Active Bans"
           value={bans ? bans.total : '-'}
-          color={bans && bans.total > 0 ? 'red' : 'default'}
+          href="#/security"
+          tooltip={bansByReason ? `By reason: ${bansByReason}` : 'Clients banned on this node right now'}
         />
-        <Card
-          title="WAF Rules"
-          value={wafStats ? wafStats.rule_count : '-'}
-        />
+        {#if blocklist?.enabled}
+          <Card title="Blocklist IPs" value={blocklist.ip_count.toLocaleString()} href="#/security" />
+        {/if}
       </div>
     </div>
 
-    <!-- PERFORMANCE -->
-    <div class="section-group">
-      <div class="section-header-row">
-        <button class="section-header" onclick={() => navigate('/sla')}>
-          <h2>Performance</h2>
-          <span class="section-link">View SLA</span>
-        </button>
-        <button class="helper-toggle" class:active={expandedHelpers['section-perf']} onclick={() => toggleHelperDetail('section-perf')} title="What is this?">?</button>
-      </div>
-      <div class="detail-anim" class:open={expandedHelpers['section-perf']}>
-        <div class="detail-anim-inner">
-          <p class="section-helper-text">{sectionHelpers.performance.description}</p>
-        </div>
-      </div>
-      <div class="card-grid">
-        <Card
-          title="SLA Requests (1h)"
-          value={failed('SLA overview') ? '-' : totalRequests1h.toLocaleString()}
-          tooltip={SLA_SCOPE}
-        />
-        {#if avgSla !== null}
+    <!-- FLEET -->
+    {#if $clusterStatus?.role === 'control_plane'}
+      <div class="section-group">
+        {@render sectionHeader('fleet')}
+        <div class="card-grid">
           <Card
-            title="SLA (1h)"
-            value="{avgSla.toFixed(2)}%"
-            color={avgSla >= 99.9 ? 'green' : avgSla >= 99 ? 'orange' : 'red'}
-            tooltip="Successful requests over SLA requests, every route together. {SLA_SCOPE}"
+            title="Nodes Connected"
+            value="{fleetNodes.filter((n) => n.connected).length}/{fleetNodes.length}"
+            color={fleetNodes.some((n) => !n.connected) ? 'red' : 'green'}
+            detail={fleetSkewed > 0 ? `${plural(fleetSkewed, 'node')} on another version` : undefined}
+            href="#/cluster"
           />
-        {:else}
-          <Card title="SLA (1h)" value="-" tooltip={SLA_SCOPE} />
-        {/if}
-        {#if avgLatency !== null}
-          <Card
-            title="Avg Latency (1h)"
-            value="{avgLatency.toFixed(0)} ms"
-            color={avgLatency <= 100 ? 'green' : avgLatency <= 500 ? 'orange' : 'red'}
-            tooltip="Mean latency of the SLA requests, every route together. {SLA_SCOPE}"
-          />
-        {:else}
-          <Card title="Avg Latency (1h)" value="-" tooltip={SLA_SCOPE} />
-        {/if}
-        {#if failed('SLA overview')}
-          <Card title="SLA Breaches" value="-" tooltip="The SLA overview could not be read" />
-        {:else}
-          <Card
-            title="SLA Breaches"
-            value={slaBreaches}
-            color={slaBreaches > 0 ? 'red' : 'green'}
-          />
-        {/if}
-        <Card
-          title="Cache Hit Rate"
-          value={cacheStats ? `${cacheStats.hit_rate.toFixed(1)}%` : '-'}
-          color={cacheStats && cacheStats.hit_rate >= 50 ? 'green' : 'default'}
-        />
-      </div>
-    </div>
-
-    <!-- MONITORING -->
-    <div class="section-group">
-      <div class="section-header-row">
-        <button class="section-header" onclick={() => navigate('/probes')}>
-          <h2>Monitoring</h2>
-          <span class="section-link">View probes</span>
-        </button>
-        <button class="helper-toggle" class:active={expandedHelpers['section-monitoring']} onclick={() => toggleHelperDetail('section-monitoring')} title="What is this?">?</button>
-      </div>
-      <div class="detail-anim" class:open={expandedHelpers['section-monitoring']}>
-        <div class="detail-anim-inner">
-          <p class="section-helper-text">{sectionHelpers.monitoring.description}</p>
-        </div>
-      </div>
-      <div class="card-grid">
-        <Card title="Active Probes" value={failed('probes') ? '-' : probesEnabled} color={probesEnabled > 0 ? 'green' : 'default'} />
-        <Card title="Total Probes" value={failed('probes') ? '-' : probes.length} />
-        {#if failed('workers')}
-          <Card title="Workers" value="-" tooltip="The worker list could not be read" />
-        {:else if workers.length > 0}
-          <Card
-            title="Workers"
-            value={workers.length}
-            color={workersUnhealthy > 0 ? 'red' : 'green'}
-          />
-          {#if workersUnhealthy > 0}
-            <Card title="Unhealthy Workers" value={workersUnhealthy} color="red" />
+          {#if drift}
+            <Card
+              title="Nodes In Sync"
+              value="{drift.in_sync}/{drift.in_sync + drift.drifted.length}"
+              color={drift.drifted.length > 0 ? 'orange' : 'green'}
+              detail={replication?.last
+                ? `generation ${drift.current_generation}, last round ${replication.last.aborted ? 'aborted' : 'committed'}`
+                : `generation ${drift.current_generation}`}
+              href="#/cluster"
+            />
           {/if}
-        {:else}
-          <Card title="Workers" value="Single-process" />
+        </div>
+      </div>
+    {:else if $clusterStatus?.role === 'follower'}
+      <div class="section-group">
+        {@render sectionHeader('fleet')}
+        <div class="card-grid">
+          <Card
+            title="Control Plane"
+            value={$clusterStatus.connection_state ?? 'unknown'}
+            color={$clusterStatus.connection_state === 'connected' ? 'green' : 'red'}
+            detail={$clusterStatus.control_plane ?? undefined}
+            href="#/cluster"
+          />
+          <Card title="Applied Generation" value={$clusterStatus.applied_config_generation} href="#/cluster" />
+        </div>
+      </div>
+    {/if}
+
+    <!-- OPERATIONS -->
+    <div class="section-group">
+      {@render sectionHeader('operations')}
+      <div class="card-grid">
+        {#if failed('workers')}
+          <Card title="Workers Healthy" value="-" href="#/system" tooltip="The worker list could not be read" />
+        {:else if workers && workers.length > 0}
+          <Card
+            title="Workers Healthy"
+            value="{workers.length - workersUnhealthy}/{workers.length}"
+            color={workersUnhealthy > 0 ? 'red' : 'green'}
+            href="#/system"
+          />
+        {/if}
+        {#if failed('probes')}
+          <Card title="Probes Running" value="-" href="#/probes" tooltip="The probes could not be read" />
+        {:else if probesEnabled > 0}
+          <Card
+            title="Probes Running"
+            value="{probesRunning}/{probesEnabled}"
+            color={probesRunning < probesEnabled ? 'orange' : 'green'}
+            href="#/probes"
+            tooltip="Enabled probes this node's scheduler runs, within the active probe limit"
+          />
+        {/if}
+        <Card
+          title="Alert Channels"
+          value={notifications ? channelsEnabled : '-'}
+          detail={notifications ? `enabled, of ${notifications.length}` : undefined}
+          color={notifications && channelsEnabled === 0 ? 'orange' : 'default'}
+          href="#/settings"
+        />
+        {#if capturesArmed > 0}
+          <Card title="Captures Recording" value={capturesArmed} color="orange" href="#/capture" />
+        {/if}
+        {#if tokensLive.length > 0}
+          <Card
+            title="Automation Tokens"
+            value={tokensLive.length}
+            detail={tokensExpiring > 0 ? `${tokensExpiring} expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}` : undefined}
+            color={tokensExpiring > 0 ? 'orange' : 'default'}
+            href="#/settings"
+          />
         {/if}
       </div>
     </div>
-
   {/if}
 </div>
 
@@ -630,25 +782,11 @@
   }
 
   .section-header {
-    display: flex;
-    align-items: baseline;
-    gap: var(--space-3);
-    width: 100%;
-    margin-bottom: 0;
+    flex: 1;
+    margin: 0;
     padding: var(--space-2) var(--space-3);
     background: var(--color-bg-input);
-    border: none;
     border-radius: var(--radius-md);
-    cursor: pointer;
-    text-align: left;
-  }
-
-  .section-header:hover .section-link {
-    color: var(--color-primary);
-  }
-
-  .section-header h2 {
-    margin: 0;
     font-size: 0.875rem;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -656,15 +794,80 @@
     color: var(--color-text-heading);
   }
 
-  .section-link {
-    font-size: var(--text-xs);
-    color: var(--color-text-muted);
-    transition: color var(--transition-fast);
+  .node-line {
+    margin: 0 0 var(--space-3);
+    font-size: var(--text-sm);
   }
 
-  .section-link::after {
-    content: ' \203A';
+  .node-line a {
+    color: var(--color-text-muted);
+    text-decoration: none;
+  }
+
+  .node-line a:hover {
+    color: var(--color-primary);
+  }
+
+  .tone-green { color: var(--color-green-text); }
+  .tone-orange { color: var(--color-orange-text); }
+  .tone-red { color: var(--color-red-text); }
+
+  /* Needs attention */
+
+  .attention {
+    margin-bottom: var(--space-5);
+    padding: var(--space-3) var(--space-4);
+    background: var(--color-bg-card);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+  }
+
+  .attention h2 {
+    margin: 0 0 var(--space-2);
     font-size: 0.875rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    font-weight: 600;
+    color: var(--color-text-heading);
+  }
+
+  .attention ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .attention-line {
+    display: block;
+    padding: var(--space-1) var(--space-3);
+    border-left: 3px solid;
+    border-radius: var(--radius-md);
+    text-decoration: none;
+    font-size: var(--text-md);
+  }
+
+  .attention-line.red {
+    border-left-color: var(--color-red);
+    color: var(--color-red-text);
+    background: rgba(239, 68, 68, 0.08);
+  }
+
+  .attention-line.orange {
+    border-left-color: var(--color-orange);
+    color: var(--color-orange-text);
+    background: rgba(245, 158, 11, 0.08);
+  }
+
+  .attention-line:hover {
+    text-decoration: underline;
+  }
+
+  .all-clear {
+    margin: 0;
+    color: var(--color-green-text);
   }
 
   .card-grid {
@@ -852,10 +1055,6 @@
     align-items: center;
     gap: var(--space-2);
     margin-bottom: var(--space-2);
-  }
-
-  .section-header-row .section-header {
-    margin-bottom: 0;
   }
 
   .helper-toggle {
