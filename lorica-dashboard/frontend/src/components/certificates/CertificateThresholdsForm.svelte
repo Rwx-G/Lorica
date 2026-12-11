@@ -52,13 +52,19 @@
   <div class="form-group">
     <label for="thresh-warn">Warning threshold (days)</label>
     <input id="thresh-warn" type="number" min="1" bind:value={thresholdWarning} />
-    <span class="field-hint">Certificates expiring within this many days show orange.</span>
+    <span class="field-hint">
+      Certificates expiring within this many days show orange and get an expiry reminder on the
+      notification channels. A new threshold drives the reminders from the next periodic expiry
+      check, not at once.
+    </span>
   </div>
 
   <div class="form-group">
     <label for="thresh-crit">Critical threshold (days)</label>
     <input id="thresh-crit" type="number" min="1" bind:value={thresholdCritical} />
-    <span class="field-hint">Certificates expiring within this many days show red.</span>
+    <span class="field-hint">
+      Certificates expiring within this many days show red and their reminder is marked critical.
+    </span>
   </div>
 
   {#if thresholdCritical >= thresholdWarning}
