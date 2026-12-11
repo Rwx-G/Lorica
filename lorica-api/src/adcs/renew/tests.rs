@@ -474,13 +474,16 @@ async fn the_acme_arm_of_the_loop_sends_no_expiry_reminder() {
 
 /// The ACME arm records its attempts too: a DNS-01 certificate stored
 /// without its provider cannot be ordered, and the loop records that as
-/// a `configuration` failure, without a network call.
+/// a `configuration` failure, without a network call. It also alerts,
+/// once per attempt, through the alert an AD CS renewal failure raises.
 #[tokio::test]
-async fn the_acme_arm_records_a_renewal_it_cannot_order() {
+async fn the_acme_arm_records_and_alerts_a_renewal_it_cannot_order() {
     use lorica_config::models::RenewalOutcome;
 
     let stub = StubAuthority::new(issue_v2());
-    let f = issuing(&stub, None).await;
+    let alerts = lorica_notify::AlertSender::new(64);
+    let mut received = alerts.subscribe();
+    let f = issuing(&stub, Some(alerts)).await;
     let name = "acme-dns.example.com";
     let cert = Certificate {
         not_after: Utc::now() + Duration::days(10),
@@ -509,8 +512,28 @@ async fn the_acme_arm_records_a_renewal_it_cannot_order() {
         )
         .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+    alerts_of(&mut received);
 
     f.tick().await;
+    let raised: Vec<_> = alerts_of(&mut received)
+        .into_iter()
+        .filter(|a| a.alert_type == AlertType::CertIssuanceFailed)
+        .collect();
+    assert_eq!(raised.len(), 1);
+    assert_eq!(
+        raised[0].details.get("cert_id").map(String::as_str),
+        Some(cert.id.as_str())
+    );
+    assert_eq!(
+        raised[0].details.get("error_class").map(String::as_str),
+        Some(crate::acme::RENEWAL_CONFIGURATION)
+    );
+    f.tick().await;
+    assert_eq!(
+        of_type(&alerts_of(&mut received), AlertType::CertIssuanceFailed),
+        1,
+        "the next attempt alerts again"
+    );
     let recorded = f
         .state
         .store

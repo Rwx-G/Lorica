@@ -306,6 +306,14 @@ impl AdcsRuntime {
         }
     }
 
+    /// The process's alert channel, `None` in tests and one-shot
+    /// commands. The ACME renewal loop raises its `cert_issuance_failed`
+    /// through it too: one channel per process, held where the first
+    /// background sender of that alert needed it.
+    pub(crate) fn alert_sender(&self) -> Option<&lorica_notify::AlertSender> {
+        self.alerts.as_ref()
+    }
+
     /// A runtime calling `client` instead of the authority.
     #[cfg(test)]
     pub(crate) fn with_client(
