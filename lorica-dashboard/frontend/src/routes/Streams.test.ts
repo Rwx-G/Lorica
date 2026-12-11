@@ -97,7 +97,7 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     await screen.findByText('3 active');
   });
 
-  it('searches over name, group and endpoint', async () => {
+  it('searches over name, group, endpoint and id', async () => {
     render(Streams);
     await screen.findByText('[::]:53');
     const search = screen.getByLabelText('Search streams');
@@ -106,6 +106,9 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     await fireEvent.input(search, { target: { value: '5432' } });
     expect(screen.queryByText('[::]:53')).toBeNull();
     expect(screen.getByText('0.0.0.0:5432')).toBeInTheDocument();
+    await fireEvent.input(search, { target: { value: 'dns-id' } });
+    expect(screen.queryByText('0.0.0.0:5432')).toBeNull();
+    expect(screen.getByText('[::]:53')).toBeInTheDocument();
   });
 
   it('sorts by name, and reverses on a second click', async () => {

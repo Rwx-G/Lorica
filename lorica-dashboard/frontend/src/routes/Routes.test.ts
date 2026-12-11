@@ -253,3 +253,21 @@ describe('Routes page freshness', () => {
     expect(screen.getByText('shop.example.com')).toBeInTheDocument();
   });
 });
+
+describe('Routes page search', () => {
+  it('matches the group as well as the hostname', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue({
+      data: {
+        routes: [
+          route({ id: 'r-1', hostname: 'a.example.com', group_name: 'infra' }),
+          route({ id: 'r-2', hostname: 'b.example.com', group_name: 'shop' }),
+        ],
+      },
+    });
+    render(Routes);
+    await screen.findByText('a.example.com');
+    await fireEvent.input(screen.getByLabelText('Search routes'), { target: { value: 'infra' } });
+    expect(screen.getByText('a.example.com')).toBeInTheDocument();
+    expect(screen.queryByText('b.example.com')).toBeNull();
+  });
+});

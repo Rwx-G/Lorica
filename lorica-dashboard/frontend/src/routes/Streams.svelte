@@ -246,7 +246,8 @@
         (s) =>
           s.name.toLowerCase().includes(q) ||
           s.group_name.toLowerCase().includes(q) ||
-          endpointOf(s).toLowerCase().includes(q),
+          endpointOf(s).toLowerCase().includes(q) ||
+          s.id.toLowerCase().includes(q),
       );
     }
     if (groupFilter === '_none') result = result.filter((s) => !s.group_name);
@@ -313,7 +314,7 @@
         type="text"
         class="search-input"
         bind:value={searchQuery}
-        placeholder="Search by name, group or endpoint..."
+        placeholder="Search by name, group, endpoint or stream id..."
         aria-label="Search streams"
       />
       {#if availableGroups.length > 0}

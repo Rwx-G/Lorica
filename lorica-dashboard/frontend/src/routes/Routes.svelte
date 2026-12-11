@@ -225,6 +225,7 @@
       result = result.filter((r) =>
         r.hostname.toLowerCase().includes(q) ||
         r.path_prefix.toLowerCase().includes(q) ||
+        (r.group_name ?? '').toLowerCase().includes(q) ||
         r.id.toLowerCase().includes(q) ||
         r.hostname_aliases.some((a) => a.toLowerCase().includes(q))
       );
@@ -271,7 +272,7 @@
     </div>
   {:else}
     <div class="filter-bar">
-      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by hostname, path, or route id..." aria-label="Search routes" />
+      <input type="text" class="search-input" bind:value={searchQuery} placeholder="Search by hostname, path, group or route id..." aria-label="Search routes" />
       {#if availableGroups.length > 0}
         <select class="group-filter" bind:value={groupFilter} aria-label="Filter by group">
           <option value="">All groups</option>
