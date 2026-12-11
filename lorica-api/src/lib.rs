@@ -51,6 +51,7 @@ pub mod preview;
 pub mod probes;
 pub mod route_protection_records;
 pub mod routes;
+pub mod security_summary;
 /// Axum router + shared `AppState` construction.
 pub mod server;
 pub mod settings;

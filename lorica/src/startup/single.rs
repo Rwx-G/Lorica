@@ -260,6 +260,10 @@ pub(crate) fn run_single_process(cli: Cli) {
             &lorica_proxy.asn_resolver,
             Some(""),
         );
+        let flood_rate = Arc::clone(&lorica_proxy.global_rate);
+        lorica_api::security_summary::register_flood_probe(Box::new(move || {
+            lorica::proxy_wiring::filters::local_proxy_rps(&flood_rate)
+        }));
         // Load + auto-update spawn are handled by
         // `apply_supervisor_settings_from_store` further down, after
         // `register_supervisor_reload_trigger`. That call does the

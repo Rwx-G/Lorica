@@ -92,6 +92,22 @@ pub const PROXY_REQUESTS: lorica_shmem::WindowedCount =
 /// The one subject [`PROXY_REQUESTS`] counts: the proxy as a whole.
 pub const PROXY_WIDE: u64 = 0;
 
+/// The one key `global_rate` counts in single-process mode.
+const LOCAL_FLOOD_KEY: &str = "global";
+
+/// The proxy-wide requests per second in single-process mode: what this
+/// process counted in `global_rate` over the latest completed second.
+pub fn local_proxy_rps(global_rate: &lorica_limits::rate::Rate) -> f64 {
+    global_rate.rate(&LOCAL_FLOOD_KEY)
+}
+
+/// The proxy-wide requests per second under `--workers`: every worker's
+/// requests in the shared region over the latest completed second. The
+/// supervisor maps the region too, so it reads the same rate.
+pub fn shared_proxy_rps(region: &lorica_shmem::SharedRegion, now_ns: u64) -> f64 {
+    PROXY_REQUESTS.rate(region, PROXY_WIDE, now_ns)
+}
+
 /// A rate-limit auto-ban a worker decided, on its way to the
 /// supervisor, which applies it on every worker and raises its alert
 /// (`waf.sock`, see `startup::waf_forward`).
@@ -954,7 +970,7 @@ impl LoricaProxy {
     pub fn count_request_for_flood_defence(&self, flood_threshold_rps: u32, now_ns: u64) {
         match self.shmem {
             None => {
-                self.global_rate.observe(&"global", 1);
+                self.global_rate.observe(&LOCAL_FLOOD_KEY, 1);
             }
             Some(region) => {
                 if flood_threshold_rps > 0 {
@@ -969,8 +985,8 @@ impl LoricaProxy {
     /// worker's together in worker mode.
     pub fn proxy_wide_rps(&self, now_ns: u64) -> f64 {
         match self.shmem {
-            None => self.global_rate.rate(&"global"),
-            Some(region) => PROXY_REQUESTS.rate(region, PROXY_WIDE, now_ns),
+            None => local_proxy_rps(&self.global_rate),
+            Some(region) => shared_proxy_rps(region, now_ns),
         }
     }
 
@@ -978,8 +994,12 @@ impl LoricaProxy {
     /// flood defence: 1, or `flood_threshold_rps / flood_strict_rps`
     /// rounded while [`Self::proxy_wide_rps`] is above the threshold.
     pub fn flood_cost(&self, config: &ProxyConfig, now_ns: u64) -> u32 {
+        // Off: the rate is not even read.
         if config.flood_threshold_rps == 0
-            || self.proxy_wide_rps(now_ns) <= config.flood_threshold_rps as f64
+            || !lorica_api::security_summary::flood_defence_engaged(
+                config.flood_threshold_rps,
+                self.proxy_wide_rps(now_ns),
+            )
         {
             return 1;
         }

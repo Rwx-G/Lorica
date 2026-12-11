@@ -390,6 +390,13 @@ cookie), `failed` (bad solution / expired cookie / HMAC mismatch),
 Cardinality: routes × 3 modes × 4 outcomes = bounded, well inside
 Prometheus comfort.
 
+`lorica_bot_challenge_solved_total{route_id, mode}` counts the
+challenges solved: a proof-of-work or captcha answer that verified,
+or a cookie-mode page that issued its verdict. `passed` cannot say
+this, since it also counts every later request a valid verdict cookie
+lets through. The security summary (`GET /api/v1/security/summary`)
+reads both.
+
 **OTel span attribute:** `bot_protection.challenge` on the root
 `http_request` span, populated with `mode`, `outcome`, and
 `bypass_reason` (category name, when applicable). No separate

@@ -1516,6 +1516,10 @@ pub fn build_router(
         )
         .route("/api/v1/waf/stats", get(crate::waf::get_waf_stats))
         .route(
+            "/api/v1/security/summary",
+            get(crate::security_summary::get_security_summary),
+        )
+        .route(
             "/api/v1/waf/blocklist",
             get(crate::waf::get_blocklist_status),
         )
@@ -1870,6 +1874,10 @@ pub async fn start_server(
         key_override.as_deref(),
     )?;
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+    // The security summary's windows count from samples this process
+    // takes, so the process that serves the API takes them.
+    let _security_sampler = crate::security_summary::spawn_sampler(&state.task_tracker);
 
     // `into_make_service_with_connect_info` yields a maker whose per-call
     // output is the router with a `ConnectInfo<SocketAddr>` extension

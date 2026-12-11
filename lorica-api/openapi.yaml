@@ -3419,6 +3419,73 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/security/summary:
+    get:
+      tags: [WAF]
+      summary: This node's security activity over the last hour and day
+      description: >
+        Bot challenges, AI crawler refusals and GeoIP refusals over the
+        last hour and the last 24 hours, whether the adaptive flood
+        defence tightens admission now, and how old the loaded GeoIP and
+        ASN databases are. The windows are taken from the counters
+        `/metrics` serves, sampled once a minute by the process that
+        serves the API: under `--workers` those are the supervisor's,
+        which carry every worker's through the metrics reports. A process
+        younger than a window answers what it holds and says how much in
+        `covered_seconds`. An ASN never blocks a request on its own (it
+        only exempts a client from bot protection), so there is no ASN
+        count. Viewer, like `/waf/stats`.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: Security summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [last_hour, last_24h, flood_defence, geoip_database, asn_database]
+                    properties:
+                      last_hour:
+                        $ref: "#/components/schemas/SecurityWindowCounts"
+                      last_24h:
+                        $ref: "#/components/schemas/SecurityWindowCounts"
+                      flood_defence:
+                        type: object
+                        required: [threshold_rps, proxy_rps, active]
+                        properties:
+                          threshold_rps:
+                            type: integer
+                            description: "`flood_threshold_rps` from the settings; 0 is off."
+                          proxy_rps:
+                            type: number
+                            nullable: true
+                            description: >
+                              Proxy-wide requests per second over the latest
+                              completed second. Null when the defence is off.
+                          active:
+                            type: boolean
+                            nullable: true
+                            description: >
+                              Whether the defence tightens per-IP admission now
+                              (the rate is above the threshold). Null when the
+                              rate is unknown.
+                      geoip_database:
+                        allOf:
+                          - $ref: "#/components/schemas/GeoDatabaseFreshness"
+                        nullable: true
+                        description: The country database, null when none is loaded.
+                      asn_database:
+                        allOf:
+                          - $ref: "#/components/schemas/GeoDatabaseFreshness"
+                        nullable: true
+                        description: The ASN database, null when none is loaded.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/v1/waf/blocklist:
     get:
       tags: [WAF]
@@ -7316,6 +7383,68 @@ components:
         failures_in_window:
           type: integer
           description: Failed sends within the response's `window_seconds`.
+    SecurityWindowCounts:
+      type: object
+      description: What was counted over one window.
+      required:
+        - covered_seconds
+        - bot_challenges_shown
+        - bot_challenges_solved
+        - bot_challenges_failed
+        - ai_crawlers_denied
+        - ai_crawlers_spoofed
+        - geoip_blocked_requests
+        - geoip_refused_stream_connections
+      properties:
+        covered_seconds:
+          type: integer
+          description: How much of the window the counts cover; less than the window while the process is younger than it.
+        bot_challenges_shown:
+          type: integer
+          description: Challenge pages served (`lorica_bot_challenge_total{outcome="shown"}`).
+        bot_challenges_solved:
+          type: integer
+          description: >
+            Challenges solved (`lorica_bot_challenge_solved_total`): an answer
+            that verified, or a cookie-mode page that issued its verdict.
+        bot_challenges_failed:
+          type: integer
+          description: Wrong answers and refused verdict cookies (`lorica_bot_challenge_total{outcome="failed"}`).
+        ai_crawlers_denied:
+          type: integer
+          description: AI crawlers refused by a route's deny policy (`lorica_ai_bot_total{action="deny"}`).
+        ai_crawlers_spoofed:
+          type: integer
+          description: >
+            Requests claiming a crawler whose address does not verify
+            (`lorica_ai_bot_total{action="spoofed"}`), refused or not as the
+            route's spoofed fallback says.
+        geoip_blocked_requests:
+          type: integer
+          description: Requests a route's GeoIP list refused (`lorica_geoip_block_total`).
+        geoip_refused_stream_connections:
+          type: integer
+          description: >
+            Stream connections or sessions a stream's GeoIP list refused
+            (`lorica_stream_refused_total{reason="geoip"}`), over the streams
+            that exist.
+    GeoDatabaseFreshness:
+      type: object
+      description: How old a loaded `.mmdb` database is. Its path is not answered.
+      required: [loaded_at, built_at, node_count]
+      properties:
+        loaded_at:
+          type: string
+          format: date-time
+          description: When this process loaded it; a restart or a refresh moves it.
+        built_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When its publisher built it (its metadata), the age of the data itself.
+        node_count:
+          type: integer
+          description: The prefixes it indexes.
     LogEntry:
       type: object
       description: One access-log entry of this node.

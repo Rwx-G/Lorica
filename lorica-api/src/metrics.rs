@@ -1376,6 +1376,74 @@ pub fn inc_bot_challenge(route_id: &str, mode: &str, outcome: &str) {
         .inc();
 }
 
+/// Counter: bot-protection challenges solved, per route and mode: a
+/// proof-of-work or captcha answer that verified, or a cookie-mode page
+/// that issued its verdict. `outcome="passed"` of
+/// `lorica_bot_challenge_total` cannot say this: it also counts every
+/// later request a valid verdict cookie lets through. Same label bounds
+/// as that counter.
+static BOT_CHALLENGE_SOLVED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    lorica_metrics::register_int_counter_vec(
+        "bot_challenge_solved_total",
+        "Bot-protection challenges solved (an answer verified, or a cookie-mode verdict issued)",
+        &["route_id", "mode"],
+    )
+});
+
+/// Count one solved bot-protection challenge. Called where a verdict
+/// cookie is minted for a challenge: the solve handler, and the
+/// cookie-mode page.
+pub fn inc_bot_challenge_solved(route_id: &str, mode: &str) {
+    BOT_CHALLENGE_SOLVED_TOTAL
+        .with_label_values(&[route_id, mode])
+        .inc();
+}
+
+/// The sum of `counter`'s series in this process, over every series
+/// whose `label` is `value`, or over all of them.
+fn counter_vec_sum(counter: &IntCounterVec, matching: Option<(&str, &str)>) -> u64 {
+    use lorica_metrics::prometheus::core::Collector;
+    counter
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            matching.is_none_or(|(label, value)| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|pair| pair.name() == label && pair.value() == value)
+            })
+        })
+        .map(|metric| metric.get_counter().value() as u64)
+        .sum()
+}
+
+/// This process's `lorica_bot_challenge_total` over every route and
+/// mode, for one `outcome`. Under `--workers` the supervisor's counter
+/// carries every worker's, through [`apply_worker_generic_counters`].
+pub fn bot_challenge_total(outcome: &str) -> u64 {
+    counter_vec_sum(&BOT_CHALLENGE_TOTAL, Some(("outcome", outcome)))
+}
+
+/// This process's `lorica_bot_challenge_solved_total` over every route
+/// and mode; aggregated like [`bot_challenge_total`].
+pub fn bot_challenge_solved_total() -> u64 {
+    counter_vec_sum(&BOT_CHALLENGE_SOLVED_TOTAL, None)
+}
+
+/// This process's `lorica_ai_bot_total` over every crawler and route,
+/// for one `action`; aggregated like [`bot_challenge_total`].
+pub fn ai_bot_total(action: &str) -> u64 {
+    counter_vec_sum(&AI_BOT_TOTAL, Some(("action", action)))
+}
+
+/// This process's `lorica_geoip_block_total` over every route, country
+/// and mode; aggregated like [`bot_challenge_total`].
+pub fn geoip_block_total() -> u64 {
+    counter_vec_sum(&GEOIP_BLOCK_TOTAL, None)
+}
+
 // ---------------------------------------------------------------------------
 // Cross-worker counter aggregation (v1.4.0 follow-up).
 //
@@ -1415,6 +1483,7 @@ pub const PER_WORKER_COUNTERS: &[&str] = &[
     "lorica_forward_auth_cache_total",
     "lorica_geoip_block_total",
     "lorica_bot_challenge_total",
+    "lorica_bot_challenge_solved_total",
     // AI-bot counters (Story 8.2). In worker mode check_ai_bot /
     // rebuild run in the workers, so without shipping these the
     // supervisor's /metrics never sees worker-side AI-bot activity -
@@ -1514,6 +1583,10 @@ fn resolve_per_worker_counter(
         "lorica_bot_challenge_total" => Some((
             &["route_id", "mode", "outcome"],
             CounterTarget::Vec(&BOT_CHALLENGE_TOTAL),
+        )),
+        "lorica_bot_challenge_solved_total" => Some((
+            &["route_id", "mode"],
+            CounterTarget::Vec(&BOT_CHALLENGE_SOLVED_TOTAL),
         )),
         "lorica_ai_bot_total" => Some((
             &["crawler", "route_id", "action"],

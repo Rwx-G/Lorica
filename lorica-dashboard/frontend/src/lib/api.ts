@@ -2561,6 +2561,9 @@ export const api = {
     return request<WafEventsResponse>('GET', `/waf/events${qs ? `?${qs}` : ''}`);
   },
 
+  getSecuritySummary: () =>
+    request<SecuritySummary>('GET', '/security/summary'),
+
   getWafStats: () =>
     request<WafStatsResponse>('GET', '/waf/stats'),
 
@@ -3049,6 +3052,47 @@ export interface WafStatsResponse {
   by_category_1h: WafCategoryCount[];
   /** Where the events `total_events` counts are held. */
   stored_in: WafEventStorage;
+}
+
+/** What was counted over one window of `GET /security/summary`. */
+export interface SecurityWindowCounts {
+  /** How much of the window the counts cover; less while the process is younger than it. */
+  covered_seconds: number;
+  bot_challenges_shown: number;
+  /** An answer that verified, or a cookie-mode page that issued its verdict. */
+  bot_challenges_solved: number;
+  bot_challenges_failed: number;
+  ai_crawlers_denied: number;
+  /** Refused or not as the route's spoofed fallback says. */
+  ai_crawlers_spoofed: number;
+  geoip_blocked_requests: number;
+  geoip_refused_stream_connections: number;
+}
+
+/** How old a loaded `.mmdb` database is. */
+export interface GeoDatabaseFreshness {
+  /** When this process loaded it (RFC 3339). */
+  loaded_at: string;
+  /** When its publisher built it (RFC 3339), null when its metadata holds no valid time. */
+  built_at: string | null;
+  node_count: number;
+}
+
+/** `GET /security/summary`: this node's security activity. */
+export interface SecuritySummary {
+  last_hour: SecurityWindowCounts;
+  last_24h: SecurityWindowCounts;
+  flood_defence: {
+    /** 0 is off. */
+    threshold_rps: number;
+    /** Null when the defence is off. */
+    proxy_rps: number | null;
+    /** Null when the rate is unknown. */
+    active: boolean | null;
+  };
+  /** Null when no database is loaded. */
+  geoip_database: GeoDatabaseFreshness | null;
+  asn_database: GeoDatabaseFreshness | null;
 }
 
 /**
