@@ -347,6 +347,113 @@ async fn test_check_cert_expiry_dispatches_alerts() {
     );
 }
 
+/// A pending manual DNS-01 order for `domain` and its wildcard, `age`
+/// old.
+fn pending_order(domain: &str, age: std::time::Duration) -> PendingDnsChallenge {
+    PendingDnsChallenge {
+        order_url: "https://acme.example/order/1".into(),
+        challenge_urls: vec!["https://acme.example/chall/1".into()],
+        txt_records: vec![
+            (
+                format!("_acme-challenge.{domain}"),
+                "value-1".into(),
+                domain.into(),
+            ),
+            (
+                format!("_acme-challenge.{domain}"),
+                "value-2".into(),
+                format!("*.{domain}"),
+            ),
+        ],
+        domains: vec![domain.into(), format!("*.{domain}")],
+        account_credentials_json: "{}".into(),
+        staging: false,
+        contact_email: None,
+        created_at: Instant::now() - age,
+        certificate_id: Some("cert-1".into()),
+    }
+}
+
+fn session_of(role: lorica_config::models::Role) -> crate::middleware::auth::Session {
+    let now = chrono::Utc::now();
+    crate::middleware::auth::Session {
+        user_id: "user01".into(),
+        username: "user01".into(),
+        role,
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(1),
+        must_change_password: false,
+    }
+}
+
+/// The pending manual DNS-01 orders, soonest to expire first, without
+/// an expired one (its confirm is refused) and without the TXT values
+/// or the order's account; a Viewer is refused, as by the flow's other
+/// steps.
+#[tokio::test]
+async fn the_pending_manual_dns_orders_are_listed_to_operators() {
+    use axum::extract::Extension;
+    use lorica_config::models::Role;
+
+    let (state, _, _) = crate::tests::test_state().await;
+    let minute = std::time::Duration::from_secs(60);
+    for (domain, age) in [
+        ("young.example.com", minute),
+        ("old.example.com", 8 * minute),
+        ("dead.example.com", PENDING_DNS_MAX_AGE + minute),
+    ] {
+        state
+            .pending_dns_challenges
+            .insert(domain.to_string(), pending_order(domain, age));
+    }
+
+    let refused = super::list_pending_dns_manual(
+        Extension(state.clone()),
+        Extension(session_of(Role::Viewer)),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(crate::error::ApiError::Forbidden(_))),
+        "a Viewer is refused"
+    );
+
+    for role in [Role::Operator, Role::SuperAdmin] {
+        let axum::Json(body) =
+            super::list_pending_dns_manual(Extension(state.clone()), Extension(session_of(role)))
+                .await
+                .expect("listed");
+        let pending = body["data"]["pending"].as_array().expect("a list");
+        let domains: Vec<&str> = pending
+            .iter()
+            .map(|p| p["domain"].as_str().expect("domain"))
+            .collect();
+        assert_eq!(
+            domains,
+            ["old.example.com", "young.example.com"],
+            "{role:?}"
+        );
+        let old = &pending[0];
+        assert_eq!(
+            old["record_names"],
+            serde_json::json!([
+                "_acme-challenge.old.example.com",
+                "_acme-challenge.old.example.com"
+            ])
+        );
+        assert_eq!(old["certificate_id"], "cert-1");
+        let created = chrono::DateTime::parse_from_rfc3339(old["created_at"].as_str().expect("at"))
+            .expect("RFC 3339");
+        let expires = chrono::DateTime::parse_from_rfc3339(old["expires_at"].as_str().expect("at"))
+            .expect("RFC 3339");
+        assert_eq!(
+            (expires - created).to_std().expect("positive"),
+            PENDING_DNS_MAX_AGE
+        );
+        assert!(!body.to_string().contains("value-1"), "no TXT value");
+        assert!(!body.to_string().contains("acme.example/order"), "no order");
+    }
+}
+
 /// A certificate with `left` before it expires, as an ACME issuance
 /// stores it.
 fn certificate_expiring_in(id: &str, left: chrono::Duration) -> lorica_config::models::Certificate {

@@ -1550,6 +1550,10 @@ pub fn build_router(
                 .layer(rl(RL_BUCKET_ACME_PROVISION, RL_ACME_PROVISION, RL_WINDOW_S)),
         )
         .route(
+            "/api/v1/acme/provision-dns-manual/pending",
+            get(crate::acme::list_pending_dns_manual),
+        )
+        .route(
             "/api/v1/acme/provision-dns-manual/check",
             post(crate::acme::check_dns_manual)
                 .layer(bl(BODY_CAP_ACME))

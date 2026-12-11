@@ -2568,6 +2568,10 @@ export const api = {
   confirmAcmeDnsManual: (body: AcmeDnsManualConfirmRequest) =>
     request<AcmeProvisionResponse>('POST', '/acme/provision-dns-manual/confirm', body),
 
+  /** The manual DNS-01 orders waiting for their TXT records; Operator and above (403 below). */
+  listPendingAcmeDnsManual: () =>
+    request<{ pending: PendingDnsChallenge[] }>('GET', '/acme/provision-dns-manual/pending'),
+
   // Backends CRUD
   getBackend: (id: string) =>
     request<BackendResponse>('GET', `/backends/${id}`),
@@ -3115,6 +3119,21 @@ export interface AcmeDnsManualConfirmRequest {
 export interface AcmeDnsCheckResponse {
   all_found: boolean;
   records: { domain: string; record_name: string; expected_value: string; found: boolean }[];
+}
+
+/** A manual DNS-01 order waiting for its TXT records, soonest to expire first. */
+export interface PendingDnsChallenge {
+  /** The primary domain, the key the check and confirm steps take. */
+  domain: string;
+  domains: string[];
+  /** The TXT record names to publish, one per name of the order. */
+  record_names: string[];
+  staging: boolean;
+  /** The certificate the order renews in place; `null` for a new one. */
+  certificate_id: string | null;
+  created_at: string;
+  /** When the confirm step starts refusing the order. */
+  expires_at: string;
 }
 
 export interface DnsManualTxtRecord {

@@ -56,8 +56,8 @@ pub use lorica_acme::{build_dns_challenger, AcmeConfig, DnsChallengeConfig, DnsC
 
 pub use dns01::{provision_certificate_dns, AcmeDnsProvisionRequest};
 pub use dns01_manual::{
-    check_dns_manual, provision_dns_manual, provision_dns_manual_confirm,
-    AcmeDnsManualConfirmRequest, AcmeDnsManualRequest,
+    check_dns_manual, list_pending_dns_manual, provision_dns_manual, provision_dns_manual_confirm,
+    AcmeDnsManualConfirmRequest, AcmeDnsManualRequest, PendingDnsChallengeView,
 };
 pub use expiry::{
     check_cert_expiry, expiry_tier, reminder_interval, spawn_cert_expiry_check_task, ExpiryTier,

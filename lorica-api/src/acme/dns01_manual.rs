@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
+use chrono::{DateTime, Utc};
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use lorica_acme::AcmeConfig;
+use lorica_config::models::Role;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
@@ -246,6 +248,90 @@ pub async fn provision_dns_manual(
         txt_records: txt_records_out,
         message,
     }))
+}
+
+/// One manual DNS-01 order waiting for its TXT records, as
+/// `GET /api/v1/acme/provision-dns-manual/pending` lists it.
+///
+/// The record names only: the values, and the order and account the
+/// confirm step resumes, stay with the flow that created them.
+#[derive(Debug, Serialize)]
+pub struct PendingDnsChallengeView {
+    /// The primary domain, the key the check and confirm steps take.
+    pub domain: String,
+    /// Every name of the order, the primary first.
+    pub domains: Vec<String>,
+    /// The TXT record names to publish, one per name of the order.
+    pub record_names: Vec<String>,
+    /// Whether the order is against the Let's Encrypt staging directory.
+    pub staging: bool,
+    /// The manual DNS-01 certificate the order renews in place; `None`
+    /// for a new certificate.
+    pub certificate_id: Option<String>,
+    /// When the first step created the order.
+    pub created_at: DateTime<Utc>,
+    /// When the confirm step starts refusing it
+    /// ([`PENDING_DNS_MAX_AGE`] after `created_at`).
+    pub expires_at: DateTime<Utc>,
+}
+
+/// `pending` as the list shows it, seen at `now` (wall clock `wall_now`),
+/// or `None` once the confirm step would refuse it as expired.
+pub(super) fn pending_view(
+    domain: &str,
+    pending: &PendingDnsChallenge,
+    now: Instant,
+    wall_now: DateTime<Utc>,
+) -> Option<PendingDnsChallengeView> {
+    let age = now.saturating_duration_since(pending.created_at);
+    if age > PENDING_DNS_MAX_AGE {
+        return None;
+    }
+    let created_at = wall_now - chrono::TimeDelta::from_std(age).ok()?;
+    Some(PendingDnsChallengeView {
+        domain: domain.to_string(),
+        domains: pending.domains.clone(),
+        record_names: pending
+            .txt_records
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect(),
+        staging: pending.staging,
+        certificate_id: pending.certificate_id.clone(),
+        created_at,
+        expires_at: created_at + chrono::TimeDelta::from_std(PENDING_DNS_MAX_AGE).ok()?,
+    })
+}
+
+/// GET /api/v1/acme/provision-dns-manual/pending - the manual DNS-01
+/// orders waiting for their TXT records, soonest to expire first.
+///
+/// Operator and above, the role of the flow's other steps: below it the
+/// answer is 403, so a page that shows the list asks for it only for
+/// those roles. An order past [`PENDING_DNS_MAX_AGE`] is left out: its
+/// confirm step is refused and it must be started over.
+pub async fn list_pending_dns_manual(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if session.role < Role::Operator {
+        return Err(ApiError::Forbidden(
+            "the pending manual DNS-01 orders belong to the provisioning flow: Operator or above"
+                .into(),
+        ));
+    }
+    let (now, wall_now) = (Instant::now(), Utc::now());
+    let mut pending: Vec<PendingDnsChallengeView> = state
+        .pending_dns_challenges
+        .iter()
+        .filter_map(|entry| pending_view(entry.key(), entry.value(), now, wall_now))
+        .collect();
+    pending.sort_by(|a, b| {
+        a.expires_at
+            .cmp(&b.expires_at)
+            .then_with(|| a.domain.cmp(&b.domain))
+    });
+    Ok(json_data(serde_json::json!({ "pending": pending })))
 }
 
 /// POST /api/v1/acme/provision-dns-manual/check - Check TXT record propagation.

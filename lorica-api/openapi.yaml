@@ -6101,6 +6101,40 @@ paths:
   # ---------------------------------------------------------------------------
   # ACME DNS-01 manual : pre-confirm DNS propagation check
   # ---------------------------------------------------------------------------
+  /api/v1/acme/provision-dns-manual/pending:
+    get:
+      tags: [ACME]
+      summary: List the manual DNS-01 orders waiting for their TXT records
+      description: |
+        The orders the first step created and the confirm step has not
+        completed, soonest to expire first. An order is held in memory
+        by the node that created it, for 10 minutes; an expired one is
+        left out, since its confirm is refused. Operator and above, the
+        role of the flow's other steps: below it the answer is 403. The
+        TXT values, the order and its account stay with the flow.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: The pending orders
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [pending]
+                    properties:
+                      pending:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/PendingDnsChallenge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
   /api/v1/acme/provision-dns-manual/check:
     post:
       tags: [ACME]
@@ -12921,6 +12955,40 @@ components:
               type: string
               nullable: true
               description: Why the store is not open, while it is not.
+
+    PendingDnsChallenge:
+      type: object
+      required:
+        [domain, domains, record_names, staging, certificate_id, created_at, expires_at]
+      properties:
+        domain:
+          type: string
+          description: The primary domain, the key the check and confirm steps take.
+        domains:
+          type: array
+          items:
+            type: string
+          description: Every name of the order, the primary first.
+        record_names:
+          type: array
+          items:
+            type: string
+          description: The TXT record names to publish, one per name of the order.
+        staging:
+          type: boolean
+        certificate_id:
+          type: string
+          nullable: true
+          description: >-
+            The manual DNS-01 certificate the order renews in place;
+            `null` for a new certificate.
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          description: When the confirm step starts refusing the order.
 
     BackendHealthCounts:
       type: object
