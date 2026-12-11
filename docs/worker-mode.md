@@ -135,6 +135,12 @@ worker processes that the operator should be aware of when choosing
   reaches every worker through the `UnbanIp` command (it answered `404`
   before 1.11.0); a WAF rule toggle, a custom rule and the IP blocklist
   switch reach the workers on the next reload, without a restart.
+- **One IP blocklist per node.** Since 1.11.2 the supervisor is the only
+  process that fetches the list; it hands every list it loads to each
+  worker on the command channel, and a worker started later receives
+  the list in place. Every worker enforces the same list, the source
+  sees one request per node per interval instead of one per process,
+  and the Security page's counts describe every worker.
 - **Auto-ban and flood counts are shared.** Since 1.11.0 the rate-limit
   auto-ban and the flood defence count every worker's traffic together
   in shared memory, as the WAF auto-ban already did, so a client whose
