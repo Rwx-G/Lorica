@@ -404,7 +404,7 @@ async fn an_adcs_certificate_gets_one_expiry_alert_from_the_expiry_check_only() 
     assert_eq!(of_type(&from_loop, AlertType::CertExpiring), 0);
     assert_eq!(of_type(&from_loop, AlertType::CertIssuanceFailed), 1);
 
-    crate::acme::check_cert_expiry(&f.state, &alerts).await;
+    crate::acme::check_cert_expiry(&f.state).await;
     let expiring: Vec<_> = alerts_of(&mut received)
         .into_iter()
         .filter(|a| {
@@ -460,7 +460,7 @@ async fn the_acme_arm_of_the_loop_sends_no_expiry_reminder() {
         0
     );
 
-    crate::acme::check_cert_expiry(&f.state, &alerts).await;
+    crate::acme::check_cert_expiry(&f.state).await;
     let reminders: Vec<_> = alerts_of(&mut received)
         .into_iter()
         .filter(|a| a.alert_type == AlertType::CertExpiring)

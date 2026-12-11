@@ -640,7 +640,7 @@ pub(super) fn send_issuance_failed(
             return;
         }
     }
-    let Some(alerts) = &state.adcs.alerts else {
+    let Some(alerts) = &state.alerts else {
         return;
     };
     let mut event = lorica_notify::AlertEvent::new(

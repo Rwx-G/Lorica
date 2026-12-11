@@ -205,11 +205,10 @@ pub(crate) fn start_load_test_engine(
 ///   fixes one order: session store + rate limiter first.
 /// - Renewal checks every 12 h and renews at 30 days before expiry;
 ///   the expiry notifier also runs every 12 h. Both alert through
-///   `alert_sender`.
+///   `state.alerts`.
 pub(crate) async fn run_api_server(
     management_port: u16,
     state: AppState,
-    alert_sender: lorica_notify::AlertSender,
     inherited_listener: Option<std::net::TcpListener>,
 ) {
     let session_store = SessionStore::new(Arc::clone(&state.store))
@@ -250,7 +249,6 @@ pub(crate) async fn run_api_server(
         // the moment the leave completes.
         let mut left = follower.left.subscribe();
         let mut standalone = state.clone();
-        let alerts = alert_sender.clone();
         // Tracked, so it must end with the shutdown rather than wait on
         // a leave that will never come and hold the drain open.
         state.task_tracker.spawn(async move {
@@ -267,10 +265,10 @@ pub(crate) async fn run_api_server(
             }
             standalone.cluster = standalone.cluster.current();
             info!("left the fleet: certificate issuance, renewal and expiry alerting start on this node");
-            start_issuance_duties(&standalone, alerts).await;
+            start_issuance_duties(&standalone).await;
         });
     } else {
-        start_issuance_duties(&state, alert_sender).await;
+        start_issuance_duties(&state).await;
     }
 
     // `start_server` returns only when the listener could not start:
@@ -304,7 +302,7 @@ pub(crate) async fn run_api_server(
 /// it: the orphan purge, the Kerberos configuration AD CS reads, ACME
 /// renewal and expiry alerting. Started at boot on a node that is not a
 /// follower, and when a follower leaves the fleet.
-async fn start_issuance_duties(state: &AppState, alert_sender: lorica_notify::AlertSender) {
+async fn start_issuance_duties(state: &AppState) {
     // One-shot purge of superseded orphan ACME certs (fix 1.5.12).
     // Shared by both modes here so single-process and supervisor cannot
     // drift, exactly like the renewal spawn below.
@@ -322,7 +320,6 @@ async fn start_issuance_duties(state: &AppState, alert_sender: lorica_notify::Al
     let _cert_expiry_check = lorica_api::acme::spawn_cert_expiry_check_task(
         state.clone(),
         std::time::Duration::from_secs(12 * 3600),
-        alert_sender,
     );
 }
 

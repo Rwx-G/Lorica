@@ -307,10 +307,16 @@ pub struct AppState {
     /// management routes' rate-limit layers, so it holds its own, for
     /// the process, where a credential's window outlives a request.
     pub automation_writes: crate::middleware::rate_limit::RateLimiter,
+    /// The process's alert channel, `None` in tests and one-shot
+    /// commands. Every certificate alert the management side raises
+    /// goes through it: the expiry reminders, the ACME and AD CS
+    /// issuance and renewal failures, the AD CS breaker. One holder, so
+    /// no duty reaches the channel through another's runtime.
+    pub alerts: Option<lorica_notify::AlertSender>,
     /// The AD CS runtime (Story 13.2): the single-flight guard every AD
-    /// CS operation and authority write takes, the client the handlers
-    /// call, and the channel the breaker's alert goes to. One for the
-    /// process, since the breaker protects one service account.
+    /// CS operation and authority write takes, and the client the
+    /// handlers call. One for the process, since the breaker protects
+    /// one service account.
     pub adcs: crate::adcs::AdcsRuntime,
     /// This process's stream plane (Story 12.2): the bind-state
     /// registry its reconcile driver writes, read for each stream's

@@ -1165,8 +1165,7 @@ async fn no_automation_route_reaches_the_issuance_endpoint() {
 
     let mut w = crate::automation::test_support::a_node_with_something_to_write().await;
     let stub = StubAuthority::new(issue_v2());
-    w.state.adcs =
-        crate::adcs::AdcsRuntime::with_client(Arc::clone(&stub) as Arc<dyn AdcsClient>, None);
+    w.state.adcs = crate::adcs::AdcsRuntime::with_client(Arc::clone(&stub) as Arc<dyn AdcsClient>);
     let router = crate::automation::build_automation_router(w.state.clone());
     for path in ["/automation/v1/certificates/adcs", ISSUE] {
         let response = tower::ServiceExt::oneshot(

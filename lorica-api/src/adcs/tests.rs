@@ -165,7 +165,8 @@ async fn fixture_on(
     state.log_store = Some(Arc::new(
         crate::log_store::LogStore::open(data_dir.path()).expect("test setup: log store"),
     ));
-    state.adcs = AdcsRuntime::with_client(client, alerts);
+    state.alerts = alerts;
+    state.adcs = AdcsRuntime::with_client(client);
     let admin: String = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
     Fixture {
         state,

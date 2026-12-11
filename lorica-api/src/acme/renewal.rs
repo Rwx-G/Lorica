@@ -194,7 +194,7 @@ fn alert_acme_renewal_failed(
     cert: &lorica_config::models::Certificate,
     err: &ApiError,
 ) {
-    let Some(alerts) = state.adcs.alert_sender() else {
+    let Some(alerts) = &state.alerts else {
         return;
     };
     let class = renewal_error_class(err);

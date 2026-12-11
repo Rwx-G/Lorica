@@ -266,6 +266,8 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         .create_certificate(&safe_cert)
         .expect("create safe_cert should succeed");
 
+    let alert_sender = lorica_notify::AlertSender::new(64);
+    let mut rx = alert_sender.subscribe();
     let state = crate::server::AppState {
         store: Arc::new(Mutex::new(store)),
         log_buffer: Arc::new(crate::logs::LogBuffer::new(100)),
@@ -302,14 +304,12 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         mcp_invocations: Arc::new(crate::automation::InvocationLimiter::new()),
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
-        adcs: crate::adcs::AdcsRuntime::new(None),
+        alerts: Some(alert_sender),
+        adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
 
-    let alert_sender = lorica_notify::AlertSender::new(64);
-    let mut rx = alert_sender.subscribe();
-
-    check_cert_expiry(&state, &alert_sender).await;
+    check_cert_expiry(&state).await;
 
     // Collect all alerts
     let mut alerts = Vec::new();
@@ -471,7 +471,7 @@ fn certificate_expiring_in(id: &str, left: chrono::Duration) -> lorica_config::m
 #[tokio::test(start_paused = true)]
 async fn a_sweep_reminds_every_certificate_within_the_channel_budget() {
     let rate = lorica_notify::RateLimitConfig::default();
-    let (state, _, _) = crate::tests::test_state().await;
+    let (mut state, _, _) = crate::tests::test_state().await;
     let due = rate.max_per_window * 2 + 1;
     {
         let store = state.store.lock().await;
@@ -489,10 +489,10 @@ async fn a_sweep_reminds_every_certificate_within_the_channel_budget() {
     }
     let alert_sender = lorica_notify::AlertSender::new(due * 2);
     let mut rx = alert_sender.subscribe();
+    state.alerts = Some(alert_sender);
     let sweep = tokio::spawn({
         let state = state.clone();
-        let alert_sender = alert_sender.clone();
-        async move { check_cert_expiry(&state, &alert_sender).await }
+        async move { check_cert_expiry(&state).await }
     });
 
     let mut received: Vec<(tokio::time::Instant, String)> = Vec::new();

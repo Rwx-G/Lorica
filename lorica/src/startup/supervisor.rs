@@ -1282,7 +1282,8 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 mcp_invocations: Arc::new(lorica_api::automation::InvocationLimiter::new()),
                 renewals: Arc::new(lorica_api::acme::RenewalLedger::new()),
                 automation_writes: lorica_api::middleware::rate_limit::RateLimiter::new(),
-                adcs: lorica_api::adcs::AdcsRuntime::new(Some(api_alert_sender.clone())),
+                alerts: Some(api_alert_sender.clone()),
+                adcs: lorica_api::adcs::AdcsRuntime::new(),
                 stream_plane: api_stream_plane,
             };
             // The automation API rides the same `AppState` as the
@@ -1317,7 +1318,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
             // H-9, see `startup::run_api_server`). The management listener
             // is pre-bound (or adopted from the outgoing supervisor) so it
             // can be handed over on the next hot upgrade without a gap.
-            startup::run_api_server(management_port, state, api_alert_sender, Some(mgmt_listener))
+            startup::run_api_server(management_port, state, Some(mgmt_listener))
                 .await;
         });
 

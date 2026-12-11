@@ -88,7 +88,8 @@ async fn test_state() -> (AppState, SessionStore, RateLimiter) {
         mcp_invocations: Arc::new(crate::automation::InvocationLimiter::new()),
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
-        adcs: crate::adcs::AdcsRuntime::new(None),
+        alerts: None,
+        adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
     let session_store = SessionStore::new(store).await;

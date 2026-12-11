@@ -711,7 +711,8 @@ pub(crate) fn run_single_process(cli: Cli) {
                 mcp_invocations: Arc::new(lorica_api::automation::InvocationLimiter::new()),
                 renewals: Arc::new(lorica_api::acme::RenewalLedger::new()),
                 automation_writes: lorica_api::middleware::rate_limit::RateLimiter::new(),
-                adcs: lorica_api::adcs::AdcsRuntime::new(Some(alert_sender.clone())),
+                alerts: Some(alert_sender.clone()),
+                adcs: lorica_api::adcs::AdcsRuntime::new(),
                 stream_plane: api_stream_plane,
             };
 
@@ -743,7 +744,7 @@ pub(crate) fn run_single_process(cli: Cli) {
             // + server loop, shared with supervisor mode (audit H-9,
             // see `startup::run_api_server`). No inherited listener:
             // single-process binds the management port fresh.
-            startup::run_api_server(management_port, state, alert_sender, None).await;
+            startup::run_api_server(management_port, state, None).await;
         });
 
         // Hourly retention loop (access logs, probe results, WAF

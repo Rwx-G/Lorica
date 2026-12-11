@@ -131,7 +131,8 @@ pub fn reminder_interval(rate: &lorica_notify::RateLimitConfig) -> Duration {
     rate.window * 2 / per_window
 }
 
-/// Check all certificates for upcoming expiration and dispatch alerts.
+/// Check all certificates for upcoming expiration and dispatch alerts
+/// on `AppState::alerts` (none when it is `None`).
 ///
 /// It reads `cert_warning_days` and `cert_critical_days` from
 /// `GlobalSettings` and sends one `CertExpiring` alert for every
@@ -140,7 +141,10 @@ pub fn reminder_interval(rate: &lorica_notify::RateLimitConfig) -> Duration {
 /// (`NotifyDispatcher::new` holds `RateLimitConfig::default()`). The
 /// pacing ends early, sending nothing more, once the process's shutdown
 /// begins.
-pub async fn check_cert_expiry(state: &AppState, alert_sender: &lorica_notify::AlertSender) {
+pub async fn check_cert_expiry(state: &AppState) {
+    let Some(alert_sender) = &state.alerts else {
+        return;
+    };
     let reminders = due_reminders(state).await;
     let pace = reminder_interval(&lorica_notify::RateLimitConfig::default());
     for (sent, reminder) in reminders.into_iter().enumerate() {
@@ -228,13 +232,12 @@ async fn due_reminders(state: &AppState) -> Vec<lorica_notify::AlertEvent> {
 pub fn spawn_cert_expiry_check_task(
     state: AppState,
     check_interval: std::time::Duration,
-    alert_sender: lorica_notify::AlertSender,
 ) -> tokio::task::JoinHandle<()> {
     let tracker = state.task_tracker.clone();
     tracker.spawn(async move {
-        check_cert_expiry(&state, &alert_sender).await;
+        check_cert_expiry(&state).await;
         while crate::shutdown::sleep(check_interval).await {
-            check_cert_expiry(&state, &alert_sender).await;
+            check_cert_expiry(&state).await;
         }
     })
 }

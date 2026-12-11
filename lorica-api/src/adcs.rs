@@ -287,7 +287,7 @@ pub(crate) async fn record_credential_rejection(
         None,
     )
     .await;
-    if let Some(alerts) = &state.adcs.alerts {
+    if let Some(alerts) = &state.alerts {
         let mut event = lorica_notify::AlertEvent::new(
             lorica_notify::events::AlertType::AdcsAuthorityFailed,
             "The KDC rejected the AD CS service account's credential; every AD CS operation \
