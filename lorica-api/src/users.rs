@@ -61,8 +61,7 @@ impl From<User> for UserResponse {
 /// JSON body for `POST /api/v1/users`.
 #[derive(Deserialize)]
 pub struct CreateUserRequest {
-    /// Username: [`USERNAME_MIN_LEN`] to [`USERNAME_MAX_LEN`] chars,
-    /// lowercase alphanumeric plus `._-`, must start alphanumeric.
+    /// Username, held to [`validate_username`].
     pub username: String,
     /// Initial password (validated against the password policy).
     pub password: String,
@@ -96,24 +95,44 @@ pub struct UpdateUserRequest {
 /// Shortest username an account may be created with.
 pub const USERNAME_MIN_LEN: usize = 3;
 
-/// Longest username an account may be created with. Every accepted
-/// character is ASCII, so it is a count of bytes as much as of
-/// characters.
+/// Longest username an account may be created with. Every character
+/// [`USERNAME_PATTERN`] accepts is ASCII, so it is a count of bytes as
+/// much as of characters.
 pub const USERNAME_MAX_LEN: usize = 32;
 
-fn validate_username(username: &str) -> Result<(), ApiError> {
+/// The regular expression a whole username matches: a lowercase ASCII
+/// letter or digit, then lowercase letters, digits, `.`, `_` and `-`.
+/// The dashboard's username field takes the same text as its `pattern`,
+/// which a browser compiles with the `v` flag (`-` escaped in a class),
+/// so it is written in what both dialects read alike.
+pub const USERNAME_PATTERN: &str = "[a-z0-9][a-z0-9._\\-]*";
+
+/// Refuse a username a new account may not take: shorter than
+/// [`USERNAME_MIN_LEN`], longer than [`USERNAME_MAX_LEN`], or not
+/// matching [`USERNAME_PATTERN`] as a whole.
+///
+/// # Errors
+///
+/// `BadRequest` naming the rule broken.
+///
+/// # Examples
+///
+/// ```
+/// use lorica_api::users::validate_username;
+/// assert!(validate_username("ops.team-1").is_ok());
+/// assert!(validate_username("Admin").is_err());
+/// ```
+pub fn validate_username(username: &str) -> Result<(), ApiError> {
+    static WHOLE_USERNAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("^(?:{USERNAME_PATTERN})$")).expect("USERNAME_PATTERN compiles")
+    });
     let len = username.chars().count();
     if !(USERNAME_MIN_LEN..=USERNAME_MAX_LEN).contains(&len) {
         return Err(ApiError::BadRequest(format!(
             "username must be {USERNAME_MIN_LEN}-{USERNAME_MAX_LEN} characters"
         )));
     }
-    let mut chars = username.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
-    if !(first_ok && rest_ok) {
+    if !WHOLE_USERNAME.is_match(username) {
         return Err(ApiError::BadRequest(
             "username must be lowercase alphanumeric plus '._-', starting alphanumeric".into(),
         ));

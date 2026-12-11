@@ -13,6 +13,7 @@
 import { formatByteLimit } from './format';
 import { HEALTH_CHECK_PATH_MAX_BYTES } from './bench-limits.generated';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+import { SECURITY_PRESET_NAME_MAX_LEN, SECURITY_PRESET_NAME_PATTERN } from './name-bounds.generated';
 import {
   ABSOLUTE_PATH_MAX_LEN,
   CORS_ORIGIN_MAX_LEN,
@@ -366,6 +367,32 @@ export function validateHealthCheckPath(input: string): string | null {
   if (utf8Length(s) > HEALTH_CHECK_PATH_MAX_BYTES) return `must be <= ${HEALTH_CHECK_PATH_MAX_BYTES} bytes`;
   if (/\s/.test(s)) return 'must not contain whitespace';
   if (/\p{Cc}/u.test(s)) return 'contains a control character';
+  return null;
+}
+
+/**
+ * A pattern the API shares as text (`name-bounds.generated.ts`), as a
+ * regular expression a whole value must match. Compiled with the `u`
+ * flag, which every browser the dashboard runs in reads; the generated
+ * vectors are replayed under it and under the `v` flag an input's
+ * `pattern` attribute uses.
+ */
+export function wholeValuePattern(pattern: string): RegExp {
+  return new RegExp(`^(?:${pattern})$`, 'u');
+}
+
+const SECURITY_PRESET_NAME_SHAPE = wholeValuePattern(SECURITY_PRESET_NAME_PATTERN);
+
+/**
+ * Validate a custom security header preset's name as sent (the form
+ * trims it): not empty, at most `SECURITY_PRESET_NAME_MAX_LEN`, and
+ * matching `SECURITY_PRESET_NAME_PATTERN`, both rendered from the API's
+ * rule. A name another preset uses is the form's own check.
+ */
+export function validateSecurityPresetName(name: string): string | null {
+  if (name === '') return 'name must not be empty';
+  if (name.length > SECURITY_PRESET_NAME_MAX_LEN) return `name must be <= ${SECURITY_PRESET_NAME_MAX_LEN} characters`;
+  if (!SECURITY_PRESET_NAME_SHAPE.test(name)) return 'name may only contain ASCII letters, digits, `-` and `_`';
   return null;
 }
 

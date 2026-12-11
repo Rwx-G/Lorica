@@ -6,7 +6,7 @@
   import { onMount } from 'svelte';
   import { api, type UserResponse, type Role, type SettingsFieldBounds } from '../../lib/api';
   import { integerInRange, settingsBound } from '../../lib/validators';
-  import { USERNAME_MAX_LEN, USERNAME_MIN_LEN } from '../../lib/name-bounds.generated';
+  import { USERNAME_MAX_LEN, USERNAME_MIN_LEN, USERNAME_PATTERN } from '../../lib/name-bounds.generated';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
   import ScopeBadge from '../settings/ScopeBadge.svelte';
@@ -337,7 +337,7 @@
                 required
                 minlength={USERNAME_MIN_LEN}
                 maxlength={USERNAME_MAX_LEN}
-                pattern="[a-z0-9][a-z0-9._\-]*"
+                pattern={USERNAME_PATTERN}
                 autocomplete="off"
                 placeholder="jdoe"
               />

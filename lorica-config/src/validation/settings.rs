@@ -182,10 +182,16 @@ pub mod bounds {
     pub const IP_BLOCKLIST_SOURCE_SCHEMES: [&str; 2] = ["http", "https"];
     /// Longest `otlp_service_name`, in bytes.
     pub const OTLP_SERVICE_NAME_MAX_LEN: usize = 256;
-    /// Longest `name` of a custom security header preset. Only ASCII
-    /// letters, digits, `-` and `_` are accepted, so bytes and
+    /// Longest `name` of a custom security header preset.
+    /// [`SECURITY_PRESET_NAME_PATTERN`] accepts ASCII only, so bytes and
     /// characters agree.
     pub const SECURITY_PRESET_NAME_MAX_LEN: usize = 64;
+    /// The regular expression a whole custom security header preset
+    /// `name` matches. The dashboard compiles the same text as a
+    /// browser reads an input's `pattern` (the `v` flag, which wants
+    /// `-` escaped in a class), so it is written in what both dialects
+    /// read alike.
+    pub const SECURITY_PRESET_NAME_PATTERN: &str = "[A-Za-z0-9_\\-]+";
 
     /// Accepted `log_level` values.
     pub const LOG_LEVEL_CHOICES: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
@@ -559,10 +565,10 @@ pub fn validate_otlp_service_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse a custom security header preset `name` that is empty, holds
-/// anything but ASCII letters, digits, `-` and `_`, or is longer than
-/// [`SECURITY_PRESET_NAME_MAX_LEN`]. A route names its preset by this
-/// string in `security_headers`.
+/// Refuse a custom security header preset `name` that is empty, does not
+/// match [`SECURITY_PRESET_NAME_PATTERN`] (ASCII letters, digits, `-` and
+/// `_`), or is longer than [`SECURITY_PRESET_NAME_MAX_LEN`]. A route
+/// names its preset by this string in `security_headers`.
 ///
 /// # Errors
 ///
@@ -576,13 +582,14 @@ pub fn validate_otlp_service_name(name: &str) -> Result<(), String> {
 /// assert!(validate_security_preset_name("my preset").is_err());
 /// ```
 pub fn validate_security_preset_name(name: &str) -> Result<(), String> {
+    static WHOLE_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("^(?:{SECURITY_PRESET_NAME_PATTERN})$"))
+            .expect("SECURITY_PRESET_NAME_PATTERN compiles")
+    });
     if name.is_empty() {
         return Err("custom_security_presets: a preset name must not be empty".into());
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if !WHOLE_NAME.is_match(name) {
         return Err(format!(
             "custom_security_presets[{name}]: a preset name may only contain ASCII letters, \
              digits, `-` and `_`"

@@ -351,7 +351,7 @@ paths:
                   type: string
                   minLength: 3
                   maxLength: 32
-                  pattern: "^[a-z0-9][a-z0-9._-]*$"
+                  pattern: "^[a-z0-9][a-z0-9._\\-]*$"
                   description: Lowercase alphanumeric plus '._-', starting alphanumeric.
                 password:
                   type: string
@@ -13776,7 +13776,7 @@ components:
           type: string
           minLength: 1
           maxLength: 64
-          pattern: "^[A-Za-z0-9_-]+$"
+          pattern: "^[A-Za-z0-9_\\-]+$"
           description: >-
             What a route names the preset by, used by one custom preset
             only (compared as written, case included). A custom preset's
