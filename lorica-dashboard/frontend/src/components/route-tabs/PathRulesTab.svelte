@@ -456,11 +456,7 @@
     letter-spacing: 0.025em;
   }
 
-  .form-row {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0.75rem;
-  }
+  .form-row { gap: 0.75rem; }
 
   .inline-field {
     display: flex;
@@ -503,30 +499,5 @@
 
   .override-section textarea:focus { outline: none; border-color: var(--color-primary); }
 
-  .checkbox-item {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.8125rem;
-    cursor: pointer;
-  }
-
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
-
-  .hint { font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
   .invalid { border-color: var(--color-red) !important; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
-  }
 </style>

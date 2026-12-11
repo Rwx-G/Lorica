@@ -365,20 +365,6 @@
     letter-spacing: 0.05em;
   }
 
-  .text-muted { color: var(--color-text-muted); }
-  .small { font-size: 0.75rem; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    vertical-align: middle;
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
+  .imported-badge { margin-left: 0; }
   .invalid { border-color: var(--color-red) !important; }
 </style>
