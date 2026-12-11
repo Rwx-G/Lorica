@@ -12822,10 +12822,60 @@ components:
           type: integer
         backends_down:
           type: integer
+        backends_unknown:
+          type: integer
+          description: >-
+            Backends not probed yet or with no active check. Healthy,
+            degraded, down and unknown sum to `backends_count`.
+        backends_draining:
+          type: integer
+          description: >-
+            Backends being drained (`lifecycle_state` `closing`),
+            whatever their health: counted across the four health
+            figures, not beside them.
+        backends_by_use:
+          type: object
+          description: >-
+            The same counts split by what each backend serves, joined
+            from the routes' backend lists and the streams' links
+            (primaries, backups and TLS rules alike), as the Backends
+            page joins them. The four sets partition the backends.
+            Counts only: which streams use a backend stays with the
+            stream reads.
+          required: [routes, streams, both, unused]
+          properties:
+            routes:
+              $ref: "#/components/schemas/BackendHealthCounts"
+            streams:
+              $ref: "#/components/schemas/BackendHealthCounts"
+            both:
+              $ref: "#/components/schemas/BackendHealthCounts"
+            unused:
+              $ref: "#/components/schemas/BackendHealthCounts"
         certificates_count:
           type: integer
+        certificates_expired:
+          type: integer
+          description: Certificates past their `not_after`.
+        certificates_critical:
+          type: integer
+          description: >-
+            Certificates not expired with at most `cert_critical_days`
+            whole days left (the setting, as the expiry reminders and
+            the Certificates page read it).
+        certificates_warning:
+          type: integer
+          description: >-
+            Certificates with more than `cert_critical_days` and at most
+            `cert_warning_days` whole days left.
         certificates_expiring_soon:
           type: integer
+          deprecated: true
+          description: >-
+            `certificates_expired`, `certificates_critical` and
+            `certificates_warning` summed. Kept for existing readers;
+            before 1.11.2 it counted a fixed 30 days instead of
+            `cert_warning_days`.
         log_store:
           type: object
           description: >-
@@ -12842,6 +12892,25 @@ components:
               type: string
               nullable: true
               description: Why the store is not open, while it is not.
+
+    BackendHealthCounts:
+      type: object
+      description: The health counts of one set of backends.
+      required: [total, healthy, degraded, down, unknown, draining]
+      properties:
+        total:
+          type: integer
+        healthy:
+          type: integer
+        degraded:
+          type: integer
+        down:
+          type: integer
+        unknown:
+          type: integer
+        draining:
+          type: integer
+          description: Of `total`, being drained, counted apart from the health.
 
     AdcsSubjectDefaults:
       type: object

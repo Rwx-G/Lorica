@@ -1,11 +1,14 @@
 //! Aggregate counts of routes, backends, and certificates for the dashboard
 //! landing page.
 
+use std::collections::HashSet;
+
 use axum::extract::Extension;
 use axum::Json;
-use lorica_config::models::Role;
+use lorica_config::models::{HealthStatus, LifecycleState, Role, RouteBackend, StreamBackend};
 use serde::Serialize;
 
+use crate::acme::ExpiryTier;
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
 use crate::middleware::auth::Session;
@@ -24,13 +27,139 @@ pub struct StatusResponse {
     pub backends_degraded: usize,
     /// Backends with `health_status == Down`.
     pub backends_down: usize,
+    /// Backends with `health_status == Unknown`: not probed yet, or
+    /// with no active check. With the three above it sums to
+    /// `backends_count`.
+    pub backends_unknown: usize,
+    /// Backends being drained (`lifecycle_state == Closing`), whatever
+    /// their health: a count across the four above, not a fifth part.
+    pub backends_draining: usize,
+    /// The same counts, split by what each backend serves.
+    pub backends_by_use: BackendsByUse,
     /// Number of certificates in the `certificates` table.
     pub certificates_count: usize,
-    /// Certificates whose `not_after` is within 30 days.
+    /// Certificates past their `not_after`.
+    pub certificates_expired: usize,
+    /// Certificates not expired with at most `cert_critical_days` left.
+    pub certificates_critical: usize,
+    /// Certificates with more than `cert_critical_days` and at most
+    /// `cert_warning_days` left.
+    pub certificates_warning: usize,
+    /// The three above summed: every certificate inside the warning
+    /// threshold, expired ones included. Kept for the readers of the
+    /// field from before the tiers; it counted a fixed 30 days then.
     pub certificates_expiring_soon: usize,
     /// Whether this node is persisting its audit trail, access logs and
     /// WAF events; the dashboard shows a banner on every page while not.
     pub log_store: LogStoreStatus,
+}
+
+/// Backend health counts of one set of backends.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct BackendHealthCounts {
+    /// Backends in the set.
+    pub total: usize,
+    /// Of those, `health_status == Healthy`.
+    pub healthy: usize,
+    /// Of those, `health_status == Degraded`.
+    pub degraded: usize,
+    /// Of those, `health_status == Down`.
+    pub down: usize,
+    /// Of those, `health_status == Unknown`.
+    pub unknown: usize,
+    /// Of those, being drained (`lifecycle_state == Closing`), counted
+    /// apart from their health.
+    pub draining: usize,
+}
+
+impl BackendHealthCounts {
+    fn count(&mut self, health: &HealthStatus, lifecycle: &LifecycleState) {
+        self.total += 1;
+        match health {
+            HealthStatus::Healthy => self.healthy += 1,
+            HealthStatus::Degraded => self.degraded += 1,
+            HealthStatus::Down => self.down += 1,
+            HealthStatus::Unknown => self.unknown += 1,
+        }
+        if *lifecycle == LifecycleState::Closing {
+            self.draining += 1;
+        }
+    }
+}
+
+/// Every backend's health counts by what it serves, as the dashboard's
+/// Backends page joins it: a route's backend list (`route_backends`)
+/// and a stream's links (`stream_backends`, primaries, backups and TLS
+/// rules alike). The four sets partition the backends.
+///
+/// Counts, never names, so the split goes in the status every role
+/// reads: which streams use a backend stays with the stream reads.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct BackendsByUse {
+    /// Backends some route uses and no stream does.
+    pub routes: BackendHealthCounts,
+    /// Backends some stream uses and no route does. A UDP stream's
+    /// backends have no active check yet, so they stay `unknown`.
+    pub streams: BackendHealthCounts,
+    /// Backends both a route and a stream use.
+    pub both: BackendHealthCounts,
+    /// Backends nothing uses.
+    pub unused: BackendHealthCounts,
+}
+
+/// The overall counts and the split by use of `backends`, each given as
+/// `(id, health, lifecycle)`.
+pub fn backend_counts<'a>(
+    backends: impl IntoIterator<Item = (&'a str, &'a HealthStatus, &'a LifecycleState)>,
+    route_links: &[RouteBackend],
+    stream_links: &[StreamBackend],
+) -> (BackendHealthCounts, BackendsByUse) {
+    let on_routes: HashSet<&str> = route_links.iter().map(|l| l.backend_id.as_str()).collect();
+    let on_streams: HashSet<&str> = stream_links.iter().map(|l| l.backend_id.as_str()).collect();
+    let mut all = BackendHealthCounts::default();
+    let mut by_use = BackendsByUse::default();
+    for (id, health, lifecycle) in backends {
+        all.count(health, lifecycle);
+        let set = match (on_routes.contains(id), on_streams.contains(id)) {
+            (true, false) => &mut by_use.routes,
+            (false, true) => &mut by_use.streams,
+            (true, true) => &mut by_use.both,
+            (false, false) => &mut by_use.unused,
+        };
+        set.count(health, lifecycle);
+    }
+    (all, by_use)
+}
+
+/// Certificates by expiry tier.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CertificateExpiryCounts {
+    /// [`ExpiryTier::Expired`].
+    pub expired: usize,
+    /// [`ExpiryTier::Critical`].
+    pub critical: usize,
+    /// [`ExpiryTier::Warning`].
+    pub warning: usize,
+}
+
+/// Count `not_afters` by [`crate::acme::expiry_tier`] at `now`, on the
+/// thresholds the expiry reminders use.
+pub fn certificate_expiry_counts(
+    not_afters: impl IntoIterator<Item = chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+    warning_days: i32,
+    critical_days: i32,
+) -> CertificateExpiryCounts {
+    let mut counts = CertificateExpiryCounts::default();
+    for not_after in not_afters {
+        match crate::acme::expiry_tier(not_after, now, warning_days, critical_days) {
+            Some(ExpiryTier::Expired) => counts.expired += 1,
+            Some(ExpiryTier::Critical) => counts.critical += 1,
+            Some(ExpiryTier::Warning) => counts.warning += 1,
+            None => {}
+        }
+    }
+    counts
 }
 
 /// The node's access-log store, as `GET /api/v1/status` reports it.
@@ -108,42 +237,54 @@ pub fn describe_log_store_failure(own: Option<String>, failed_workers: &[u32]) -
     }
 }
 
-/// GET /api/v1/status - return aggregate counts of routes, backends (by health), and certificates.
+/// GET /api/v1/status - return aggregate counts of routes, backends (by
+/// health and by use), and certificates (by expiry tier, on the
+/// operator's thresholds).
 pub async fn get_status(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (routes, backends, certs) = db_blocking(&state.store, move |store| {
-        let routes = store.list_routes()?;
-        let backends = store.list_backends()?;
-        let certs = store.list_certificates()?;
-        Ok::<_, ApiError>((routes, backends, certs))
-    })
-    .await?;
+    let (routes_count, backends, route_links, stream_links, certs, settings) =
+        db_blocking(&state.store, move |store| {
+            Ok::<_, ApiError>((
+                store.list_routes()?.len(),
+                store.list_backends()?,
+                store.list_route_backends()?,
+                store.list_stream_backends()?,
+                store.list_certificates_without_private_keys()?,
+                store.get_global_settings()?,
+            ))
+        })
+        .await?;
 
-    let now = chrono::Utc::now();
-    let expiry_threshold = now + chrono::Duration::days(30);
+    let (all, backends_by_use) = backend_counts(
+        backends
+            .iter()
+            .map(|b| (b.id.as_str(), &b.health_status, &b.lifecycle_state)),
+        &route_links,
+        &stream_links,
+    );
+    let expiry = certificate_expiry_counts(
+        certs.iter().map(|c| c.not_after),
+        chrono::Utc::now(),
+        settings.cert_warning_days,
+        settings.cert_critical_days,
+    );
 
     let response = StatusResponse {
-        routes_count: routes.len(),
-        backends_count: backends.len(),
-        backends_healthy: backends
-            .iter()
-            .filter(|b| b.health_status == lorica_config::models::HealthStatus::Healthy)
-            .count(),
-        backends_degraded: backends
-            .iter()
-            .filter(|b| b.health_status == lorica_config::models::HealthStatus::Degraded)
-            .count(),
-        backends_down: backends
-            .iter()
-            .filter(|b| b.health_status == lorica_config::models::HealthStatus::Down)
-            .count(),
+        routes_count,
+        backends_count: all.total,
+        backends_healthy: all.healthy,
+        backends_degraded: all.degraded,
+        backends_down: all.down,
+        backends_unknown: all.unknown,
+        backends_draining: all.draining,
+        backends_by_use,
         certificates_count: certs.len(),
-        certificates_expiring_soon: certs
-            .iter()
-            .filter(|c| c.not_after < expiry_threshold)
-            .count(),
+        certificates_expired: expiry.expired,
+        certificates_critical: expiry.critical,
+        certificates_warning: expiry.warning,
+        certificates_expiring_soon: expiry.expired + expiry.critical + expiry.warning,
         log_store: log_store_status(
             session.role,
             own_log_store_failure(),
@@ -248,5 +389,137 @@ mod tests {
             .as_bool()
             .expect("`persisting` is a boolean");
         assert_eq!(body["data"]["log_store"]["cause"].is_string(), !persisting);
+        for field in [
+            "backends_unknown",
+            "backends_draining",
+            "certificates_expired",
+            "certificates_critical",
+            "certificates_warning",
+            "certificates_expiring_soon",
+        ] {
+            assert!(body["data"][field].is_u64(), "{field}");
+        }
+        for set in ["routes", "streams", "both", "unused"] {
+            assert!(
+                body["data"]["backends_by_use"][set]["total"].is_u64(),
+                "{set}"
+            );
+        }
+    }
+
+    fn route_link(backend_id: &str) -> RouteBackend {
+        RouteBackend {
+            route_id: "route01".to_string(),
+            backend_id: backend_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_health_counts_add_up_and_the_split_partitions_the_backends() {
+        use HealthStatus::{Degraded, Down, Healthy, Unknown};
+        let normal = LifecycleState::Normal;
+        let closing = LifecycleState::Closing;
+        let backends: [(&str, HealthStatus, LifecycleState); 6] = [
+            ("web01", Healthy, normal.clone()),
+            ("web02", Down, closing.clone()),
+            ("db01", Unknown, normal.clone()),
+            ("db02", Degraded, normal.clone()),
+            ("both01", Healthy, closing),
+            ("idle01", Unknown, normal),
+        ];
+        let routes = [
+            route_link("web01"),
+            route_link("web02"),
+            route_link("both01"),
+        ];
+        let streams = [
+            StreamBackend::primary("stream01", "db01"),
+            StreamBackend {
+                backup: true,
+                ..StreamBackend::primary("stream01", "db02")
+            },
+            StreamBackend::primary("stream02", "both01"),
+        ];
+        let (all, by_use) = backend_counts(
+            backends.iter().map(|(id, h, l)| (*id, h, l)),
+            &routes,
+            &streams,
+        );
+
+        assert_eq!(all.total, backends.len());
+        assert_eq!(
+            all.healthy + all.degraded + all.down + all.unknown,
+            all.total
+        );
+        assert_eq!((all.unknown, all.draining), (2, 2));
+        let sets = [
+            &by_use.routes,
+            &by_use.streams,
+            &by_use.both,
+            &by_use.unused,
+        ];
+        assert_eq!(sets.iter().map(|s| s.total).sum::<usize>(), all.total);
+        assert_eq!(sets.iter().map(|s| s.draining).sum::<usize>(), all.draining);
+        assert_eq!(
+            by_use.routes,
+            BackendHealthCounts {
+                total: 2,
+                healthy: 1,
+                down: 1,
+                draining: 1,
+                ..BackendHealthCounts::default()
+            }
+        );
+        assert_eq!(
+            by_use.streams,
+            BackendHealthCounts {
+                total: 2,
+                degraded: 1,
+                unknown: 1,
+                ..BackendHealthCounts::default()
+            }
+        );
+        assert_eq!(
+            by_use.both,
+            BackendHealthCounts {
+                total: 1,
+                healthy: 1,
+                draining: 1,
+                ..BackendHealthCounts::default()
+            }
+        );
+        assert_eq!(
+            by_use.unused,
+            BackendHealthCounts {
+                total: 1,
+                unknown: 1,
+                ..BackendHealthCounts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn certificates_are_counted_on_the_operators_thresholds() {
+        let now = chrono::Utc::now();
+        let defaults = lorica_config::models::GlobalSettings::default();
+        let (warning, critical) = (defaults.cert_warning_days, defaults.cert_critical_days);
+        let days = |n: i32| now + chrono::Duration::days(i64::from(n));
+        let not_afters = [
+            now - chrono::Duration::seconds(1),
+            now + chrono::Duration::hours(1),
+            days(critical),
+            days(critical + 1),
+            days(warning),
+            days(warning + 1),
+        ];
+        let counts = certificate_expiry_counts(not_afters, now, warning, critical);
+        assert_eq!(
+            counts,
+            CertificateExpiryCounts {
+                expired: 1,
+                critical: 2,
+                warning: 2,
+            }
+        );
     }
 }

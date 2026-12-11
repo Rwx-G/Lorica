@@ -28,6 +28,44 @@ use crate::db::db_blocking;
 use crate::error::ApiError;
 use crate::server::AppState;
 
+/// How close a certificate is to its expiry, on the operator's
+/// `cert_warning_days` and `cert_critical_days`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryTier {
+    /// `not_after` is past.
+    Expired,
+    /// At most `cert_critical_days` whole days left.
+    Critical,
+    /// More than `cert_critical_days` and at most `cert_warning_days`
+    /// whole days left.
+    Warning,
+}
+
+/// The tier of a certificate that expires at `not_after`, seen at
+/// `now`, or `None` outside the warning threshold.
+///
+/// Days left are whole days, rounded down, and a certificate is expired
+/// once `not_after` is past: the way the dashboard's expiry badge
+/// counts, so the status counts, the reminders and the badge agree.
+pub fn expiry_tier(
+    not_after: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    warning_days: i32,
+    critical_days: i32,
+) -> Option<ExpiryTier> {
+    if not_after < now {
+        return Some(ExpiryTier::Expired);
+    }
+    let days_left = (not_after - now).num_days();
+    if days_left <= i64::from(critical_days) {
+        Some(ExpiryTier::Critical)
+    } else if days_left <= i64::from(warning_days) {
+        Some(ExpiryTier::Warning)
+    } else {
+        None
+    }
+}
+
 /// The least time between two reminders of one sweep, for a dispatcher
 /// limited by `rate`.
 ///
@@ -95,19 +133,21 @@ async fn due_reminders(state: &AppState) -> Vec<lorica_notify::AlertEvent> {
         }
     };
 
-    let warning_days = i64::from(settings.cert_warning_days);
-    let critical_days = i64::from(settings.cert_critical_days);
     let now = chrono::Utc::now();
 
     let mut reminders = Vec::new();
     for cert in &certs {
+        let Some(tier) = expiry_tier(
+            cert.not_after,
+            now,
+            settings.cert_warning_days,
+            settings.cert_critical_days,
+        ) else {
+            continue;
+        };
         let days_remaining = (cert.not_after - now).num_days();
 
-        if days_remaining > warning_days {
-            continue;
-        }
-
-        let summary = if days_remaining <= critical_days {
+        let summary = if tier != ExpiryTier::Warning {
             format!(
                 "CRITICAL: Certificate for {} expires in {} days",
                 cert.domain, days_remaining

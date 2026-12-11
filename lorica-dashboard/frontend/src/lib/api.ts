@@ -377,9 +377,38 @@ export interface StatusResponse {
   backends_healthy: number;
   backends_degraded: number;
   backends_down: number;
+  /** Not probed yet or no active check; the four health counts sum to `backends_count`. */
+  backends_unknown: number;
+  /** Being drained (`lifecycle_state` `closing`), counted across the four health counts. */
+  backends_draining: number;
+  /** The same counts by what each backend serves; the four sets partition the backends. */
+  backends_by_use: {
+    routes: BackendHealthCounts;
+    streams: BackendHealthCounts;
+    both: BackendHealthCounts;
+    unused: BackendHealthCounts;
+  };
   certificates_count: number;
+  /** Past `not_after`. */
+  certificates_expired: number;
+  /** Not expired, at most `cert_critical_days` whole days left. */
+  certificates_critical: number;
+  /** More than `cert_critical_days`, at most `cert_warning_days` whole days left. */
+  certificates_warning: number;
+  /** @deprecated The three tiers above summed; read them instead. */
   certificates_expiring_soon: number;
   log_store: LogStoreStatus;
+}
+
+/** The health counts of one set of backends in `StatusResponse.backends_by_use`. */
+export interface BackendHealthCounts {
+  total: number;
+  healthy: number;
+  degraded: number;
+  down: number;
+  unknown: number;
+  /** Of `total`, being drained, counted apart from the health. */
+  draining: number;
 }
 
 /** Whether the node persists its audit trail, access logs and WAF events. */

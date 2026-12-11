@@ -59,7 +59,9 @@ pub use dns01_manual::{
     check_dns_manual, provision_dns_manual, provision_dns_manual_confirm,
     AcmeDnsManualConfirmRequest, AcmeDnsManualRequest,
 };
-pub use expiry::{check_cert_expiry, spawn_cert_expiry_check_task};
+pub use expiry::{
+    check_cert_expiry, expiry_tier, reminder_interval, spawn_cert_expiry_check_task, ExpiryTier,
+};
 pub use fleet::FleetHttp01Solver;
 pub use http01::{provision_certificate, serve_challenge, AcmeProvisionRequest};
 pub(crate) use renewal::renew_certificate_as;
