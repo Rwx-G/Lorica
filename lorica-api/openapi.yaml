@@ -2324,6 +2324,51 @@ paths:
                     certificate so its renewals order with it. Blank means
                     none; a value that is not one address (a list, a
                     `mailto:` header) is refused with 400.
+                dns_provider_id:
+                  type: string
+                  description: >-
+                    Id of a stored DNS provider (`/api/v1/dns-providers`)
+                    whose credentials answer the challenge. Give this or
+                    `dns`.
+                dns:
+                  type: object
+                  description: >-
+                    Inline DNS provider credentials, the legacy form; saved
+                    as a DNS provider of their own once the certificate is
+                    issued. Which fields a provider requires is checked by
+                    the handler.
+                  required: [provider]
+                  properties:
+                    provider:
+                      type: string
+                      description: >-
+                        DNS provider name, as `/api/v1/dns-providers` stores
+                        it; an unknown one is refused with 400.
+                    zone_id:
+                      type: string
+                      description: >-
+                        Cloudflare zone id or Route53 hosted zone id; unused
+                        by OVH and Alibaba Cloud, which resolve the zone
+                        from the domain.
+                    api_token:
+                      type: string
+                      description: >-
+                        Cloudflare API token, AWS access key id, OVH
+                        application key or Alibaba Cloud AccessKey id.
+                    api_secret:
+                      type: string
+                      nullable: true
+                      description: >-
+                        AWS secret access key, OVH application secret or
+                        Alibaba Cloud AccessKey secret.
+                    ovh_endpoint:
+                      type: string
+                      nullable: true
+                      description: OVH API endpoint (default `eu.api.ovh.com`).
+                    ovh_consumer_key:
+                      type: string
+                      nullable: true
+                      description: OVH consumer key.
       responses:
         "200":
           description: Certificate provisioned via DNS
