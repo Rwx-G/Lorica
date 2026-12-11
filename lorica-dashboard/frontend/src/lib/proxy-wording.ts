@@ -22,6 +22,14 @@ export function loadBalancingLabel(value: string): string {
   return value in LOAD_BALANCING_LABELS ? LOAD_BALANCING_LABELS[value as LoadBalancing] : value;
 }
 
+/** The group field's placeholder. */
+export const GROUP_PLACEHOLDER = 'e.g. prod, staging, homelab';
+
+/** The group field's hint; `items` is the list it filters, `routes` or `streams`. */
+export function groupHint(items: string): string {
+  return `Free-form classification for filtering in the ${items} list. Lowercase letters, digits, - and _, up to 64 characters. Empty = ungrouped.`;
+}
+
 /** Each GeoIP mode's label, in the order a picker offers them. */
 export const GEOIP_MODE_LABELS: Record<GeoIpMode, string> = {
   denylist: 'Denylist (block listed countries)',

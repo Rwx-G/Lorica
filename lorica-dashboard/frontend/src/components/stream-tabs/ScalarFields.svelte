@@ -25,7 +25,7 @@
   const REQUIRED_CHOICES: ReadonlySet<ScalarField> = new Set<ScalarField>(['protocol']);
 </script>
 
-{#each keys.filter((k) => fields.has(k)) as key (key)}
+{#each keys.filter((k) => fields.has(k) && !(creating && SCALAR_SPECS[k].editOnly)) as key (key)}
   <FieldControl
     id="stream-{key}"
     spec={SCALAR_SPECS[key]}

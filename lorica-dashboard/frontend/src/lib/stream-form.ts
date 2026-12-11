@@ -8,7 +8,7 @@
  * range error appears on save, not on keystroke.
  */
 
-import { LOAD_BALANCING_LABELS } from './proxy-wording';
+import { GROUP_PLACEHOLDER, LOAD_BALANCING_LABELS, groupHint } from './proxy-wording';
 import type {
   CreateStreamRequest,
   GeoIpMode,
@@ -187,8 +187,16 @@ export function refusedFieldId(message: string): string | null {
   const udp = /(?:^|[^a-z_])udp\.([a-z_]+)/.exec(reason);
   if (udp && udp[1] in UDP_SPECS) return `stream-udp-${udp[1]}`;
   const field = fieldNamedIn(reason);
-  return field !== null && field in SCALAR_SPECS ? `stream-${field}` : null;
+  if (field === null) return null;
+  if (field in SCALAR_SPECS) return `stream-${field}`;
+  return OWN_CONTROL_ID[field] ?? null;
 }
+
+/** The fields built by hand that are still one control each, by that control's id. */
+const OWN_CONTROL_ID: Partial<Record<StreamField, string>> = {
+  node_selector: 'stream-node_selector',
+  geoip: 'stream-geoip-mode',
+};
 
 /**
  * The server opens with the stream's own name (stream `udp`: ...),
@@ -209,10 +217,11 @@ function fieldNamedIn(reason: string): StreamField | null {
  * `text`: a string. `int`: a number the server requires, empty for its
  * default. `optional`: a nullable number, empty for `null` (no limit, or
  * the default the field documents). `bool`: on, off, or on a create the
- * server default. `lines`: a list, one entry per line. `choice`: one of
- * `choices`.
+ * server default. `lines`: a list, one entry per line. `cidrs`: a list of
+ * CIDRs or addresses, as chips that mark a malformed entry. `choice`: one
+ * of `choices`.
  */
-export type ScalarKind = 'text' | 'int' | 'optional' | 'bool' | 'lines' | 'choice';
+export type ScalarKind = 'text' | 'int' | 'optional' | 'bool' | 'lines' | 'cidrs' | 'choice';
 
 export interface ScalarSpec {
   label: string;
@@ -223,19 +232,34 @@ export interface ScalarSpec {
   help?: string;
   /** What an empty input means, as the placeholder. */
   empty?: string;
+  /** Shown on an edit only: a create leaves it to the server. */
+  editOnly?: boolean;
 }
 
 /** The fields edited as one control, every one of them, keyed so a missing one is a type error. */
 export type ScalarField = Exclude<
   StreamField,
-  'backend_ids' | 'backup_backend_ids' | 'backend_max_active' | 'match_rules' | 'tls_terminate' | 'upstream_tls' | 'geoip' | 'udp'
+  | 'node_selector'
+  | 'backend_ids'
+  | 'backup_backend_ids'
+  | 'backend_max_active'
+  | 'match_rules'
+  | 'tls_terminate'
+  | 'upstream_tls'
+  | 'geoip'
+  | 'udp'
 >;
 
 export const SCALAR_SPECS: Record<ScalarField, ScalarSpec> = {
   name: { label: 'Name', kind: 'text', help: 'Lowercase letters, digits, - and _; unique in the fleet.' },
-  group_name: { label: 'Group', kind: 'text' },
+  group_name: { label: 'Group', kind: 'text', empty: GROUP_PLACEHOLDER, help: groupHint('streams') },
   protocol: { label: 'Protocol', kind: 'choice' },
-  enabled: { label: 'Enabled', kind: 'bool', help: 'A disabled stream is bound on no node and keeps its ports reserved.' },
+  enabled: {
+    label: 'Enabled',
+    kind: 'bool',
+    editOnly: true,
+    help: 'A disabled stream is bound on no node and keeps its ports reserved.',
+  },
   listen_address: { label: 'Listen address', kind: 'text', help: '0.0.0.0, or :: for dual-stack; any other address binds that one only.' },
   port_first: { label: 'Port (first)', kind: 'int' },
   port_last: {
@@ -244,7 +268,6 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec> = {
     empty: 'single port',
     help: 'A range forwards listen port N to backend port N, so its backends carry no port.',
   },
-  node_selector: { label: 'Node selector', kind: 'lines', empty: 'every node', help: 'Node names, one per line; empty binds the stream on every node.' },
   tls_mode: { label: 'TLS mode', kind: 'choice' },
   no_sni_acknowledged: {
     label: 'Acknowledge clients without SNI',
@@ -270,7 +293,7 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec> = {
     kind: 'bool',
     help: 'Trusts the client address a peer in the trusted list writes: a wrong list lets that peer pose as any client.',
   },
-  proxy_protocol_trusted_cidrs: { label: 'Trusted PROXY peers', kind: 'lines', help: 'CIDRs or addresses, one per line.' },
+  proxy_protocol_trusted_cidrs: { label: 'Trusted PROXY peers', kind: 'cidrs', empty: '192.0.2.0/24', help: 'CIDRs or addresses.' },
   source_addresses: { label: 'Source addresses', kind: 'lines', empty: 'kernel choice', help: 'Local addresses backend connections leave from, in turn; one per line.' },
   allow_local_backend: {
     label: 'Allow a local backend',
@@ -280,8 +303,13 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec> = {
   upload_rate_bps: { label: 'Upload rate (bytes/s per connection)', kind: 'optional', empty: 'no limit' },
   download_rate_bps: { label: 'Download rate (bytes/s per connection)', kind: 'optional', empty: 'no limit' },
   max_connections: { label: 'Max connections', kind: 'int', perNode: true, empty: 'server default' },
-  source_allow_cidrs: { label: 'Source allowlist', kind: 'lines', help: 'CIDRs or addresses, one per line; when set, every other source is refused.' },
-  source_deny_cidrs: { label: 'Source denylist', kind: 'lines', help: 'CIDRs or addresses, one per line; a deny entry always wins.' },
+  source_allow_cidrs: {
+    label: 'Source allowlist',
+    kind: 'cidrs',
+    empty: '192.168.1.0/24',
+    help: 'CIDRs or addresses; when set, every other source is refused.',
+  },
+  source_deny_cidrs: { label: 'Source denylist', kind: 'cidrs', empty: '203.0.113.0/24', help: 'CIDRs or addresses; a deny entry always wins.' },
   source_max_connections: { label: 'Max connections per source', kind: 'optional', perNode: true, empty: 'bounded by max connections' },
   max_pending_connections: { label: 'Max pending connections', kind: 'int', perNode: true, empty: 'server default' },
   source_open_rate: { label: 'Openings per second per source', kind: 'optional', perNode: true, empty: 'no limit' },
@@ -366,6 +394,8 @@ export interface RuleDraft {
 
 export interface StreamDraft {
   scalars: Record<ScalarField, DraftValue>;
+  /** Node names, comma-separated, as the route form holds them; empty for every node. */
+  nodeSelector: string;
   backend_ids: string[];
   backup_backend_ids: string[];
   backend_max_active: Record<string, number | null>;
@@ -396,7 +426,8 @@ const lines = (list: readonly string[]) => list.join('\n');
 function emptyScalars(): Record<ScalarField, DraftValue> {
   const scalars = {} as Record<ScalarField, DraftValue>;
   for (const field of Object.keys(SCALAR_SPECS) as ScalarField[]) {
-    scalars[field] = SCALAR_SPECS[field].kind === 'lines' || SCALAR_SPECS[field].kind === 'text' ? '' : null;
+    const kind = SCALAR_SPECS[field].kind;
+    scalars[field] = kind === 'lines' || kind === 'cidrs' || kind === 'text' ? '' : null;
   }
   return scalars;
 }
@@ -417,6 +448,7 @@ export function newDraft(): StreamDraft {
   scalars.listen_address = '0.0.0.0';
   return {
     scalars,
+    nodeSelector: '',
     backend_ids: [],
     backup_backend_ids: [],
     backend_max_active: {},
@@ -461,6 +493,7 @@ export function draftOf(stream: StreamResponse): StreamDraft {
   const auth = stream.tls_terminate?.client_auth ?? null;
   return {
     scalars,
+    nodeSelector: stream.node_selector.join(', '),
     backend_ids: [...stream.backend_ids],
     backup_backend_ids: [...stream.backup_backend_ids],
     backend_max_active: { ...stream.backend_max_active },
@@ -553,7 +586,8 @@ function scalarOf(field: ScalarField, value: DraftValue, mode: 'create' | 'edit'
   switch (spec.kind) {
     case 'text':
       return { send: mode === 'edit' || String(value ?? '').trim() !== '', value: String(value ?? '').trim() };
-    case 'lines': {
+    case 'lines':
+    case 'cidrs': {
       const list = splitLines(value);
       return { send: mode === 'edit' || list.length > 0, value: list };
     }
@@ -610,6 +644,11 @@ export function buildBody(draft: StreamDraft, mode: 'create' | 'edit'): UpdateSt
       continue;
     }
     switch (field) {
+      case 'node_selector': {
+        const nodes = draft.nodeSelector.split(/[,\n]/).map((n) => n.trim()).filter((n) => n !== '');
+        if (mode === 'edit' || nodes.length > 0) body[field] = nodes;
+        break;
+      }
       case 'backend_ids':
         if (mode === 'edit' || draft.backend_ids.length > 0) body[field] = draft.backend_ids;
         break;

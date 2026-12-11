@@ -171,6 +171,22 @@ describe('a protocol switch', () => {
   });
 });
 
+describe('the node selector', () => {
+  it('reads as comma-separated names, as the route form holds it, and sends a list', () => {
+    const draft = draftOf(stream({ node_selector: ['edge-1', 'edge-2'] }));
+    expect(draft.nodeSelector).toBe('edge-1, edge-2');
+    draft.nodeSelector = 'edge-2,\nedge-3 ';
+    expect(buildBody(draft, 'edit').node_selector).toEqual(['edge-2', 'edge-3']);
+  });
+
+  it('is left to the server on a create when empty, and cleared on an edit', () => {
+    expect(buildCreateBody(newDraft())).not.toHaveProperty('node_selector');
+    const draft = draftOf(stream({ node_selector: ['edge-1'] }));
+    draft.nodeSelector = '';
+    expect(buildBody(draft, 'edit').node_selector).toEqual([]);
+  });
+});
+
 describe('UDP settings', () => {
   it('clears source_session_cap on an edit by sending null, and sends nothing for it on a create', () => {
     // Left out, an edit keeps the stored cap: only null restores the
@@ -250,6 +266,11 @@ describe('refusedFieldId', () => {
     for (const field of Object.keys(UDP_SPECS) as UdpField[]) {
       expect(refusedFieldId(`udp.${field} must be between 1 and 2`), field).toBe(`stream-udp-${field}`);
     }
+  });
+
+  it('names the hand-built controls of the node selector and the country filter', () => {
+    expect(refusedFieldId('node_selector names no enrolled node: edge-9')).toBe('stream-node_selector');
+    expect(refusedFieldId('geoip.countries must not be empty on an allowlist')).toBe('stream-geoip-mode');
   });
 
   it('names no control for a list without one, or no field at all', () => {

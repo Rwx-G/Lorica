@@ -4,6 +4,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { api, type BackendResponse } from '../lib/api';
 import { auth, type Role } from '../lib/auth';
+import { clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { GROUP_PLACEHOLDER } from '../lib/proxy-wording';
 import { toasts } from '../lib/toast';
 import iv1Create from '../lib/stream-iv1-create.json';
 import { status, stream, udpSettings } from '../test-stream-fixtures';
@@ -61,6 +63,7 @@ beforeEach(() => {
 
 afterEach(() => {
   auth.set({ status: 'unauthenticated' });
+  clusterStatus.set(null);
 });
 
 // StreamDrawer opens the Drawer shell, a listed exception in
@@ -262,6 +265,43 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     await fireEvent.keyDown(screen.getByRole('dialog', { name: 'Edit Stream' }), { key: 'Escape' });
     expect(onclose).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('dialog', { name: 'Discard Unsaved Changes' })).toBeNull();
+  });
+
+  it('leaves Enabled to the server on a create and offers it on an edit', () => {
+    const { unmount } = render(StreamDrawer, { props: props() });
+    expect(screen.queryByLabelText('Enabled')).toBeNull();
+    unmount();
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    expect(screen.getByLabelText('Enabled')).toBeChecked();
+  });
+
+  it('words the group field as the route form does', () => {
+    render(StreamDrawer, { props: props() });
+    const group = screen.getByLabelText('Group');
+    expect(group).toHaveAttribute('placeholder', GROUP_PLACEHOLDER);
+    expect(group.closest('.form-group')?.textContent).toContain('filtering in the streams list');
+  });
+
+  it('shows the node selector in a fleet or when the stream carries one, as the route form does', async () => {
+    clusterStatus.set({ role: 'standalone' } as ClusterStatus);
+    const { unmount } = render(StreamDrawer, { props: props({ editing: stream() }) });
+    expect(document.getElementById('stream-node_selector')).toBeNull();
+    unmount();
+    const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: stream() });
+    render(StreamDrawer, { props: props({ editing: stream({ node_selector: ['edge-1'] }) }) });
+    const nodes = document.getElementById('stream-node_selector') as HTMLInputElement;
+    expect(nodes.value).toBe('edge-1');
+    await fireEvent.input(nodes, { target: { value: 'edge-1, edge-2' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update.mock.calls[0][1].node_selector).toEqual(['edge-1', 'edge-2']);
+  });
+
+  it('edits the source lists as CIDR chips, a malformed entry marked', async () => {
+    render(StreamDrawer, { props: props({ editing: stream({ source_allow_cidrs: ['10.0.0.0/8', '10.0.0.0/99'] }) }) });
+    await fireEvent.click(tab('Protection'));
+    const allow = screen.getByRole('list', { name: 'Source allowlist' });
+    expect(within(allow).getAllByRole('listitem').filter((c) => c.classList.contains('invalid'))).toHaveLength(1);
+    expect(screen.getByText(/1 invalid entry/)).toBeInTheDocument();
   });
 
   it('lets a Viewer read a stream but not save it', () => {
