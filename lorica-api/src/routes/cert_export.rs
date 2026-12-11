@@ -252,7 +252,7 @@ pub async fn reapply(
         Ok::<_, lorica_config::ConfigError>((settings, acls, certs))
     })
     .await?;
-    let (ok, err, skipped) = crate::cert_export::reexport_all(&settings, &acls, &certs).await;
+    let summary = crate::cert_export::reexport_all(&settings, &acls, &certs).await;
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
@@ -267,13 +267,15 @@ pub async fn reapply(
 
     Ok(json_data(serde_json::json!({
         "enabled": settings.cert_export_enabled,
-        "exported": ok,
-        "failed": err,
+        "exported": summary.exported,
+        "permissions_skipped": summary.permissions_skipped,
+        "failed": summary.failed,
         // `skipped` counts certs whose hostname did not match any
         // configured ACL pattern. The frontend surfaces it next to
         // `exported` so the operator understands a low number is a
         // narrow allowlist, not a broken exporter.
-        "skipped": skipped,
+        "skipped": summary.skipped,
+        "refused_directories": summary.refused_directories,
     })))
 }
 

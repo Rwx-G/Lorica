@@ -5419,6 +5419,15 @@ paths:
                     type: boolean
                   exported:
                     type: integer
+                  permissions_skipped:
+                    type: integer
+                    description: |
+                      Of `exported`, the certificates whose owner, group
+                      or ACLs could not be made what the settings say: a
+                      chown refused (no `CAP_CHOWN`, which the shipped
+                      unit denies), when the files stay owner-only, or a
+                      network filesystem (NFS, SMB) whose ACLs Lorica
+                      cannot see or remove.
                   failed:
                     type: integer
                   skipped:
@@ -5430,6 +5439,22 @@ paths:
                       cert is not exported"), so a skip is an intentional
                       operator decision, not an error. Distinct from
                       `failed`.
+                  refused_directories:
+                    type: array
+                    description: |
+                      The per-host directories not written into because
+                      an account other than Lorica or the reader their
+                      pattern names owns them, counted in `failed`. One
+                      left by a former reader before 1.11.2 keeps being
+                      refused until the operator removes it or chowns it.
+                    items:
+                      type: object
+                      required: [directory, owner_uid]
+                      properties:
+                        directory:
+                          type: string
+                        owner_uid:
+                          type: integer
 
   /api/v1/cert-export/orphans:
     get:

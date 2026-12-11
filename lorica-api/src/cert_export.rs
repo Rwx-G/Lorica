@@ -33,11 +33,17 @@
 //!   names is refused.
 //! - **The configured group comes before the configured mode**: a file
 //!   or directory takes its group while still owner-only, so the mode
-//!   never grants read to Lorica's own group on the way.
+//!   never grants read to Lorica's own group on the way. When the group
+//!   change is refused (the shipped unit denies the chown family), the
+//!   group and other bits are dropped from the mode: they were meant for
+//!   the configured group, not for the one the entry keeps.
 //! - **No POSIX ACL survives**: the access and default ACLs of each
 //!   per-host directory and the access ACL of each staged file are
 //!   removed before the mode is applied ([`strip_acls`]), so the mode
-//!   and the owner are the whole of who reads a key.
+//!   and the owner are the whole of who reads a key. On a network
+//!   filesystem that keeps its ACLs elsewhere (NFSv4, SMB), where that
+//!   cannot be checked, the export reports
+//!   [`ExportOutcome::PermissionsSkipped`].
 //! - **Fail-soft**: any error writing to the export directory emits a
 //!   `tracing::warn!` but never propagates up to the ACME renewal
 //!   handler. The cert is still in the DB; a missing disk copy is an
@@ -81,9 +87,12 @@ pub enum ExportOutcome {
     /// `cert_export_dir` is not set.
     Disabled,
     /// Cert was written but chown/chmod could not be applied (e.g.
-    /// Lorica runs without `CAP_CHOWN`). Operator sees a warning
-    /// in the log; the file is still on disk with the process
-    /// default permissions.
+    /// Lorica runs without `CAP_CHOWN`), or the directory sits on a
+    /// network filesystem whose ACLs Lorica cannot see or remove
+    /// ([`acls_kept_elsewhere`]), so the mode and owner may not be the
+    /// whole of who reads the key. Operator sees a warning in the log;
+    /// the files are still on disk, owner-only when the group was not
+    /// applied.
     PermissionsSkipped,
     /// No ACL pattern matches this cert's hostname. The dashboard
     /// documents ACLs as the allowlist ("If no pattern matches, the
@@ -111,6 +120,15 @@ pub enum ExportError {
     /// The certificate's domain (or, for a fallback name, its id)
     /// cannot name a directory as it is written ([`export_dir_name`]).
     InvalidHostname(String),
+    /// The per-host directory exists and belongs to an account other
+    /// than Lorica or the reader its pattern names
+    /// ([`host_dir_owner_accepted`]); nothing was written into it.
+    ForeignOwner {
+        /// The directory's name under the export root.
+        directory: String,
+        /// Its owner's uid.
+        owner: u32,
+    },
 }
 
 impl std::fmt::Display for ExportError {
@@ -120,6 +138,12 @@ impl std::fmt::Display for ExportError {
             ExportError::Io(e) => write!(f, "cert export io: {e}"),
             ExportError::DiskFull(e) => write!(f, "cert export: disk full ({e})"),
             ExportError::InvalidHostname(h) => write!(f, "cert export: invalid hostname {h:?}"),
+            ExportError::ForeignOwner { directory, owner } => write!(
+                f,
+                "refusing to export into {directory:?}: it is owned by uid {owner}, neither \
+                 Lorica's nor the reader's its pattern names; remove it, or chown it to one of \
+                 them"
+            ),
         }
     }
 }
@@ -165,8 +189,11 @@ const ID_DIR_PREFIX: &str = "cert-";
 /// # Errors
 ///
 /// [`ExportError::InvalidHostname`] for any other domain, and for an id
-/// that is not a safe name (a follower's rows arrive in a replicated
-/// blob, so the id is whatever the control plane put there).
+/// outside the certificate id rule
+/// ([`lorica_config::validation::certificate::validate_certificate_id`]):
+/// an id holding a dot gave a `cert-<id>` name that a domain names too,
+/// and a follower's rows arrive in a replicated blob, so the id is
+/// whatever the control plane put there, an older import included.
 fn export_dir_name(cert: &Certificate) -> Result<String, ExportError> {
     let domain = cert.domain.as_str();
     let takes_an_id_name = domain.starts_with(ID_DIR_PREFIX) && !domain.contains('.');
@@ -176,11 +203,9 @@ fn export_dir_name(cert: &Certificate) -> Result<String, ExportError> {
     if !(domain.starts_with("*.") || is_ip_literal(domain) || takes_an_id_name) {
         return Err(ExportError::InvalidHostname(domain.to_string()));
     }
-    let by_id = format!("{ID_DIR_PREFIX}{}", cert.id);
-    if is_safe_dir_name(&by_id) {
-        Ok(by_id)
-    } else {
-        Err(ExportError::InvalidHostname(cert.id.clone()))
+    match lorica_config::validation::certificate::validate_certificate_id(&cert.id) {
+        Ok(()) => Ok(format!("{ID_DIR_PREFIX}{}", cert.id)),
+        Err(_) => Err(ExportError::InvalidHostname(cert.id.clone())),
     }
 }
 
@@ -224,7 +249,8 @@ fn try_fchown(file: &File, uid: Option<u32>, gid: Option<u32>) -> std::io::Resul
 /// file is created `0600`, a new directory `0700`): the mode applied
 /// before it granted read to Lorica's own group until the chown. The
 /// owner goes last, because without CAP_FOWNER only the owner may
-/// change the mode.
+/// change the mode. A refused group change keeps the entry owner-only
+/// ([`mode_for_group`]).
 fn apply_permissions(
     file: &File,
     uid: Option<u32>,
@@ -232,10 +258,28 @@ fn apply_permissions(
     mode: u32,
 ) -> std::io::Result<bool> {
     let group_applied = try_fchown(file, None, gid)?;
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.set_permissions(fs::Permissions::from_mode(mode_for_group(
+        mode,
+        group_applied,
+    )))?;
     let owner_applied = try_fchown(file, uid, None)?;
     Ok(group_applied && owner_applied)
 }
+
+/// The mode to apply: `mode`, or its owner bits alone when the group it
+/// was configured for was not applied. The entry then keeps the group
+/// it was created with, Lorica's own, and a group-readable mode would
+/// hand the key to every member of it.
+fn mode_for_group(mode: u32, group_applied: bool) -> u32 {
+    if group_applied {
+        mode
+    } else {
+        mode & OWNER_BITS
+    }
+}
+
+/// The permission bits of an entry's owner (with the special bits off).
+const OWNER_BITS: u32 = 0o700;
 
 /// Apply permissions to `file`, recording a skipped chown in
 /// `any_perm_skipped` and logging any other failure against `path`.
@@ -334,14 +378,13 @@ fn check_host_dir_owner(
     if host_dir_owner_accepted(owner, euid, reader_uid) {
         return Ok(());
     }
-    Err(ExportError::Io(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        format!(
-            "refusing to export into {}: it is owned by uid {owner}, neither Lorica's nor the \
-             reader's its pattern names; remove it, or chown it to one of them",
-            host_dir.display()
-        ),
-    )))
+    Err(ExportError::ForeignOwner {
+        directory: host_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        owner,
+    })
 }
 
 /// Stage `content` to `<name>.tmp` inside `dir`, give it its final mode
@@ -374,7 +417,15 @@ fn write_atomic(
     )
     .map_err(errno_error)?;
     let mut f = File::from(fd);
-    strip_acls(&f, &[ACCESS_ACL])?;
+    if let Some(filesystem) = strip_acls(&f, &[ACCESS_ACL])? {
+        tracing::warn!(
+            path = %dir_path.join(name).display(),
+            filesystem,
+            "cert export: written on a filesystem whose ACLs Lorica cannot see or remove; \
+             the file mode and owner may not be the whole of who reads it"
+        );
+        *any_perm_skipped = true;
+    }
     f.write_all(content)?;
     settle_permissions(&f, &dir_path.join(name), uid, gid, mode, any_perm_skipped);
     f.sync_all()?;
@@ -390,23 +441,52 @@ const ACCESS_ACL: &str = "system.posix_acl_access";
 const DEFAULT_ACL: &str = "system.posix_acl_default";
 
 /// Remove the POSIX ACLs `names` from `fd`. An entry carrying none
-/// (`ENODATA`) or a filesystem without ACL support (`EOPNOTSUPP`) is no
-/// error.
+/// (`ENODATA`) is no error. A filesystem without POSIX ACL support
+/// (`EOPNOTSUPP`) is no error either, unless it keeps ACLs of its own
+/// out of reach of these attributes ([`acls_kept_elsewhere`]): its name
+/// is then returned, since what the mode and the owner grant is no
+/// longer the whole of who reads the file.
 ///
 /// Without this, a default ACL on a per-host directory (left by its
 /// former owner, or set by whoever created the name first) was
 /// inherited by every staged key, and the `fchmod` that followed set
 /// the ACL mask from the group bits, so `0640` made a named-user entry
 /// effective: that user read the key whatever its owner and group.
-fn strip_acls(fd: &File, names: &[&str]) -> std::io::Result<()> {
+fn strip_acls(fd: &File, names: &[&str]) -> std::io::Result<Option<&'static str>> {
     for name in names {
         match rustix::fs::fremovexattr(fd, *name) {
             Ok(()) => {}
-            Err(e) if e == rustix::io::Errno::NODATA || e == rustix::io::Errno::NOTSUP => {}
+            Err(e) if e == rustix::io::Errno::NODATA => {}
+            Err(e) if e == rustix::io::Errno::NOTSUP => {
+                // Truncating is the point: a filesystem magic is a 32-bit
+                // value, which `f_type` holds sign-extended on some targets.
+                let magic = rustix::fs::fstatfs(fd)?.f_type as u32;
+                return Ok(acls_kept_elsewhere(magic));
+            }
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The network filesystems whose ACLs are not POSIX ACLs, by `statfs`
+/// magic: NFSv4 keeps them in `system.nfs4_acl`, SMB and CIFS on the
+/// server. Both answer `EOPNOTSUPP` to the POSIX ACL attributes while an
+/// ACL of their own can still grant read to anyone the server admits.
+const ACL_KEEPING_NETWORK_FILESYSTEMS: [(u32, &str); 4] = [
+    (0x6969, "NFS"),
+    (0x517B, "SMB"),
+    (0xFF53_4D42, "CIFS"),
+    (0xFE53_4D42, "SMB2"),
+];
+
+/// The name of the filesystem of `statfs` magic `magic` when it keeps
+/// ACLs out of reach of the POSIX ACL attributes, `None` otherwise.
+fn acls_kept_elsewhere(magic: u32) -> Option<&'static str> {
+    ACL_KEEPING_NETWORK_FILESYSTEMS
+        .iter()
+        .find(|(known, _)| *known == magic)
+        .map(|(_, name)| *name)
 }
 
 /// Search (traverse) permission for "other", the only bit the root adds
@@ -507,9 +587,20 @@ pub fn export_certificate(
     // can refuse the removal to Lorica without CAP_FOWNER; its ACLs are
     // then that reader's own business, and every file written below
     // loses the one it inherits anyway.
+    let mut any_perm_skipped = false;
     match strip_acls(&host, &[ACCESS_ACL, DEFAULT_ACL]) {
         Err(e) if e.raw_os_error() == Some(Errno::EPERM as i32) => {}
-        stripped => stripped?,
+        Err(e) => return Err(e.into()),
+        Ok(None) => {}
+        Ok(Some(filesystem)) => {
+            tracing::warn!(
+                path = %host_dir.display(),
+                filesystem,
+                "cert export: the directory is on a filesystem whose ACLs Lorica cannot see or \
+                 remove; the export goes on, its permissions not guaranteed"
+            );
+            any_perm_skipped = true;
+        }
     }
 
     // The root is shared by every certificate, so it takes the global
@@ -517,7 +608,6 @@ pub fn export_certificate(
     // it follow whichever certificate was exported last, which locked
     // the other patterns' readers out of it and could hand a reader
     // write access to every other certificate's directory.
-    let mut any_perm_skipped = false;
     settle_permissions(
         &root_dir,
         &root,
@@ -931,6 +1021,35 @@ pub fn delete_orphan(
     }
 }
 
+/// What [`reexport_all`] did, certificate by certificate.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReexportSummary {
+    /// Certificates written, their permissions applied or not.
+    pub exported: usize,
+    /// Of those, the ones whose owner, group or ACLs could not be made
+    /// what the settings say ([`ExportOutcome::PermissionsSkipped`]).
+    pub permissions_skipped: usize,
+    /// Certificates not written: an error, a refused directory included.
+    pub failed: usize,
+    /// Certificates no ACL pattern matches.
+    pub skipped: usize,
+    /// The per-host directories refused because another account owns
+    /// them ([`ExportError::ForeignOwner`]), by name, sorted. Each needs
+    /// the operator: one left by a reader before 1.11.2, when the
+    /// exporter wrote into any directory, keeps refusing until it is
+    /// removed or chowned.
+    pub refused_directories: Vec<RefusedDirectory>,
+}
+
+/// A per-host directory [`reexport_all`] refused for its owner.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RefusedDirectory {
+    /// Its name under the export root.
+    pub directory: String,
+    /// The uid that owns it.
+    pub owner_uid: u32,
+}
+
 /// Re-export every active certificate in the store. Called on
 /// startup so a fresh Lorica install with the export zone newly
 /// mounted, or an operator-changed mode/ACL, immediately reaches
@@ -947,29 +1066,38 @@ pub async fn reexport_all(
     settings: &GlobalSettings,
     acls: &[CertExportAcl],
     certs: &[Certificate],
-) -> (usize, usize, usize) {
+) -> ReexportSummary {
     if !settings.cert_export_enabled {
-        return (0, 0, 0);
+        return ReexportSummary::default();
     }
     let settings = settings.clone();
     let acls = acls.to_vec();
     let certs = certs.to_vec();
     let result = tokio::task::spawn_blocking(move || {
-        let mut ok = 0usize;
-        let mut err = 0usize;
-        let mut skipped = 0usize;
+        let mut summary = ReexportSummary::default();
         for cert in &certs {
             match export_certificate(&settings, &acls, cert) {
-                Ok(ExportOutcome::Ok) | Ok(ExportOutcome::PermissionsSkipped) => ok += 1,
+                Ok(ExportOutcome::Ok) => summary.exported += 1,
+                Ok(ExportOutcome::PermissionsSkipped) => {
+                    summary.exported += 1;
+                    summary.permissions_skipped += 1;
+                }
                 Ok(ExportOutcome::Disabled) => {}
-                Ok(ExportOutcome::NoAclMatch) => skipped += 1,
+                Ok(ExportOutcome::NoAclMatch) => summary.skipped += 1,
                 Err(e) => {
-                    err += 1;
+                    summary.failed += 1;
                     tracing::warn!(cert_id = %cert.id, domain = %cert.domain, error = %e, "cert export failed on startup");
+                    if let ExportError::ForeignOwner { directory, owner } = e {
+                        summary.refused_directories.push(RefusedDirectory {
+                            directory,
+                            owner_uid: owner,
+                        });
+                    }
                 }
             }
         }
-        (ok, err, skipped)
+        summary.refused_directories.sort_by(|a, b| a.directory.cmp(&b.directory));
+        summary
     })
     .await
     .unwrap_or_else(|e| {
@@ -977,12 +1105,14 @@ pub async fn reexport_all(
         // it as a zero-export run so the caller's status JSON stays
         // shape-stable.
         tracing::error!(error = %e, "cert export: re-export task panicked");
-        (0, 0, 0)
+        ReexportSummary::default()
     });
     tracing::info!(
-        exported = result.0,
-        failed = result.1,
-        skipped_no_acl = result.2,
+        exported = result.exported,
+        permissions_skipped = result.permissions_skipped,
+        failed = result.failed,
+        skipped_no_acl = result.skipped,
+        refused_directories = result.refused_directories.len(),
         "cert export: startup re-export complete"
     );
     result
@@ -1026,6 +1156,44 @@ mod tests {
 
     fn dir_name_of(id: &str, domain: &str) -> Result<String, String> {
         export_dir_name(&cert_with_id(id, domain)).map_err(|e| e.to_string())
+    }
+
+    /// No certificate can name another's directory: a domain with a dot
+    /// names its own, an id holds no dot, and a dotless domain under the
+    /// id prefix takes its own id directory. An id holding a dot is
+    /// refused, where `a.example.com` gave `cert-a.example.com`, the
+    /// directory of a certificate for that domain.
+    #[test]
+    fn an_id_directory_never_meets_a_domain_directory() {
+        assert!(dir_name_of("a.example.com", "*.example.com").is_err());
+        let ids = ["id-1", "a_b", "3f2b6c1e-6a0d-4f7c-9d55-0c3c2a6f1b21"];
+        let domains = [
+            "cert-id-1",
+            "cert-a_b",
+            "cert-a.example.com",
+            "cert-id-1.example.com",
+            "intranet",
+            "*.example.com",
+        ];
+        // Two certificates for one domain share its directory by design,
+        // as they share its ACL match; anything else sharing one is a
+        // collision.
+        let mut named: Vec<(String, &str, &str)> = Vec::new();
+        for id in ids {
+            for domain in domains {
+                if let Ok(dir) = dir_name_of(id, domain) {
+                    named.push((dir, id, domain));
+                }
+            }
+        }
+        for (dir, id, domain) in &named {
+            for (other_dir, other_id, other_domain) in &named {
+                assert!(
+                    other_dir != dir || other_id == id || other_domain == domain,
+                    "{dir}: {id} for {domain} and {other_id} for {other_domain}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1630,13 +1798,75 @@ mod tests {
             dummy_cert("beta.mail.example.org", pem, "k"),
             dummy_cert("outside.example.com", pem, "k"),
         ];
-        let (ok, err, skipped) = reexport_all(&settings, &acls, &certs).await;
+        let summary = reexport_all(&settings, &acls, &certs).await;
         // The two matching certs pass (or PermissionsSkipped on
-        // hosts without CAP_CHOWN - both counted as `ok`), the
+        // hosts without CAP_CHOWN - both counted as exported), the
         // outside.example.com cert is skipped by the ACL filter.
-        assert_eq!(ok, 2, "two matching certs must count as exported");
-        assert_eq!(skipped, 1, "one non-matching cert must count as skipped");
-        assert_eq!(err, 0);
+        assert_eq!(
+            summary.exported, 2,
+            "two matching certs must count as exported"
+        );
+        assert_eq!(
+            summary.skipped, 1,
+            "one non-matching cert must count as skipped"
+        );
+        assert_eq!(summary.failed, 0);
+        assert!(summary.refused_directories.is_empty());
+    }
+
+    /// A per-host directory another account owns is listed by the
+    /// re-export, with its owner, beyond the log line: one a reader left
+    /// before 1.11.2 keeps refusing every export until the operator acts.
+    /// Needs root to give the directory away, which the CI container has.
+    #[tokio::test]
+    async fn the_reexport_lists_a_directory_another_account_owns() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("test setup");
+        let settings = catchall_settings(tmp.path());
+        let stranger = 4242;
+        let owned = tmp.path().join("owned.example.com");
+        fs::create_dir(&owned).expect("test setup");
+        std::os::unix::fs::chown(&owned, Some(stranger), None).expect("test setup: chown");
+        let pem = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n";
+        let certs = vec![
+            dummy_cert("owned.example.com", pem, "k"),
+            cert_with_id("id-2", "free.example.com"),
+        ];
+        let summary = reexport_all(&settings, &[catchall_acl("acl-all")], &certs).await;
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.exported, 1);
+        assert_eq!(
+            summary.refused_directories,
+            [RefusedDirectory {
+                directory: "owned.example.com".to_string(),
+                owner_uid: stranger,
+            }]
+        );
+        assert!(!owned.join(PRIVKEY_FILE).exists());
+    }
+
+    /// A refused group change leaves an entry owner-only: the group bits
+    /// were for the configured group, and the entry keeps Lorica's.
+    #[test]
+    fn a_refused_group_keeps_the_entry_owner_only() {
+        assert_eq!(mode_for_group(0o640, true), 0o640);
+        assert_eq!(mode_for_group(0o640, false), 0o600);
+        assert_eq!(mode_for_group(0o751, false), 0o700);
+    }
+
+    /// The network filesystems whose ACLs live outside the POSIX ACL
+    /// attributes are told apart from a local filesystem without ACLs.
+    #[test]
+    fn a_network_filesystem_keeping_its_own_acls_is_recognised() {
+        for (magic, name) in ACL_KEEPING_NETWORK_FILESYSTEMS {
+            assert_eq!(acls_kept_elsewhere(magic), Some(name));
+        }
+        const EXT4: u32 = 0xEF53;
+        const TMPFS: u32 = 0x0102_1994;
+        assert_eq!(acls_kept_elsewhere(EXT4), None);
+        assert_eq!(acls_kept_elsewhere(TMPFS), None);
     }
 
     fn cert_with_id(id: &str, domain: &str) -> Certificate {
