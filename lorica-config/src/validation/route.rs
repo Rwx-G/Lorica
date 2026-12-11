@@ -832,7 +832,7 @@ pub fn validate_route_path(raw: &str, field_label: &str) -> Result<String, Strin
     }
     if trimmed.len() > ROUTE_PATH_MAX_LEN {
         return Err(format!(
-            "{field_label} must be <= {ROUTE_PATH_MAX_LEN} characters"
+            "{field_label} must be <= {ROUTE_PATH_MAX_LEN} bytes"
         ));
     }
     if trimmed.chars().any(|c| c.is_whitespace()) {
@@ -1122,7 +1122,7 @@ pub fn validate_bot_protection(cfg: &BotProtectionConfig) -> Result<BotProtectio
 }
 
 /// Validate one path rule, `index` naming it: an origin-form path of at
-/// most 1024 characters, a redirect URL, an HTTP `return_status`, and
+/// most [`ROUTE_PATH_MAX_LEN`] bytes, a redirect URL, an HTTP `return_status`, and
 /// the route-level bounds on its cache TTL and rate-limit overrides
 /// (a negative TTL would wrap to a practically endless freshness).
 ///
@@ -1138,8 +1138,11 @@ pub fn validate_path_rule(index: usize, rule: &PathRule) -> Result<(), String> {
             rule.path
         ));
     }
-    if rule.path.len() > 1024 {
-        return Err(format!("{} must be <= 1024 characters", label("path")));
+    if rule.path.len() > ROUTE_PATH_MAX_LEN {
+        return Err(format!(
+            "{} must be <= {ROUTE_PATH_MAX_LEN} bytes",
+            label("path")
+        ));
     }
     if rule.path.chars().any(|c| c.is_whitespace()) {
         return Err(format!("{} must not contain whitespace", label("path")));
