@@ -301,8 +301,11 @@ pub(super) fn validate_redirect_to(raw: &str, field_label: &str) -> Result<Strin
 /// Validate a `path_rewrite_pattern` regex. Shared between `create_route`
 /// and `update_route` so the rule is enforced on both endpoints (the
 /// previous setup only validated on `update`, letting `POST /routes`
-/// silently accept a pattern that the proxy rejects at reload).
-fn validate_path_rewrite_pattern(pattern: &str) -> Result<String, ApiError> {
+/// silently accept a pattern that the proxy rejects at reload). `None`
+/// is an empty pattern, which clears it.
+fn validate_path_rewrite_pattern(
+    pattern: &str,
+) -> Result<Option<lorica_config::validation::route::PathRewritePattern>, ApiError> {
     lorica_config::validation::route::validate_path_rewrite_pattern(pattern)
         .map_err(ApiError::BadRequest)
 }
@@ -502,11 +505,8 @@ fn validate_route_numeric_bounds(
 /// numeric-bounds validator does not grow past `#[allow(clippy::
 /// too_many_arguments)]`. `rate_limit_rps` and `rate_limit_burst`
 /// use the same "0 = clear" convention as `max_connections` (the
-/// handler normalises `Some(0) => None` before persisting), so the
-/// lower bound is 0. The 1_000_000 ceiling mirrors `max_connections`
-/// and keeps `rps + burst` well inside u32 at the proxy level
-/// (`proxy_wiring::rate_limit` adds them as a `u32` to derive
-/// `effective_limit`).
+/// handler normalises `Some(0) => None` before persisting); their
+/// bounds are [`RouteNumbers::validate`](lorica_config::validation::route::RouteNumbers::validate)'s.
 fn validate_rate_limit_bounds(
     rate_limit_rps: Option<u32>,
     rate_limit_burst: Option<u32>,
@@ -625,16 +625,17 @@ fn validate_cors_origin(origin: &str, field_label: &str) -> Result<(), ApiError>
 }
 
 /// Validate a `path_rewrite_replacement` string. Bounded-length guard
-/// (2048 chars, same ceiling as URLs). Rejects regex replacements that
-/// reference capture groups not present in the pattern (`$1` when the
-/// pattern has no groups) because those would silently emit the literal
-/// `$1` to the backend at runtime - a correctness footgun the operator
-/// can't diagnose from the proxy log.
+/// (same ceiling as URLs). Rejects regex replacements that reference
+/// capture groups not present in the pattern (`$1` when the pattern has
+/// no groups) because those would silently emit the literal `$1` to the
+/// backend at runtime - a correctness footgun the operator can't
+/// diagnose from the proxy log. `captures_len` is the pattern's, `None`
+/// without one.
 fn validate_path_rewrite_replacement(
     replacement: &str,
-    pattern: Option<&str>,
+    captures_len: Option<usize>,
 ) -> Result<String, ApiError> {
-    lorica_config::validation::route::validate_path_rewrite_replacement(replacement, pattern)
+    lorica_config::validation::route::validate_path_rewrite_replacement(replacement, captures_len)
         .map_err(ApiError::BadRequest)
 }
 
@@ -1000,7 +1001,7 @@ mod route_name_patch_tests {
         body: serde_json::Value,
     ) -> Result<lorica_config::models::Route, ApiError> {
         let body: UpdateRouteRequest = serde_json::from_value(body).expect("test setup: a patch");
-        apply_route_patch(route, body, None, None)
+        apply_route_patch(route, body, None, None, &[])
     }
 
     #[test]
@@ -1063,6 +1064,72 @@ mod route_name_patch_tests {
         assert!(validate_route_hostname("[fe80::1%25eth0]").is_err());
         assert!(validate_hostname_alias("_", "f").is_err());
         assert!(validate_hostname_alias("[2001:db8::1]", "f").is_err());
+    }
+
+    #[test]
+    fn a_patch_is_held_to_the_whole_route_rules_the_import_runs() {
+        // The stored replacement names the pattern's second group; a
+        // patch narrowing the pattern alone sends no replacement for the
+        // field check to see, and left `$2` sent literally until the
+        // route was checked whole.
+        let mut route = stored("app.example.com", &[]);
+        route.path_rewrite_pattern = Some(r"^/(a)/(b)$".into());
+        route.path_rewrite_replacement = Some("/$2".into());
+        let reason = match patched(
+            route.clone(),
+            serde_json::json!({ "path_rewrite_pattern": "^/(a)$" }),
+        ) {
+            Err(ApiError::BadRequest(reason)) => reason,
+            other => panic!("expected BadRequest, got {other:?}"),
+        };
+        assert!(reason.contains("path_rewrite_replacement"), "{reason}");
+        let import = lorica_config::validation::route::validate_route(
+            &{
+                let mut imported = route;
+                imported.path_rewrite_pattern = Some("^/(a)$".into());
+                imported
+            },
+            &[],
+        )
+        .expect_err("the import refuses the same row");
+        assert_eq!(import, reason, "one composition, one reason");
+    }
+
+    #[test]
+    fn a_rule_the_stored_row_already_broke_does_not_block_an_unrelated_patch() {
+        // A name without a hash, stored before the Basic auth pair was
+        // checked: the maintenance toggle still applies.
+        let mut route = stored("app.example.com", &[]);
+        route.basic_auth_username = Some("user01".into());
+        let toggled = patched(
+            route.clone(),
+            serde_json::json!({ "maintenance_mode": true }),
+        )
+        .expect("the defect is not the patch's doing");
+        assert!(toggled.maintenance_mode);
+        // A defect of its own the patch brings is refused all the same.
+        assert!(matches!(
+            patched(
+                route,
+                serde_json::json!({ "ip_denylist": ["not-an-address"] })
+            ),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn a_patch_that_turns_the_stored_defect_into_another_one_is_refused() {
+        let mut route = stored("app.example.com", &[]);
+        route.basic_auth_username = Some("user01".into());
+        route.path_rewrite_pattern = Some(r"^/(a)/(b)$".into());
+        route.path_rewrite_replacement = Some("/$2".into());
+        assert!(matches!(
+            patched(
+                route,
+                serde_json::json!({ "path_rewrite_pattern": "^/(a)$" })
+            ),
+            Err(ApiError::BadRequest(_))
+        ));
     }
 }
 
@@ -1994,18 +2061,26 @@ mod redirect_to_validation_tests {
 mod path_rewrite_validation_tests {
     use super::*;
 
+    /// The capture groups of `pattern`, as a handler hands them on.
+    fn captures(pattern: &str) -> Option<usize> {
+        validate_path_rewrite_pattern(pattern)
+            .expect("test setup: a valid pattern")
+            .map(|p| p.captures_len)
+    }
+
     #[test]
-    fn pattern_empty_returns_empty_string() {
-        assert_eq!(validate_path_rewrite_pattern("").unwrap(), "");
-        assert_eq!(validate_path_rewrite_pattern("   ").unwrap(), "");
+    fn pattern_empty_clears() {
+        assert!(validate_path_rewrite_pattern("").unwrap().is_none());
+        assert!(validate_path_rewrite_pattern("   ").unwrap().is_none());
     }
 
     #[test]
     fn pattern_accepts_valid_regex() {
-        assert_eq!(
-            validate_path_rewrite_pattern(r"^/api/v1/(.*)$").unwrap(),
-            r"^/api/v1/(.*)$"
-        );
+        let checked = validate_path_rewrite_pattern(r" ^/api/v1/(.*)$ ")
+            .unwrap()
+            .expect("a pattern");
+        assert_eq!(checked.pattern, r"^/api/v1/(.*)$");
+        assert_eq!(checked.captures_len, 2, "group 0 and one group");
     }
 
     #[test]
@@ -2037,7 +2112,7 @@ mod path_rewrite_validation_tests {
     #[test]
     fn replacement_accepts_no_group_reference_when_pattern_has_none() {
         assert_eq!(
-            validate_path_rewrite_replacement("/static/$0", Some(r"^/api/")).unwrap(),
+            validate_path_rewrite_replacement("/static/$0", captures(r"^/api/")).unwrap(),
             "/static/$0"
         );
     }
@@ -2045,18 +2120,18 @@ mod path_rewrite_validation_tests {
     #[test]
     fn replacement_accepts_in_range_group_references() {
         assert_eq!(
-            validate_path_rewrite_replacement("/v2/$1", Some(r"^/api/v1/(.*)$")).unwrap(),
+            validate_path_rewrite_replacement("/v2/$1", captures(r"^/api/v1/(.*)$")).unwrap(),
             "/v2/$1"
         );
         assert_eq!(
-            validate_path_rewrite_replacement("/$1/$2/$3", Some(r"^/(a)/(b)/(c)$")).unwrap(),
+            validate_path_rewrite_replacement("/$1/$2/$3", captures(r"^/(a)/(b)/(c)$")).unwrap(),
             "/$1/$2/$3"
         );
     }
 
     #[test]
     fn replacement_rejects_out_of_range_group_references() {
-        match validate_path_rewrite_replacement("/v2/$3", Some(r"^/api/v1/(.*)$")) {
+        match validate_path_rewrite_replacement("/v2/$3", captures(r"^/api/v1/(.*)$")) {
             Err(ApiError::BadRequest(m)) => {
                 assert!(m.contains("$3"));
                 assert!(m.contains("only 1"));
@@ -2071,7 +2146,7 @@ mod path_rewrite_validation_tests {
         // `$$5` means "$5" as a literal string; the validator must not
         // flag it as a group reference.
         assert_eq!(
-            validate_path_rewrite_replacement("price: $$5", Some(r"^/x$")).unwrap(),
+            validate_path_rewrite_replacement("price: $$5", captures(r"^/x$")).unwrap(),
             "price: $$5"
         );
     }
@@ -2880,15 +2955,22 @@ fn validate_ip_list(entries: &[String], field: &str) -> Result<(), ApiError> {
 }
 
 /// Refuse a `security_headers` value that names no preset, built-in or
-/// custom. The proxy sends no security header at all for a name it
+/// `custom`. The proxy sends no security header at all for a name it
 /// cannot find, so a typo would silently strip them.
-async fn validate_security_headers_preset(state: &AppState, name: &str) -> Result<(), ApiError> {
+fn validate_security_headers_preset(
+    name: &str,
+    custom: &[lorica_config::models::SecurityHeaderPreset],
+) -> Result<(), ApiError> {
+    lorica_config::validation::route::validate_security_headers_preset(name, custom)
+        .map_err(ApiError::BadRequest)
+}
+
+/// The custom security header presets a route may name, as stored.
+async fn custom_security_presets(
+    state: &AppState,
+) -> Result<Vec<lorica_config::models::SecurityHeaderPreset>, ApiError> {
     let settings = db_blocking(&state.store, |store| store.get_global_settings()).await?;
-    lorica_config::validation::route::validate_security_headers_preset(
-        name,
-        &settings.custom_security_presets,
-    )
-    .map_err(ApiError::BadRequest)
+    Ok(settings.custom_security_presets)
 }
 
 /// Refuse a route whose header fields the proxy could not send or strip:
@@ -2966,6 +3048,43 @@ pub(crate) fn validate_route_with_api_parsers(
         .map_err(prefixed)?;
     }
     Ok(())
+}
+
+/// Refuse `route`, about to be stored by a create or an update, when it
+/// breaks a rule of the whole-route entry point the TOML import runs
+/// too: [`lorica_config::validation::route::validate_route`] and
+/// [`validate_route_with_api_parsers`]. The handlers check each field
+/// they are sent first, for the more specific refusal; this is what
+/// holds the handlers and the import to one composition of the rules,
+/// so a rule added there reaches both.
+///
+/// `stored` is the row an update patches. A rule it already broke is
+/// not the patch's doing: when the stored row is refused for the same
+/// reason, the patch is let through, so a row stored before a rule
+/// existed can still take an unrelated edit (the maintenance toggle in
+/// an incident). A create has no stored row and is held to every rule.
+fn validate_whole_route(
+    route: &lorica_config::models::Route,
+    stored: Option<&lorica_config::models::Route>,
+    custom_presets: &[lorica_config::models::SecurityHeaderPreset],
+) -> Result<(), ApiError> {
+    let check = |route: &lorica_config::models::Route| -> Result<(), ApiError> {
+        lorica_config::validation::route::validate_route(route, custom_presets)
+            .map_err(ApiError::BadRequest)?;
+        validate_route_with_api_parsers(route, "")
+    };
+    let Err(refusal) = check(route) else {
+        return Ok(());
+    };
+    let same_refusal =
+        |stored_refusal: ApiError| format!("{stored_refusal:?}") == format!("{refusal:?}");
+    if stored
+        .and_then(|stored| check(stored).err())
+        .is_some_and(same_refusal)
+    {
+        return Ok(());
+    }
+    Err(refusal)
 }
 
 /// Refuse a route whose Basic auth names a user but holds no password
@@ -3557,25 +3676,19 @@ pub(crate) async fn create_route_as(
         None => None,
     };
 
-    let path_rewrite_pattern = match body.path_rewrite_pattern.as_deref() {
-        Some(p) => {
-            let v = validate_path_rewrite_pattern(p)?;
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        }
+    let path_rewrite = match body.path_rewrite_pattern.as_deref() {
+        Some(p) => validate_path_rewrite_pattern(p)?,
         None => None,
     };
 
     let path_rewrite_replacement = match body.path_rewrite_replacement.as_deref() {
         Some(r) => Some(validate_path_rewrite_replacement(
             r,
-            path_rewrite_pattern.as_deref(),
+            path_rewrite.as_ref().map(|p| p.captures_len),
         )?),
         None => None,
     };
+    let path_rewrite_pattern = path_rewrite.map(|p| p.pattern);
 
     let lb = body
         .load_balancing
@@ -3607,8 +3720,9 @@ pub(crate) async fn create_route_as(
     if let Some(ref entries) = body.ip_denylist {
         validate_ip_list(entries, "ip_denylist")?;
     }
+    let custom_presets = custom_security_presets(state).await?;
     if let Some(ref preset) = body.security_headers {
-        validate_security_headers_preset(state, preset).await?;
+        validate_security_headers_preset(preset, &custom_presets)?;
     }
     validate_route_numeric_bounds(
         body.connect_timeout_s,
@@ -3838,6 +3952,7 @@ pub(crate) async fn create_route_as(
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;
     validate_basic_auth_pair(&route)?;
+    validate_whole_route(&route, None, &custom_presets)?;
     route.canonicalise_names();
     guard.restore_withheld(None, &mut route)?;
     let backend_ids = body.backend_ids.unwrap_or_default();
@@ -4017,8 +4132,9 @@ pub(crate) async fn update_route_as(
     guard: crate::target::RouteGuard,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     refuse_client_managed_by(body.managed_by.as_ref())?;
+    let custom_presets = custom_security_presets(state).await?;
     if let Some(ref preset) = body.security_headers {
-        validate_security_headers_preset(state, preset).await?;
+        validate_security_headers_preset(preset, &custom_presets)?;
     }
     // Read before the update closure takes the store lock, and only
     // when the patch actually touches the pinning.
@@ -4078,6 +4194,7 @@ pub(crate) async fn update_route_as(
         body.clone(),
         node_roster.as_deref(),
         basic_auth_password_hash.clone(),
+        &custom_presets,
     )?;
     let snapshot_view = serde_json::to_value(&snapshot).ok();
 
@@ -4113,6 +4230,7 @@ pub(crate) async fn update_route_as(
                     body,
                     node_roster.as_deref(),
                     basic_auth_password_hash,
+                    &custom_presets,
                 )?
             };
             guard.restore_withheld(Some(&before_route), &mut route)?;
@@ -4208,13 +4326,17 @@ pub(crate) async fn update_route_as(
 /// `basic_auth_password_hash` is `body.basic_auth_password` as the
 /// caller already hashed it, off the async worker: `None` leaves the
 /// hash alone, `Some(None)` clears it (an empty password), and
-/// `Some(Some(hash))` sets it.
+/// `Some(Some(hash))` sets it. `custom_presets` are the stored custom
+/// security header presets, which the patched route is checked against
+/// whole ([`validate_whole_route`]), with `route` as the stored row.
 fn apply_route_patch(
     mut route: lorica_config::models::Route,
     body: UpdateRouteRequest,
     node_roster: Option<&[lorica_config::models::ClusterNode]>,
     basic_auth_password_hash: Option<Option<String>>,
+    custom_presets: &[lorica_config::models::SecurityHeaderPreset],
 ) -> Result<lorica_config::models::Route, ApiError> {
+    let stored = route.clone();
     validate_route_numeric_bounds(
         body.connect_timeout_s,
         body.read_timeout_s,
@@ -4324,18 +4446,32 @@ fn apply_route_patch(
         let v = validate_route_path(&add_path_prefix, "add_path_prefix")?;
         route.add_path_prefix = if v.is_empty() { None } else { Some(v) };
     }
+    // The groups of the pattern the patch sets, compiled once; without
+    // one, the stored pattern's, compiled only when a replacement needs
+    // them.
+    let mut rewrite_captures = None;
     if let Some(ref pattern) = body.path_rewrite_pattern {
-        let v = validate_path_rewrite_pattern(pattern)?;
-        if v.is_empty() {
-            route.path_rewrite_pattern = None;
-            route.path_rewrite_replacement = None;
-        } else {
-            route.path_rewrite_pattern = Some(v);
+        match validate_path_rewrite_pattern(pattern)? {
+            None => {
+                route.path_rewrite_pattern = None;
+                route.path_rewrite_replacement = None;
+            }
+            Some(checked) => {
+                rewrite_captures = Some(checked.captures_len);
+                route.path_rewrite_pattern = Some(checked.pattern);
+            }
         }
     }
     if let Some(replacement) = body.path_rewrite_replacement {
-        let v =
-            validate_path_rewrite_replacement(&replacement, route.path_rewrite_pattern.as_deref())?;
+        let captures_len = match (rewrite_captures, route.path_rewrite_pattern.as_deref()) {
+            (Some(captures_len), _) => Some(captures_len),
+            (None, Some(stored_pattern)) => validate_path_rewrite_pattern(stored_pattern)
+                .ok()
+                .flatten()
+                .map(|p| p.captures_len),
+            (None, None) => None,
+        };
+        let v = validate_path_rewrite_replacement(&replacement, captures_len)?;
         route.path_rewrite_replacement = if v.is_empty() && route.path_rewrite_pattern.is_none() {
             None
         } else {
@@ -4630,6 +4766,7 @@ fn apply_route_patch(
     route
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;
+    validate_whole_route(&route, Some(&stored), custom_presets)?;
     // Names the patch left as stored stay as stored, so the twin of a
     // name another route holds can still be switched off and edited
     // (`ConfigStore::update_route`); names it changed are canonical.

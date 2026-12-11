@@ -1,9 +1,12 @@
 //! The rules a route is held to, whoever writes it.
 //!
-//! The management API's route handlers call these on each field of a
-//! request, and [`validate_route`] calls them on a whole stored route,
-//! which is how the TOML import is held to the same rules. Each refusal
-//! is the operator-facing reason, naming the field.
+//! [`validate_route`] is the one composition of them for a whole route:
+//! the management API's create and update run it on the route about to
+//! be stored, and the TOML import on every route of a file, so a rule
+//! added there reaches every writer. The handlers also call the leaf
+//! checks on each field they are sent, first, for a refusal that names
+//! the input. Each refusal is the operator-facing reason, naming the
+//! field.
 
 use crate::models::{
     builtin_security_presets, validate_node_selector_names, BotBypassRules, BotProtectionConfig,
@@ -11,10 +14,109 @@ use crate::models::{
     SecurityHeaderPreset, TrafficSplit,
 };
 
-/// Upper bound of a rate limit's `capacity` and `refill_per_sec`: large
-/// enough for any realistic proxy workload, small enough that an
-/// accidental `u32::MAX` cannot overflow the token-bucket refill.
+const ONE_DAY_S: i32 = 86_400;
+const ONE_YEAR_S: i32 = 365 * ONE_DAY_S;
+const GIB_128: u64 = 128 * 1024 * 1024 * 1024;
+
+/// Upper bound of a token-bucket rate limit's `capacity` and
+/// `refill_per_sec`, and of a route's or a path rule's
+/// `rate_limit_rps` and `rate_limit_burst`: large enough for any
+/// realistic proxy workload, small enough that an accidental
+/// `u32::MAX` cannot overflow the token-bucket refill, and that
+/// `rps + burst` stays well inside the `u32` the proxy adds them in.
 pub const RATE_LIMIT_MAX: u32 = 1_000_000;
+
+/// Lowest `rate_limit_rps`, route-level or on a path rule: 0 lifts the
+/// limit.
+pub const RATE_LIMIT_RPS_MIN: u32 = 0;
+
+/// Lowest `rate_limit_burst`, route-level or on a path rule: 0 sizes
+/// the bucket to the RPS.
+pub const RATE_LIMIT_BURST_MIN: u32 = 0;
+
+/// Lowest `connect_timeout_s`, `read_timeout_s` and `send_timeout_s`.
+pub const ROUTE_TIMEOUT_S_MIN: i32 = 1;
+
+/// Highest `connect_timeout_s`, `read_timeout_s` and `send_timeout_s`:
+/// an hour.
+pub const ROUTE_TIMEOUT_S_MAX: i32 = 3600;
+
+/// Lowest `cache_ttl_s`, route-level or on a path rule: 0 stores
+/// entries already stale, forcing revalidation on every hit.
+pub const CACHE_TTL_S_MIN: i32 = 0;
+
+/// Longest `cache_ttl_s`, route-level or on a path rule: one year.
+pub const CACHE_TTL_S_MAX: i32 = ONE_YEAR_S;
+
+/// Lowest `cache_max_bytes`: 0 is "no per-entry cap".
+pub const CACHE_MAX_BYTES_MIN: i64 = 0;
+
+/// Largest `cache_max_bytes`: 128 GiB.
+pub const CACHE_MAX_BYTES_MAX: i64 = GIB_128 as i64;
+
+/// Lowest `max_connections`: 0 clears the cap.
+pub const MAX_CONNECTIONS_MIN: u32 = 0;
+
+/// Largest `max_connections`.
+pub const MAX_CONNECTIONS_MAX: u32 = 1_000_000;
+
+/// Lowest `slowloris_threshold_ms`.
+pub const SLOWLORIS_THRESHOLD_MS_MIN: i32 = 100;
+
+/// Highest `slowloris_threshold_ms`: ten minutes.
+pub const SLOWLORIS_THRESHOLD_MS_MAX: i32 = 600_000;
+
+/// Lowest `auto_ban_threshold`: 0 clears it.
+pub const AUTO_BAN_THRESHOLD_MIN: u32 = 0;
+
+/// Highest `auto_ban_threshold`, the global `waf_ban_threshold`'s
+/// ceiling too.
+pub const AUTO_BAN_THRESHOLD_MAX: u32 = 10_000;
+
+/// Shortest `auto_ban_duration_s`.
+pub const AUTO_BAN_DURATION_S_MIN: i32 = 1;
+
+/// Longest `auto_ban_duration_s`: one year.
+pub const AUTO_BAN_DURATION_S_MAX: i32 = ONE_YEAR_S;
+
+/// Lowest `return_status`, route-level or on a path rule. A route also
+/// takes 0, which clears it; any other value is written on the status
+/// line, so it must be a real HTTP status.
+pub const RETURN_STATUS_MIN: u16 = 100;
+
+/// Highest `return_status`, route-level or on a path rule.
+pub const RETURN_STATUS_MAX: u16 = 599;
+
+/// Fewest `retry_attempts`: 0 retries nothing.
+pub const RETRY_ATTEMPTS_MIN: u32 = 0;
+
+/// Most `retry_attempts`.
+pub const RETRY_ATTEMPTS_MAX: u32 = 10;
+
+/// Lowest `stale_while_revalidate_s`.
+pub const STALE_WHILE_REVALIDATE_S_MIN: i32 = 0;
+
+/// Highest `stale_while_revalidate_s`: one day.
+pub const STALE_WHILE_REVALIDATE_S_MAX: i32 = ONE_DAY_S;
+
+/// Lowest `stale_if_error_s`.
+pub const STALE_IF_ERROR_S_MIN: i32 = 0;
+
+/// Highest `stale_if_error_s`: one day.
+pub const STALE_IF_ERROR_S_MAX: i32 = ONE_DAY_S;
+
+/// Lowest `cors_max_age_s`: 0 tells the browser not to cache a
+/// preflight.
+pub const CORS_MAX_AGE_S_MIN: i32 = 0;
+
+/// Highest `cors_max_age_s`: one day.
+pub const CORS_MAX_AGE_S_MAX: i32 = ONE_DAY_S;
+
+/// Lowest `max_request_body_bytes`: 0 is "unlimited".
+pub const MAX_REQUEST_BODY_BYTES_MIN: u64 = 0;
+
+/// Largest `max_request_body_bytes`: 128 GiB.
+pub const MAX_REQUEST_BODY_BYTES_MAX: u64 = GIB_128;
 
 /// Maximum bot-protection cookie TTL (7 days).
 pub const BOT_COOKIE_TTL_MAX: u32 = 604_800;
@@ -50,13 +152,117 @@ pub const WAF_BODY_SCAN_MAX_BYTES_MIN: u64 = 4_096;
 /// asking for an absurd shape.
 pub const WAF_BODY_SCAN_MAX_BYTES_MAX: u64 = 67_108_864;
 
-/// Longest `cache_ttl_s`, route-level or on a path rule: one year.
-pub const CACHE_TTL_S_MAX: i32 = 31_536_000;
+/// One numeric field of a route and the range a write may set it to,
+/// both ends inclusive.
+#[derive(Debug, Clone, Copy)]
+pub struct RouteFieldBound {
+    /// The field's serialised name on a route.
+    pub field: &'static str,
+    /// The lowest accepted value.
+    pub min: i64,
+    /// The highest accepted value.
+    pub max: i64,
+}
 
-/// Largest `rate_limit_rps` or `rate_limit_burst`, route-level or on a
-/// path rule. `0` is accepted and means "no limit"; the ceiling keeps
-/// `rps + burst` well inside a `u32`.
-pub const LEGACY_RATE_LIMIT_MAX: u32 = 1_000_000;
+const fn field_bound(field: &'static str, min: i64, max: i64) -> RouteFieldBound {
+    RouteFieldBound { field, min, max }
+}
+
+/// Every bounded numeric field of a route with its range, read from the
+/// constants the checks read. A few fields also take a 0 below their
+/// range that clears them (`return_status`, `waf_body_scan_max_bytes`);
+/// their checks say so. The dashboard's route form is rendered from
+/// this list (`route-bounds.generated.ts`, pinned by
+/// `lorica-api/tests/route_bounds_fixture.rs`), and a test holds each
+/// entry to what [`validate_route`] accepts and refuses.
+pub const ROUTE_FIELD_BOUNDS: &[RouteFieldBound] = &[
+    field_bound(
+        "connect_timeout_s",
+        ROUTE_TIMEOUT_S_MIN as i64,
+        ROUTE_TIMEOUT_S_MAX as i64,
+    ),
+    field_bound(
+        "read_timeout_s",
+        ROUTE_TIMEOUT_S_MIN as i64,
+        ROUTE_TIMEOUT_S_MAX as i64,
+    ),
+    field_bound(
+        "send_timeout_s",
+        ROUTE_TIMEOUT_S_MIN as i64,
+        ROUTE_TIMEOUT_S_MAX as i64,
+    ),
+    field_bound(
+        "cache_ttl_s",
+        CACHE_TTL_S_MIN as i64,
+        CACHE_TTL_S_MAX as i64,
+    ),
+    field_bound("cache_max_bytes", CACHE_MAX_BYTES_MIN, CACHE_MAX_BYTES_MAX),
+    field_bound(
+        "max_connections",
+        MAX_CONNECTIONS_MIN as i64,
+        MAX_CONNECTIONS_MAX as i64,
+    ),
+    field_bound(
+        "slowloris_threshold_ms",
+        SLOWLORIS_THRESHOLD_MS_MIN as i64,
+        SLOWLORIS_THRESHOLD_MS_MAX as i64,
+    ),
+    field_bound(
+        "auto_ban_threshold",
+        AUTO_BAN_THRESHOLD_MIN as i64,
+        AUTO_BAN_THRESHOLD_MAX as i64,
+    ),
+    field_bound(
+        "auto_ban_duration_s",
+        AUTO_BAN_DURATION_S_MIN as i64,
+        AUTO_BAN_DURATION_S_MAX as i64,
+    ),
+    field_bound(
+        "return_status",
+        RETURN_STATUS_MIN as i64,
+        RETURN_STATUS_MAX as i64,
+    ),
+    field_bound(
+        "retry_attempts",
+        RETRY_ATTEMPTS_MIN as i64,
+        RETRY_ATTEMPTS_MAX as i64,
+    ),
+    field_bound(
+        "stale_while_revalidate_s",
+        STALE_WHILE_REVALIDATE_S_MIN as i64,
+        STALE_WHILE_REVALIDATE_S_MAX as i64,
+    ),
+    field_bound(
+        "stale_if_error_s",
+        STALE_IF_ERROR_S_MIN as i64,
+        STALE_IF_ERROR_S_MAX as i64,
+    ),
+    field_bound(
+        "cors_max_age_s",
+        CORS_MAX_AGE_S_MIN as i64,
+        CORS_MAX_AGE_S_MAX as i64,
+    ),
+    field_bound(
+        "max_request_body_bytes",
+        MAX_REQUEST_BODY_BYTES_MIN as i64,
+        MAX_REQUEST_BODY_BYTES_MAX as i64,
+    ),
+    field_bound(
+        "rate_limit_rps",
+        RATE_LIMIT_RPS_MIN as i64,
+        RATE_LIMIT_MAX as i64,
+    ),
+    field_bound(
+        "rate_limit_burst",
+        RATE_LIMIT_BURST_MIN as i64,
+        RATE_LIMIT_MAX as i64,
+    ),
+    field_bound(
+        "waf_body_scan_max_bytes",
+        WAF_BODY_SCAN_MAX_BYTES_MIN as i64,
+        WAF_BODY_SCAN_MAX_BYTES_MAX as i64,
+    ),
+];
 
 /// Refuse `value` outside `min..=max`, naming `field_label`.
 ///
@@ -77,43 +283,44 @@ pub fn check_range<T: PartialOrd + std::fmt::Display>(
 
 /// A route's numeric fields, each `None` when the write does not set
 /// it: a create or an update checks what it was sent, [`validate_route`]
-/// checks a whole route through [`RouteNumbers::of`].
+/// checks a whole route through [`RouteNumbers::of`]. Each field's
+/// bounds are the constants its check reads, all listed in
+/// [`ROUTE_FIELD_BOUNDS`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RouteNumbers {
-    /// `connect_timeout_s`, 1..=3600.
+    /// `connect_timeout_s`.
     pub connect_timeout_s: Option<i32>,
-    /// `read_timeout_s`, 1..=3600.
+    /// `read_timeout_s`.
     pub read_timeout_s: Option<i32>,
-    /// `send_timeout_s`, 1..=3600.
+    /// `send_timeout_s`.
     pub send_timeout_s: Option<i32>,
-    /// `cache_ttl_s`, 0..=[`CACHE_TTL_S_MAX`]; 0 stores entries already
-    /// stale, forcing revalidation on every hit.
+    /// `cache_ttl_s`.
     pub cache_ttl_s: Option<i32>,
-    /// `cache_max_bytes`, 0..=128 GiB; 0 is "no per-entry cap".
+    /// `cache_max_bytes`.
     pub cache_max_bytes: Option<i64>,
-    /// `max_connections`, 0..=1 000 000; 0 clears it.
+    /// `max_connections`.
     pub max_connections: Option<u32>,
-    /// `slowloris_threshold_ms`, 100..=600 000.
+    /// `slowloris_threshold_ms`.
     pub slowloris_threshold_ms: Option<i32>,
-    /// `auto_ban_threshold`, 0..=10 000; 0 clears it.
+    /// `auto_ban_threshold`.
     pub auto_ban_threshold: Option<u32>,
-    /// `auto_ban_duration_s`, 1..=one year.
+    /// `auto_ban_duration_s`.
     pub auto_ban_duration_s: Option<i32>,
-    /// `return_status`, 0 (clear) or an HTTP status 100..=599.
+    /// `return_status`, 0 clearing it.
     pub return_status: Option<u16>,
-    /// `retry_attempts`, 0..=10.
+    /// `retry_attempts`.
     pub retry_attempts: Option<u32>,
-    /// `stale_while_revalidate_s`, 0..=one day.
+    /// `stale_while_revalidate_s`.
     pub stale_while_revalidate_s: Option<i32>,
-    /// `stale_if_error_s`, 0..=one day.
+    /// `stale_if_error_s`.
     pub stale_if_error_s: Option<i32>,
-    /// `cors_max_age_s`, 0..=one day.
+    /// `cors_max_age_s`.
     pub cors_max_age_s: Option<i32>,
-    /// `max_request_body_bytes`, 0..=128 GiB; 0 is "unlimited".
+    /// `max_request_body_bytes`.
     pub max_request_body_bytes: Option<u64>,
-    /// `rate_limit_rps`, 0..=[`LEGACY_RATE_LIMIT_MAX`].
+    /// `rate_limit_rps`.
     pub rate_limit_rps: Option<u32>,
-    /// `rate_limit_burst`, 0..=[`LEGACY_RATE_LIMIT_MAX`].
+    /// `rate_limit_burst`.
     pub rate_limit_burst: Option<u32>,
 }
 
@@ -147,59 +354,94 @@ impl RouteNumbers {
     ///
     /// The field and its bounds.
     pub fn validate(&self) -> Result<(), String> {
-        const GIB_128: u64 = 137_438_953_472;
-        if let Some(v) = self.connect_timeout_s {
-            check_range(v, 1, 3600, "connect_timeout_s")?;
-        }
-        if let Some(v) = self.read_timeout_s {
-            check_range(v, 1, 3600, "read_timeout_s")?;
-        }
-        if let Some(v) = self.send_timeout_s {
-            check_range(v, 1, 3600, "send_timeout_s")?;
-        }
+        let timeout = |value: Option<i32>, label: &str| match value {
+            Some(v) => check_range(v, ROUTE_TIMEOUT_S_MIN, ROUTE_TIMEOUT_S_MAX, label),
+            None => Ok(()),
+        };
+        timeout(self.connect_timeout_s, "connect_timeout_s")?;
+        timeout(self.read_timeout_s, "read_timeout_s")?;
+        timeout(self.send_timeout_s, "send_timeout_s")?;
         if let Some(v) = self.cache_ttl_s {
-            check_range(v, 0, CACHE_TTL_S_MAX, "cache_ttl_s")?;
+            check_range(v, CACHE_TTL_S_MIN, CACHE_TTL_S_MAX, "cache_ttl_s")?;
         }
         if let Some(v) = self.cache_max_bytes {
-            check_range(v, 0, GIB_128 as i64, "cache_max_bytes")?;
+            check_range(
+                v,
+                CACHE_MAX_BYTES_MIN,
+                CACHE_MAX_BYTES_MAX,
+                "cache_max_bytes",
+            )?;
         }
         if let Some(v) = self.max_connections {
-            check_range(v, 0, 1_000_000, "max_connections")?;
+            check_range(
+                v,
+                MAX_CONNECTIONS_MIN,
+                MAX_CONNECTIONS_MAX,
+                "max_connections",
+            )?;
         }
         if let Some(v) = self.slowloris_threshold_ms {
-            check_range(v, 100, 600_000, "slowloris_threshold_ms")?;
+            check_range(
+                v,
+                SLOWLORIS_THRESHOLD_MS_MIN,
+                SLOWLORIS_THRESHOLD_MS_MAX,
+                "slowloris_threshold_ms",
+            )?;
         }
         if let Some(v) = self.auto_ban_threshold {
-            check_range(v, 0, 10_000, "auto_ban_threshold")?;
+            check_range(
+                v,
+                AUTO_BAN_THRESHOLD_MIN,
+                AUTO_BAN_THRESHOLD_MAX,
+                "auto_ban_threshold",
+            )?;
         }
         if let Some(v) = self.auto_ban_duration_s {
-            check_range(v, 1, 31_536_000, "auto_ban_duration_s")?;
+            check_range(
+                v,
+                AUTO_BAN_DURATION_S_MIN,
+                AUTO_BAN_DURATION_S_MAX,
+                "auto_ban_duration_s",
+            )?;
         }
-        // 0 is the clear sentinel; any other value is written on the
-        // status line, so it must be a real HTTP status.
         if let Some(v) = self.return_status.filter(|&v| v != 0) {
-            check_range(v, 100, 599, "return_status")?;
+            check_range(v, RETURN_STATUS_MIN, RETURN_STATUS_MAX, "return_status")?;
         }
         if let Some(v) = self.retry_attempts {
-            check_range(v, 0, 10, "retry_attempts")?;
+            check_range(v, RETRY_ATTEMPTS_MIN, RETRY_ATTEMPTS_MAX, "retry_attempts")?;
         }
         if let Some(v) = self.stale_while_revalidate_s {
-            check_range(v, 0, 86_400, "stale_while_revalidate_s")?;
+            check_range(
+                v,
+                STALE_WHILE_REVALIDATE_S_MIN,
+                STALE_WHILE_REVALIDATE_S_MAX,
+                "stale_while_revalidate_s",
+            )?;
         }
         if let Some(v) = self.stale_if_error_s {
-            check_range(v, 0, 86_400, "stale_if_error_s")?;
+            check_range(
+                v,
+                STALE_IF_ERROR_S_MIN,
+                STALE_IF_ERROR_S_MAX,
+                "stale_if_error_s",
+            )?;
         }
         if let Some(v) = self.cors_max_age_s {
-            check_range(v, 0, 86_400, "cors_max_age_s")?;
+            check_range(v, CORS_MAX_AGE_S_MIN, CORS_MAX_AGE_S_MAX, "cors_max_age_s")?;
         }
         if let Some(v) = self.max_request_body_bytes {
-            check_range(v, 0, GIB_128, "max_request_body_bytes")?;
+            check_range(
+                v,
+                MAX_REQUEST_BODY_BYTES_MIN,
+                MAX_REQUEST_BODY_BYTES_MAX,
+                "max_request_body_bytes",
+            )?;
         }
         if let Some(v) = self.rate_limit_rps {
-            check_range(v, 0, LEGACY_RATE_LIMIT_MAX, "rate_limit_rps")?;
+            check_range(v, RATE_LIMIT_RPS_MIN, RATE_LIMIT_MAX, "rate_limit_rps")?;
         }
         if let Some(v) = self.rate_limit_burst {
-            check_range(v, 0, LEGACY_RATE_LIMIT_MAX, "rate_limit_burst")?;
+            check_range(v, RATE_LIMIT_BURST_MIN, RATE_LIMIT_MAX, "rate_limit_burst")?;
         }
         Ok(())
     }
@@ -328,30 +570,41 @@ pub fn validate_redirect_to(raw: &str, field_label: &str) -> Result<String, Stri
     Ok(trimmed.to_string())
 }
 
-/// Validate a `path_rewrite_pattern`: empty is "clear", anything else a
-/// regex the `regex` crate compiles, at most 1024 characters. Returns it
-/// trimmed.
+/// A `path_rewrite_pattern` [`validate_path_rewrite_pattern`] accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathRewritePattern {
+    /// The pattern, trimmed.
+    pub pattern: String,
+    /// The capture groups of its compiled regex, group 0 counted: what
+    /// [`validate_path_rewrite_replacement`] holds a replacement's `$N`
+    /// to, so the pattern is compiled once per write.
+    pub captures_len: usize,
+}
+
+/// Validate a `path_rewrite_pattern`: empty (`None`) is "clear",
+/// anything else a regex the `regex` crate compiles, at most 1024
+/// characters.
 ///
 /// # Errors
 ///
 /// The length bound, or the pattern that does not compile.
-pub fn validate_path_rewrite_pattern(pattern: &str) -> Result<String, String> {
+pub fn validate_path_rewrite_pattern(pattern: &str) -> Result<Option<PathRewritePattern>, String> {
     const MAX_PATTERN_LEN: usize = 1024;
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
-        return Ok(String::new());
+        return Ok(None);
     }
     if trimmed.len() > MAX_PATTERN_LEN {
         return Err(format!(
             "path_rewrite_pattern must be <= {MAX_PATTERN_LEN} characters"
         ));
     }
-    if regex::Regex::new(trimmed).is_err() {
-        return Err(format!(
-            "path_rewrite_pattern is not a valid regex: {trimmed}"
-        ));
-    }
-    Ok(trimmed.to_string())
+    let compiled = regex::Regex::new(trimmed)
+        .map_err(|_| format!("path_rewrite_pattern is not a valid regex: {trimmed}"))?;
+    Ok(Some(PathRewritePattern {
+        pattern: trimmed.to_string(),
+        captures_len: compiled.captures_len(),
+    }))
 }
 
 /// The highest `$N` a replacement may name against a pattern with
@@ -381,13 +634,16 @@ fn groups(n: usize) -> &'static str {
 
 /// Validate a `path_rewrite_replacement`: at most 2048 characters, and
 /// no `$N` the pattern has no group for (it would be sent literally).
+/// `captures_len` is the pattern's
+/// [`PathRewritePattern::captures_len`], `None` when the route has no
+/// pattern, which leaves the references unchecked.
 ///
 /// # Errors
 ///
 /// The length bound, or the reference past the pattern's groups.
 pub fn validate_path_rewrite_replacement(
     replacement: &str,
-    pattern: Option<&str>,
+    captures_len: Option<usize>,
 ) -> Result<String, String> {
     const MAX_REPLACEMENT_LEN: usize = 2048;
     if replacement.len() > MAX_REPLACEMENT_LEN {
@@ -395,8 +651,7 @@ pub fn validate_path_rewrite_replacement(
             "path_rewrite_replacement must be <= {MAX_REPLACEMENT_LEN} characters"
         ));
     }
-    if let Some(p) = pattern.filter(|p| !p.is_empty()) {
-        let captures = regex::Regex::new(p).map(|r| r.captures_len()).unwrap_or(1);
+    if let Some(captures) = captures_len {
         if let Some((n, max_ref)) = first_reference_past(replacement, captures) {
             return Err(format!(
                 "path_rewrite_replacement references `${n}` but the pattern has \
@@ -778,16 +1033,31 @@ pub fn validate_path_rule(index: usize, rule: &PathRule) -> Result<(), String> {
         validate_redirect_to(target, &label("redirect_to"))?;
     }
     if let Some(status) = rule.return_status {
-        check_range(status, 100, 599, &label("return_status"))?;
+        check_range(
+            status,
+            RETURN_STATUS_MIN,
+            RETURN_STATUS_MAX,
+            &label("return_status"),
+        )?;
     }
     if let Some(ttl) = rule.cache_ttl_s {
-        check_range(ttl, 0, CACHE_TTL_S_MAX, &label("cache_ttl_s"))?;
+        check_range(ttl, CACHE_TTL_S_MIN, CACHE_TTL_S_MAX, &label("cache_ttl_s"))?;
     }
     if let Some(rps) = rule.rate_limit_rps {
-        check_range(rps, 0, LEGACY_RATE_LIMIT_MAX, &label("rate_limit_rps"))?;
+        check_range(
+            rps,
+            RATE_LIMIT_RPS_MIN,
+            RATE_LIMIT_MAX,
+            &label("rate_limit_rps"),
+        )?;
     }
     if let Some(burst) = rule.rate_limit_burst {
-        check_range(burst, 0, LEGACY_RATE_LIMIT_MAX, &label("rate_limit_burst"))?;
+        check_range(
+            burst,
+            RATE_LIMIT_BURST_MIN,
+            RATE_LIMIT_MAX,
+            &label("rate_limit_burst"),
+        )?;
     }
     Ok(())
 }
@@ -855,18 +1125,23 @@ pub fn validate_header_rule(rule: &HeaderRule) -> Result<(), String> {
 /// rewritten response is buffered whole.
 pub const RESPONSE_REWRITE_MAX_BODY_CEILING: u32 = 128 * 1_048_576;
 
+/// Longest `response_rewrite` rule pattern, in bytes.
+pub const RESPONSE_REWRITE_PATTERN_MAX_LEN: usize = 4096;
+
+/// Longest `response_rewrite` rule replacement, in bytes.
+pub const RESPONSE_REWRITE_REPLACEMENT_MAX_LEN: usize = 4096;
+
 /// Validate a response-body rewrite: at least one rule, a body cap in
 /// `1..=`[`RESPONSE_REWRITE_MAX_BODY_CEILING`], and each rule a
-/// non-empty pattern of at most 4096 characters, a replacement of at
-/// most 4096, a regex that compiles and names no group it lacks, and a
+/// non-empty pattern of at most [`RESPONSE_REWRITE_PATTERN_MAX_LEN`], a
+/// replacement of at most [`RESPONSE_REWRITE_REPLACEMENT_MAX_LEN`], a
+/// regex that compiles and names no group it lacks, and a
 /// `max_replacements` that is not 0.
 ///
 /// # Errors
 ///
 /// The rule broken, naming `response_rewrite` and the rule index.
 pub fn validate_response_rewrite(config: &ResponseRewriteConfig) -> Result<(), String> {
-    const PATTERN_MAX_LEN: usize = 4096;
-    const REPLACEMENT_MAX_LEN: usize = 4096;
     if config.rules.is_empty() {
         return Err(
             "response_rewrite.rules must not be empty (use null/missing to disable)".into(),
@@ -887,14 +1162,16 @@ pub fn validate_response_rewrite(config: &ResponseRewriteConfig) -> Result<(), S
                 "response_rewrite.rules[{i}]: pattern must not be empty"
             ));
         }
-        if rule.pattern.len() > PATTERN_MAX_LEN {
+        if rule.pattern.len() > RESPONSE_REWRITE_PATTERN_MAX_LEN {
             return Err(format!(
-                "response_rewrite.rules[{i}]: pattern must be <= {PATTERN_MAX_LEN} characters"
+                "response_rewrite.rules[{i}]: pattern must be <= \
+                 {RESPONSE_REWRITE_PATTERN_MAX_LEN} characters"
             ));
         }
-        if rule.replacement.len() > REPLACEMENT_MAX_LEN {
+        if rule.replacement.len() > RESPONSE_REWRITE_REPLACEMENT_MAX_LEN {
             return Err(format!(
-                "response_rewrite.rules[{i}]: replacement must be <= {REPLACEMENT_MAX_LEN} characters"
+                "response_rewrite.rules[{i}]: replacement must be <= \
+                 {RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} characters"
             ));
         }
         if rule.is_regex {
@@ -1021,14 +1298,15 @@ pub fn validate_mirror(mirror: &MirrorConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse a whole route that breaks a rule the route write handlers
-/// apply field by field, `custom_presets` being the custom security
-/// header presets the route may name. What it does not cover: the
-/// hostname shapes and the compression settings (checked beside it by
-/// the import), and the rules that need a parser this crate does not
-/// carry, which the API runs on an imported route with the functions
-/// its handlers use: header names and values (`http`), the forward-auth
-/// address (`http`) and the mTLS CA bundle (`x509-parser`).
+/// Refuse a whole route that breaks a rule of this module,
+/// `custom_presets` being the custom security header presets the route
+/// may name. The route write handlers and the import both run it. What
+/// it does not cover: the hostname shapes and the compression settings
+/// (checked beside it by each writer), and the rules that need a parser
+/// this crate does not carry, which the API runs beside it with one
+/// function, on a written and on an imported route alike: header names
+/// and values (`http`), the forward-auth address (`http`) and the mTLS
+/// CA bundle (`x509-parser`).
 ///
 /// # Errors
 ///
@@ -1051,11 +1329,12 @@ pub fn validate_route(
     if let Some(target) = &route.redirect_to {
         validate_redirect_to(target, "redirect_to")?;
     }
-    if let Some(pattern) = &route.path_rewrite_pattern {
-        validate_path_rewrite_pattern(pattern)?;
-    }
+    let rewrite = match &route.path_rewrite_pattern {
+        Some(pattern) => validate_path_rewrite_pattern(pattern)?,
+        None => None,
+    };
     if let Some(replacement) = &route.path_rewrite_replacement {
-        validate_path_rewrite_replacement(replacement, route.path_rewrite_pattern.as_deref())?;
+        validate_path_rewrite_replacement(replacement, rewrite.map(|p| p.captures_len))?;
     }
     for origin in &route.cors_allowed_origins {
         validate_cors_origin(origin.trim(), "cors_allowed_origins")?;
@@ -1128,19 +1407,75 @@ mod tests {
         validate_route(&route(), &[]).expect("the defaults are valid");
     }
 
+    /// `route()` with `field` set to `value` through its serialised
+    /// form, or `None` when the field's type cannot hold the value.
+    fn route_with(field: &str, value: i64) -> Option<Route> {
+        let mut document = serde_json::to_value(route()).expect("a route serialises");
+        document[field] = serde_json::json!(value);
+        serde_json::from_value(document).ok()
+    }
+
+    #[test]
+    fn each_route_field_bound_is_accepted_at_both_ends_and_refused_one_past_either() {
+        for RouteFieldBound { field, min, max } in ROUTE_FIELD_BOUNDS {
+            assert!(min < max, "{field}");
+            for accepted in [*min, *max] {
+                let route = route_with(field, accepted)
+                    .unwrap_or_else(|| panic!("{field}={accepted} fits the field's type"));
+                validate_route(&route, &[]).unwrap_or_else(|e| panic!("{field}={accepted}: {e}"));
+            }
+            for refused in [min - 1, max + 1] {
+                // The type itself refusing the value is a refusal too.
+                let Some(route) = route_with(field, refused) else {
+                    continue;
+                };
+                let reason = validate_route(&route, &[]).expect_err(field);
+                assert!(reason.contains(field), "{field}={refused}: {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_integer_field_of_a_route_has_a_bound_or_is_bounded_elsewhere() {
+        // The compression levels are bounded per encoding, by
+        // `CompressionEncoding::levels`, which `validate_compression`
+        // checks and `compression.generated.ts` renders.
+        let bounded_elsewhere: Vec<&str> = crate::models::CompressionEncoding::ALL
+            .iter()
+            .map(|encoding| encoding.level_field())
+            .collect();
+        let document = serde_json::to_value(route()).expect("a route serialises");
+        let fields = document.as_object().expect("a route is an object");
+        for (field, value) in fields {
+            // A field unset by default is an integer when its type
+            // takes one.
+            let integer = value.is_i64()
+                || value.is_u64()
+                || (value.is_null() && route_with(field, 0).is_some());
+            if !integer || bounded_elsewhere.contains(&field.as_str()) {
+                continue;
+            }
+            assert!(
+                ROUTE_FIELD_BOUNDS.iter().any(|bound| bound.field == field),
+                "`{field}` is an integer field of a route with no entry in ROUTE_FIELD_BOUNDS"
+            );
+        }
+        for bound in ROUTE_FIELD_BOUNDS {
+            assert!(
+                fields.contains_key(bound.field),
+                "`{}` names no field",
+                bound.field
+            );
+        }
+    }
+
     #[test]
     fn a_path_rule_override_is_held_to_the_route_level_bounds() {
         for (field, refused) in [
             ("cache_ttl_s", serde_json::json!(-1)),
             ("cache_ttl_s", serde_json::json!(CACHE_TTL_S_MAX + 1)),
-            (
-                "rate_limit_rps",
-                serde_json::json!(LEGACY_RATE_LIMIT_MAX + 1),
-            ),
-            (
-                "rate_limit_burst",
-                serde_json::json!(LEGACY_RATE_LIMIT_MAX + 1),
-            ),
+            ("rate_limit_rps", serde_json::json!(RATE_LIMIT_MAX + 1)),
+            ("rate_limit_burst", serde_json::json!(RATE_LIMIT_MAX + 1)),
         ] {
             let rule = path_rule(serde_json::json!({ field: refused }));
             let reason = validate_path_rule(0, &rule).expect_err(field);
