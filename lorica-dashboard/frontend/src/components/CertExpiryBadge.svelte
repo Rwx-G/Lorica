@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { certExpiryTier, daysLeft } from '../lib/cert-tiers';
+
   interface Props {
     notAfter: string;
     warningDays?: number;
@@ -7,22 +9,17 @@
 
   let { notAfter, warningDays = 30, criticalDays = 7 }: Props = $props();
 
-  function getStatus(expiry: string, warn: number, crit: number): { label: string; css: string } {
-    const now = Date.now();
-    const exp = new Date(expiry).getTime();
-    const daysLeft = Math.floor((exp - now) / 86_400_000);
-    if (daysLeft < 0) return { label: 'Expired', css: 'expired' };
-    if (daysLeft <= crit) return { label: `${daysLeft}d left`, css: 'critical' };
-    if (daysLeft <= warn) return { label: `${daysLeft}d left`, css: 'warning' };
-    return { label: 'Valid', css: 'valid' };
-  }
-
-  let status = $derived(getStatus(notAfter, warningDays, criticalDays));
+  const tier = $derived(certExpiryTier(notAfter, { warningDays, criticalDays }));
+  const label = $derived.by(() => {
+    if (tier === 'expired') return 'Expired';
+    if (tier === 'valid') return 'Valid';
+    return `${daysLeft(notAfter)}d left`;
+  });
 </script>
 
-<span class="badge {status.css}">
+<span class="badge {tier}">
   <span class="dot"></span>
-  {status.label}
+  {label}
 </span>
 
 <style>
