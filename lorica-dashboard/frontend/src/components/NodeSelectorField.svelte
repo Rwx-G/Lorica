@@ -1,7 +1,19 @@
+<script lang="ts" module>
+  import { isClustered, type ClusterStatus } from '../lib/cluster';
+
+  /**
+   * The selector only means something in a fleet. It stays visible on an
+   * item that carries one, so a selector is never held unseen.
+   */
+  export function nodeSelectorShown(value: string, status: ClusterStatus | null): boolean {
+    return isClustered(status) || value.trim() !== '';
+  }
+</script>
+
 <script lang="ts">
   import { api } from '../lib/api';
   import { canReadFleet } from '../lib/auth';
-  import { clusterStatus, isClustered } from '../lib/cluster';
+  import { clusterStatus } from '../lib/cluster';
   import FieldHelpButton from './FieldHelpButton.svelte';
 
   /**
@@ -27,9 +39,7 @@
 
   let error = $state<string | null>(null);
 
-  // The selector only means something in a fleet. It stays visible on an
-  // item that carries one, so a selector is never held unseen.
-  const shown = $derived(isClustered($clusterStatus) || value.trim() !== '');
+  const shown = $derived(nodeSelectorShown(value, $clusterStatus));
 
   // The enrolled nodes, offered where this session can read the roster
   // (a control plane, Operator or above).
@@ -86,7 +96,6 @@
 {/if}
 
 <style>
-  .modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
   .node-choices { display: flex; flex-wrap: wrap; gap: 0.375rem; margin: 0.375rem 0; }
   .node-choice {
     padding: 0.125rem 0.625rem;

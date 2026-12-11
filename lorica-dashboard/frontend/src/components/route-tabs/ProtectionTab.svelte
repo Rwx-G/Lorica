@@ -868,8 +868,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
   /* Ghost placeholder for mode-dependent fields. Displayed grayed
      out when the sibling field is hidden behind a mode toggle, so
      an operator knows the field exists without flipping the toggle

@@ -267,6 +267,21 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(screen.queryByRole('dialog', { name: 'Discard Unsaved Changes' })).toBeNull();
   });
 
+  it('sections the Connection tab, and shows a UDP stream only the sections it takes', async () => {
+    const { unmount } = render(StreamDrawer, { props: props({ editing: stream() }) });
+    await fireEvent.click(tab('Connection'));
+    for (const title of ['Balancing', 'Timeouts', 'Keepalive', 'Limits', 'PROXY protocol', 'Source']) {
+      expect(screen.getByRole('heading', { name: title })).toBeInTheDocument();
+    }
+    const idle = screen.getByLabelText('Idle timeout (s)').closest('.form-row') as HTMLElement;
+    expect(within(idle).getByLabelText('Total timeout (s)')).toBeInTheDocument();
+    unmount();
+    render(StreamDrawer, { props: props({ editing: stream({ protocol: 'udp', udp: udpSettings() }) }) });
+    await fireEvent.click(tab('Connection'));
+    expect(screen.queryByRole('heading', { name: 'Keepalive' })).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Timeouts' })).toBeInTheDocument();
+  });
+
   it('leaves Enabled to the server on a create and offers it on an edit', () => {
     const { unmount } = render(StreamDrawer, { props: props() });
     expect(screen.queryByLabelText('Enabled')).toBeNull();

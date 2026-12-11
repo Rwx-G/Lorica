@@ -1,8 +1,9 @@
 <script lang="ts">
   import type { StreamProtocol } from '../../lib/api';
-  import { scalarsOn, type StreamDraft, type StreamField } from '../../lib/stream-form';
-  import NodeSelectorField from '../NodeSelectorField.svelte';
-  import ScalarFields from './ScalarFields.svelte';
+  import { clusterStatus } from '../../lib/cluster';
+  import { scalarRows, type StreamDraft, type StreamField } from '../../lib/stream-form';
+  import NodeSelectorField, { nodeSelectorShown } from '../NodeSelectorField.svelte';
+  import ScalarSection from './ScalarSection.svelte';
 
   interface Props {
     draft: StreamDraft;
@@ -12,23 +13,42 @@
   }
 
   let { draft = $bindable(), fields, protocol, creating }: Props = $props();
-
-  const KEYS = scalarsOn('general');
 </script>
 
 <div class="tab-content">
-  <ScalarFields bind:draft keys={KEYS} {fields} {protocol} {creating} />
-  <NodeSelectorField
-    id="stream-node_selector"
-    bind:value={draft.nodeSelector}
-    hint="Cluster node names, comma-separated. The stream is bound only on the nodes named here; empty = every node of the fleet."
+  <ScalarSection
+    title="Identity"
+    description="What the stream is called, how the list groups it, and whether it is in service."
+    accent="blue"
+    bind:draft
+    rows={scalarRows('general', 'identity', fields, creating)}
+    {protocol}
+    {creating}
   />
-  {#if !creating}
-    <p class="hint">
-      Switching the protocol or the TLS mode resets, on save, every setting
-      the old shape held that the new one does not take: the UDP settings,
-      the TLS rules and termination, and the TCP settings UDP keeps at their
-      default.
-    </p>
+  <ScalarSection
+    title="Listener"
+    description="The protocol, address and ports the stream accepts clients on."
+    accent="green"
+    bind:draft
+    rows={scalarRows('general', 'listener', fields, creating)}
+    {protocol}
+    {creating}
+  />
+  {#if nodeSelectorShown(draft.nodeSelector, $clusterStatus)}
+    <ScalarSection
+      title="Placement"
+      description="The nodes of the fleet that bind the stream."
+      accent="purple"
+      bind:draft
+      rows={scalarRows('general', 'placement', fields, creating)}
+      {protocol}
+      {creating}
+    >
+      <NodeSelectorField
+        id="stream-node_selector"
+        bind:value={draft.nodeSelector}
+        hint="Cluster node names, comma-separated. The stream is bound only on the nodes named here; empty = every node of the fleet."
+      />
+    </ScalarSection>
   {/if}
 </div>

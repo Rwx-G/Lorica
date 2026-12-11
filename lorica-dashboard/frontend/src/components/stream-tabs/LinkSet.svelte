@@ -67,17 +67,15 @@
 </div>
 
 <style>
-  .group-label {
-    display: block;
-    font-size: var(--text-base);
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: var(--space-1);
-  }
   .caps {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
     gap: 0 var(--space-4);
+  }
+  /* A backend named after a long host or an IPv6 address has no break
+     opportunity: its label wraps anywhere rather than widen the grid. */
+  .cap label {
+    overflow-wrap: anywhere;
   }
   .caps .hint {
     grid-column: 1 / -1;

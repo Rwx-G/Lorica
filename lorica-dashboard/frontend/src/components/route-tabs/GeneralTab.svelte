@@ -524,8 +524,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
   .form-group:last-child { margin-bottom: 0.5rem; }
 
   .form-group textarea {

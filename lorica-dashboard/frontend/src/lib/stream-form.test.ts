@@ -18,7 +18,9 @@ import {
   fieldsFor,
   labelOf,
   newDraft,
+  pairRows,
   refusedFieldId,
+  scalarRows,
   tabsFor,
   type ScalarField,
   type ScalarSpec,
@@ -168,6 +170,45 @@ describe('a protocol switch', () => {
     expect(body.tls_mode).toBe('none');
     for (const field of REFUSED['tcp/none']) expect(field in body, field).toBe(false);
     expect(body.backend_ids).toEqual(draft.backend_ids);
+  });
+});
+
+describe('scalarRows', () => {
+  it('pairs a range and both timeouts side by side', () => {
+    const tcp = fieldsFor('tcp', 'none');
+    expect(scalarRows('general', 'listener', tcp, false)).toEqual([['protocol'], ['listen_address'], ['port_first', 'port_last']]);
+    expect(scalarRows('connection', 'timeouts', tcp, false)).toEqual([['connect_timeout_ms'], ['idle_timeout_s', 'total_timeout_s']]);
+  });
+
+  it('keeps a pair together when the field before it is not taken, and drops a section the shape takes nothing of', () => {
+    const udp = fieldsFor('udp', 'none');
+    expect(scalarRows('connection', 'timeouts', udp, false)).toEqual([['idle_timeout_s', 'total_timeout_s']]);
+    expect(scalarRows('connection', 'keepalive', udp, false)).toEqual([]);
+  });
+
+  it('leaves an edit-only field out of a create', () => {
+    const tcp = fieldsFor('tcp', 'none');
+    expect(scalarRows('general', 'identity', tcp, false).flat()).toContain('enabled');
+    expect(scalarRows('general', 'identity', tcp, true).flat()).not.toContain('enabled');
+  });
+
+  it('places every scalar field in one section of its own tab, once', () => {
+    const every = new Set(Object.keys(FIELD_TAB) as StreamField[]);
+    for (const field of Object.keys(SCALAR_SPECS) as ScalarField[]) {
+      const rows = scalarRows(FIELD_TAB[field], SCALAR_SPECS[field].section, every, false);
+      expect(rows.flat().filter((f) => f === field), field).toHaveLength(1);
+    }
+  });
+});
+
+describe('pairRows', () => {
+  it('joins a paired key to a lone key before it, never to a full row', () => {
+    const specs: Record<'a' | 'b' | 'c', ScalarSpec> = {
+      a: { label: 'A', kind: 'int' },
+      b: { label: 'B', kind: 'int', pairsWithPrevious: true },
+      c: { label: 'C', kind: 'int', pairsWithPrevious: true },
+    };
+    expect(pairRows(['a', 'b', 'c'], specs)).toEqual([['a', 'b'], ['c']]);
   });
 });
 
