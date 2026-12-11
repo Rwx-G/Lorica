@@ -2,10 +2,16 @@
 // This file documents the wire format. The actual Rust types are defined
 // using prost derive macros (no protoc compilation needed).
 //
-// Variants 1-5 are the legacy supervisor -> worker control messages.
-// Variants 6+ belong to the pipelined RPC framework; see
-// docs/architecture/worker-shared-state.md § 4 for the framing, the
-// per-direction monotonic sequence numbers, and the typed payloads.
+// Commands travel on one of two channels: the legacy supervisor ->
+// worker request/reply channel (CONFIG_RELOAD to BAN_IP, UNBAN_IP,
+// BLOCKLIST_CHUNK), on which every frame the worker sends is a Response
+// matched to its command by `sequence`, or the pipelined RPC framework
+// (the others); see docs/architecture/worker-shared-state.md § 4 for its
+// framing, per-direction sequence numbers and typed payloads.
+//
+// A CommandType number is never moved and never reused. Retired:
+//   16  BLOCKLIST_REFRESH (1.11.0, 1.11.1), supervisor -> worker: fetch
+//       the IP blocklist now. Replaced by BLOCKLIST_CHUNK.
 
 syntax = "proto3";
 package lorica.command;
@@ -25,9 +31,10 @@ message Command {
   // ignores this field treats every broadcast ban as it did before.
   int32 ban_reason = 6;
 
-  // Typed RPC payload (only set when command_type >= RATE_LIMIT_QUERY).
-  // Legacy receivers ignore the unknown oneof; new receivers dispatch
-  // on the variant rather than command_type.
+  // Typed payload: set by the pipelined RPC commands and by
+  // BLOCKLIST_CHUNK on the legacy channel. Legacy receivers ignore the
+  // unknown oneof; new receivers dispatch on the variant rather than
+  // command_type.
   oneof payload {
     RateLimitQuery rate_limit_query = 100;
     RateLimitDelta rate_limit_delta = 101;
@@ -39,6 +46,7 @@ message Command {
     ConfigReloadCommit config_reload_commit = 107;
     ConfigReloadAbort config_reload_abort = 108;
     TelemetryClear telemetry_clear = 109;
+    BlocklistChunk blocklist_chunk = 110;
   }
 }
 
@@ -59,8 +67,9 @@ enum CommandType {
   CONFIG_RELOAD_COMMIT = 13;     // Supervisor -> worker commit prepared gen
   CONFIG_RELOAD_ABORT = 14;      // Supervisor -> worker drop prepared gen
   UNBAN_IP = 15;                 // Supervisor -> worker drop one ban (ban_ip)
-  BLOCKLIST_REFRESH = 16;        // Supervisor -> worker fetch the IP blocklist now
+  reserved 16;                   // BLOCKLIST_REFRESH until 1.11.1
   TELEMETRY_CLEAR = 17;          // Supervisor -> worker flush or drop telemetry before a clear
+  BLOCKLIST_CHUNK = 18;          // Supervisor -> worker one part of the IP blocklist (legacy channel)
 }
 
 // Responses matched to commands by `sequence`.
@@ -75,10 +84,9 @@ message Response {
     RateLimitResult rate_limit_result = 102;
     RateLimitDeltaResult rate_limit_delta_result = 103;
     // Worker -> supervisor: point-in-time metrics snapshot in reply to
-    // a pipelined MetricsRequest (WPAR-7). Carries the same data as
-    // the legacy bare-framed MetricsReport, but transported in the
-    // Response envelope so /metrics pull-on-scrape can dedup and
-    // await concurrently across all workers.
+    // a MetricsRequest, on either channel. The pipelined one serves
+    // /metrics pull-on-scrape (WPAR-7); the legacy one the periodic pull
+    // after each heartbeat.
     MetricsReport metrics_report = 104;
   }
 }
@@ -135,6 +143,16 @@ message TelemetryClear {
   bool access_logs = 1;
   string sla_route_id = 2;
   string sla_stream_id = 3;
+}
+// Part `index` of the `total` parts of IP blocklist `list_id`. A first
+// part starts a list over. Addresses packed, network order: 4 bytes
+// each in `ipv4`, 16 in `ipv6`.
+message BlocklistChunk {
+  uint64 list_id = 1;
+  uint32 index = 2;
+  uint32 total = 3;
+  bytes ipv4 = 4;
+  bytes ipv6 = 5;
 }
 
 // Response payloads.
