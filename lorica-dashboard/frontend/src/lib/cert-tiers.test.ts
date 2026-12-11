@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
+import { CERT_TIER_VECTORS } from './cert-tier-vectors.generated';
 import { certExpiryTier, countByTier, daysLeft, type CertThresholds } from './cert-tiers';
 
 const NOW = Date.parse('2026-12-11T12:00:00Z');
@@ -41,5 +42,15 @@ describe('countByTier', () => {
   it('counts every certificate once, in its own tier', () => {
     const certs = [-2, 3, 20, 25, 90].map((days) => ({ not_after: endingIn(days) }));
     expect(countByTier(certs, thresholds, NOW)).toEqual({ expired: 1, critical: 1, warning: 2, valid: 1 });
+  });
+});
+
+describe('certExpiryTier against the server', () => {
+  // Rendered from lorica-api's `expiry_tier`, the tiering `GET /status`
+  // and the expiry reminders count with, so the badge cannot call a
+  // certificate critical that the Overview counts as warning.
+  it.each(CERT_TIER_VECTORS)('tiers $not_after seen at $now on $warning_days/$critical_days days as $tier', (vector) => {
+    const thresholds: CertThresholds = { warningDays: vector.warning_days, criticalDays: vector.critical_days };
+    expect(certExpiryTier(vector.not_after, thresholds, Date.parse(vector.now))).toBe(vector.tier);
   });
 });
