@@ -61,8 +61,8 @@ impl From<User> for UserResponse {
 /// JSON body for `POST /api/v1/users`.
 #[derive(Deserialize)]
 pub struct CreateUserRequest {
-    /// Username: 3-32 chars, lowercase alphanumeric plus `._-`,
-    /// must start alphanumeric.
+    /// Username: [`USERNAME_MIN_LEN`] to [`USERNAME_MAX_LEN`] chars,
+    /// lowercase alphanumeric plus `._-`, must start alphanumeric.
     pub username: String,
     /// Initial password (validated against the password policy).
     pub password: String,
@@ -93,12 +93,20 @@ pub struct UpdateUserRequest {
     pub disabled: Option<bool>,
 }
 
+/// Shortest username an account may be created with.
+pub const USERNAME_MIN_LEN: usize = 3;
+
+/// Longest username an account may be created with. Every accepted
+/// character is ASCII, so it is a count of bytes as much as of
+/// characters.
+pub const USERNAME_MAX_LEN: usize = 32;
+
 fn validate_username(username: &str) -> Result<(), ApiError> {
     let len = username.chars().count();
-    if !(3..=32).contains(&len) {
-        return Err(ApiError::BadRequest(
-            "username must be 3-32 characters".into(),
-        ));
+    if !(USERNAME_MIN_LEN..=USERNAME_MAX_LEN).contains(&len) {
+        return Err(ApiError::BadRequest(format!(
+            "username must be {USERNAME_MIN_LEN}-{USERNAME_MAX_LEN} characters"
+        )));
     }
     let mut chars = username.chars();
     let first_ok = chars
@@ -374,11 +382,13 @@ mod tests {
     fn username_rules() {
         assert!(validate_username("admin").is_ok());
         assert!(validate_username("ops.team-1").is_ok());
-        assert!(validate_username("ab").is_err());
+        assert!(validate_username(&"a".repeat(USERNAME_MIN_LEN)).is_ok());
+        assert!(validate_username(&"a".repeat(USERNAME_MIN_LEN - 1)).is_err());
+        assert!(validate_username(&"a".repeat(USERNAME_MAX_LEN)).is_ok());
+        assert!(validate_username(&"a".repeat(USERNAME_MAX_LEN + 1)).is_err());
         assert!(validate_username("Admin").is_err());
         assert!(validate_username(".dot-first").is_err());
         assert!(validate_username("has space").is_err());
-        assert!(validate_username(&"x".repeat(33)).is_err());
     }
 
     /// M-2: an account an administrator creates owes a password change

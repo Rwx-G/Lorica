@@ -6,6 +6,7 @@
   import { onMount } from 'svelte';
   import { api, type UserResponse, type Role, type SettingsFieldBounds } from '../../lib/api';
   import { integerInRange, settingsBound } from '../../lib/validators';
+  import { USERNAME_MAX_LEN, USERNAME_MIN_LEN } from '../../lib/name-bounds.generated';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
   import ScopeBadge from '../settings/ScopeBadge.svelte';
@@ -334,13 +335,13 @@
                 type="text"
                 bind:value={newUsername}
                 required
-                minlength="3"
-                maxlength="32"
+                minlength={USERNAME_MIN_LEN}
+                maxlength={USERNAME_MAX_LEN}
                 pattern="[a-z0-9][a-z0-9._\-]*"
                 autocomplete="off"
                 placeholder="jdoe"
               />
-              <span class="hint">3-32 chars, lowercase letters, digits, '.', '_' or '-'.</span>
+              <span class="hint">{USERNAME_MIN_LEN}-{USERNAME_MAX_LEN} chars, lowercase letters, digits, '.', '_' or '-'.</span>
             </div>
             <div class="settings-form-row">
               <label for="new-user-pass">Initial password</label>

@@ -8,6 +8,7 @@
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
   import { validateHeadersMapText } from '../../lib/validators';
+  import { SECURITY_PRESET_NAME_MAX_LEN } from '../../lib/name-bounds.generated';
   import { isSuperAdmin } from '../../lib/auth';
   import Icon from '../Icon.svelte';
   import Modal from '../Modal.svelte';
@@ -44,15 +45,16 @@
   let presetSaving = $state(false);
   let deletingPresetIdx: number | null = $state(null);
 
-  // Blur-time validators. Preset name: 1..64 ASCII letters/digits/
-  // dash/underscore (it's a DB key referenced by routes); header
-  // map: same rule as the route-level `response_headers` textarea.
+  // Blur-time validators. Preset name: ASCII letters/digits/dash/
+  // underscore up to the bound the server publishes (a route names
+  // its preset by it); header map: same rule as the route-level
+  // `response_headers` textarea.
   let presetNameError = $state<string | null>(null);
   let presetHeadersError = $state<string | null>(null);
   function checkPresetName() {
     const s = presetName.trim();
     if (s === '') { presetNameError = 'name must not be empty'; return; }
-    if (s.length > 64) { presetNameError = 'name must be <= 64 characters'; return; }
+    if (s.length > SECURITY_PRESET_NAME_MAX_LEN) { presetNameError = `name must be <= ${SECURITY_PRESET_NAME_MAX_LEN} characters`; return; }
     if (!/^[A-Za-z0-9_-]+$/.test(s)) {
       presetNameError = 'name may only contain ASCII letters, digits, `-` and `_`';
       return;

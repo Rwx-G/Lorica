@@ -9,6 +9,7 @@ import { clusterStatus } from '../../lib/cluster';
 import { toasts } from '../../lib/toast';
 import { reactive } from '../../test-reactive.svelte';
 import { settingsDocument } from '../../test-settings-fixtures';
+import { SECURITY_PRESET_NAME_MAX_LEN } from '../../lib/name-bounds.generated';
 import SecurityPresetsTab from './SecurityPresetsTab.svelte';
 
 type TabProps = ComponentProps<typeof SecurityPresetsTab>;
@@ -53,6 +54,18 @@ beforeEach(() => {
 afterEach(() => {
   auth.set({ status: 'unauthenticated' });
   clusterStatus.set(null);
+});
+
+describe('SecurityPresetsTab preset name bound', () => {
+  it('takes a name up to the bound the server publishes and refuses one longer', async () => {
+    render(SecurityPresetsTab, { props: props() });
+    const dialog = await openCreate('a'.repeat(SECURITY_PRESET_NAME_MAX_LEN + 1), 'X-Frame-Options=DENY');
+    expect(within(dialog).getByText(`name must be <= ${SECURITY_PRESET_NAME_MAX_LEN} characters`)).toBeInTheDocument();
+    await fireEvent.input(within(dialog).getByLabelText(/^Preset name/), {
+      target: { value: 'a'.repeat(SECURITY_PRESET_NAME_MAX_LEN) },
+    });
+    expect(within(dialog).queryByText(/name must be <=/)).toBeNull();
+  });
 });
 
 describe('SecurityPresetsTab built-in presets', () => {

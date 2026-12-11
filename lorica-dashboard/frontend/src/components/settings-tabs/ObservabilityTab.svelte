@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api, type SettingsFieldBounds } from '../../lib/api';
-  import { isSettingsDefault, validateUrl } from '../../lib/validators';
+  import { isSettingsDefault, utf8Length, validateUrl } from '../../lib/validators';
   import { isSuperAdminRole, isViewerRole } from '../../lib/auth';
   import { REDACTED_SECRET } from '../../lib/settings-form';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
@@ -20,7 +20,7 @@
     settingsForm: ObservabilityFormShape;
     /** Whether the server holds a scrape token, which it never shows. */
     scrapeTokenStored: boolean;
-    /** The settings schema, which names the default protocol. */
+    /** The settings schema, which names the default protocol and service name. */
     schema?: SettingsFieldBounds;
     expanded: boolean;
     toggleSection: () => void;
@@ -43,14 +43,23 @@
     dirty,
   }: Props = $props();
 
+  // The service name's default and length bound, as the schema
+  // publishes them; null until it has loaded, when the server's answer
+  // to a save still names the bound.
+  const serviceNameSchema = $derived(schema.otlp_service_name);
+  const serviceNameDefault = $derived(
+    typeof serviceNameSchema?.default === 'string' ? serviceNameSchema.default : null,
+  );
+  const serviceNameMaxBytes = $derived(serviceNameSchema?.max_length ?? null);
+
   // Derived rather than set on blur: a value the form holds is judged
   // whatever put it there, and a section with an error cannot save.
   const endpointError = $derived(validateUrl(settingsForm.otlp_endpoint));
-  const serviceNameError = $derived(serviceNameProblem(settingsForm.otlp_service_name));
-  function serviceNameProblem(name: string): string | null {
+  const serviceNameError = $derived(serviceNameProblem(settingsForm.otlp_service_name, serviceNameMaxBytes));
+  function serviceNameProblem(name: string, maxBytes: number | null): string | null {
     const s = name.trim();
     if (s.length === 0) return 'service name must not be empty';
-    if (s.length > 256) return 'service name must be <= 256 characters';
+    if (maxBytes !== null && utf8Length(s) > maxBytes) return `service name must be <= ${maxBytes} bytes`;
     // eslint-disable-next-line no-control-regex -- intentional control-char rejection, mirror of the backend validator
     if (/[\u0000-\u001f\u007f]/.test(s)) return 'service name must not contain control characters';
     return null;
@@ -172,13 +181,13 @@
           id="otlp-service-name"
           type="text"
           bind:value={settingsForm.otlp_service_name}
-          placeholder="lorica"
+          placeholder={serviceNameDefault ?? ''}
           autocomplete="off"
         />
         {#if serviceNameError}<span class="field-error" role="alert">{serviceNameError}</span>{/if}
         <span class="hint">
           Exposed as <code>service.name</code> on every exported span.
-          Defaults to <code>lorica</code>.
+          {#if serviceNameDefault !== null}Defaults to <code>{serviceNameDefault}</code>.{/if}
         </span>
       </div>
 

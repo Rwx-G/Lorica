@@ -36,7 +36,8 @@ use lorica_config::validation::settings::{SettingBound, SETTING_BOUNDS};
 ///
 /// `ip_blocklist_source_url` is published as a `string` whose
 /// `default` is the source an unset value fetches, with its
-/// `max_length` and the `schemes` it may use.
+/// `max_length` and the `schemes` it may use; `otlp_service_name` as a
+/// `string` with its `default` and its `max_length` in bytes.
 ///
 /// Two more keys describe the document rather than a field:
 /// [`BUILTIN_SECURITY_PRESETS_KEY`], the built-in presets with their
@@ -95,6 +96,11 @@ pub fn settings_schema() -> serde_json::Value {
             "default": d.ip_blocklist_source(),
             "max_length": IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
             "schemes": IP_BLOCKLIST_SOURCE_SCHEMES,
+        },
+        "otlp_service_name": {
+            "type": "string",
+            "default": d.otlp_service_name,
+            "max_length": OTLP_SERVICE_NAME_MAX_LEN,
         },
     });
     if let Some(fields) = schema.as_object_mut() {
@@ -1321,6 +1327,8 @@ pub(crate) fn validate_security_presets(
     presets: &[lorica_config::models::SecurityHeaderPreset],
 ) -> Result<(), ApiError> {
     for preset in presets {
+        lorica_config::validation::settings::validate_security_preset_name(&preset.name)
+            .map_err(ApiError::BadRequest)?;
         crate::routes::crud::validate_http_headers_map(
             &preset.headers,
             &format!("custom_security_presets[{}]", preset.name),
@@ -1591,8 +1599,8 @@ fn apply_ip_blocklist_source_url(
     Ok(())
 }
 
-/// Assign `otlp_service_name` when present. The trimmed value must be
-/// 1-256 chars and free of ASCII control characters (including DEL).
+/// Assign `otlp_service_name` when present. The trimmed value must pass
+/// `lorica_config::validation::settings::validate_otlp_service_name`.
 fn apply_otlp_service_name(value: Option<String>, target: &mut String) -> Result<(), ApiError> {
     let Some(name) = value else {
         return Ok(());
@@ -3347,6 +3355,88 @@ mod tests {
         assert_eq!(
             source["schemes"],
             serde_json::json!(IP_BLOCKLIST_SOURCE_SCHEMES)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_schema_publishes_the_otlp_service_name_s_default_and_length() {
+        use lorica_config::validation::settings::bounds::OTLP_SERVICE_NAME_MAX_LEN;
+        let schema = super::settings_schema();
+        let name = &schema["otlp_service_name"];
+        assert_eq!(name["type"], "string");
+        assert_eq!(
+            name["default"],
+            lorica_config::models::GlobalSettings::default().otlp_service_name
+        );
+        assert_eq!(
+            name["max_length"].as_u64(),
+            Some(OTLP_SERVICE_NAME_MAX_LEN as u64)
+        );
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |value: String| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move {
+                send(
+                    state,
+                    sessions,
+                    limiter,
+                    "PUT",
+                    "/api/v1/settings",
+                    admin,
+                    Some(serde_json::json!({ "otlp_service_name": value })),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(
+            put("a".repeat(OTLP_SERVICE_NAME_MAX_LEN)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            put("a".repeat(OTLP_SERVICE_NAME_MAX_LEN + 1)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custom_preset_name_the_dashboard_would_refuse_is_refused() {
+        use lorica_config::validation::settings::bounds::SECURITY_PRESET_NAME_MAX_LEN;
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |name: String| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move {
+                send(
+                    state,
+                    sessions,
+                    limiter,
+                    "PUT",
+                    "/api/v1/settings",
+                    admin,
+                    Some(serde_json::json!({
+                        "custom_security_presets": [{ "name": name, "headers": { "X-House": "1" } }],
+                    })),
+                )
+                .await
+                .status()
+            }
+        };
+        for refused in [
+            String::new(),
+            "my preset".to_string(),
+            "a".repeat(SECURITY_PRESET_NAME_MAX_LEN + 1),
+        ] {
+            assert_eq!(
+                put(refused.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            put("a".repeat(SECURITY_PRESET_NAME_MAX_LEN)).await,
+            StatusCode::OK
         );
     }
 

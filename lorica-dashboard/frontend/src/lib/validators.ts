@@ -37,7 +37,7 @@ const UTF8 = new TextEncoder();
  * The length the API measures a text in: its bytes of UTF-8 (Rust's
  * `str::len`), where a JavaScript string's `length` counts UTF-16 units.
  */
-function utf8Length(s: string): number {
+export function utf8Length(s: string): number {
   return UTF8.encode(s).length;
 }
 

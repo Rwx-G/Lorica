@@ -5,6 +5,7 @@ import type { ComponentProps } from 'svelte';
 import { api, type UserResponse } from '../../lib/api';
 import { auth } from '../../lib/auth';
 import { clusterStatus } from '../../lib/cluster';
+import { USERNAME_MAX_LEN, USERNAME_MIN_LEN } from '../../lib/name-bounds.generated';
 import { reactive } from '../../test-reactive.svelte';
 import UsersAccessTab from './UsersAccessTab.svelte';
 
@@ -121,6 +122,18 @@ describe('UsersAccessTab password policy', () => {
     expect(create).not.toHaveBeenCalled();
     await submitNewUser('a'.repeat(20));
     await waitFor(() => expect(create).toHaveBeenCalledOnce());
+  });
+});
+
+describe('UsersAccessTab username bounds', () => {
+  it('holds the username to the length bounds the server publishes', async () => {
+    render(UsersAccessTab, { props: props() });
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+    const field = screen.getByLabelText('Username') as HTMLInputElement;
+    expect(field.minLength).toBe(USERNAME_MIN_LEN);
+    expect(field.maxLength).toBe(USERNAME_MAX_LEN);
+    const hint = (field.parentElement?.textContent ?? '').replace(/\s+/g, ' ');
+    expect(hint).toContain(`${USERNAME_MIN_LEN}-${USERNAME_MAX_LEN} chars`);
   });
 });
 

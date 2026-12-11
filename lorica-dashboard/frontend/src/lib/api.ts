@@ -1603,12 +1603,15 @@ export interface UpdateSettingsRequest {
  * Bounds for a single operator-tunable global-settings field
  * (Story 8.10 AC #7). `min` is present on numeric fields; `max` is
  * present only when the server enforces an upper bound; `choices` is
- * present on enum fields. `default` is the server default.
+ * present on enum fields; `max_length`, in bytes of UTF-8, on the
+ * string fields whose length the server bounds. `default` is the
+ * server default.
  */
 export interface SettingsFieldSchema {
   type: 'integer' | 'number' | 'boolean' | 'string' | 'enum';
   min?: number;
   max?: number;
+  max_length?: number;
   default?: number | string | boolean;
   choices?: string[];
 }

@@ -349,7 +349,10 @@ paths:
               properties:
                 username:
                   type: string
-                  description: 3-32 chars, lowercase alphanumeric plus '._-', starting alphanumeric.
+                  minLength: 3
+                  maxLength: 32
+                  pattern: "^[a-z0-9][a-z0-9._-]*$"
+                  description: Lowercase alphanumeric plus '._-', starting alphanumeric.
                 password:
                   type: string
                   description: Validated against the password policy.
@@ -13761,6 +13764,13 @@ components:
       properties:
         name:
           type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]+$"
+          description: >-
+            What a route names the preset by. A custom preset's name
+            breaking this shape is refused (400) by `PUT /api/v1/settings`
+            and by the import.
         headers:
           type: object
           additionalProperties:
@@ -13985,8 +13995,10 @@ components:
         otlp_service_name:
           type: string
           description: >-
-            `service.name` reported to the collector, 1 to 256 characters,
-            no control character.
+            `service.name` reported to the collector, no control
+            character, at least one byte and at most the `max_length`
+            bytes `GET /api/v1/settings/schema` publishes with its
+            default.
         otlp_sampling_ratio:
           type: number
           format: double

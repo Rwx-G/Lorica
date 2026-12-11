@@ -180,6 +180,12 @@ pub mod bounds {
     pub const IP_BLOCKLIST_SOURCE_URL_MAX_LEN: usize = 2048;
     /// The schemes an `ip_blocklist_source_url` may use.
     pub const IP_BLOCKLIST_SOURCE_SCHEMES: [&str; 2] = ["http", "https"];
+    /// Longest `otlp_service_name`, in bytes.
+    pub const OTLP_SERVICE_NAME_MAX_LEN: usize = 256;
+    /// Longest `name` of a custom security header preset. Only ASCII
+    /// letters, digits, `-` and `_` are accepted, so bytes and
+    /// characters agree.
+    pub const SECURITY_PRESET_NAME_MAX_LEN: usize = 64;
 
     /// Accepted `log_level` values.
     pub const LOG_LEVEL_CHOICES: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
@@ -534,18 +540,59 @@ pub fn ip_blocklist_source_is_plaintext(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "http")
 }
 
-/// Refuse an `otlp_service_name` that is empty, longer than 256
-/// characters, or holds a control character. `name` is already trimmed.
+/// Refuse an `otlp_service_name` that is empty, longer than
+/// [`OTLP_SERVICE_NAME_MAX_LEN`] bytes, or holds a control character.
+/// `name` is already trimmed.
 ///
 /// # Errors
 ///
 /// The rule broken.
 pub fn validate_otlp_service_name(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > 256 {
-        return Err("otlp_service_name must be 1-256 characters".into());
+    if name.is_empty() || name.len() > OTLP_SERVICE_NAME_MAX_LEN {
+        return Err(format!(
+            "otlp_service_name must be 1 to {OTLP_SERVICE_NAME_MAX_LEN} bytes"
+        ));
     }
     if name.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
         return Err("otlp_service_name must not contain control characters".into());
+    }
+    Ok(())
+}
+
+/// Refuse a custom security header preset `name` that is empty, holds
+/// anything but ASCII letters, digits, `-` and `_`, or is longer than
+/// [`SECURITY_PRESET_NAME_MAX_LEN`]. A route names its preset by this
+/// string in `security_headers`.
+///
+/// # Errors
+///
+/// The rule broken, naming the preset.
+///
+/// # Examples
+///
+/// ```
+/// use lorica_config::validation::settings::validate_security_preset_name;
+/// assert!(validate_security_preset_name("api-strict").is_ok());
+/// assert!(validate_security_preset_name("my preset").is_err());
+/// ```
+pub fn validate_security_preset_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("custom_security_presets: a preset name must not be empty".into());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "custom_security_presets[{name}]: a preset name may only contain ASCII letters, \
+             digits, `-` and `_`"
+        ));
+    }
+    if name.len() > SECURITY_PRESET_NAME_MAX_LEN {
+        return Err(format!(
+            "custom_security_presets[{name}]: a preset name must be <= \
+             {SECURITY_PRESET_NAME_MAX_LEN} characters"
+        ));
     }
     Ok(())
 }
@@ -683,6 +730,9 @@ pub fn validate_settings(settings: &GlobalSettings) -> Result<(), String> {
     }
     validate_otlp_service_name(&settings.otlp_service_name)?;
     validate_otlp_sampling_ratio(settings.otlp_sampling_ratio)?;
+    for preset in &settings.custom_security_presets {
+        validate_security_preset_name(&preset.name)?;
+    }
     // An empty source is stored as no source, the built-in feed, which
     // is what the API makes of one too.
     if let Some(source) = settings
@@ -739,6 +789,41 @@ mod tests {
     #[test]
     fn the_default_settings_pass() {
         validate_settings(&GlobalSettings::default()).expect("the defaults are valid");
+    }
+
+    /// The dashboard held a preset name to this shape; an import or a
+    /// direct API call stored any string, which a route then named.
+    #[test]
+    fn a_custom_preset_name_is_held_to_its_shape_and_bound() {
+        let with_preset = |name: &str| GlobalSettings {
+            custom_security_presets: vec![crate::models::SecurityHeaderPreset {
+                name: name.to_string(),
+                headers: std::collections::HashMap::new(),
+            }],
+            ..GlobalSettings::default()
+        };
+        let longest = "a".repeat(SECURITY_PRESET_NAME_MAX_LEN);
+        for accepted in ["api-strict", "A_1", longest.as_str()] {
+            validate_settings(&with_preset(accepted)).expect(accepted);
+        }
+        let too_long = format!("{longest}a");
+        for refused in ["", "my preset", " api", "caf\u{e9}", too_long.as_str()] {
+            let reason = validate_settings(&with_preset(refused)).expect_err(refused);
+            assert!(reason.starts_with("custom_security_presets"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn the_otlp_service_name_bound_counts_bytes() {
+        let longest = "a".repeat(OTLP_SERVICE_NAME_MAX_LEN);
+        assert_eq!(validate_otlp_service_name(&longest), Ok(()));
+        let reason = validate_otlp_service_name(&format!("{longest}a")).expect_err("past it");
+        assert!(
+            reason.contains(&OTLP_SERVICE_NAME_MAX_LEN.to_string()),
+            "{reason}"
+        );
+        let two_byte = "\u{e9}".repeat(OTLP_SERVICE_NAME_MAX_LEN / 2 + 1);
+        assert!(validate_otlp_service_name(&two_byte).is_err());
     }
 
     #[test]
