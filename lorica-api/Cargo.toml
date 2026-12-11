@@ -122,6 +122,11 @@ sysinfo = "0.40"
 # over raw `libc` so the call stays in safe Rust - the crate-wide
 # `#![deny(unsafe_code)]` stays intact.
 nix = { version = "0.32", default-features = false, features = ["fs", "user"] }
+# Linux-only, for the extended-attribute calls `nix` does not carry:
+# the certificate export strips the POSIX ACLs from what it writes
+# (`cert_export.rs`), in safe Rust. The lockfile already held it
+# (through `tempfile`, a dev-dependency), so no new crate is fetched.
+rustix = { version = "1.1", features = ["fs"] }
 thiserror = "2"
 # Every client takes its TLS from `lorica_tls::http_client`, whose
 # public trust is the webpki bundle AND the platform store: the

@@ -174,6 +174,14 @@ service user (and root) can write into the export dir.
 | **Mitigation** | Since v1.11.2 the exporter refuses a per-host directory owned by anyone but Lorica's process user or the uid the certificate's pattern names (falling back to `cert_export_owner_uid`): the certificate is not exported and the refusal names the owner. A staged file (created `0600`) and a new per-host directory (created `0700`) take their group first, while still owner-only, then their mode, then their owner. |
 | **Residual risk** | A directory left by a former reader must be removed or chowned by the operator before exports resume there; that is the intended outcome, since the former reader could otherwise keep reading the new key. |
 
+### T10 - A POSIX ACL widening who reads a key (A5, A1)
+
+| | |
+|-|-|
+| **Scenario** | A per-host directory carries a default ACL naming a user, set by the account that owned it before (a former reader whose directory Lorica chowned to the new reader with `CAP_CHOWN`, or whoever created the name). Every staged file inherits it as its access ACL, and `fchmod(0640)` then sets the ACL mask from the group bits, which makes the named user's read entry effective: that user reads `privkey.pem` whatever its owner and group, and `ls -l` shows only a `+`. |
+| **Mitigation** | Since v1.11.2 the exporter removes the access and default ACLs (`system.posix_acl_access`, `system.posix_acl_default`) of each per-host directory, and the access ACL of each staged file before anything is written to it, so the file mode and the owner are the whole of who reads a key. A filesystem without ACL support, or an entry with none, is no error. Together with T9, an ACL set by an owner other than Lorica or the reader cannot reach a new key. |
+| **Residual risk** | A per-host directory its reader already owns can refuse the directory's removal to Lorica without `CAP_FOWNER`; the directory's ACLs are then that reader's own, and the files still lose what they inherit. An ACL on the export root itself is the operator's, and is left alone. |
+
 ## 6. Explicit non-goals
 
 - **No PKCS#12 output.** v1.5.0 ships PEM only. Operators who need

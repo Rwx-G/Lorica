@@ -34,6 +34,10 @@
 //! - **The configured group comes before the configured mode**: a file
 //!   or directory takes its group while still owner-only, so the mode
 //!   never grants read to Lorica's own group on the way.
+//! - **No POSIX ACL survives**: the access and default ACLs of each
+//!   per-host directory and the access ACL of each staged file are
+//!   removed before the mode is applied ([`strip_acls`]), so the mode
+//!   and the owner are the whole of who reads a key.
 //! - **Fail-soft**: any error writing to the export directory emits a
 //!   `tracing::warn!` but never propagates up to the ACME renewal
 //!   handler. The cert is still in the DB; a missing disk copy is an
@@ -370,11 +374,39 @@ fn write_atomic(
     )
     .map_err(errno_error)?;
     let mut f = File::from(fd);
+    strip_acls(&f, &[ACCESS_ACL])?;
     f.write_all(content)?;
     settle_permissions(&f, &dir_path.join(name), uid, gid, mode, any_perm_skipped);
     f.sync_all()?;
     drop(f);
     renameat(dir, &tmp, dir, name).map_err(errno_error)
+}
+
+/// The extended attribute an entry's access ACL is stored in.
+const ACCESS_ACL: &str = "system.posix_acl_access";
+
+/// The extended attribute a directory's default ACL is stored in: what
+/// an entry created in it inherits as its own access ACL.
+const DEFAULT_ACL: &str = "system.posix_acl_default";
+
+/// Remove the POSIX ACLs `names` from `fd`. An entry carrying none
+/// (`ENODATA`) or a filesystem without ACL support (`EOPNOTSUPP`) is no
+/// error.
+///
+/// Without this, a default ACL on a per-host directory (left by its
+/// former owner, or set by whoever created the name first) was
+/// inherited by every staged key, and the `fchmod` that followed set
+/// the ACL mask from the group bits, so `0640` made a named-user entry
+/// effective: that user read the key whatever its owner and group.
+fn strip_acls(fd: &File, names: &[&str]) -> std::io::Result<()> {
+    for name in names {
+        match rustix::fs::fremovexattr(fd, *name) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::NODATA || e == rustix::io::Errno::NOTSUP => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Search (traverse) permission for "other", the only bit the root adds
@@ -471,6 +503,14 @@ pub fn export_certificate(
     let root_dir = open_export_root(&root)?;
     let host = open_host_dir(&root_dir, &subdir_name, &host_dir)?;
     check_host_dir_owner(&host, &host_dir, effective_uid)?;
+    // A directory its reader already owns (a previous export chowned it)
+    // can refuse the removal to Lorica without CAP_FOWNER; its ACLs are
+    // then that reader's own business, and every file written below
+    // loses the one it inherits anyway.
+    match strip_acls(&host, &[ACCESS_ACL, DEFAULT_ACL]) {
+        Err(e) if e.raw_os_error() == Some(Errno::EPERM as i32) => {}
+        stripped => stripped?,
+    }
 
     // The root is shared by every certificate, so it takes the global
     // owner and group only. Giving it the matched pattern's owner made
@@ -1031,6 +1071,98 @@ mod tests {
             dir_name_of("../escape", "*.example.com").is_err(),
             "an id that is not a safe name is refused too"
         );
+    }
+
+    /// A POSIX ACL in its extended-attribute form (version 2, then
+    /// `tag, perm, id` per entry, sorted by tag): owner `rwx`, a named
+    /// user `r--`, group `r-x`, mask `rwx`, other nothing.
+    fn acl_granting_read_to(uid: u32) -> Vec<u8> {
+        const UNDEFINED: u32 = u32::MAX;
+        let entries: [(u16, u16, u32); 5] = [
+            (0x01, 7, UNDEFINED),
+            (0x02, 4, uid),
+            (0x04, 5, UNDEFINED),
+            (0x10, 7, UNDEFINED),
+            (0x20, 0, UNDEFINED),
+        ];
+        let mut value = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            value.extend_from_slice(&tag.to_le_bytes());
+            value.extend_from_slice(&perm.to_le_bytes());
+            value.extend_from_slice(&id.to_le_bytes());
+        }
+        value
+    }
+
+    /// Give `dir` a default ACL granting read to a named user, or
+    /// `false` when the filesystem the tests run on has no ACLs.
+    fn set_default_acl(dir: &Path) -> bool {
+        let fd = File::open(dir).expect("test setup: open the directory");
+        match rustix::fs::fsetxattr(
+            &fd,
+            DEFAULT_ACL,
+            &acl_granting_read_to(4242),
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            Ok(()) => true,
+            Err(e) if e == rustix::io::Errno::NOTSUP => {
+                eprintln!("skipped: no POSIX ACL support on {}", dir.display());
+                false
+            }
+            Err(e) => panic!("test setup: set a default ACL: {e}"),
+        }
+    }
+
+    fn carries(path: &Path, acl: &str) -> bool {
+        let fd = File::open(path).expect("test setup: open");
+        match rustix::fs::fgetxattr_query(&fd, acl) {
+            Ok(_) => true,
+            Err(e) if e == rustix::io::Errno::NODATA => false,
+            Err(e) => panic!("read {acl} of {}: {e}", path.display()),
+        }
+    }
+
+    #[test]
+    fn strip_acls_removes_what_a_file_inherited() {
+        let tmp = tempfile::tempdir().expect("test setup");
+        if !set_default_acl(tmp.path()) {
+            return;
+        }
+        let path = tmp.path().join("inherits");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("test setup: create");
+        assert!(carries(&path, ACCESS_ACL), "test setup: inherited");
+        strip_acls(&file, &[ACCESS_ACL]).expect("stripped");
+        assert!(!carries(&path, ACCESS_ACL));
+        strip_acls(&file, &[ACCESS_ACL]).expect("nothing left to strip is no error");
+    }
+
+    /// A default ACL on a per-host directory, as a former reader leaves
+    /// one: the export removes it and no exported file carries an ACL.
+    #[test]
+    fn an_export_leaves_no_acl_on_the_directory_or_its_files() {
+        let tmp = tempfile::tempdir().expect("test setup");
+        let host_dir = tmp.path().join("acl.example.com");
+        fs::create_dir(&host_dir).expect("test setup");
+        if !set_default_acl(&host_dir) {
+            return;
+        }
+        let pem = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n";
+        export_certificate(
+            &catchall_settings(tmp.path()),
+            &[catchall_acl("acl-all")],
+            &dummy_cert("acl.example.com", pem, "k"),
+        )
+        .expect("exported");
+        assert!(!carries(&host_dir, DEFAULT_ACL));
+        assert!(!carries(&host_dir, ACCESS_ACL));
+        for name in ["cert.pem", "chain.pem", "fullchain.pem", PRIVKEY_FILE] {
+            assert!(!carries(&host_dir.join(name), ACCESS_ACL), "{name}");
+        }
     }
 
     #[test]
