@@ -104,7 +104,11 @@ impl From<CustomCrawler> for CustomCrawlerResponse {
     }
 }
 
-/// `GET /api/v1/ai-crawlers/custom` - list every custom crawler row.
+/// `GET /api/v1/ai-crawlers/custom` - list every custom crawler row,
+/// beside the caps a write is held to: the row count
+/// (`CUSTOM_CRAWLER_MAX_COUNT`) and the CIDRs of an `ip_ranges`
+/// verification (`CUSTOM_CRAWLER_MAX_CIDRS`), which the dashboard
+/// states rather than restates.
 pub async fn list_custom_crawlers(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -118,6 +122,7 @@ pub async fn list_custom_crawlers(
         "entries": entries,
         "built_in_count": BUILTIN_CRAWLER_DESCRIPTORS.len(),
         "max_count": CUSTOM_CRAWLER_MAX_COUNT,
+        "max_cidrs": CUSTOM_CRAWLER_MAX_CIDRS,
     })))
 }
 
@@ -1148,6 +1153,14 @@ mod tests {
             .map(|row| row.name)
             .collect();
         assert_eq!(names, ["AcmeBot", "OtherBot"]);
+    }
+
+    #[tokio::test]
+    async fn the_custom_listing_publishes_the_caps_a_write_is_held_to() {
+        let (state, _sessions, _limiter) = crate::tests::test_state().await;
+        let answer = list_custom_crawlers(Extension(state)).await.expect("ok").0;
+        assert_eq!(answer["data"]["max_count"], CUSTOM_CRAWLER_MAX_COUNT);
+        assert_eq!(answer["data"]["max_cidrs"], CUSTOM_CRAWLER_MAX_CIDRS);
     }
 
     #[tokio::test]

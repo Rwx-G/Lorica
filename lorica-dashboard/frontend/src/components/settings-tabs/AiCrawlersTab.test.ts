@@ -14,7 +14,7 @@ beforeEach(() => {
   clusterStatus.set(null);
   vi.spyOn(api, 'getAiCrawlersBuiltin').mockResolvedValue({ data: { entries: [] } });
   vi.spyOn(api, 'getAiCrawlersCustom').mockResolvedValue({
-    data: { entries: [], built_in_count: 0, max_count: 64 },
+    data: { entries: [], built_in_count: 0, max_count: 64, max_cidrs: 256 },
   });
 });
 
@@ -46,6 +46,19 @@ describe('AiCrawlersTab global policy', () => {
   it('shows no policy form while the settings are not loaded', () => {
     render(AiCrawlersTab, { props: { expanded: true, toggleSection: vi.fn() } });
     expect(screen.queryByLabelText('Spoofed crawler fallback')).not.toBeInTheDocument();
+  });
+});
+
+describe('AiCrawlersTab IP ranges', () => {
+  it('states the CIDR cap the server answers with', async () => {
+    vi.spyOn(api, 'getAiCrawlersCustom').mockResolvedValue({
+      data: { entries: [], built_in_count: 0, max_count: 64, max_cidrs: 37 },
+    });
+    render(AiCrawlersTab, { props: { expanded: true, toggleSection: vi.fn() } });
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Crawler' }));
+    await fireEvent.change(screen.getByLabelText('Verification'), { target: { value: 'ip_ranges' } });
+    const hint = screen.getByLabelText('IP ranges (CIDR)').nextElementSibling;
+    expect(hint).toHaveTextContent('One CIDR per line (or comma-separated), at most 37.');
   });
 });
 

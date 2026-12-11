@@ -4276,6 +4276,13 @@ paths:
                       max_count:
                         type: integer
                         example: 256
+                      max_cidrs:
+                        type: integer
+                        description: >-
+                          The most CIDRs the `ip_ranges` verification of
+                          one custom crawler may list; a write past it is
+                          refused (400) naming the cap.
+                        example: 64
         "401":
           $ref: "#/components/responses/Unauthorized"
     post:

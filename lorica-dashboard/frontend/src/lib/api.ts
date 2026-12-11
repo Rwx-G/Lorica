@@ -2013,6 +2013,8 @@ export interface AiCrawlersCustomResponse {
   entries: CustomCrawler[];
   built_in_count: number;
   max_count: number;
+  /** The most CIDRs an `ip_ranges` verification may list. */
+  max_cidrs: number;
 }
 
 export interface BuiltinCrawler {

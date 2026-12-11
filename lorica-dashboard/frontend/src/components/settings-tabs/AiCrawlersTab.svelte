@@ -69,6 +69,7 @@
   let customs = $state<CustomCrawler[]>([]);
   let builtInCount = $state(0);
   let maxCount = $state(0);
+  let maxCidrs = $state(0);
   let loading = $state(false);
   let loadError = $state('');
 
@@ -90,6 +91,7 @@
       customs = cRes.data.entries;
       builtInCount = cRes.data.built_in_count;
       maxCount = cRes.data.max_count;
+      maxCidrs = cRes.data.max_cidrs;
     }
     loading = false;
   }
@@ -406,7 +408,7 @@
       <div class="settings-form-row">
         <label for="crawler-cidrs">IP ranges (CIDR)</label>
         <textarea id="crawler-cidrs" rows="3" bind:value={edit.cidrs} placeholder="203.0.113.0/24&#10;2001:db8::/32" autocomplete="off" spellcheck="false"></textarea>
-        <span class="settings-hint">One CIDR per line (or comma-separated). The server caps the list and names the cap if it is passed.</span>
+        <span class="settings-hint">One CIDR per line (or comma-separated){maxCidrs > 0 ? `, at most ${maxCidrs}` : ''}.</span>
       </div>
     {/if}
 
