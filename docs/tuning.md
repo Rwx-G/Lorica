@@ -239,7 +239,7 @@ rather than stored in the settings:
 
 ### Dashboard
 
-The Overview page shows request rate sparklines and top routes. Use it to identify bottlenecks before diving into Prometheus.
+The Overview page shows this node's HTTP requests in flight, stream connections and their rates, and the route and stream SLA and latency over the last hour, and lists what needs attention (backends down, SLA breaches, a nearly full disk, unhealthy workers). It holds no per-route breakdown and no history: for those, the SLA page and Prometheus.
 
 ### NFR Validation
 
