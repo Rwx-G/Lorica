@@ -16,7 +16,8 @@
 //! `route-bounds.generated.ts`, which the route form and its tabs read,
 //! rendered here from `lorica_config::validation::route` (the field
 //! table and the bounds of the nested configurations) and from
-//! `lorica_waf::SEVERITY_SCALE`, and compared with the committed file
+//! `lorica_waf::SEVERITY_SCALE` and `DEFAULT_CUSTOM_RULE_SEVERITY`, and
+//! compared with the committed file
 //! byte for byte. A bound moved in Rust turns this red until the file
 //! says the same. Nothing is auto-written.
 
@@ -103,9 +104,15 @@ fn rendered_module() -> String {
         "/** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */\n",
     );
     out.push_str(&format!(
-        "export const WAF_SEVERITY_MIN = {};\nexport const WAF_SEVERITY_MAX = {};\n",
+        "export const WAF_SEVERITY_MIN = {};\nexport const WAF_SEVERITY_MAX = {};\n\n",
         lorica_waf::SEVERITY_SCALE.start(),
         lorica_waf::SEVERITY_SCALE.end()
+    ));
+    out.push_str(&format!(
+        "/** The severity a custom rule takes when created without one \
+         (`lorica_waf::DEFAULT_CUSTOM_RULE_SEVERITY`). */\n\
+         export const WAF_CUSTOM_RULE_DEFAULT_SEVERITY = {};\n",
+        lorica_waf::DEFAULT_CUSTOM_RULE_SEVERITY
     ));
     out
 }

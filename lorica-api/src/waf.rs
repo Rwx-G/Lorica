@@ -396,7 +396,7 @@ pub struct CreateCustomRuleRequest {
     /// Rust `regex` pattern matched against the request.
     pub pattern: String,
     /// Severity on [`lorica_waf::SEVERITY_SCALE`] (higher = more
-    /// urgent). Default 3.
+    /// urgent); [`lorica_waf::DEFAULT_CUSTOM_RULE_SEVERITY`] when absent.
     pub severity: Option<u8>,
 }
 
@@ -438,7 +438,9 @@ pub async fn create_custom_rule(
         ));
     }
     lorica_waf::WafEngine::compile_custom_pattern(&body.pattern).map_err(ApiError::BadRequest)?;
-    let severity = body.severity.unwrap_or(3);
+    let severity = body
+        .severity
+        .unwrap_or(lorica_waf::DEFAULT_CUSTOM_RULE_SEVERITY);
     if !lorica_waf::SEVERITY_SCALE.contains(&severity) {
         return Err(ApiError::BadRequest(format!(
             "invalid severity: {severity} is outside {}..={}",

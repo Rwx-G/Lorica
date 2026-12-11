@@ -9,7 +9,7 @@
   import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
   import Modal from '../components/Modal.svelte';
-  import { WAF_SEVERITY_MAX, WAF_SEVERITY_MIN } from '../lib/route-bounds.generated';
+  import { WAF_CUSTOM_RULE_DEFAULT_SEVERITY, WAF_SEVERITY_MAX, WAF_SEVERITY_MIN } from '../lib/route-bounds.generated';
 
   /**
    * The events table. On a control plane showing followers the rows
@@ -141,7 +141,7 @@
   let crDescription = $state('');
   let crCategory = $state('sql_injection');
   let crPattern = $state('');
-  let crSeverity = $state(3);
+  let crSeverity = $state(WAF_CUSTOM_RULE_DEFAULT_SEVERITY);
   let crError = $state('');
   let crSubmitting = $state(false);
   let deletingCustomRule: CustomWafRule | null = $state(null);
@@ -416,7 +416,7 @@
     crDescription = '';
     crCategory = customCategories[0] ?? '';
     crPattern = '';
-    crSeverity = 3;
+    crSeverity = WAF_CUSTOM_RULE_DEFAULT_SEVERITY;
     crError = '';
     showCustomForm = true;
   }
