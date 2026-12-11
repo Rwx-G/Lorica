@@ -269,5 +269,16 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     render(StreamDrawer, { props: props({ editing: stream() }) });
     expect(screen.queryByRole('button', { name: 'Update' })).toBeNull();
     expect(screen.getByLabelText('Name')).toBeDisabled();
+    expect(screen.getByRole('note')).toHaveTextContent('Read-only');
+  });
+
+  it('opens a stream read-only for an Operator too, with the locked banner and no footer hint', () => {
+    render(StreamDrawer, { props: props({ editing: stream(), readOnly: true }) });
+    expect(screen.getByRole('heading', { name: 'Stream' })).toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent('Read-only');
+    expect(screen.queryByRole('button', { name: 'Update' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Name')).toBeDisabled();
+    expect(screen.queryByText(/An emptied number keeps its current value/)).toBeNull();
   });
 });

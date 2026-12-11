@@ -18,7 +18,7 @@
   } from '../lib/route-form';
   import { showToast } from '../lib/toast';
   import { managedEditHint } from '../lib/managed-by';
-  import { revealField, type DrawerChip, type DrawerTab } from '../lib/drawer';
+  import { readOnlyHint, revealField, type DrawerChip, type DrawerTab } from '../lib/drawer';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Drawer from './Drawer.svelte';
   import GeneralTab from './route-tabs/GeneralTab.svelte';
@@ -82,7 +82,7 @@
   let managedHint: string = $derived(editing?.managed_by ? managedEditHint(editing.managed_by) : '');
   // Why the controls are disabled, when they are.
   let lockedHint: string = $derived(
-    managedHint || (readOnly ? 'Read-only: your role, or this node being a fleet follower, does not allow editing routes here.' : ''),
+    managedHint || (readOnly ? readOnlyHint('routes') : ''),
   );
 
   // The automation route protection records this save would clear or

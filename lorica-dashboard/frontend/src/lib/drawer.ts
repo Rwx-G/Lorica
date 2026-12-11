@@ -23,6 +23,11 @@ export interface DrawerTab {
   dot?: string;
 }
 
+/** Why a drawer opened read-only has every control disabled; `items` is what it edits, `routes` or `streams`. */
+export function readOnlyHint(items: string): string {
+  return `Read-only: your role, or this node being a fleet follower, does not allow editing ${items} here.`;
+}
+
 /**
  * Bring the field an error names into view once its tab has rendered:
  * scroll to it, focus it and flash its form group. `fieldId` is the

@@ -8,7 +8,7 @@
     type StreamStatus,
   } from '../lib/api';
   import { canWrite } from '../lib/auth';
-  import { revealField, type DrawerTab } from '../lib/drawer';
+  import { readOnlyHint, revealField, type DrawerTab } from '../lib/drawer';
   import {
     STREAM_TABS,
     buildBody,
@@ -43,11 +43,13 @@
     status: StreamStatus | null;
     backends: BackendResponse[];
     certificates: CertificateResponse[];
+    /** Open the stream to read it: every control disabled, no Save. A session that cannot write always reads. */
+    readOnly?: boolean;
     onsave: () => void | Promise<void>;
     onclose: () => void;
   }
 
-  let { open, editing, status, backends, certificates, onsave, onclose }: Props = $props();
+  let { open, editing, status, backends, certificates, readOnly = false, onsave, onclose }: Props = $props();
 
   let draft: StreamDraft = $state(newDraft());
   let activeTab: StreamTab = $state('general');
@@ -89,9 +91,8 @@
   const fields = $derived(fieldsFor(shape.protocol, shape.tlsMode));
   const shownTabs = $derived(STREAM_TABS.filter((t) => tabsFor(shape.protocol, shape.tlsMode).includes(t.id)));
   const badges = $derived(editing ? streamBadges(editing, status) : []);
-  const lockedHint = $derived(
-    $canWrite ? '' : 'Read-only: your role does not allow editing streams.',
-  );
+  const locked = $derived(readOnly || !$canWrite);
+  const lockedHint = $derived(locked ? readOnlyHint('streams') : '');
 
   // A switch of protocol or TLS mode can hide the tab on show: General,
   // which every shape has, stands in.
@@ -135,7 +136,7 @@
 
 {#if open}
   <Drawer
-    title={creating ? 'New Stream' : $canWrite ? 'Edit Stream' : 'Stream'}
+    title={locked ? 'Stream' : creating ? 'New Stream' : 'Edit Stream'}
     preview={editing ? `${editing.name} on ${streamEndpoint(editing.listen_address, editing.port_first, editing.port_last)}` : ''}
     badges={badges.length > 0 ? streamBadgeList : undefined}
     {lockedHint}
@@ -160,19 +161,21 @@
     {/if}
 
     {#snippet footerNotes()}
-      <p class="hint footer-hint">
-        {#if creating}
-          Empty fields take the server's default.
-        {:else}
-          An emptied number keeps its current value; an emptied optional limit goes back to its default.
-        {/if}
-        Every cap and rate applies on each node that binds the stream.
-      </p>
+      {#if !locked}
+        <p class="hint footer-hint">
+          {#if creating}
+            Empty fields take the server's default.
+          {:else}
+            An emptied number keeps its current value; an emptied optional limit goes back to its default.
+          {/if}
+          Every cap and rate applies on each node that binds the stream.
+        </p>
+      {/if}
     {/snippet}
 
     {#snippet actions()}
-      <button class="btn btn-cancel" onclick={handleClose}>{$canWrite ? 'Cancel' : 'Close'}</button>
-      {#if $canWrite}
+      <button class="btn btn-cancel" onclick={handleClose}>{locked ? 'Close' : 'Cancel'}</button>
+      {#if !locked}
         <button class="btn btn-primary" disabled={submitting} onclick={() => void save()}>
           {submitting ? 'Saving...' : creating ? 'Create' : 'Update'}
         </button>
