@@ -6,11 +6,13 @@
     tooltip?: string;
     /** Where the card leads: the page its figure is managed on. */
     href?: string;
-    /** One short line under the value, for the figure's breakdown. */
-    detail?: string;
+    /** Short lines under the value, for the figure's breakdown; an empty one is left out. */
+    detail?: string | readonly string[];
   }
 
   let { title, value, color = 'default', tooltip, href, detail }: Props = $props();
+
+  const detailLines = $derived((typeof detail === 'string' ? [detail] : (detail ?? [])).filter((line) => line !== ''));
 </script>
 
 <svelte:element
@@ -25,9 +27,9 @@
 >
   <span class="card-title">{title}</span>
   <span class="card-value">{value}</span>
-  {#if detail}
-    <span class="card-detail">{detail}</span>
-  {/if}
+  {#each detailLines as line, index (index)}
+    <span class="card-detail">{line}</span>
+  {/each}
 </svelte:element>
 
 <style>

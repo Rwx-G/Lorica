@@ -16,7 +16,8 @@
 //! `route-bounds.generated.ts`, which the route form and its tabs read,
 //! rendered here from `lorica_config::validation::route` (the field
 //! table and the bounds of the nested configurations) and from
-//! `lorica_waf::SEVERITY_SCALE`, and compared with the committed file
+//! `lorica_waf::SEVERITY_SCALE` and `DEFAULT_CUSTOM_RULE_SEVERITY`, and
+//! compared with the committed file
 //! byte for byte. A bound moved in Rust turns this red until the file
 //! says the same. Nothing is auto-written.
 
@@ -36,6 +37,13 @@ const GENERATED_FIXTURE: &str = include_str!(concat!(
 
 /// Where the module lives, for the failure message.
 const FIXTURE_PATH: &str = "lorica-dashboard/frontend/src/lib/route-bounds.generated.ts";
+
+/// The management API document, whose route schemas state some of the
+/// same bounds.
+const OPENAPI: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.yaml"));
+
+/// The schemas of `openapi.yaml` that carry a route's fields.
+const ROUTE_SCHEMAS: [&str; 3] = ["Route", "CreateRouteRequest", "UpdateRouteRequest"];
 
 /// A constant of `lorica_config::validation::route` under its own name,
 /// so the name the module exports cannot drift from the one it reads.
@@ -103,9 +111,15 @@ fn rendered_module() -> String {
         "/** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */\n",
     );
     out.push_str(&format!(
-        "export const WAF_SEVERITY_MIN = {};\nexport const WAF_SEVERITY_MAX = {};\n",
+        "export const WAF_SEVERITY_MIN = {};\nexport const WAF_SEVERITY_MAX = {};\n\n",
         lorica_waf::SEVERITY_SCALE.start(),
         lorica_waf::SEVERITY_SCALE.end()
+    ));
+    out.push_str(&format!(
+        "/** The severity a custom rule takes when created without one \
+         (`lorica_waf::DEFAULT_CUSTOM_RULE_SEVERITY`). */\n\
+         export const WAF_CUSTOM_RULE_DEFAULT_SEVERITY = {};\n",
+        lorica_waf::DEFAULT_CUSTOM_RULE_SEVERITY
     ));
     out
 }
@@ -149,6 +163,54 @@ fn the_dashboard_route_bounds_module_is_what_rust_renders() {
          ----- BEGIN {FIXTURE_PATH} -----\n{expected}----- END {FIXTURE_PATH} -----\n",
         first_difference(GENERATED_FIXTURE, &expected)
     );
+}
+
+/// The lines describing `field` in the schema `schema` of `openapi.yaml`,
+/// empty when the schema does not document it.
+fn property_lines(schema: &str, field: &str) -> Vec<&'static str> {
+    let opening = format!("    {schema}:");
+    let mut schema_lines = OPENAPI
+        .lines()
+        .skip_while(|line| line.trim_end() != opening);
+    assert!(
+        schema_lines.next().is_some(),
+        "openapi.yaml has no schema `{schema}`"
+    );
+    let property = format!("        {field}:");
+    schema_lines
+        .take_while(|line| line.trim_end().is_empty() || line.starts_with("      "))
+        .skip_while(|line| line.trim_end() != property)
+        .skip(1)
+        .take_while(|line| line.starts_with("          "))
+        .collect()
+}
+
+/// The integer after `key:` among `lines`, when one is stated.
+fn stated(lines: &[&str], key: &str) -> Option<i64> {
+    lines.iter().find_map(|line| {
+        line.trim()
+            .strip_prefix(&format!("{key}:"))
+            .map(|value| value.trim().parse::<i64>().expect("an integer bound"))
+    })
+}
+
+/// A bound `openapi.yaml` states on a route field is the one the API
+/// enforces. The document is prose for clients, not rendered from the
+/// table, so a bound moved in Rust would otherwise leave a stale copy
+/// there. A field may state none.
+#[test]
+fn the_openapi_route_schemas_state_the_enforced_bounds() {
+    for schema in ROUTE_SCHEMAS {
+        for bound in ROUTE_FIELD_BOUNDS {
+            let lines = property_lines(schema, bound.field);
+            if let Some(minimum) = stated(&lines, "minimum") {
+                assert_eq!(minimum, bound.min, "{schema}.{} minimum", bound.field);
+            }
+            if let Some(maximum) = stated(&lines, "maximum") {
+                assert_eq!(maximum, bound.max, "{schema}.{} maximum", bound.field);
+            }
+        }
+    }
 }
 
 #[test]

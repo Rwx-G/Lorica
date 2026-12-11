@@ -44,4 +44,6 @@ pub use engine::{
     FORWARD_OUTBOX_CAPACITY, LOST_SOURCES_CAPACITY,
 };
 pub use ip_blocklist::IpBlocklist;
-pub use rules::{HeaderScopedRule, RuleCategory, RuleSet, WafRule, SEVERITY_SCALE};
+pub use rules::{
+    HeaderScopedRule, RuleCategory, RuleSet, WafRule, DEFAULT_CUSTOM_RULE_SEVERITY, SEVERITY_SCALE,
+};

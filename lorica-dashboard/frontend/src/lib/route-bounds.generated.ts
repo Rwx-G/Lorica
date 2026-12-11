@@ -86,3 +86,6 @@ export const RESPONSE_REWRITE_REPLACEMENT_MAX_LEN = 4096;
 /** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */
 export const WAF_SEVERITY_MIN = 1;
 export const WAF_SEVERITY_MAX = 5;
+
+/** The severity a custom rule takes when created without one (`lorica_waf::DEFAULT_CUSTOM_RULE_SEVERITY`). */
+export const WAF_CUSTOM_RULE_DEFAULT_SEVERITY = 3;

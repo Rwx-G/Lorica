@@ -9,12 +9,21 @@
 import { ALERT_TYPES, CERTIFICATE_SOURCE_LABELS, type CertificateSource } from './adcs.generated';
 import type {
   AutomationTokenResponse,
+  BackendHealthCounts,
+  BlocklistStatus,
   CaptureRuleResponse,
   CertificateResponse,
+  ChannelDeliveries,
   DiskUsage,
+  GeoDatabaseFreshness,
   LoadTestProgress,
   NotificationConfigResponse,
+  NotificationDeliveries,
+  PendingDnsChallenge,
   ProbeConfigResponse,
+  ProbeLastResult,
+  SecuritySummary,
+  SecurityWindowCounts,
   SlaSummary,
   StatusResponse,
   StreamBudgetView,
@@ -23,6 +32,7 @@ import type {
   SystemResponse,
   WorkerStatus,
 } from './api';
+import { certificateHref } from './cert-links';
 import { countByTier, type CertExpiryTier, type CertThresholds } from './cert-tiers';
 import { breakGlassActive, type ClusterStatus, type DriftReport, type ReplicationStatus } from './cluster';
 import { streamSlaHref } from './stream-links';
@@ -41,25 +51,34 @@ export const ATTENTION_KINDS = {
   stream_bind_failed: 'red',
   certs_expired: 'red',
   certs_critical: 'red',
+  renewal_failed: 'red',
+  dns_challenge_expiring: 'red',
   route_sla_breach: 'red',
   stream_sla_breach: 'red',
+  flood_defence_active: 'red',
+  probes_failing: 'red',
   worker_unhealthy: 'red',
   disk_full: 'red',
+  alert_delivery_down: 'red',
   follower_disconnected: 'red',
   nodes_disconnected: 'red',
   nodes_drifting: 'red',
   nodes_quarantined: 'red',
   replication_aborted: 'red',
   certs_warning: 'orange',
+  dns_challenge_pending: 'orange',
   backends_degraded: 'orange',
   break_glass: 'orange',
   capture_armed: 'orange',
   load_test_running: 'orange',
   no_alert_channel: 'orange',
+  alert_delivery_failing: 'orange',
   tokens_expiring: 'orange',
   problem_alerts: 'orange',
   stream_budget_over: 'orange',
   probes_not_running: 'orange',
+  geo_database_stale: 'orange',
+  blocklist_stale: 'orange',
 } as const satisfies Record<string, AttentionLevel>;
 
 export type AttentionKind = keyof typeof ATTENTION_KINDS;
@@ -112,6 +131,13 @@ export interface AttentionInputs {
   tokens?: readonly AutomationTokenResponse[] | null;
   /** Operator and above. */
   streamBudget?: StreamBudgetView | null;
+  /** Operator and above. */
+  pendingDns?: readonly PendingDnsChallenge[] | null;
+  deliveries?: NotificationDeliveries | null;
+  security?: SecuritySummary | null;
+  blocklist?: BlocklistStatus | null;
+  /** The blocklist's refresh interval in hours; `BLOCKLIST_REFRESH_DEFAULT_HOURS` when not given. */
+  blocklistRefreshHours?: number | null;
 }
 
 /** How long before its end an automation token is listed. */
@@ -120,8 +146,38 @@ export const TOKEN_EXPIRY_NOTICE_DAYS = 7;
 /** How far back the problem alerts of the history are counted. */
 export const PROBLEM_ALERT_WINDOW_HOURS = 24;
 
+/**
+ * The share of a manual DNS-01 order's life under which its line turns
+ * red: read against the order's own `created_at` and `expires_at`, so a
+ * change of the server's pending lifetime moves it too.
+ */
+export const DNS_CHALLENGE_URGENT_SHARE = 1 / 3;
+
+/**
+ * How old a GeoIP or ASN database may be, from its build date, before
+ * it is listed. The publishers build these monthly: 45 days is one
+ * missed monthly update plus two weeks of grace, so a database is
+ * listed only once an update has clearly not been installed.
+ */
+export const GEO_DATABASE_STALE_DAYS = 45;
+
+/**
+ * The blocklist's refresh interval when the settings name none: the
+ * interval the refresh task (`spawn_blocklist_refresh` in
+ * lorica-api/src/waf.rs) is started with.
+ */
+export const BLOCKLIST_REFRESH_DEFAULT_HOURS = 6;
+
+/**
+ * How many refresh intervals the blocklist may miss before it is
+ * listed: one missed refresh is a transient failure of the feed, two
+ * in a row are not.
+ */
+export const BLOCKLIST_STALE_INTERVALS = 2;
+
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
 
 /** `count` and `noun`, the noun plural unless the count is one. */
 export function plural(count: number, noun: string, nouns = `${noun}s`): string {
@@ -180,20 +236,63 @@ export function streamSlaHour(summaries: readonly StreamSlaSummary[]): StreamSla
   };
 }
 
-/** The backends by health verdict. */
+/** The backends by health verdict, as `/status` counts them. */
 export interface BackendHealth {
   total: number;
   healthy: number;
   degraded: number;
   down: number;
-  /** No verdict yet, or no active check: what the three others leave. */
+  /** No verdict yet, or no active check; with the three above it sums to `total`. */
   unknown: number;
+  /** Being drained, whatever their health: a count across the four above. */
+  draining: number;
 }
 
 /** The backends by health, the ones without a verdict included so the parts add up. */
 export function backendHealth(status: StatusResponse): BackendHealth {
-  const { backends_count: total, backends_healthy: healthy, backends_degraded: degraded, backends_down: down } = status;
-  return { total, healthy, degraded, down, unknown: Math.max(0, total - healthy - degraded - down) };
+  return {
+    total: status.backends_count,
+    healthy: status.backends_healthy,
+    degraded: status.backends_degraded,
+    down: status.backends_down,
+    unknown: status.backends_unknown,
+    draining: status.backends_draining,
+  };
+}
+
+/** `count label` for each non-zero count, joined (`1 down, 2 unknown`). */
+export function countsDetail(parts: readonly [number, string][]): string {
+  return parts
+    .filter(([count]) => count > 0)
+    .map(([count, label]) => `${count} ${label}`)
+    .join(', ');
+}
+
+/** The parts of the backends that are not healthy, and the draining ones. */
+export function backendHealthDetail(health: BackendHealth): string {
+  return countsDetail([
+    [health.down, 'down'],
+    [health.degraded, 'degraded'],
+    [health.unknown, 'unknown'],
+    [health.draining, 'draining'],
+  ]);
+}
+
+/**
+ * How healthy the backends are by what they serve (`routes 3/4, streams
+ * 0/2 healthy`), or `''` when no stream uses a backend: the split then
+ * says nothing the total does not. The sets partition the backends, so
+ * one a route and a stream both use is counted once, under `both`.
+ */
+export function backendUseDetail(byUse: StatusResponse['backends_by_use']): string {
+  if (byUse.streams.total + byUse.both.total === 0) return '';
+  const sets: [string, BackendHealthCounts][] = [
+    ['routes', byUse.routes],
+    ['streams', byUse.streams],
+    ['both', byUse.both],
+  ];
+  const parts = sets.filter(([, set]) => set.total > 0).map(([label, set]) => `${label} ${set.healthy}/${set.total}`);
+  return `${parts.join(', ')} healthy`;
 }
 
 /** The certificates by where they come from, as a detail line (`ACME 3, Manual 1`). */
@@ -255,6 +354,84 @@ export function liveTokens(tokens: readonly AutomationTokenResponse[], now: numb
   return tokens.filter((token) => token.revoked_at === null && Date.parse(token.expires_at) > now);
 }
 
+/** How long `ms` is, in the largest unit that keeps it a whole number above zero (`3 days`, `5 hours`). */
+export function durationText(ms: number): string {
+  if (ms >= 2 * DAY_MS) return plural(Math.floor(ms / DAY_MS), 'day');
+  if (ms >= 2 * HOUR_MS) return plural(Math.floor(ms / HOUR_MS), 'hour');
+  return plural(Math.max(1, Math.floor(ms / MINUTE_MS)), 'minute');
+}
+
+/** A probe this node runs whose newest run failed, with that run. */
+export interface FailingProbe {
+  probe: ProbeConfigResponse;
+  run: ProbeLastResult;
+}
+
+/**
+ * The probes this node runs whose newest run failed. A probe it does not
+ * run keeps the result of its last run, from before it was disabled or
+ * left out by the limit, which says nothing about now.
+ */
+export function failingProbes(probes: readonly ProbeConfigResponse[]): FailingProbe[] {
+  return probes.flatMap((probe) =>
+    probe.running && probe.last_result && !probe.last_result.success ? [{ probe, run: probe.last_result }] : [],
+  );
+}
+
+/** Whether a channel's newest send failed. */
+function lastSendFailed(channel: ChannelDeliveries): boolean {
+  if (channel.last_failure_at === null) return false;
+  return channel.last_success_at === null || Date.parse(channel.last_failure_at) > Date.parse(channel.last_success_at);
+}
+
+/** The enabled channels with a failed send within the deliveries' window. */
+export function failingChannels(deliveries: NotificationDeliveries): ChannelDeliveries[] {
+  return deliveries.channels.filter((channel) => channel.enabled && channel.failures_in_window > 0);
+}
+
+/**
+ * Whether no enabled channel delivers: every one failed within the
+ * window and its newest send failed too. A channel that failed once and
+ * delivered since is not counted out, or one blip would leave the line
+ * red for the whole window.
+ */
+export function everyChannelFailing(deliveries: NotificationDeliveries): boolean {
+  const enabled = deliveries.channels.filter((channel) => channel.enabled);
+  return enabled.length > 0 && enabled.every((channel) => channel.failures_in_window > 0 && lastSendFailed(channel));
+}
+
+/** The label of a security summary window: `since start` while the process is younger than it. */
+export function securityWindowLabel(counts: SecurityWindowCounts, label: string, windowSeconds: number): string {
+  return counts.covered_seconds < windowSeconds ? 'since start' : label;
+}
+
+/** How old a database is from its build date, `null` when its build date is unknown. */
+export function databaseAgeMs(database: GeoDatabaseFreshness, now: number): number | null {
+  return database.built_at === null ? null : now - Date.parse(database.built_at);
+}
+
+/**
+ * How long the enabled blocklist has gone without a refresh, or `null`
+ * when it is off or within its interval. A list never loaded counts
+ * from the process start, so a feed unreachable since boot is listed
+ * too, once the process has been up long enough to have refreshed.
+ */
+export function blocklistStaleFor(
+  blocklist: BlocklistStatus,
+  refreshHours: number,
+  uptimeSeconds: number | null,
+  now: number,
+): number | null {
+  if (!blocklist.enabled) return null;
+  const limit = BLOCKLIST_STALE_INTERVALS * refreshHours * HOUR_MS;
+  const since = blocklist.last_refreshed_at
+    ? now - Date.parse(blocklist.last_refreshed_at)
+    : uptimeSeconds === null
+      ? null
+      : uptimeSeconds * 1000;
+  return since !== null && since > limit ? since : null;
+}
+
 /** The disks of the host at or above the critical usage, the data disk once when it is the root one. */
 export function fullDisks(system: SystemResponse): DiskUsage[] {
   const { disk_root: root, disk_data: data } = system.host;
@@ -284,6 +461,128 @@ function certificateLines(inputs: AttentionInputs): Draft[] {
     ...line('certs_expired', 'expired', (n) => `${plural(n, 'certificate')} expired`),
     ...line('certs_critical', 'critical', (n) => `${plural(n, 'certificate')} expiring within ${plural(certThresholds.criticalDays, 'day')}`),
     ...line('certs_warning', 'warning', (n) => `${plural(n, 'certificate')} expiring within ${plural(certThresholds.warningDays, 'day')}`),
+  ];
+}
+
+function renewalLines(inputs: AttentionInputs): Draft[] {
+  const failed = (inputs.certificates ?? []).filter((cert) => cert.last_renewal?.outcome === 'failed');
+  if (failed.length === 0) return [];
+  const why = (cert: CertificateResponse) => cert.last_renewal?.error_class ?? 'unknown cause';
+  return [
+    failed.length === 1
+      ? { kind: 'renewal_failed', text: `Renewal of ${failed[0].domain} failed (${why(failed[0])})`, href: certificateHref(failed[0].id) }
+      : {
+          kind: 'renewal_failed',
+          text: `${plural(failed.length, 'certificate renewal')} failed`,
+          href: '#/certificates',
+          detail: failed.map((cert) => `${cert.domain}: ${why(cert)}`).join('\n'),
+        },
+  ];
+}
+
+function dnsChallengeLines(inputs: AttentionInputs): Draft[] {
+  const { now } = inputs;
+  const pending = inputs.pendingDns ?? [];
+  const isUrgent = (order: PendingDnsChallenge) => {
+    const end = Date.parse(order.expires_at);
+    return end - now < (end - Date.parse(order.created_at)) * DNS_CHALLENGE_URGENT_SHARE;
+  };
+  const urgent = pending.filter(isUrgent);
+  const waiting = pending.filter((order) => !isUrgent(order));
+  const describe = (order: PendingDnsChallenge) =>
+    `${order.domain}: ${order.record_names.join(', ')}, expires in ${durationText(Date.parse(order.expires_at) - now)}`;
+  const drafts: Draft[] = [];
+  if (urgent.length > 0) {
+    drafts.push({
+      kind: 'dns_challenge_expiring',
+      text:
+        urgent.length === 1
+          ? `Manual DNS-01 order for ${urgent[0].domain} expires in ${durationText(Date.parse(urgent[0].expires_at) - now)}: publish its TXT record and confirm`
+          : `${plural(urgent.length, 'manual DNS-01 order')} about to expire: publish their TXT records and confirm`,
+      href: '#/certificates',
+      detail: urgent.map(describe).join('\n'),
+    });
+  }
+  if (waiting.length > 0) {
+    drafts.push({
+      kind: 'dns_challenge_pending',
+      text: `${plural(waiting.length, 'manual DNS-01 order')} waiting for ${waiting.length === 1 ? 'its TXT record' : 'their TXT records'}`,
+      href: '#/certificates',
+      detail: waiting.map(describe).join('\n'),
+    });
+  }
+  return drafts;
+}
+
+function securityLines(inputs: AttentionInputs): Draft[] {
+  const { now, security, blocklist } = inputs;
+  const drafts: Draft[] = [];
+  const flood = security?.flood_defence;
+  if (flood?.active) {
+    drafts.push({
+      kind: 'flood_defence_active',
+      text: `Flood defence engaged: ${Math.round(flood.proxy_rps ?? 0)} requests/s against a threshold of ${flood.threshold_rps}, per-client rate limits tightened`,
+      href: '#/settings',
+    });
+  }
+  const databases: [string, GeoDatabaseFreshness | null | undefined][] = [
+    ['GeoIP', security?.geoip_database],
+    ['ASN', security?.asn_database],
+  ];
+  const stale = databases.flatMap(([name, database]) => {
+    const age = database ? databaseAgeMs(database, now) : null;
+    return age !== null && age > GEO_DATABASE_STALE_DAYS * DAY_MS ? [{ name, age }] : [];
+  });
+  if (stale.length > 0) {
+    drafts.push({
+      kind: 'geo_database_stale',
+      text:
+        stale.length === 1
+          ? `${stale[0].name} database built ${durationText(stale[0].age)} ago`
+          : `GeoIP and ASN databases built over ${plural(GEO_DATABASE_STALE_DAYS, 'day')} ago`,
+      href: '#/settings',
+      detail: stale.map(({ name, age }) => `${name}: built ${durationText(age)} ago`).join('\n'),
+    });
+  }
+  if (blocklist) {
+    const staleFor = blocklistStaleFor(
+      blocklist,
+      inputs.blocklistRefreshHours ?? BLOCKLIST_REFRESH_DEFAULT_HOURS,
+      inputs.system?.proxy.uptime_seconds ?? null,
+      now,
+    );
+    if (staleFor !== null) {
+      drafts.push({
+        kind: 'blocklist_stale',
+        text: blocklist.last_refreshed_at
+          ? `IP blocklist not refreshed for ${durationText(staleFor)}`
+          : `IP blocklist not loaded in the ${durationText(staleFor)} since this node started`,
+        href: '#/security',
+      });
+    }
+  }
+  return drafts;
+}
+
+function deliveryLines(inputs: AttentionInputs): Draft[] {
+  const { deliveries } = inputs;
+  if (!deliveries) return [];
+  const failing = failingChannels(deliveries);
+  if (failing.length === 0) return [];
+  const window = plural(Math.round(deliveries.window_seconds / 3600), 'hour');
+  const detail = failing
+    .map((channel) => `${channel.channel}: ${plural(channel.failures_in_window, 'failed send')}, last ${channel.last_failure_class ?? 'failure'}`)
+    .join('\n');
+  if (everyChannelFailing(deliveries)) {
+    return [{ kind: 'alert_delivery_down', text: 'Every alert channel is failing to deliver: alerts reach no one', href: '#/settings', detail }];
+  }
+  return [
+    {
+      kind: 'alert_delivery_failing',
+      text: `${plural(failing.length, 'alert channel')} failed to deliver in the last ${window}`,
+      href: '#/settings',
+      detail,
+    },
   ];
 }
 
@@ -432,6 +731,17 @@ function operationLines(inputs: AttentionInputs): Draft[] {
       detail: overCeiling.map((node) => node.node_name ?? 'this node').join(', '),
     });
   }
+  const failingRuns = failingProbes(inputs.probes ?? []);
+  if (failingRuns.length > 0) {
+    drafts.push({
+      kind: 'probes_failing',
+      text: `${plural(failingRuns.length, 'probe')} failing`,
+      href: '#/probes',
+      detail: failingRuns
+        .map(({ probe, run }) => `${probe.method} ${probe.path}: ${run.error ?? `status ${run.status_code}, expected ${probe.expected_status}`}`)
+        .join('\n'),
+    });
+  }
   const idle = (inputs.probes ?? []).filter((probe) => probe.enabled && !probe.running);
   if (idle.length > 0) {
     drafts.push({
@@ -469,6 +779,10 @@ export function needsAttention(inputs: AttentionInputs): AttentionLine[] {
     ...trafficLines(inputs),
     ...streamLines(inputs),
     ...certificateLines(inputs),
+    ...renewalLines(inputs),
+    ...dnsChallengeLines(inputs),
+    ...securityLines(inputs),
+    ...deliveryLines(inputs),
     ...clusterLines(inputs),
     ...operationLines(inputs),
   ];

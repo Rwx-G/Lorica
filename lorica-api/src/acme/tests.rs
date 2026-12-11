@@ -533,6 +533,56 @@ async fn a_sweep_reminds_every_certificate_within_the_channel_budget() {
 
 // --- is_valid_dns_server ---
 //
+/// An expired certificate is said to have expired so many days ago,
+/// never to expire in a negative count; the singular and the last day
+/// read as words.
+#[test]
+fn an_expiry_reminder_says_expired_for_an_expired_certificate() {
+    use super::expiry::reminder_summary;
+    use super::ExpiryTier;
+
+    let now = chrono::Utc::now();
+    let hours = |n: i64| chrono::Duration::hours(n);
+    let cases = [
+        (
+            ExpiryTier::Expired,
+            now - hours(3 * 24 + 1),
+            "CRITICAL: Certificate for example.com expired 3 days ago",
+        ),
+        (
+            ExpiryTier::Expired,
+            now - hours(25),
+            "CRITICAL: Certificate for example.com expired 1 day ago",
+        ),
+        (
+            ExpiryTier::Expired,
+            now - hours(1),
+            "CRITICAL: Certificate for example.com expired less than a day ago",
+        ),
+        (
+            ExpiryTier::Critical,
+            now + hours(1),
+            "CRITICAL: Certificate for example.com expires in less than a day",
+        ),
+        (
+            ExpiryTier::Critical,
+            now + hours(2 * 24 + 1),
+            "CRITICAL: Certificate for example.com expires in 2 days",
+        ),
+        (
+            ExpiryTier::Warning,
+            now + hours(20 * 24 + 1),
+            "Certificate for example.com expires in 20 days",
+        ),
+    ];
+    for (tier, not_after, expected) in cases {
+        assert_eq!(
+            reminder_summary("example.com", tier, not_after, now),
+            expected
+        );
+    }
+}
+
 // The predicate guards the DNS server an operator names for the
 // propagation check. It was first written for a `dig` argument, where
 // a lax whitelist was a shell-injection pivot; the lookup is in

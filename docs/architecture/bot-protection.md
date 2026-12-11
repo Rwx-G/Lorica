@@ -176,8 +176,8 @@ needing tighter binding can bring a route-level
 ### 4.3 Expiry
 
 Cookie expiry ships from the `cookie_ttl_s` per-route setting
-(default **86400 s = 24 h**, capped at 604800 s = 7 days by the
-API validator). Verifier rejects any cookie whose
+(default **86400 s = 24 h**, capped by the API validator at
+`BOT_COOKIE_TTL_MAX` in `lorica_config::validation::route`). Verifier rejects any cookie whose
 `expires_at < now`. Clock skew: ± 30 s grace is applied at verify
 time to tolerate drift between Lorica and the client browser.
 
@@ -208,7 +208,8 @@ re-attempts rotation.
 ```
 Challenge (server → client), embedded as JS vars:
   nonce      = 16 bytes random, hex-encoded
-  difficulty = N (u8 in 14..=22)
+  difficulty = N (u8 in BOT_POW_DIFFICULTY_MIN..=BOT_POW_DIFFICULTY_MAX,
+               lorica_config::validation::route)
   expires_at = epoch seconds, u64
 
 Solution (client → server) POSTed as form-urlencoded:

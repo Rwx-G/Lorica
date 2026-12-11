@@ -182,6 +182,38 @@ pub(crate) async fn record_renewal(
     }
 }
 
+/// Raise `cert_issuance_failed` for a background ACME renewal of `cert`
+/// that failed with `err`, classed as the renewal record classes it.
+///
+/// Once per attempt: the loop attempts a certificate once per tick, and
+/// not at all while the CA's rate limit holds it in a cooldown, so a
+/// certificate failing on every tick alerts once per tick. The manual
+/// paths raise nothing: their caller reads the error in the answer.
+fn alert_acme_renewal_failed(
+    state: &AppState,
+    cert: &lorica_config::models::Certificate,
+    err: &ApiError,
+) {
+    let Some(alerts) = state.adcs.alert_sender() else {
+        return;
+    };
+    let class = renewal_error_class(err);
+    alerts.send(
+        lorica_notify::AlertEvent::new(
+            lorica_notify::events::AlertType::CertIssuanceFailed,
+            format!(
+                "ACME renewal of {} failed ({class}); the current certificate stays in service",
+                cert.domain
+            ),
+        )
+        .with_detail("cert_id", cert.id.clone())
+        .with_detail("domain", cert.domain.clone())
+        .with_detail("source", "acme")
+        .with_detail("error_class", class)
+        .with_detail("message", err.to_string()),
+    );
+}
+
 /// [`record_renewal`] of the outcome of an ACME order.
 async fn record_acme_renewal<T>(state: &AppState, cert_id: &str, ordered: &Result<T, ApiError>) {
     match ordered {
@@ -418,9 +450,11 @@ pub fn spawn_renewal_task(
 ///   to `crate::adcs::renew_due`, which renews them in place one at a
 ///   time on one session under the D15 guard and breaker (Story 13.4
 ///   AC #6, decided in the `adcs::renew` module docs).
-/// - ACME: on a Let's Encrypt rate-limit error the cert is put on a
-///   per-process cooldown (see [`cooldown_from_error`]) so the loop
-///   stops hammering the ACME endpoint until the quota window reopens.
+/// - ACME: a failure raises `cert_issuance_failed`
+///   ([`alert_acme_renewal_failed`]), as an AD CS one does; on a Let's
+///   Encrypt rate-limit error the cert is also put on a per-process
+///   cooldown (see [`cooldown_from_error`]) so the loop stops hammering
+///   the ACME endpoint until the quota window reopens.
 pub(crate) async fn renewal_tick(state: &AppState, renewal_threshold_days: i64) {
     let certs = match db_blocking(&state.store, |store| store.list_certificates()).await {
         Ok(c) => c,
@@ -545,6 +579,7 @@ pub(crate) async fn renewal_tick(state: &AppState, renewal_threshold_days: i64) 
                     acme_method = ?cert.acme_method,
                     "ACME renewal failed - existing cert still active"
                 );
+                alert_acme_renewal_failed(state, cert, &e);
             }
         }
     }

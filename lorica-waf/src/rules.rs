@@ -19,6 +19,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// higher is more severe. A custom rule outside it is refused at the API.
 pub const SEVERITY_SCALE: std::ops::RangeInclusive<u8> = 1..=5;
 
+/// The severity a custom rule takes when it is created without one, on
+/// [`SEVERITY_SCALE`]. The API applies it and the dashboard's rule
+/// dialog starts from it (`route-bounds.generated.ts`).
+pub const DEFAULT_CUSTOM_RULE_SEVERITY: u8 = 3;
+
 /// Attack category aligned with OWASP CRS rule groups.
 ///
 /// One name per category on every surface: [`RuleCategory::as_str`] is
@@ -806,6 +811,11 @@ mod tests {
         for rule in rs.header_scoped() {
             assert!(SEVERITY_SCALE.contains(&rule.severity), "rule {}", rule.id);
         }
+    }
+
+    #[test]
+    fn the_default_custom_rule_severity_is_on_the_scale() {
+        assert!(SEVERITY_SCALE.contains(&DEFAULT_CUSTOM_RULE_SEVERITY));
     }
 
     #[test]

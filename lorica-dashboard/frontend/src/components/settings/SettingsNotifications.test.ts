@@ -37,6 +37,9 @@ async function fillNewWebhook(): Promise<void> {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  vi.spyOn(api, 'notificationDeliveries').mockResolvedValue({
+    data: { since: '2026-12-10T00:00:00Z', window_seconds: 86_400, channels: [] },
+  });
   toasts.set([]);
   auth.set({ status: 'authenticated', username: 'admin', role: 'super_admin' });
   clusterStatus.set(null);
@@ -391,5 +394,40 @@ describe('SettingsNotifications outcomes', () => {
 
     expect(await screen.findByText('url must be https')).toBeInTheDocument();
     expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('url must be https'))).toBe(true);
+  });
+});
+
+describe('SettingsNotifications delivery results', () => {
+  it("shows each channel's last delivery and last failure with its class", async () => {
+    vi.mocked(api.notificationDeliveries).mockResolvedValue({
+      data: {
+        since: '2026-12-10T00:00:00Z',
+        window_seconds: 86_400,
+        channels: [
+          {
+            id: 'nc-1',
+            channel: 'webhook',
+            enabled: true,
+            last_success_at: null,
+            last_failure_at: '2026-12-11T09:00:00Z',
+            last_failure_class: 'http_5xx',
+            failures_in_window: 1,
+          },
+        ],
+      },
+    });
+    render(SettingsNotifications, { props: props([channel([])]) });
+
+    await waitFor(() => expect(screen.getByTestId('channel-last-failure')).toHaveTextContent('(http_5xx)'));
+    expect(screen.getByTestId('channel-last-success')).toHaveTextContent('never');
+  });
+
+  it('leaves the columns empty when the results cannot be read', async () => {
+    vi.mocked(api.notificationDeliveries).mockResolvedValue({ error: { code: 'internal', message: 'down' } });
+    render(SettingsNotifications, { props: props([channel([])]) });
+
+    await waitFor(() => expect(api.notificationDeliveries).toHaveBeenCalled());
+    expect(screen.getByTestId('channel-last-success')).toHaveTextContent('-');
+    expect(screen.getByTestId('channel-last-failure')).toHaveTextContent('-');
   });
 });

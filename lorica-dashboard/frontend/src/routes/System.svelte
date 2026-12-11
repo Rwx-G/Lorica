@@ -104,7 +104,11 @@
     <div class="card-grid">
       <Card title="Version" value={system.proxy.version} />
       <Card title="Uptime" value={formatUptime(system.proxy.uptime_seconds)} />
-      <Card title="Active Connections" value={system.proxy.active_connections} />
+      <Card
+        title="HTTP Requests In Flight"
+        value={system.proxy.active_connections}
+        tooltip="HTTP requests being forwarded to a backend right now, on this node"
+      />
     </div>
 
     {#if workers.length > 0}

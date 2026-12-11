@@ -174,4 +174,28 @@ describe('certificate source on the detail view', () => {
     render(CertificateDetail, { props: { ...props, detailCert: detail() } });
     expect(screen.getByTestId('cert-detail-acme-contact')).toHaveTextContent('none');
   });
+
+  it('shows the last renewal attempt with its error class, and no row before the first', () => {
+    const props = {
+      detailLoading: false,
+      routes: [],
+      streams: [],
+      warningDays: 30,
+      criticalDays: 7,
+      onClose: vi.fn(),
+    };
+    const base = { ...testCertificate('acme.example.com', [], { source: 'acme', is_acme: true }), cert_pem: '', associated_routes: [] };
+    const { unmount } = render(CertificateDetail, {
+      props: {
+        ...props,
+        detailCert: { ...base, last_renewal: { attempted_at: '2026-12-11T10:00:00Z', outcome: 'failed', error_class: 'rate_limited' } },
+      },
+    });
+    const row = screen.getByTestId('cert-detail-last-renewal');
+    expect(row).toHaveTextContent('failed');
+    expect(row).toHaveTextContent('rate_limited');
+    unmount();
+    render(CertificateDetail, { props: { ...props, detailCert: base } });
+    expect(screen.queryByTestId('cert-detail-last-renewal')).not.toBeInTheDocument();
+  });
 });
