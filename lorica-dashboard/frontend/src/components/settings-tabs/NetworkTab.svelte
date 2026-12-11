@@ -73,9 +73,9 @@
   interface Props {
     settingsForm: NetworkFormShape;
     /**
-     * Server-authoritative field bounds (Story 8.10 AC #7). Empty
-     * before the schema loads, so every input falls back to its UI
-     * default via `settingsBound()`.
+     * Server-authoritative field bounds and defaults (Story 8.10 AC #7).
+     * Empty if the schema could not be read: the inputs then hold no
+     * range of their own and the server's answer names it.
      */
     schema: SettingsFieldBounds;
     expanded: boolean;
@@ -112,15 +112,14 @@
 
   // Defense-in-depth numeric bounds (Story 8.9). Empty is treated
   // as "unset"; the connection limit and the audit retention accept 0
-  // as "no cap" and "keep forever". The fallbacks are used before the
-  // schema loads.
+  // as "no cap" and "keep forever".
   const c = $derived({
-    auditRetention: settingsBound(schema, 'audit_log_retention_days', 0, 3650),
-    connLimit: settingsBound(schema, 'connection_limits_per_ip', 0, 1_000_000),
-    botStashMax: settingsBound(schema, 'bot_stash_max_entries', 1, 10_000_000),
-    botStashPrefix: settingsBound(schema, 'bot_stash_per_prefix_max', 1, 1_000_000),
-    mirrorRoute: settingsBound(schema, 'mirror_max_concurrent_per_route', 1, 1_000_000),
-    mirrorGlobal: settingsBound(schema, 'mirror_max_concurrent_global', 1, 1_000_000),
+    auditRetention: settingsBound(schema, 'audit_log_retention_days'),
+    connLimit: settingsBound(schema, 'connection_limits_per_ip'),
+    botStashMax: settingsBound(schema, 'bot_stash_max_entries'),
+    botStashPrefix: settingsBound(schema, 'bot_stash_per_prefix_max'),
+    mirrorRoute: settingsBound(schema, 'mirror_max_concurrent_per_route'),
+    mirrorGlobal: settingsBound(schema, 'mirror_max_concurrent_global'),
   });
   const auditRetentionErr = $derived(integerInRange(settingsForm.audit_log_retention_days, c.auditRetention));
   const connLimitErr = $derived(integerInRange(settingsForm.connection_limits_per_ip, c.connLimit));

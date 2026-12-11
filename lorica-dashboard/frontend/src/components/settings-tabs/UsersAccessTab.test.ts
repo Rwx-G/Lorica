@@ -106,6 +106,22 @@ describe('UsersAccessTab password policy', () => {
     expect(settingsForm.password_min_length).toBe(16);
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
   });
+
+  it('caps a new password at the byte ceiling the schema publishes, not a copy of it', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, {
+      props: props({
+        passwordPolicy: { minLength: 8, requireComplexity: false },
+        schema: { password_min_length: { type: 'integer', min: 8, max: 20 } },
+      }),
+    });
+
+    await submitNewUser('a'.repeat(21));
+    expect(await screen.findByText('Password must not exceed 20 bytes')).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+    await submitNewUser('a'.repeat(20));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+  });
 });
 
 describe('UsersAccessTab first sign-in password change', () => {

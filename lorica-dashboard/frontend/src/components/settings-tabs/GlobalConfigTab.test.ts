@@ -154,46 +154,19 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     expect(row.querySelector('[role="alert"]')?.textContent).toContain('(50)');
   });
 
-  it('refuses a header timeout of 0 before the schema loads', async () => {
+  it('holds no range of its own while the schema is not loaded, only an integer', async () => {
+    // A range typed here would be a copy of the server's, wrong the day
+    // the server's moves; the server's answer to the save names it.
     render(GlobalConfigTab, { props: props() });
-    const field = screen.getByLabelText('Header timeout (seconds)') as HTMLInputElement;
-    expect(field.min).toBe('1');
-    const row = field.parentElement as HTMLElement;
-    await fireEvent.input(field, { target: { value: '0' } });
-    expect(row.querySelector('[role="alert"]')).not.toBeNull();
-    await fireEvent.input(field, { target: { value: '10' } });
-    expect(row.querySelector('[role="alert"]')).toBeNull();
-  });
-
-  it('refuses an idle timeout of 0 before the schema loads', async () => {
-    render(GlobalConfigTab, { props: props() });
-    const field = screen.getByLabelText('Idle connection timeout (seconds)') as HTMLInputElement;
-    expect(field.min).toBe('1');
-    const row = field.parentElement as HTMLElement;
-    await fireEvent.input(field, { target: { value: '0' } });
-    expect(row.querySelector('[role="alert"]')).not.toBeNull();
-    await fireEvent.input(field, { target: { value: '75' } });
-    expect(row.querySelector('[role="alert"]')).toBeNull();
-  });
-
-  it.each([
-    ['Drain timeout (seconds)', 1, 3600],
-    ['Stream listening socket cap', 1, 16_384],
-  ])('holds %s to %i..%i before the schema loads, refusing one past each bound', async (label, min, max) => {
-    // The server's bounds (Story 12.2 D-e and D-f); 0 is no drain and
-    // no listening socket, which neither setting has.
-    render(GlobalConfigTab, { props: props() });
-    const field = screen.getByLabelText(label) as HTMLInputElement;
-    expect(field.min).toBe(String(min));
-    expect(field.max).toBe(String(max));
-    const row = field.parentElement as HTMLElement;
-    for (const value of [min, max]) {
-      await fireEvent.input(field, { target: { value: String(value) } });
-      expect(row.querySelector('[role="alert"]'), `${value}`).toBeNull();
-    }
-    for (const value of [min - 1, max + 1]) {
-      await fireEvent.input(field, { target: { value: String(value) } });
-      expect(row.querySelector('[role="alert"]')?.textContent, `${value}`).toContain(`${min}..${max}`);
+    for (const [label] of ADDED_FIELDS) {
+      const field = screen.getByLabelText(label) as HTMLInputElement;
+      expect(field.min, label).toBe('');
+      expect(field.max, label).toBe('');
+      const row = field.parentElement as HTMLElement;
+      await fireEvent.input(field, { target: { value: '2.5' } });
+      expect(row.querySelector('[role="alert"]')?.textContent, label).toBe('value must be an integer');
+      await fireEvent.input(field, { target: { value: '0' } });
+      expect(row.querySelector('[role="alert"]'), label).toBeNull();
     }
   });
 
@@ -214,8 +187,8 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     expect(settingsForm.worker_drain_timeout_s).toBe(90);
   });
 
-  // Fields whose server validator has no ceiling: a value the API
-  // stores, above any cap the form used to invent, must not block a save.
+  // A ceiling the schema does not state is none: the form must not
+  // invent one that refuses a value the API stores.
   it.each([
     ['Certificate warning threshold (days)', 'cert_warning_days', 400],
     ['Max global connections', 'max_global_connections', 2_000_000],

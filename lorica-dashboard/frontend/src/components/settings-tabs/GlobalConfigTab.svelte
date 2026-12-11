@@ -47,9 +47,9 @@
   interface Props {
     settingsForm: SettingsFormShape;
     /**
-     * Server-authoritative field bounds (Story 8.10 AC #7). Empty
-     * before the schema loads, so every input falls back to its UI
-     * default via `settingsBound()`.
+     * Server-authoritative field bounds and defaults (Story 8.10 AC #7).
+     * Empty if the schema could not be read: the inputs then hold no
+     * range of their own and the server's answer names it.
      */
     schema: SettingsFieldBounds;
     expanded: boolean;
@@ -72,34 +72,31 @@
     onSave,
   }: Props = $props();
 
-  // The fallbacks apply only until the schema loads; `null` is a field
-  // the server sets no ceiling on.
-  const bound = (field: string, fallbackMin: number, fallbackMax: number | null): SettingsBound =>
-    settingsBound(schema, field, fallbackMin, fallbackMax);
+  const bound = (field: string): SettingsBound => settingsBound(schema, field);
 
   const c = $derived({
-    hcInterval: bound('default_health_check_interval_s', 1, 3600),
-    healthProbes: bound('health_max_concurrent_probes', 1, 512),
-    certWarn: bound('cert_warning_days', 1, null),
-    certCrit: bound('cert_critical_days', 1, null),
-    maxGlobal: bound('max_global_connections', 0, null),
-    flood: bound('flood_threshold_rps', 0, null),
-    floodStrict: bound('flood_strict_rps', 0, 10_000_000),
-    headerTimeout: bound('header_timeout_s', 1, 3600),
-    idleTimeout: bound('downstream_idle_timeout_s', 1, 3600),
-    drainTimeout: bound('worker_drain_timeout_s', 1, 3600),
-    streamSocketCap: bound('stream_listen_socket_cap', 1, 16_384),
-    wafBanThreshold: bound('waf_ban_threshold', 0, null),
-    wafBanDur: bound('waf_ban_duration_s', 0, 2_592_000),
-    wafScanBudget: bound('waf_body_scan_max_inflight_bytes', 1_048_576, 17_179_869_184),
-    logRet: bound('access_log_retention', 0, null),
-    wafRet: bound('waf_event_retention', 0, null),
-    streamLogRet: bound('stream_access_log_retention', 0, null),
-    slaPurge: bound('sla_purge_retention_days', 1, 3650),
-    activeProbes: bound('max_active_probes', 1, 10_000),
-    loadConcurrency: bound('loadtest_max_concurrency', 1, 10_000),
-    loadDuration: bound('loadtest_max_duration_s', 1, 86_400),
-    loadRps: bound('loadtest_max_rps', 1, 1_000_000),
+    hcInterval: bound('default_health_check_interval_s'),
+    healthProbes: bound('health_max_concurrent_probes'),
+    certWarn: bound('cert_warning_days'),
+    certCrit: bound('cert_critical_days'),
+    maxGlobal: bound('max_global_connections'),
+    flood: bound('flood_threshold_rps'),
+    floodStrict: bound('flood_strict_rps'),
+    headerTimeout: bound('header_timeout_s'),
+    idleTimeout: bound('downstream_idle_timeout_s'),
+    drainTimeout: bound('worker_drain_timeout_s'),
+    streamSocketCap: bound('stream_listen_socket_cap'),
+    wafBanThreshold: bound('waf_ban_threshold'),
+    wafBanDur: bound('waf_ban_duration_s'),
+    wafScanBudget: bound('waf_body_scan_max_inflight_bytes'),
+    logRet: bound('access_log_retention'),
+    wafRet: bound('waf_event_retention'),
+    streamLogRet: bound('stream_access_log_retention'),
+    slaPurge: bound('sla_purge_retention_days'),
+    activeProbes: bound('max_active_probes'),
+    loadConcurrency: bound('loadtest_max_concurrency'),
+    loadDuration: bound('loadtest_max_duration_s'),
+    loadRps: bound('loadtest_max_rps'),
   });
 
   // Derived rather than set on blur: a value the form holds is judged

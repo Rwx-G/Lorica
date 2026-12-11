@@ -402,18 +402,16 @@ describe('validateExtraSd', () => {
 
 describe('settingsBound', () => {
   it('reads both bounds from the schema', () => {
-    expect(settingsBound({ f: { min: 3, max: 8 } }, 'f', 0, 100)).toEqual({ min: 3, max: 8 });
+    expect(settingsBound({ f: { min: 3, max: 8 } }, 'f')).toEqual({ min: 3, max: 8 });
   });
 
-  it('falls back only until the schema lists the field', () => {
-    expect(settingsBound({}, 'f', 0, 100)).toEqual({ min: 0, max: 100 });
-    expect(settingsBound({}, 'f', 0, null)).toEqual({ min: 0, max: null });
+  it('holds no bound of its own before the schema lists the field', () => {
+    expect(settingsBound({}, 'f')).toEqual({ min: null, max: null });
   });
 
-  it('has no ceiling where the schema states none, whatever the fallback', () => {
-    // The server's own validator has no upper bound there: a UI cap
-    // would refuse a value the API stores and block every later save.
-    expect(settingsBound({ f: { min: 1 } }, 'f', 0, 100)).toEqual({ min: 1, max: null });
+  it('leaves unbounded an end the schema does not state', () => {
+    expect(settingsBound({ f: { min: 1 } }, 'f')).toEqual({ min: 1, max: null });
+    expect(settingsBound({ f: { max: 9 } }, 'f')).toEqual({ min: null, max: 9 });
   });
 });
 
@@ -437,5 +435,17 @@ describe('integerInRange', () => {
     expect(integerInRange('2000000000', open)).toBeNull();
     expect(integerInRange(0, open)).toBe('value must be an integer of at least 1');
     expect(integerInRange('2.5', open)).toBe('value must be an integer of at least 1');
+  });
+
+  it('holds only the ceiling when there is no floor', () => {
+    const capped = { min: null, max: 10 };
+    expect(integerInRange(-5, capped)).toBeNull();
+    expect(integerInRange(11, capped)).toBe('value must be an integer of at most 10');
+  });
+
+  it('asks only for an integer when no bound is known', () => {
+    const unknown = { min: null, max: null };
+    expect(integerInRange('-7', unknown)).toBeNull();
+    expect(integerInRange('2.5', unknown)).toBe('value must be an integer');
   });
 });

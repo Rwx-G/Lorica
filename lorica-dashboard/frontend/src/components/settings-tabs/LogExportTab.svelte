@@ -36,9 +36,9 @@
   interface Props {
     settingsForm: LogExportFormShape;
     /**
-     * Server-authoritative field bounds (Story 8.10 AC #7). Empty
-     * before the schema loads, so every input falls back to its UI
-     * default via `settingsBound()`.
+     * Server-authoritative field bounds and defaults (Story 8.10 AC #7).
+     * Empty if the schema could not be read: the inputs then hold no
+     * range of their own and the server's answer names it.
      */
     schema: SettingsFieldBounds;
     expanded: boolean;
@@ -61,13 +61,12 @@
     dirty,
   }: Props = $props();
 
-  // The RFC 5424 ranges, as the server publishes them; the fallbacks
-  // apply before the schema loads.
+  // The RFC 5424 ranges, as the server publishes them.
   const c = $derived({
-    facility: settingsBound(schema, 'syslog_facility', 0, 23),
-    sevAccess: settingsBound(schema, 'syslog_severity_access', 0, 7),
-    sevWaf: settingsBound(schema, 'syslog_severity_waf', 0, 7),
-    sevAudit: settingsBound(schema, 'syslog_severity_audit', 0, 7),
+    facility: settingsBound(schema, 'syslog_facility'),
+    sevAccess: settingsBound(schema, 'syslog_severity_access'),
+    sevWaf: settingsBound(schema, 'syslog_severity_waf'),
+    sevAudit: settingsBound(schema, 'syslog_severity_audit'),
   });
 
   // Derived rather than set on blur: a value the form holds is judged

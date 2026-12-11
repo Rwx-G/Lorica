@@ -58,10 +58,12 @@
     onSave = () => {},
   }: Props = $props();
 
-  // The server's ceiling is a fixed 128 bytes (`password_policy.rs`);
-  // the floor is the schema's, with a UI fallback before it loads.
-  const PASSWORD_MAX_BYTES = 128;
-  const minLengthBound = $derived(settingsBound(schema, 'password_min_length', 1, PASSWORD_MAX_BYTES));
+  const minLengthBound = $derived(settingsBound(schema, 'password_min_length'));
+  // The schema's ceiling on `password_min_length` is
+  // `GlobalSettings::PASSWORD_MAX_LENGTH`, the very byte cap
+  // `validate_password` holds a password to; null until the schema
+  // loads, and then the server's answer is the check.
+  const passwordMaxBytes = $derived(minLengthBound.max);
   const minLengthErr = $derived(
     settingsForm ? integerInRange(settingsForm.password_min_length, minLengthBound) : null,
   );
@@ -121,8 +123,8 @@
     if ([...pw].length < passwordPolicy.minLength) {
       return `Password must be at least ${passwordPolicy.minLength} characters`;
     }
-    if (new TextEncoder().encode(pw).length > PASSWORD_MAX_BYTES) {
-      return `Password must not exceed ${PASSWORD_MAX_BYTES} bytes`;
+    if (passwordMaxBytes !== null && new TextEncoder().encode(pw).length > passwordMaxBytes) {
+      return `Password must not exceed ${passwordMaxBytes} bytes`;
     }
     if (
       passwordPolicy.requireComplexity &&
