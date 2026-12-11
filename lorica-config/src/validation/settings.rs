@@ -165,6 +165,22 @@ pub mod bounds {
     pub const SYSLOG_FACILITY_MAX: u32 = 23;
     /// Highest syslog severity code (RFC 5424).
     pub const SYSLOG_SEVERITY_MAX: u32 = 7;
+    /// Lowest `ip_blocklist_refresh_interval_s`: a quarter of an hour.
+    /// The supervisor and every worker of every node fetch their own
+    /// copy, so the source answers that many requests per interval; an
+    /// internal mirror may update faster than the six-hourly public
+    /// feed, but a reputation list that moves faster than this is not
+    /// one a fleet should poll for.
+    pub const IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN: u32 = 900;
+    /// Highest `ip_blocklist_refresh_interval_s`: a week. Past it the
+    /// list enforced is older than any reputation feed stays accurate
+    /// for, which is turning the blocklist off without saying so.
+    pub const IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX: u32 = 604_800;
+    /// Longest `ip_blocklist_source_url`, the bound the OTLP endpoint
+    /// uses.
+    pub const IP_BLOCKLIST_SOURCE_URL_MAX_LEN: usize = 2048;
+    /// The schemes an `ip_blocklist_source_url` may use.
+    pub const IP_BLOCKLIST_SOURCE_SCHEMES: [&str; 2] = ["http", "https"];
 
     /// Accepted `log_level` values.
     pub const LOG_LEVEL_CHOICES: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
@@ -351,6 +367,11 @@ pub const SETTING_BOUNDS: &[SettingBound] = &[
     bound("syslog_severity_waf", 0, SYSLOG_SEVERITY_MAX as i64),
     bound("syslog_severity_audit", 0, SYSLOG_SEVERITY_MAX as i64),
     bound("management_port", 0, MANAGEMENT_PORT_MAX as i64),
+    bound(
+        "ip_blocklist_refresh_interval_s",
+        IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN as i64,
+        IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX as i64,
+    ),
 ];
 
 /// Refuse `value` when it is not one of `choices`.
@@ -440,6 +461,56 @@ pub fn validate_otlp_endpoint(endpoint: &str) -> Result<(), String> {
     }
     if endpoint.len() > 2048 {
         return Err("otlp_endpoint too long (> 2048 chars)".into());
+    }
+    Ok(())
+}
+
+/// Refuse an `ip_blocklist_source_url` that is longer than
+/// [`IP_BLOCKLIST_SOURCE_URL_MAX_LEN`], does not parse as a URL, uses a
+/// scheme outside [`IP_BLOCKLIST_SOURCE_SCHEMES`], names no host, or
+/// carries credentials (`user:password@`). `url` is already trimmed and
+/// not empty.
+///
+/// The URL is parsed by the parser the fetch resolves it with, so what
+/// passes here is what is fetched. Credentials are refused because the
+/// URL is not a secret: the settings document, the export, the
+/// replicated blob and the blocklist status all carry it in the clear.
+///
+/// # Errors
+///
+/// The rule broken. The URL itself is not repeated back.
+///
+/// # Examples
+///
+/// ```
+/// use lorica_config::validation::settings::validate_ip_blocklist_source_url;
+/// assert!(validate_ip_blocklist_source_url("https://mirror.example.com/list.txt").is_ok());
+/// assert!(validate_ip_blocklist_source_url("file:///etc/passwd").is_err());
+/// assert!(validate_ip_blocklist_source_url("https://user:pw@example.com/list.txt").is_err());
+/// ```
+pub fn validate_ip_blocklist_source_url(url: &str) -> Result<(), String> {
+    if url.len() > IP_BLOCKLIST_SOURCE_URL_MAX_LEN {
+        return Err(format!(
+            "ip_blocklist_source_url too long (> {IP_BLOCKLIST_SOURCE_URL_MAX_LEN} chars)"
+        ));
+    }
+    let parsed = url::Url::parse(url)
+        .map_err(|refused| format!("ip_blocklist_source_url is not a URL: {refused}"))?;
+    if !IP_BLOCKLIST_SOURCE_SCHEMES.contains(&parsed.scheme()) {
+        return Err(format!(
+            "ip_blocklist_source_url must use one of {IP_BLOCKLIST_SOURCE_SCHEMES:?}, not {:?}",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("ip_blocklist_source_url must name a host".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "ip_blocklist_source_url must not carry credentials (user:password@); serve the \
+             list from a URL that needs none"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -593,6 +664,16 @@ pub fn validate_settings(settings: &GlobalSettings) -> Result<(), String> {
     }
     validate_otlp_service_name(&settings.otlp_service_name)?;
     validate_otlp_sampling_ratio(settings.otlp_sampling_ratio)?;
+    // An empty source is stored as no source, the built-in feed, which
+    // is what the API makes of one too.
+    if let Some(source) = settings
+        .ip_blocklist_source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|source| !source.is_empty())
+    {
+        validate_ip_blocklist_source_url(source)?;
+    }
     for (path, label) in [
         (&settings.geoip_db_path, "geoip_db_path"),
         (&settings.asn_db_path, "asn_db_path"),
@@ -739,6 +820,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A URL of exactly `len` bytes on an allowed scheme.
+    fn source_url_of_len(len: usize) -> String {
+        let prefix = "https://mirror.example.com/";
+        format!("{prefix}{}", "a".repeat(len - prefix.len()))
+    }
+
+    #[test]
+    fn a_blocklist_source_is_http_or_https_with_a_host_no_credentials_and_bounded() {
+        for scheme in IP_BLOCKLIST_SOURCE_SCHEMES {
+            let url = format!("{scheme}://mirror.example.com:8080/lists/v4.txt?fmt=plain");
+            validate_ip_blocklist_source_url(&url).unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+        validate_ip_blocklist_source_url("http://192.0.2.10/list.txt").expect("an address host");
+        validate_ip_blocklist_source_url("http://[2001:db8::1]/list.txt").expect("a v6 host");
+
+        for refused in [
+            "ftp://mirror.example.com/list.txt",
+            "file:///etc/passwd",
+            "gopher://mirror.example.com/",
+            "data:text/plain,192.0.2.1",
+            "ws://mirror.example.com/list.txt",
+            "mirror.example.com/list.txt",
+            "not a url",
+            "http://",
+        ] {
+            let reason = validate_ip_blocklist_source_url(refused).expect_err(refused);
+            assert!(
+                reason.contains("ip_blocklist_source_url"),
+                "{refused}: {reason}"
+            );
+        }
+        for with_credentials in [
+            "https://user@mirror.example.com/list.txt",
+            "https://user:secret@mirror.example.com/list.txt",
+            "https://:secret@mirror.example.com/list.txt",
+            "http://user:secret@192.0.2.10/list.txt",
+        ] {
+            let reason =
+                validate_ip_blocklist_source_url(with_credentials).expect_err(with_credentials);
+            assert!(reason.contains("credentials"), "{reason}");
+            assert!(
+                !reason.contains("secret"),
+                "the refusal echoes the URL: {reason}"
+            );
+        }
+
+        validate_ip_blocklist_source_url(&source_url_of_len(IP_BLOCKLIST_SOURCE_URL_MAX_LEN))
+            .expect("at the bound");
+        let reason = validate_ip_blocklist_source_url(&source_url_of_len(
+            IP_BLOCKLIST_SOURCE_URL_MAX_LEN + 1,
+        ))
+        .expect_err("past the bound");
+        assert!(reason.contains("too long"), "{reason}");
+    }
+
+    #[test]
+    fn a_settings_document_is_held_to_the_blocklist_source_rule_and_an_empty_one_is_the_default() {
+        let with_source = |source: &str| GlobalSettings {
+            ip_blocklist_source_url: Some(source.to_string()),
+            ..GlobalSettings::default()
+        };
+        let reason = validate_settings(&with_source("ftp://mirror.example.com/list.txt"))
+            .expect_err("an import may not hold another scheme");
+        assert!(reason.contains("ip_blocklist_source_url"), "{reason}");
+        validate_settings(&with_source("https://mirror.example.com/list.txt")).expect("https");
+        validate_settings(&with_source("  ")).expect("empty is the built-in feed");
+        validate_ip_blocklist_source_url(GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL)
+            .expect("the built-in feed passes its own rule");
     }
 
     #[test]

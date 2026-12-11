@@ -29,6 +29,9 @@ strum = { version = "0.28", features = ["derive"] }
 # route carries, with the engine the proxy matches it with, so the API
 # and the TOML import refuse a pattern the proxy could not run.
 regex = "1"
+# The IP blocklist source URL is checked by the parser reqwest fetches
+# it with (issue #74), already in the tree through it.
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"

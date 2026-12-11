@@ -144,6 +144,10 @@ fn default_stream_access_log_retention() -> i64 {
     GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
 }
 
+fn default_ip_blocklist_refresh_interval_s() -> u32 {
+    GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+}
+
 /// One WAF custom rule in canonical form. The store keeps these as
 /// bare tuples; the blob needs a named, strict shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,6 +302,26 @@ pub struct CanonicalGlobalSettings {
     pub loadtest_max_rps: i32,
     /// Whether the global IP blocklist is enforced.
     pub ip_blocklist_enabled: bool,
+    /// Where the IP blocklist is fetched from, `None` for the built-in
+    /// feed (issue #74, 1.11.2).
+    ///
+    /// Replicated with the enable flag rather than kept per node: the
+    /// flag already decides fleet-wide that the list is enforced, and
+    /// nodes behind one load balancer must refuse the same addresses, or
+    /// a client blocked on one is served by the next. It adds no reach
+    /// to the blob: a control plane already makes every follower connect
+    /// where it says through the backends, health checks and forward-auth
+    /// URLs it replicates, and a follower checks the URL with the API's
+    /// rule before applying it ([`Self::validate_ip_blocklist_source`]).
+    /// A site whose egress differs serves the list from a mirror every
+    /// node reaches. The serde default keeps a 1.11.1 control plane's
+    /// blob, which lacks the field, decodable to the built-in feed.
+    #[serde(default)]
+    pub ip_blocklist_source_url: Option<String>,
+    /// Seconds between two blocklist fetches by one process (issue #74,
+    /// 1.11.2). Replicated and defaulted on the source's reasoning.
+    #[serde(default = "default_ip_blocklist_refresh_interval_s")]
+    pub ip_blocklist_refresh_interval_s: u32,
     /// Global concurrent-connection cap (0 = unlimited).
     pub max_global_connections: i32,
     /// Adaptive flood-defence trigger (proxy-wide rps, 0 = off).
@@ -398,6 +422,8 @@ impl From<&GlobalSettings> for CanonicalGlobalSettings {
             loadtest_max_duration_s: s.loadtest_max_duration_s,
             loadtest_max_rps: s.loadtest_max_rps,
             ip_blocklist_enabled: s.ip_blocklist_enabled,
+            ip_blocklist_source_url: s.ip_blocklist_source_url.clone(),
+            ip_blocklist_refresh_interval_s: s.ip_blocklist_refresh_interval_s,
             max_global_connections: s.max_global_connections,
             flood_threshold_rps: s.flood_threshold_rps,
             flood_strict_rps: s.flood_strict_rps,
@@ -453,6 +479,8 @@ impl CanonicalGlobalSettings {
         settings.loadtest_max_duration_s = self.loadtest_max_duration_s;
         settings.loadtest_max_rps = self.loadtest_max_rps;
         settings.ip_blocklist_enabled = self.ip_blocklist_enabled;
+        settings.ip_blocklist_source_url = self.ip_blocklist_source_url.clone();
+        settings.ip_blocklist_refresh_interval_s = self.ip_blocklist_refresh_interval_s;
         settings.max_global_connections = self.max_global_connections;
         settings.flood_threshold_rps = self.flood_threshold_rps;
         settings.flood_strict_rps = self.flood_strict_rps;
@@ -512,6 +540,37 @@ impl CanonicalGlobalSettings {
     pub fn validate_cidr_lists(&self) -> std::result::Result<(), String> {
         for (field, entries) in self.cidr_lists() {
             crate::connection_filter::validate_cidr_list(entries, field)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse an IP blocklist source or refresh interval the management
+    /// API would refuse: every follower fetches the source, so a blob is
+    /// held to the rule a dashboard write is, not trusted to have been
+    /// written through one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operator-facing reason, naming the setting.
+    pub fn validate_ip_blocklist_source(&self) -> std::result::Result<(), String> {
+        use crate::validation::settings::bounds::{
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX, IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN,
+        };
+        if let Some(source) = self
+            .ip_blocklist_source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+        {
+            crate::validation::settings::validate_ip_blocklist_source_url(source)?;
+        }
+        let interval = IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN..=IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX;
+        if !interval.contains(&self.ip_blocklist_refresh_interval_s) {
+            return Err(format!(
+                "ip_blocklist_refresh_interval_s must be in {}..={}",
+                interval.start(),
+                interval.end()
+            ));
         }
         Ok(())
     }
@@ -2007,6 +2066,41 @@ mod tests {
             .all(|cert| cert.acme_contact_email.is_none()));
     }
 
+    /// The source and its interval ride the blob, and a blob a 1.11.1
+    /// control plane sends, which has neither, decodes to the built-in
+    /// feed every six hours, what 1.11.1 fetched.
+    #[test]
+    fn a_1_11_1_blob_without_the_blocklist_source_decodes_to_the_built_in_feed() {
+        let mut cfg = fleet_config();
+        cfg.global.ip_blocklist_source_url = Some("https://mirror.example.com/v4.txt".into());
+        cfg.global.ip_blocklist_refresh_interval_s = 3600;
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let carried = decode_canonical(&bytes).expect("the current blob decodes");
+        assert_eq!(
+            carried.global.ip_blocklist_source_url.as_deref(),
+            Some("https://mirror.example.com/v4.txt")
+        );
+        assert_eq!(carried.global.ip_blocklist_refresh_interval_s, 3600);
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        let global = root["global"]
+            .as_object_mut()
+            .expect("test setup: global is an object");
+        for field in ["ip_blocklist_source_url", "ip_blocklist_refresh_interval_s"] {
+            assert!(global.remove(field).is_some(), "{field} is on the wire");
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 1.11.1-shaped blob still decodes");
+        let mut applied = GlobalSettings::default();
+        decoded.global.apply_to(&mut applied);
+        assert_eq!(applied.ip_blocklist_source_url, None);
+        assert_eq!(
+            applied.ip_blocklist_refresh_interval_s,
+            GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+        );
+    }
+
     #[test]
     fn a_1_10_2_blob_without_case_insensitive_paths_decodes_to_case_sensitive_routes() {
         let mut cfg = fleet_config();
@@ -2536,8 +2630,16 @@ mod tests {
     /// never receives the new shape, because migration 82 puts it behind
     /// on schema and the handshake refuses it first. Pinned by
     /// `a_1_11_1_blob_without_the_acme_contact_decodes_to_no_contact`.
+    ///
+    /// 1.11.2 moved it again, on the same argument: `CanonicalGlobalSettings`
+    /// gained `ip_blocklist_source_url` and `ip_blocklist_refresh_interval_s`
+    /// (issue #74), each with a serde default equal to what 1.11.1 did (the
+    /// built-in feed, six hours). A 1.11.2 follower decodes its 1.11.1
+    /// control plane's blob to those defaults; a 1.11.1 follower is behind
+    /// on schema and refused at the handshake before it meets the fields.
+    /// Pinned by `a_1_11_1_blob_without_the_blocklist_source_decodes_to_the_built_in_feed`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "d7babc90d68fb006b7737a836c1bcebe54be0e3e8b45cf016703a1a932e9c0e3";
+        "aeae24132575eabf283d15b2d0ec1ccc456ed88c7005ec4c8ec084cb83fc4425";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3509,6 +3611,8 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             loadtest_max_rps: _,
             max_global_connections: _,
             ip_blocklist_enabled: _,
+            ip_blocklist_source_url: _,
+            ip_blocklist_refresh_interval_s: _,
             flood_threshold_rps: _,
             flood_strict_rps: _,
             header_timeout_s: _,

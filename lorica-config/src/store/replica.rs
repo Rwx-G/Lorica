@@ -217,6 +217,10 @@ impl ConfigStore {
             .global
             .validate_cidr_lists()
             .map_err(|reason| ReplicaError::Refused(format!("global settings: {reason}")))?;
+        config
+            .global
+            .validate_ip_blocklist_source()
+            .map_err(|reason| ReplicaError::Refused(format!("global settings: {reason}")))?;
         for route in &config.routes {
             route
                 .validate_node_selector()
@@ -1678,6 +1682,65 @@ mod tests {
                 "prepare must not touch the store"
             );
         }
+    }
+
+    /// Every follower fetches the blocklist source, so a blob is held to
+    /// the API's rule on it (issue #74): another scheme, credentials in
+    /// the URL, or an interval past its bounds abort the round and leave
+    /// the store as it was.
+    #[test]
+    fn a_blocklist_source_the_api_would_refuse_is_refused_and_the_store_is_untouched() {
+        use crate::validation::settings::bounds::{
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX, IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN,
+        };
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        seed_target_node_local(&target);
+        let baseline = canonical_hash(&target).expect("baseline hash");
+        let blob = canonical_bytes(&source).expect("encode");
+
+        let refused = [
+            (
+                "ip_blocklist_source_url",
+                serde_json::json!("file:///var/lib/lorica/lorica.db"),
+            ),
+            (
+                "ip_blocklist_source_url",
+                serde_json::json!("https://user:pw@mirror.example.com/v4.txt"),
+            ),
+            (
+                "ip_blocklist_refresh_interval_s",
+                serde_json::json!(IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN - 1),
+            ),
+            (
+                "ip_blocklist_refresh_interval_s",
+                serde_json::json!(IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX + 1),
+            ),
+        ];
+        for (field, value) in refused {
+            let mut root: serde_json::Value = serde_json::from_slice(&blob).expect("json");
+            root["global"][field] = value.clone();
+            let edited = serde_json::to_vec(&root).expect("re-encode");
+            let hash = sha256_hex(&edited);
+            match ConfigStore::prepare_replica(&edited, &hash).expect_err(field) {
+                ReplicaError::Refused(message) => {
+                    assert!(message.contains(field), "{field}={value}: {message}")
+                }
+                ReplicaError::Store(e) => panic!("{field}={value} is a semantic refusal, not {e}"),
+            }
+            assert_eq!(
+                canonical_hash(&target).expect("post-refusal hash"),
+                baseline,
+                "prepare must not touch the store"
+            );
+        }
+
+        let mut root: serde_json::Value = serde_json::from_slice(&blob).expect("json");
+        root["global"]["ip_blocklist_source_url"] =
+            serde_json::json!("https://mirror.example.com/v4.txt");
+        let edited = serde_json::to_vec(&root).expect("re-encode");
+        ConfigStore::prepare_replica(&edited, &sha256_hex(&edited)).expect("a mirror is accepted");
     }
 
     #[test]

@@ -89,6 +89,17 @@ impl ConfigStore {
                 "ip_blocklist_enabled" => {
                     settings.ip_blocklist_enabled = value == "true" || value == "1";
                 }
+                "ip_blocklist_source_url" => {
+                    settings.ip_blocklist_source_url = if value.trim().is_empty() {
+                        None
+                    } else {
+                        Some(value)
+                    };
+                }
+                "ip_blocklist_refresh_interval_s" => {
+                    settings.ip_blocklist_refresh_interval_s =
+                        parsed_or_default(&key, &value, settings.ip_blocklist_refresh_interval_s);
+                }
                 "max_global_connections" => {
                     settings.max_global_connections = value.parse().map_err(|e| {
                         ConfigError::Corrupt(format!(
@@ -521,6 +532,14 @@ impl ConfigStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_enabled', ?1)",
             params![settings.ip_blocklist_enabled.to_string()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_source_url', ?1)",
+            params![settings.ip_blocklist_source_url.as_deref().unwrap_or("")],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_refresh_interval_s', ?1)",
+            params![settings.ip_blocklist_refresh_interval_s.to_string()],
         )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('max_global_connections', ?1)",
@@ -1060,6 +1079,50 @@ mod persistence_tests {
             })
             .collect();
         assert!(unnamed.is_empty(), "never stored: {unnamed:?}");
+    }
+}
+
+#[cfg(test)]
+mod blocklist_source_tests {
+    use super::*;
+
+    #[test]
+    fn the_blocklist_source_reads_as_the_built_in_feed_until_written_then_round_trips() {
+        let store = ConfigStore::open_in_memory().expect("in-memory store");
+        let settings = store.get_global_settings().expect("settings");
+        assert_eq!(settings.ip_blocklist_source_url, None);
+        assert_eq!(
+            settings.ip_blocklist_source(),
+            GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL
+        );
+        assert_eq!(
+            settings.ip_blocklist_refresh_interval_s,
+            GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+        );
+
+        let mut updated = settings;
+        updated.ip_blocklist_source_url = Some("https://mirror.example.com/v4.txt".into());
+        updated.ip_blocklist_refresh_interval_s = 3600;
+        store.update_global_settings(&updated).expect("write");
+        let fetched = store.get_global_settings().expect("settings");
+        assert_eq!(
+            fetched.ip_blocklist_source_url.as_deref(),
+            Some("https://mirror.example.com/v4.txt")
+        );
+        assert_eq!(fetched.ip_blocklist_refresh_interval_s, 3600);
+
+        // Unset again, the node follows the built-in feed rather than the
+        // value it once stored.
+        let mut reset = fetched;
+        reset.ip_blocklist_source_url = None;
+        store.update_global_settings(&reset).expect("write");
+        assert_eq!(
+            store
+                .get_global_settings()
+                .expect("settings")
+                .ip_blocklist_source_url,
+            None
+        );
     }
 }
 
