@@ -95,3 +95,18 @@ describe('ObservabilityTab sampling ratio', () => {
     expect(settingsForm.otlp_sampling_ratio).toBe(0.01);
   });
 });
+
+describe('ObservabilityTab default protocol', () => {
+  it('marks the protocol the schema names as the default, and none before it loads', () => {
+    const schema = { otlp_protocol: { type: 'enum' as const, choices: ['grpc', 'http-proto', 'http-json'], default: 'grpc' } };
+    const marked = () =>
+      Array.from((screen.getByLabelText('Protocol') as HTMLSelectElement).options)
+        .filter((option) => option.textContent?.includes('(default)'))
+        .map((option) => option.value);
+    const { unmount } = render(ObservabilityTab, { props: props({ schema }) });
+    expect(marked()).toEqual(['grpc']);
+    unmount();
+    render(ObservabilityTab, { props: props() });
+    expect(marked()).toEqual([]);
+  });
+});

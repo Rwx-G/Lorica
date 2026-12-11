@@ -84,3 +84,18 @@ describe('CertExportTab copy', () => {
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
   });
 });
+
+describe('CertExportTab, the default modes', () => {
+  it('states the modes the schema publishes, in octal, and none before it loads', () => {
+    const mode = (value: number) => ({ type: 'integer' as const, min: 0, max: 0o777, default: value });
+    const schema = { cert_export_file_mode: mode(0o604), cert_export_dir_mode: mode(0o711) };
+    const text = () => (document.body.textContent ?? '').replace(/\s+/g, ' ');
+    const { unmount } = render(CertExportTab, { props: props({ schema }) });
+    expect(text()).toContain('Default 604.');
+    expect(text()).toContain('Default 711.');
+    expect((document.getElementById('cert-export-file-mode') as HTMLInputElement).placeholder).toBe('604');
+    unmount();
+    render(CertExportTab, { props: props() });
+    expect(text()).not.toMatch(/Default \d/);
+  });
+});

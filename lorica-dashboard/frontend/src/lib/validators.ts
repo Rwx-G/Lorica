@@ -715,6 +715,32 @@ export function settingsBound(
 }
 
 /**
+ * The server's default of a numeric global-settings field, as
+ * `GET /settings/schema` publishes it (`GlobalSettings::default`), for
+ * a hint to state rather than restate; null until the schema lists one.
+ */
+export function settingsNumberDefault(
+  schema: Record<string, { default?: unknown } | undefined>,
+  field: string,
+): number | null {
+  const value = schema[field]?.default;
+  return typeof value === 'number' ? value : null;
+}
+
+/**
+ * Whether `value` is the server's default of an enum or string
+ * global-settings field, as `GET /settings/schema` publishes it; false
+ * until the schema lists one.
+ */
+export function isSettingsDefault(
+  schema: Record<string, { default?: unknown } | undefined>,
+  field: string,
+  value: string,
+): boolean {
+  return schema[field]?.default === value;
+}
+
+/**
  * Validate an integer settings input against `bound`. Empty => null
  * (the field is left as it is).
  */

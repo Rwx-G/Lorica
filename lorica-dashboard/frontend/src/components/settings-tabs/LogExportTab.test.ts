@@ -144,3 +144,42 @@ describe('LogExportTab per-kind toggles', () => {
     expect(box.checked).toBe(true);
   });
 });
+
+describe('LogExportTab, the defaults its hints state', () => {
+  function hint(label: string): string {
+    const row = screen.getByLabelText(label).closest('.settings-form-row') as HTMLElement;
+    return (row.textContent ?? '').replace(/\s+/g, ' ');
+  }
+
+  it('names the default severity and facility the schema publishes', () => {
+    const integer = (value: number) => ({ type: 'integer' as const, min: 0, max: 23, default: value });
+    render(LogExportTab, {
+      props: props({
+        schema: {
+          syslog_facility: integer(18),
+          syslog_severity_access: integer(7),
+          syslog_severity_waf: integer(3),
+          syslog_severity_audit: integer(0),
+        },
+      }),
+    });
+    expect(hint('Facility')).toContain('Default 18.');
+    expect(hint('Access log severity')).toContain('Default 7 = debug.');
+    expect(hint('WAF event severity')).toContain('Default 3 = error.');
+    expect(hint('Audit log severity')).toContain('Default 0 = emergency.');
+  });
+
+  it('marks the transport the schema names as the default, and none before it loads', () => {
+    const schema = { syslog_transport: { type: 'enum' as const, choices: ['udp', 'tcp', 'tcp-tls'], default: 'tcp' } };
+    const { unmount } = render(LogExportTab, { props: props({ schema }) });
+    const marked = () =>
+      Array.from((screen.getByLabelText('Transport') as HTMLSelectElement).options)
+        .filter((option) => option.textContent?.includes('(default)'))
+        .map((option) => option.value);
+    expect(marked()).toEqual(['tcp']);
+    unmount();
+    render(LogExportTab, { props: props() });
+    expect(marked()).toEqual([]);
+    expect(hint('Access log severity')).not.toContain('Default');
+  });
+});

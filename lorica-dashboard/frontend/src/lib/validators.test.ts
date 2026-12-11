@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   integerInRange,
+  isSettingsDefault,
   parseOctalMode,
   settingsBound,
+  settingsNumberDefault,
   validateAbsolutePath,
   validateCertExportPattern,
   validateCorsOrigin,
@@ -447,5 +449,19 @@ describe('integerInRange', () => {
     const unknown = { min: null, max: null };
     expect(integerInRange('-7', unknown)).toBeNull();
     expect(integerInRange('2.5', unknown)).toBe('value must be an integer');
+  });
+});
+
+describe('settings defaults from the schema', () => {
+  it('reads a numeric default, and null when the schema has none', () => {
+    expect(settingsNumberDefault({ f: { default: 42 } }, 'f')).toBe(42);
+    expect(settingsNumberDefault({ f: { default: 'x' } }, 'f')).toBeNull();
+    expect(settingsNumberDefault({}, 'f')).toBeNull();
+  });
+
+  it('names only the value the schema publishes as the default', () => {
+    expect(isSettingsDefault({ f: { default: 'udp' } }, 'f', 'udp')).toBe(true);
+    expect(isSettingsDefault({ f: { default: 'udp' } }, 'f', 'tcp')).toBe(false);
+    expect(isSettingsDefault({}, 'f', 'udp')).toBe(false);
   });
 });

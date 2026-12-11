@@ -4,9 +4,11 @@
   import {
     integerInRange,
     settingsBound,
+    settingsNumberDefault,
     validateAbsolutePath,
     type SettingsBound,
   } from '../../lib/validators';
+  import { formatByteLimit } from '../../lib/format';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
   import { HEALTH_PROBE_MIN_INTERVAL_S } from '../../lib/health-probe';
@@ -97,6 +99,17 @@
     loadConcurrency: bound('loadtest_max_concurrency'),
     loadDuration: bound('loadtest_max_duration_s'),
     loadRps: bound('loadtest_max_rps'),
+  });
+
+  // The defaults the hints state, as the schema publishes them.
+  const defaultOf = (field: string): number | null => settingsNumberDefault(schema, field);
+  const d = $derived({
+    idleTimeout: defaultOf('downstream_idle_timeout_s'),
+    wafBanThreshold: defaultOf('waf_ban_threshold'),
+    wafBanDur: defaultOf('waf_ban_duration_s'),
+    wafScanBudget: defaultOf('waf_body_scan_max_inflight_bytes'),
+    drainTimeout: defaultOf('worker_drain_timeout_s'),
+    streamSocketCap: defaultOf('stream_listen_socket_cap'),
   });
 
   // Derived rather than set on blur: a value the form holds is judged
@@ -299,7 +312,7 @@
         </div>
         <input id="idle-timeout" type="number" bind:value={settingsForm.downstream_idle_timeout_s} min={c.idleTimeout.min} max={c.idleTimeout.max} />
         {#if idleTimeoutErr}<span class="field-error" role="alert">{idleTimeoutErr}</span>{/if}
-        <span class="hint">How long a client connection may sit idle before the proxy closes it: an HTTP/1.1 keep-alive connection between requests, an HTTP/2 connection with no request in flight (default 75, as nginx). A response still streaming and a WebSocket are not idle. There is no "no limit" value. Applies to connections and keep-alive waits that start after the save.</span>
+        <span class="hint">How long a client connection may sit idle before the proxy closes it: an HTTP/1.1 keep-alive connection between requests, an HTTP/2 connection with no request in flight{#if d.idleTimeout !== null} (default {d.idleTimeout}){/if}. A response still streaming and a WebSocket are not idle. There is no "no limit" value. Applies to connections and keep-alive waits that start after the save.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -308,7 +321,7 @@
         </div>
         <input id="waf-ban-threshold" type="number" bind:value={settingsForm.waf_ban_threshold} min={c.wafBanThreshold.min} max={c.wafBanThreshold.max} />
         {#if wafBanThresholdErr}<span class="field-error" role="alert">{wafBanThresholdErr}</span>{/if}
-        <span class="hint">Ban an IP after this many WAF blocks (0 = disabled, default 3). With workers, the blocks are counted across all of them, and the ban applies on every worker.</span>
+        <span class="hint">Ban an IP after this many WAF blocks (0 = disabled{#if d.wafBanThreshold !== null}, default {d.wafBanThreshold}{/if}). With workers, the blocks are counted across all of them, and the ban applies on every worker.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -317,7 +330,7 @@
         </div>
         <input id="waf-ban-duration" type="number" bind:value={settingsForm.waf_ban_duration_s} min={c.wafBanDur.min} max={c.wafBanDur.max} />
         {#if wafBanDurErr}<span class="field-error" role="alert">{wafBanDurErr}</span>{/if}
-        <span class="hint">How long to ban (default 3600 = 1 hour{#if c.wafBanDur.max !== null}, max {Math.floor(c.wafBanDur.max / 86_400)} days{/if}).</span>
+        <span class="hint">How long to ban{#if d.wafBanDur !== null}, default {d.wafBanDur} s{/if}{#if c.wafBanDur.max !== null}, max {Math.floor(c.wafBanDur.max / 86_400)} days{/if}.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -326,7 +339,7 @@
         </div>
         <input id="waf-scan-budget" type="number" bind:value={settingsForm.waf_body_scan_max_inflight_bytes} min={c.wafScanBudget.min} max={c.wafScanBudget.max} />
         {#if wafScanBudgetErr}<span class="field-error" role="alert">{wafScanBudgetErr}</span>{/if}
-        <span class="hint">Ceiling on the bytes held in WAF body-scan buffers at once (default 268435456 = 256 MiB). The budget is per process, so worker mode multiplies it by the worker count. A request that would exceed it is let through UNSCANNED rather than rejected, and raises a skipped-budget WAF event.</span>
+        <span class="hint">Ceiling on the bytes held in WAF body-scan buffers at once{#if d.wafScanBudget !== null} (default {d.wafScanBudget} = {formatByteLimit(d.wafScanBudget)}){/if}. The budget is per process, so worker mode multiplies it by the worker count. A request that would exceed it is let through UNSCANNED rather than rejected, and raises a skipped-budget WAF event.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -373,7 +386,7 @@
         </div>
         <input id="worker-drain-timeout" type="number" bind:value={settingsForm.worker_drain_timeout_s} min={c.drainTimeout.min} max={c.drainTimeout.max} />
         {#if drainTimeoutErr}<span class="field-error" role="alert">{drainTimeoutErr}</span>{/if}
-        <span class="hint">How long a stop, or a stream that is removed, disabled or moved, gives established connections and in-flight requests to finish before closing what is left (default 30{#if c.drainTimeout.max !== null}, at most {c.drainTimeout.max}{/if}). A stop ends as soon as the traffic is gone; under systemd it extends the unit's stop timeout while it drains.</span>
+        <span class="hint">How long a stop, or a stream that is removed, disabled or moved, gives established connections and in-flight requests to finish before closing what is left{#if d.drainTimeout !== null}, default {d.drainTimeout}{/if}{#if c.drainTimeout.max !== null}, at most {c.drainTimeout.max}{/if}. A stop ends as soon as the traffic is gone; under systemd it extends the unit's stop timeout while it drains.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -382,7 +395,7 @@
         </div>
         <input id="stream-socket-cap" type="number" bind:value={settingsForm.stream_listen_socket_cap} min={c.streamSocketCap.min} max={c.streamSocketCap.max} />
         {#if streamSocketCapErr}<span class="field-error" role="alert">{streamSocketCapErr}</span>{/if}
-        <span class="hint">Listening sockets the streams of one node may hold in all, one per port (default 2048). A stream write that would take a node past it is refused; the System page shows each node's budget.</span>
+        <span class="hint">Listening sockets the streams of one node may hold in all, one per port{#if d.streamSocketCap !== null} (default {d.streamSocketCap}){/if}. A stream write that would take a node past it is refused; the System page shows each node's budget.</span>
       </div>
 
       <h3 class="settings-subheading">Probes and load tests</h3>

@@ -295,3 +295,38 @@ describe('GlobalConfigTab, the management TLS paths', () => {
     expect(screen.getByText(/Only one of the two paths is set/)).toBeInTheDocument();
   });
 });
+
+describe('GlobalConfigTab, the defaults its hints state', () => {
+  // Values no release ships, so a hint passing reads the schema and
+  // not a copy of today's default.
+  const DEFAULTS: [string, string, number, string][] = [
+    ['Idle connection timeout (seconds)', 'downstream_idle_timeout_s', 41, 'default 41'],
+    ['WAF auto-ban threshold', 'waf_ban_threshold', 7, 'default 7'],
+    ['WAF ban duration (seconds)', 'waf_ban_duration_s', 1234, 'default 1234 s'],
+    ['WAF body scan budget (bytes)', 'waf_body_scan_max_inflight_bytes', 3 * 1_048_576, 'default 3145728 = 3 MiB'],
+    ['Drain timeout (seconds)', 'worker_drain_timeout_s', 17, 'default 17'],
+    ['Stream listening socket cap', 'stream_listen_socket_cap', 999, 'default 999'],
+  ];
+
+  function hint(label: string): string {
+    const row = screen.getByLabelText(label).closest('.settings-form-row') as HTMLElement;
+    return (row.textContent ?? '').replace(/\s+/g, ' ');
+  }
+
+  it('states each default the schema publishes', () => {
+    const schema = Object.fromEntries(
+      DEFAULTS.map(([, key, value]) => [key, { type: 'integer' as const, min: 0, max: 1_000_000_000, default: value }]),
+    );
+    render(GlobalConfigTab, { props: props({ schema }) });
+    for (const [label, , , text] of DEFAULTS) {
+      expect(hint(label), label).toContain(text);
+    }
+  });
+
+  it('states no default before the schema loads', () => {
+    render(GlobalConfigTab, { props: props() });
+    for (const [label] of DEFAULTS) {
+      expect(hint(label), label).not.toMatch(/default \d/);
+    }
+  });
+});

@@ -279,3 +279,33 @@ describe('NetworkTab defense-in-depth bounds', () => {
     expect(text).toContain('purged by an hourly sweep');
   });
 });
+
+describe('NetworkTab, the defaults its hints state', () => {
+  const DEFAULTS: [string, string, number][] = [
+    ['Audit log retention (days)', 'audit_log_retention_days', 41],
+    ['Bot challenge stash - max entries', 'bot_stash_max_entries', 4321],
+    ['Bot challenge stash - per-prefix max', 'bot_stash_per_prefix_max', 77],
+    ['Mirror concurrency - per route', 'mirror_max_concurrent_per_route', 13],
+    ['Mirror concurrency - global', 'mirror_max_concurrent_global', 1234],
+  ];
+
+  function hint(label: string): string {
+    const row = screen.getByLabelText(label).closest('.settings-form-row') as HTMLElement;
+    return (row.textContent ?? '').replace(/\s+/g, ' ');
+  }
+
+  it('states each default the schema publishes, and none before it loads', () => {
+    const schema = Object.fromEntries(
+      DEFAULTS.map(([, key, value]) => [key, { type: 'integer' as const, min: 0, max: 1_000_000_000, default: value }]),
+    );
+    const { unmount } = render(NetworkTab, { props: props({ schema }) });
+    for (const [label, , value] of DEFAULTS) {
+      expect(hint(label), label).toContain(`Default ${value}.`);
+    }
+    unmount();
+    render(NetworkTab, { props: props() });
+    for (const [label] of DEFAULTS) {
+      expect(hint(label), label).not.toContain('Default');
+    }
+  });
+});

@@ -1,6 +1,13 @@
 <script lang="ts">
   import { api, type SettingsFieldBounds } from '../../lib/api';
-  import { integerInRange, settingsBound, validateHostPort, validateExtraSd } from '../../lib/validators';
+  import {
+    integerInRange,
+    isSettingsDefault,
+    settingsBound,
+    settingsNumberDefault,
+    validateHostPort,
+    validateExtraSd,
+  } from '../../lib/validators';
   import { isSuperAdminRole, isViewerRole } from '../../lib/auth';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
@@ -68,6 +75,32 @@
     sevWaf: settingsBound(schema, 'syslog_severity_waf'),
     sevAudit: settingsBound(schema, 'syslog_severity_audit'),
   });
+
+  // The defaults the hints state, as the schema publishes them.
+  const d = $derived({
+    facility: settingsNumberDefault(schema, 'syslog_facility'),
+    sevAccess: settingsNumberDefault(schema, 'syslog_severity_access'),
+    sevWaf: settingsNumberDefault(schema, 'syslog_severity_waf'),
+    sevAudit: settingsNumberDefault(schema, 'syslog_severity_audit'),
+  });
+
+  // The severity names of RFC 5424 section 6.2.1, by code.
+  const SYSLOG_SEVERITY_NAMES = [
+    'emergency',
+    'alert',
+    'critical',
+    'error',
+    'warning',
+    'notice',
+    'informational',
+    'debug',
+  ];
+
+  function severityDefault(code: number | null): string {
+    if (code === null) return '';
+    const name = SYSLOG_SEVERITY_NAMES[code];
+    return name === undefined ? ` Default ${code}.` : ` Default ${code} = ${name}.`;
+  }
 
   // Derived rather than set on blur: a value the form holds is judged
   // whatever put it there, and a section with an error cannot save.
@@ -196,9 +229,9 @@
           <ScopeBadge field="syslog_transport" />
         </div>
         <select id="syslog-transport" bind:value={settingsForm.syslog_transport}>
-          <option value="udp">UDP (default)</option>
-          <option value="tcp">TCP</option>
-          <option value="tcp-tls">TCP + TLS</option>
+          <option value="udp">UDP{isSettingsDefault(schema, 'syslog_transport', 'udp') ? ' (default)' : ''}</option>
+          <option value="tcp">TCP{isSettingsDefault(schema, 'syslog_transport', 'tcp') ? ' (default)' : ''}</option>
+          <option value="tcp-tls">TCP + TLS{isSettingsDefault(schema, 'syslog_transport', 'tcp-tls') ? ' (default)' : ''}</option>
         </select>
         {#if settingsForm.syslog_transport !== 'tcp-tls'}
           <span class="hint">
@@ -224,8 +257,8 @@
         />
         {#if facilityError}<span class="field-error" role="alert">{facilityError}</span>{/if}
         <span class="hint">
-          RFC 5424 facility code ({c.facility.min}-{c.facility.max}). 16 = <code>local0</code>,
-          the default.
+          RFC 5424 facility code{#if c.facility.min !== null && c.facility.max !== null} ({c.facility.min}-{c.facility.max}){/if};
+          16 to 23 are <code>local0</code> to <code>local7</code>.{#if d.facility !== null} Default {d.facility}.{/if}
         </span>
       </div>
 
@@ -242,7 +275,7 @@
           max={c.sevAccess.max}
         />
         {#if sevAccessError}<span class="field-error" role="alert">{sevAccessError}</span>{/if}
-        <span class="hint">RFC 5424 severity ({c.sevAccess.min}-{c.sevAccess.max}). Default 6 = informational.</span>
+        <span class="hint">RFC 5424 severity{#if c.sevAccess.min !== null && c.sevAccess.max !== null} ({c.sevAccess.min}-{c.sevAccess.max}){/if}.{severityDefault(d.sevAccess)}</span>
       </div>
 
       <div class="settings-form-row">
@@ -258,7 +291,7 @@
           max={c.sevWaf.max}
         />
         {#if sevWafError}<span class="field-error" role="alert">{sevWafError}</span>{/if}
-        <span class="hint">RFC 5424 severity ({c.sevWaf.min}-{c.sevWaf.max}). Default 4 = warning.</span>
+        <span class="hint">RFC 5424 severity{#if c.sevWaf.min !== null && c.sevWaf.max !== null} ({c.sevWaf.min}-{c.sevWaf.max}){/if}.{severityDefault(d.sevWaf)}</span>
       </div>
 
       <div class="settings-form-row">
@@ -274,7 +307,7 @@
           max={c.sevAudit.max}
         />
         {#if sevAuditError}<span class="field-error" role="alert">{sevAuditError}</span>{/if}
-        <span class="hint">RFC 5424 severity ({c.sevAudit.min}-{c.sevAudit.max}). Default 5 = notice.</span>
+        <span class="hint">RFC 5424 severity{#if c.sevAudit.min !== null && c.sevAudit.max !== null} ({c.sevAudit.min}-{c.sevAudit.max}){/if}.{severityDefault(d.sevAudit)}</span>
       </div>
 
       <div class="settings-form-row">

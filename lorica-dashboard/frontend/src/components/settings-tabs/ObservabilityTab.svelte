@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { api } from '../../lib/api';
-  import { validateUrl } from '../../lib/validators';
+  import { api, type SettingsFieldBounds } from '../../lib/api';
+  import { isSettingsDefault, validateUrl } from '../../lib/validators';
   import { isSuperAdminRole, isViewerRole } from '../../lib/auth';
   import { REDACTED_SECRET } from '../../lib/settings-form';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
@@ -20,6 +20,8 @@
     settingsForm: ObservabilityFormShape;
     /** Whether the server holds a scrape token, which it never shows. */
     scrapeTokenStored: boolean;
+    /** The settings schema, which names the default protocol. */
+    schema?: SettingsFieldBounds;
     expanded: boolean;
     toggleSection: () => void;
     onSave: () => void | Promise<void>;
@@ -32,6 +34,7 @@
   let {
     settingsForm = $bindable(),
     scrapeTokenStored,
+    schema = {},
     expanded,
     toggleSection,
     onSave,
@@ -154,9 +157,9 @@
           <ScopeBadge field="otlp_protocol" />
         </div>
         <select id="otlp-protocol" bind:value={settingsForm.otlp_protocol}>
-          <option value="http-proto">HTTP + protobuf (default)</option>
-          <option value="http-json">HTTP + JSON</option>
-          <option value="grpc">gRPC</option>
+          <option value="http-proto">HTTP + protobuf{isSettingsDefault(schema, 'otlp_protocol', 'http-proto') ? ' (default)' : ''}</option>
+          <option value="http-json">HTTP + JSON{isSettingsDefault(schema, 'otlp_protocol', 'http-json') ? ' (default)' : ''}</option>
+          <option value="grpc">gRPC{isSettingsDefault(schema, 'otlp_protocol', 'grpc') ? ' (default)' : ''}</option>
         </select>
       </div>
 

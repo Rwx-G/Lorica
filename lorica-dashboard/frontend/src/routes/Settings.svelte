@@ -364,6 +364,7 @@
 
       <ObservabilityTab
         bind:settingsForm
+        schema={settingsSchema}
         scrapeTokenStored={settings?.prometheus_scrape_token != null}
         expanded={expandedSections.observability}
         toggleSection={() => toggleSection('observability')}
@@ -386,6 +387,7 @@
 
       <CertExportTab
         bind:settingsForm
+        schema={settingsSchema}
         expanded={expandedSections.cert_export}
         toggleSection={() => toggleSection('cert_export')}
         settingsSaving={sectionSave.cert_export.saving}
