@@ -1533,6 +1533,90 @@ mod tests {
         assert_eq!(referenced, carried);
     }
 
+    /// Where a route carries backend ids, as `(route field, field of the
+    /// sub-resource it holds)`: what `Route::backend_references` reads
+    /// and [`select_through_every_sub_resource`] fills.
+    const ROUTE_BACKEND_FIELDS: &[(&str, &str)] = &[
+        ("header_rules", "backend_ids"),
+        ("mirror", "backend_ids"),
+        ("path_rules", "backend_ids"),
+        ("traffic_splits", "backend_ids"),
+    ];
+
+    /// The fields of the struct a field of `Route` holds, alone, in a
+    /// list or as an option, read the way [`field_names`] reads a type:
+    /// sent an unknown key, a struct carrying `deny_unknown_fields`
+    /// answers with the ones it expects. Empty for a field that holds no
+    /// such struct.
+    fn sub_resource_field_names(route_field: &str) -> Vec<String> {
+        let probe = serde_json::json!({ SHAPE_PROBE: null });
+        for value in [probe.clone(), serde_json::json!([probe])] {
+            let Err(error) =
+                serde_json::from_value::<Route>(serde_json::json!({ route_field: value }))
+            else {
+                continue;
+            };
+            let message = error.to_string();
+            let mut quoted = message.split('`').skip(1).step_by(2);
+            if message.starts_with("unknown field") && quoted.next() == Some(SHAPE_PROBE) {
+                return quoted.map(str::to_string).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// A backend id the route row carries outside the list above would
+    /// be missed by the backend delete guard, the fleet cut and the
+    /// import's reference check, all of which read
+    /// `Route::backend_references`. Every field naming a backend, on the
+    /// route or on any struct a field of it holds, is read from the
+    /// types, so a new one turns this red.
+    #[test]
+    fn every_backend_field_a_route_carries_is_read_by_backend_references() {
+        let mut found: Vec<(String, String)> = Vec::new();
+        for route_field in field_names::<Route>("Route") {
+            if route_field.contains("backend") {
+                found.push((route_field.clone(), String::new()));
+            }
+            for sub_field in sub_resource_field_names(&route_field) {
+                if sub_field.contains("backend") {
+                    found.push((route_field.clone(), sub_field));
+                }
+            }
+        }
+        found.sort();
+        let listed: Vec<(String, String)> = ROUTE_BACKEND_FIELDS
+            .iter()
+            .map(|(route_field, sub_field)| (route_field.to_string(), sub_field.to_string()))
+            .collect();
+        assert_eq!(
+            found, listed,
+            "a field of Route, or of a sub-resource it holds, names backends: update \
+             Route::backend_references to read it, then ROUTE_BACKEND_FIELDS and \
+             select_through_every_sub_resource"
+        );
+
+        // The list is the one the fixture fills, and the fixture is what
+        // `a_route_references_every_backend_id_it_carries` holds
+        // `backend_references` to.
+        let mut route = make_route("r-b", "b.example");
+        select_through_every_sub_resource(&mut route);
+        let serialised = serde_json::to_value(&route).expect("serialises");
+        let mut filled: Vec<&str> = Vec::new();
+        for (route_field, _) in ROUTE_BACKEND_FIELDS {
+            let mut carried = Vec::new();
+            backend_ids_in(&serialised[*route_field], &mut carried);
+            if !carried.is_empty() {
+                filled.push(route_field);
+            }
+        }
+        assert_eq!(
+            filled.len(),
+            ROUTE_BACKEND_FIELDS.len(),
+            "the fixture fills {filled:?}"
+        );
+    }
+
     /// A follower deleted the backends a route selects through its
     /// rules, splits or mirror: the cut sent only those linked as the
     /// default pool. Each backend here is named by one sub-resource and
