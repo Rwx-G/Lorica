@@ -31,7 +31,6 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use lorica_acme::AcmeConfig;
-use lorica_config::models::Role;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
@@ -306,20 +305,14 @@ pub(super) fn pending_view(
 /// GET /api/v1/acme/provision-dns-manual/pending - the manual DNS-01
 /// orders waiting for their TXT records, soonest to expire first.
 ///
-/// Operator and above, the role of the flow's other steps: below it the
-/// answer is 403, so a page that shows the list asks for it only for
-/// those roles. An order past [`PENDING_DNS_MAX_AGE`] is left out: its
-/// confirm step is refused and it must be started over.
+/// Operator and above, the role of the flow's other steps
+/// (`crate::middleware::authorize::required_role`): below it the answer
+/// is 403, so a page that shows the list asks for it only for those
+/// roles. An order past [`PENDING_DNS_MAX_AGE`] is left out: its confirm
+/// step is refused and it must be started over.
 pub async fn list_pending_dns_manual(
     Extension(state): Extension<AppState>,
-    Extension(session): Extension<Session>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if session.role < Role::Operator {
-        return Err(ApiError::Forbidden(
-            "the pending manual DNS-01 orders belong to the provisioning flow: Operator or above"
-                .into(),
-        ));
-    }
     let (now, wall_now) = (Instant::now(), Utc::now());
     let mut pending: Vec<PendingDnsChallengeView> = state
         .pending_dns_challenges

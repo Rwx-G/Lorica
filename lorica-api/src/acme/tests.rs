@@ -374,28 +374,18 @@ fn pending_order(domain: &str, age: std::time::Duration) -> PendingDnsChallenge 
     }
 }
 
-fn session_of(role: lorica_config::models::Role) -> crate::middleware::auth::Session {
-    let now = chrono::Utc::now();
-    crate::middleware::auth::Session {
-        user_id: "user01".into(),
-        username: "user01".into(),
-        role,
-        created_at: now,
-        expires_at: now + chrono::Duration::hours(1),
-        must_change_password: false,
-    }
-}
-
 /// The pending manual DNS-01 orders, soonest to expire first, without
 /// an expired one (its confirm is refused) and without the TXT values
-/// or the order's account; a Viewer is refused, as by the flow's other
-/// steps.
+/// or the order's account; a Viewer is refused by the role matrix, as
+/// by the flow's other steps.
 #[tokio::test]
 async fn the_pending_manual_dns_orders_are_listed_to_operators() {
-    use axum::extract::Extension;
+    use axum::http::StatusCode;
     use lorica_config::models::Role;
 
-    let (state, _, _) = crate::tests::test_state().await;
+    use crate::tests::{body_json, create_user_and_login, send, setup_admin_and_login};
+
+    let (state, sessions, limiter) = crate::tests::test_state().await;
     let minute = std::time::Duration::from_secs(60);
     for (domain, age) in [
         ("young.example.com", minute),
@@ -406,22 +396,24 @@ async fn the_pending_manual_dns_orders_are_listed_to_operators() {
             .pending_dns_challenges
             .insert(domain.to_string(), pending_order(domain, age));
     }
+    let path = "/api/v1/acme/provision-dns-manual/pending";
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
 
-    let refused = super::list_pending_dns_manual(
-        Extension(state.clone()),
-        Extension(session_of(Role::Viewer)),
-    )
-    .await;
-    assert!(
-        matches!(refused, Err(crate::error::ApiError::Forbidden(_))),
+    let viewer =
+        create_user_and_login(&state, &sessions, &limiter, "viewer-dns", Role::Viewer).await;
+    let refused = send(&state, &sessions, &limiter, "GET", path, &viewer, None).await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
         "a Viewer is refused"
     );
 
-    for role in [Role::Operator, Role::SuperAdmin] {
-        let axum::Json(body) =
-            super::list_pending_dns_manual(Extension(state.clone()), Extension(session_of(role)))
-                .await
-                .expect("listed");
+    let operator =
+        create_user_and_login(&state, &sessions, &limiter, "operator-dns", Role::Operator).await;
+    for (role, cookie) in [(Role::Operator, &operator), (Role::SuperAdmin, &admin)] {
+        let response = send(&state, &sessions, &limiter, "GET", path, cookie, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{role:?}");
+        let body = body_json(response).await;
         let pending = body["data"]["pending"].as_array().expect("a list");
         let domains: Vec<&str> = pending
             .iter()

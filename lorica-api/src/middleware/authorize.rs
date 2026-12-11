@@ -183,6 +183,14 @@ pub fn required_role(method: &http::Method, path: &str) -> Role {
         return Role::SuperAdmin;
     }
 
+    // The pending manual DNS-01 orders sit at the floor of the flow
+    // they belong to: starting, checking and confirming an order are
+    // Operator, so the list of the orders waiting is too. Stated
+    // because the GET default is Viewer.
+    if path == "/api/v1/acme/provision-dns-manual/pending" {
+        return Role::Operator;
+    }
+
     if method == http::Method::GET || method == http::Method::HEAD {
         // `part=key` / `part=bundle` return the private key; the
         // whole download endpoint is treated as secret material
@@ -734,6 +742,22 @@ mod tests {
             &Method::GET,
             "/api/v1/streams/budget"
         ));
+    }
+
+    #[test]
+    fn the_pending_manual_dns_orders_sit_at_the_flows_floor() {
+        for (method, path) in [
+            (Method::GET, "/api/v1/acme/provision-dns-manual/pending"),
+            (Method::POST, "/api/v1/acme/provision-dns-manual"),
+            (Method::POST, "/api/v1/acme/provision-dns-manual/check"),
+            (Method::POST, "/api/v1/acme/provision-dns-manual/confirm"),
+        ] {
+            assert_eq!(
+                required_role(&method, path),
+                Role::Operator,
+                "{method} {path}"
+            );
+        }
     }
 
     #[test]
