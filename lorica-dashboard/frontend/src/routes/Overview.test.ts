@@ -5,6 +5,8 @@ import {
   api,
   type CertificateResponse,
   type GlobalSettingsResponse,
+  type SecuritySummary,
+  type SecurityWindowCounts,
   type SlaSummary,
   type StatusResponse,
   type StreamLiveCounters,
@@ -12,6 +14,7 @@ import {
   type WafStatsResponse,
 } from '../lib/api';
 import { auth, type Role } from '../lib/auth';
+import { certificateHref } from '../lib/cert-links';
 import { clusterStatus, type ClusterStatus } from '../lib/cluster';
 import Overview, { NODE_SCOPE, REFRESH_MS } from './Overview.svelte';
 
@@ -119,9 +122,35 @@ function cardValue(title: string): string | null | undefined {
   return card(title)?.querySelector('.card-value')?.textContent;
 }
 
-/** The detail line of the `Card` titled `title`. */
-function cardDetail(title: string): string | null | undefined {
-  return card(title)?.querySelector('.card-detail')?.textContent;
+/** The detail lines of the `Card` titled `title`, joined by ` | `; `undefined` without one. */
+function cardDetail(title: string): string | undefined {
+  const lines = [...(card(title)?.querySelectorAll('.card-detail') ?? [])].map((line) => line.textContent);
+  return lines.length === 0 ? undefined : lines.join(' | ');
+}
+
+function windowCounts(overrides: Partial<SecurityWindowCounts> = {}): SecurityWindowCounts {
+  return {
+    covered_seconds: 3600,
+    bot_challenges_shown: 0,
+    bot_challenges_solved: 0,
+    bot_challenges_failed: 0,
+    ai_crawlers_denied: 0,
+    ai_crawlers_spoofed: 0,
+    geoip_blocked_requests: 0,
+    geoip_refused_stream_connections: 0,
+    ...overrides,
+  };
+}
+
+function securitySummary(overrides: Partial<SecuritySummary> = {}): SecuritySummary {
+  return {
+    last_hour: windowCounts(),
+    last_24h: windowCounts({ covered_seconds: 86_400 }),
+    flood_defence: { threshold_rps: 0, proxy_rps: null, active: null },
+    geoip_database: null,
+    asn_database: null,
+    ...overrides,
+  };
 }
 
 beforeEach(() => {
@@ -157,6 +186,11 @@ beforeEach(() => {
   });
   vi.spyOn(api, 'listAutomationTokens').mockResolvedValue({ data: { tokens: [] } });
   vi.spyOn(api, 'listRoutes').mockResolvedValue({ data: { routes: [] } });
+  vi.spyOn(api, 'listPendingAcmeDnsManual').mockResolvedValue({ data: { pending: [] } });
+  vi.spyOn(api, 'notificationDeliveries').mockResolvedValue({
+    data: { since: new Date(Date.now() - DAY_MS).toISOString(), window_seconds: 86_400, channels: [] },
+  });
+  vi.spyOn(api, 'getSecuritySummary').mockResolvedValue({ data: securitySummary() });
 });
 
 afterEach(() => {
@@ -216,14 +250,27 @@ describe('Overview cards', () => {
     expect(screen.queryByText('Total Probes')).toBeNull();
   });
 
-  it('count the backends without a verdict so the parts add up', async () => {
+  it('read the backends without a verdict and the draining ones from the status, split by use', async () => {
     vi.mocked(api.getStatus).mockResolvedValue({
-      data: status({ backends_count: 5, backends_healthy: 2, backends_degraded: 1, backends_down: 0 }),
+      data: status({
+        backends_count: 5,
+        backends_healthy: 2,
+        backends_degraded: 1,
+        backends_down: 0,
+        backends_unknown: 2,
+        backends_draining: 1,
+        backends_by_use: {
+          routes: { total: 3, healthy: 2, degraded: 1, down: 0, unknown: 0, draining: 1 },
+          streams: { total: 2, healthy: 0, degraded: 0, down: 0, unknown: 2, draining: 0 },
+          both: { total: 0, healthy: 0, degraded: 0, down: 0, unknown: 0, draining: 0 },
+          unused: { total: 0, healthy: 0, degraded: 0, down: 0, unknown: 0, draining: 0 },
+        },
+      }),
     });
     render(Overview);
 
     await waitFor(() => expect(cardValue('Backends Healthy')).toBe('2/5'));
-    expect(cardDetail('Backends Healthy')).toBe('1 degraded, 2 unknown');
+    expect(cardDetail('Backends Healthy')).toBe('1 degraded, 2 unknown, 1 draining | routes 2/3, streams 0/2 healthy');
   });
 });
 
@@ -397,6 +444,7 @@ describe('Overview by role', () => {
     render(Overview);
 
     await waitFor(() => expect(screen.getByText('Nothing to report')).toBeInTheDocument());
+    expect(api.listPendingAcmeDnsManual).not.toHaveBeenCalled();
     expect(api.getStreamBudget).not.toHaveBeenCalled();
     expect(api.listCaptureRules).not.toHaveBeenCalled();
     expect(api.listAutomationTokens).not.toHaveBeenCalled();
@@ -409,7 +457,31 @@ describe('Overview by role', () => {
     render(Overview);
     await waitFor(() => expect(api.listCaptureRules).toHaveBeenCalled());
     expect(api.getStreamBudget).toHaveBeenCalled();
+    expect(api.listPendingAcmeDnsManual).toHaveBeenCalled();
     expect(api.listAutomationTokens).not.toHaveBeenCalled();
+  });
+
+  it('lists a pending manual DNS-01 order to an Operator', async () => {
+    signIn('operator');
+    vi.mocked(api.listPendingAcmeDnsManual).mockResolvedValue({
+      data: {
+        pending: [
+          {
+            domain: 'example.com',
+            domains: ['example.com'],
+            record_names: ['_acme-challenge.example.com'],
+            staging: false,
+            certificate_id: null,
+            created_at: new Date(Date.now() - 60_000).toISOString(),
+            expires_at: new Date(Date.now() + 9 * 60_000).toISOString(),
+          },
+        ],
+      },
+    });
+    render(Overview);
+
+    const line = await screen.findByText('1 manual DNS-01 order waiting for its TXT record');
+    expect(line.classList.contains('orange')).toBe(true);
   });
 
   it('lists the tokens about to expire to a SuperAdmin', async () => {
@@ -522,6 +594,113 @@ describe('Overview in a fleet', () => {
   });
 });
 
+describe('Overview with the API state of 1.11.2', () => {
+  it('links a failed renewal to its certificate', async () => {
+    vi.mocked(api.listCertificates).mockResolvedValue({
+      data: {
+        certificates: [
+          {
+            ...certificate(60),
+            id: 'cert-1',
+            last_renewal: { attempted_at: new Date().toISOString(), outcome: 'failed', error_class: 'rate_limited' },
+          },
+        ],
+      },
+    });
+    render(Overview);
+
+    const line = await screen.findByText('Renewal of example.com failed (rate_limited)');
+    expect(line.getAttribute('href')).toBe(certificateHref('cert-1'));
+    expect(line.classList.contains('red')).toBe(true);
+  });
+
+  it('counts the failing probes on the Operations card', async () => {
+    vi.mocked(api.listProbes).mockResolvedValue({
+      data: [
+        {
+          id: 'p',
+          route_id: 'r1',
+          method: 'GET',
+          path: '/health',
+          expected_status: 200,
+          interval_s: 30,
+          timeout_ms: 1000,
+          enabled: true,
+          running: true,
+          last_result: { executed_at: new Date().toISOString(), success: false, status_code: 503, latency_ms: 4, error: null },
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+      ],
+    });
+    render(Overview);
+
+    expect(await screen.findByText('1 probe failing')).toBeInTheDocument();
+    expect(cardDetail('Probes Running')).toBe('1 failing');
+    expect(card('Probes Running')?.classList.contains('red')).toBe(true);
+  });
+
+  it('warns when an alert channel failed to deliver, red when none delivers', async () => {
+    const failing = {
+      id: 'n',
+      channel: 'webhook',
+      enabled: true,
+      last_success_at: null,
+      last_failure_at: new Date().toISOString(),
+      last_failure_class: 'timeout',
+      failures_in_window: 2,
+    };
+    vi.mocked(api.notificationDeliveries).mockResolvedValue({
+      data: { since: new Date().toISOString(), window_seconds: 86_400, channels: [failing] },
+    });
+    render(Overview);
+
+    const line = await screen.findByText('Every alert channel is failing to deliver: alerts reach no one');
+    expect(line.classList.contains('red')).toBe(true);
+    expect(cardDetail('Alert Channels')).toBe('enabled, of 1; 1 failing');
+  });
+
+  it('shows the bot challenges and the GeoIP blocks of the last hour, since start on a young process', async () => {
+    vi.mocked(api.getSecuritySummary).mockResolvedValue({
+      data: securitySummary({
+        last_hour: windowCounts({ covered_seconds: 600, bot_challenges_shown: 12, bot_challenges_solved: 9, geoip_blocked_requests: 4 }),
+        last_24h: windowCounts({ covered_seconds: 600, bot_challenges_shown: 12, bot_challenges_solved: 9, geoip_blocked_requests: 4 }),
+        geoip_database: {
+          loaded_at: new Date().toISOString(),
+          built_at: new Date(Date.now() - 10 * DAY_MS).toISOString(),
+          node_count: 100,
+        },
+      }),
+    });
+    render(Overview);
+
+    await waitFor(() => expect(cardValue('Bot Challenges (since start)')).toBe('12'));
+    expect(cardDetail('Bot Challenges (since start)')).toBe('9 solved');
+    expect(cardValue('GeoIP Blocks (since start)')).toBe('4');
+    expect(cardDetail('GeoIP Blocks (since start)')).toBe('GeoIP database built 10 days ago');
+    expect(screen.queryByText(/AI Crawlers Denied/)).toBeNull();
+  });
+
+  it('raises a red line while the flood defence is engaged', async () => {
+    vi.mocked(api.getSecuritySummary).mockResolvedValue({
+      data: securitySummary({ flood_defence: { threshold_rps: 500, proxy_rps: 812.4, active: true } }),
+    });
+    render(Overview);
+
+    const line = await screen.findByText(/^Flood defence engaged: 812 requests\/s/);
+    expect(line.classList.contains('red')).toBe(true);
+  });
+
+  it('says when the blocklist was last refreshed', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: { enabled: true, ip_count: 1234, source: 'x', last_refreshed_at: new Date(Date.now() - 3 * 3_600_000).toISOString() },
+    });
+    render(Overview);
+
+    await waitFor(() => expect(cardDetail('Blocklist IPs')).toBe('refreshed 3 hours ago'));
+  });
+});
+
 describe('Overview features that are off', () => {
   it('shows no blocklist, cache or worker card while they are off', async () => {
     render(Overview);
@@ -531,6 +710,8 @@ describe('Overview features that are off', () => {
     expect(screen.queryByText('Cache Hit Rate')).toBeNull();
     expect(screen.queryByText('Workers Healthy')).toBeNull();
     expect(screen.queryByText('Probes Running')).toBeNull();
+    expect(screen.queryByText(/Bot Challenges/)).toBeNull();
+    expect(screen.queryByText(/GeoIP Blocks/)).toBeNull();
   });
 
   it('labels the cache rate as since start once there is a lookup', async () => {

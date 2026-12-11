@@ -3,24 +3,42 @@ import { describe, it, expect } from 'vitest';
 import { ALERT_TYPES } from './adcs.generated';
 import type {
   AutomationTokenResponse,
+  BackendHealthCounts,
+  BlocklistStatus,
   CaptureRuleResponse,
   CertificateResponse,
+  ChannelDeliveries,
   DiskUsage,
   NodeStreamBudget,
+  NotificationDeliveries,
+  PendingDnsChallenge,
+  ProbeConfigResponse,
+  SecuritySummary,
+  SecurityWindowCounts,
   StatusResponse,
   StreamSlaSummary,
   StreamStatus,
   SystemResponse,
 } from './api';
+import { certificateHref } from './cert-links';
 import type { CertThresholds } from './cert-tiers';
 import type { ClusterStatus, DriftEntry, ReplicationRound } from './cluster';
 import {
   ATTENTION_KINDS,
+  BLOCKLIST_REFRESH_DEFAULT_HOURS,
+  BLOCKLIST_STALE_INTERVALS,
+  DNS_CHALLENGE_URGENT_SHARE,
+  GEO_DATABASE_STALE_DAYS,
   PROBLEM_ALERT_WINDOW_HOURS,
   TOKEN_EXPIRY_NOTICE_DAYS,
   backendHealth,
+  backendHealthDetail,
+  backendUseDetail,
+  blocklistStaleFor,
   certificateSources,
+  durationText,
   needsAttention,
+  securityWindowLabel,
   routeSlaHour,
   streamSamples,
   summedStreamRates,
@@ -39,6 +57,10 @@ function iso(offsetMs: number): string {
   return new Date(NOW + offsetMs).toISOString();
 }
 
+function healthCounts(overrides: Partial<BackendHealthCounts> = {}): BackendHealthCounts {
+  return { total: 0, healthy: 0, degraded: 0, down: 0, unknown: 0, draining: 0, ...overrides };
+}
+
 function status(overrides: Partial<StatusResponse> = {}): StatusResponse {
   return {
     routes_count: 1,
@@ -46,7 +68,18 @@ function status(overrides: Partial<StatusResponse> = {}): StatusResponse {
     backends_healthy: 4,
     backends_degraded: 0,
     backends_down: 0,
+    backends_unknown: 0,
+    backends_draining: 0,
+    backends_by_use: {
+      routes: healthCounts({ total: 4, healthy: 4 }),
+      streams: healthCounts(),
+      both: healthCounts(),
+      unused: healthCounts(),
+    },
     certificates_count: 0,
+    certificates_expired: 0,
+    certificates_critical: 0,
+    certificates_warning: 0,
     certificates_expiring_soon: 0,
     log_store: { persisting: true, cause: null },
     ...overrides,
@@ -139,6 +172,94 @@ function capture(enabled: boolean, expiresOffsetMs: number): CaptureRuleResponse
   return { id: 'cap', name: 'debug', enabled, expires_at: iso(expiresOffsetMs) } as CaptureRuleResponse;
 }
 
+function probe(overrides: Partial<ProbeConfigResponse> = {}): ProbeConfigResponse {
+  return {
+    id: 'p',
+    route_id: 'r1',
+    method: 'GET',
+    path: '/',
+    expected_status: 200,
+    interval_s: 30,
+    timeout_ms: 1000,
+    enabled: true,
+    running: true,
+    created_at: iso(0),
+    updated_at: iso(0),
+    ...overrides,
+  };
+}
+
+function failedRun(error: string | null = 'connection refused') {
+  return { executed_at: iso(-HOUR_MS), success: false, status_code: 0, latency_ms: 5, error };
+}
+
+/** An order created `ageMs` ago that the server keeps `lifeMs`. */
+function dnsOrder(ageMs: number, lifeMs = 10 * 60_000): PendingDnsChallenge {
+  return {
+    domain: 'example.com',
+    domains: ['example.com'],
+    record_names: ['_acme-challenge.example.com'],
+    staging: false,
+    certificate_id: null,
+    created_at: iso(-ageMs),
+    expires_at: iso(lifeMs - ageMs),
+  };
+}
+
+function channelDeliveries(overrides: Partial<ChannelDeliveries> = {}): ChannelDeliveries {
+  return {
+    id: 'n1',
+    channel: 'webhook',
+    enabled: true,
+    last_success_at: null,
+    last_failure_at: null,
+    last_failure_class: null,
+    failures_in_window: 0,
+    ...overrides,
+  };
+}
+
+function deliveries(channels: ChannelDeliveries[]): NotificationDeliveries {
+  return { since: iso(-2 * DAY_MS), window_seconds: 86_400, channels };
+}
+
+const failingChannel = channelDeliveries({
+  last_failure_at: iso(-HOUR_MS),
+  last_failure_class: 'timeout',
+  failures_in_window: 3,
+});
+
+function windowCounts(overrides: Partial<SecurityWindowCounts> = {}): SecurityWindowCounts {
+  return {
+    covered_seconds: 3600,
+    bot_challenges_shown: 0,
+    bot_challenges_solved: 0,
+    bot_challenges_failed: 0,
+    ai_crawlers_denied: 0,
+    ai_crawlers_spoofed: 0,
+    geoip_blocked_requests: 0,
+    geoip_refused_stream_connections: 0,
+    ...overrides,
+  };
+}
+
+function security(overrides: Partial<SecuritySummary> = {}): SecuritySummary {
+  return {
+    last_hour: windowCounts(),
+    last_24h: windowCounts({ covered_seconds: 86_400 }),
+    flood_defence: { threshold_rps: 0, proxy_rps: null, active: null },
+    geoip_database: null,
+    asn_database: null,
+    ...overrides,
+  };
+}
+
+function blocklist(lastRefreshedAt: string | null): BlocklistStatus {
+  return { enabled: true, ip_count: 1000, source: 'https://lists.example.com/ipv4.txt', last_refreshed_at: lastRefreshedAt };
+}
+
+const BLOCKLIST_STALE_MS = BLOCKLIST_STALE_INTERVALS * BLOCKLIST_REFRESH_DEFAULT_HOURS * HOUR_MS;
+
 const problemType = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
 const infoType = ALERT_TYPES.find((definition) => definition.tone === 'info')!.value;
 
@@ -152,6 +273,15 @@ const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
   stream_bind_failed: { streams: [streamStatus({ bind: { state: 'failed', kind: 'address_in_use', port: 5432 } })] },
   certs_expired: { certificates: [certificate(-HOUR_MS)], certThresholds: thresholds },
   certs_critical: { certificates: [certificate(2 * DAY_MS)], certThresholds: thresholds },
+  renewal_failed: {
+    certificates: [
+      {
+        ...certificate(60 * DAY_MS),
+        last_renewal: { attempted_at: iso(-HOUR_MS), outcome: 'failed', error_class: 'rate_limited' },
+      },
+    ],
+  },
+  dns_challenge_expiring: { pendingDns: [dnsOrder(9 * 60_000)] },
   route_sla_breach: {
     routeSla: [
       {
@@ -170,10 +300,13 @@ const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
     ],
   },
   stream_sla_breach: { streamSla: [streamHour({ sla_pct: 90, meets_target: false })] },
+  flood_defence_active: { security: security({ flood_defence: { threshold_rps: 500, proxy_rps: 900, active: true } }) },
+  probes_failing: { probes: [probe({ last_result: failedRun() })] },
   worker_unhealthy: {
     workers: [{ worker_id: 1, pid: 10, last_heartbeat_ms: 0, last_heartbeat_ago_s: 40, healthy: false }],
   },
   disk_full: { system: system(disk('root', USAGE_CRITICAL_PERCENT), null) },
+  alert_delivery_down: { deliveries: deliveries([failingChannel, channelDeliveries({ enabled: false })]) },
   follower_disconnected: { cluster: cluster({ role: 'follower', connection_state: 'reconnecting' }) },
   nodes_disconnected: {
     cluster: cluster({
@@ -194,6 +327,7 @@ const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
     },
   },
   certs_warning: { certificates: [certificate(20 * DAY_MS)], certThresholds: thresholds },
+  dns_challenge_pending: { pendingDns: [dnsOrder(60_000)] },
   backends_degraded: { status: status({ backends_healthy: 3, backends_degraded: 1 }) },
   break_glass: { cluster: cluster({ role: 'follower', connection_state: 'connected', break_glass_until: iso(HOUR_MS) }) },
   capture_armed: { captures: [capture(true, HOUR_MS)] },
@@ -214,26 +348,19 @@ const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
     },
   },
   no_alert_channel: { notifications: [{ id: 'n', channel: 'email', enabled: false, config: '{}', alert_types: [] }] },
+  alert_delivery_failing: {
+    deliveries: deliveries([failingChannel, channelDeliveries({ id: 'n2', last_success_at: iso(-60_000) })]),
+  },
   tokens_expiring: { tokens: [token(DAY_MS)] },
   problem_alerts: { alerts: [{ alert_type: problemType, timestamp: iso(-HOUR_MS) }] },
   stream_budget_over: { streamBudget: { nodes: [{ node_name: null, over_ceiling: true } as NodeStreamBudget] } },
-  probes_not_running: {
-    probes: [
-      {
-        id: 'p',
-        route_id: 'r1',
-        method: 'GET',
-        path: '/',
-        expected_status: 200,
-        interval_s: 30,
-        timeout_ms: 1000,
-        enabled: true,
-        running: false,
-        created_at: iso(0),
-        updated_at: iso(0),
-      },
-    ],
+  probes_not_running: { probes: [probe({ running: false })] },
+  geo_database_stale: {
+    security: security({
+      geoip_database: { loaded_at: iso(-HOUR_MS), built_at: iso(-(GEO_DATABASE_STALE_DAYS + 1) * DAY_MS), node_count: 10 },
+    }),
   },
+  blocklist_stale: { blocklist: blocklist(iso(-BLOCKLIST_STALE_MS - HOUR_MS)) },
 };
 
 describe('needsAttention', () => {
@@ -274,8 +401,58 @@ describe('needsAttention', () => {
       ],
       captures: [capture(true, -HOUR_MS), capture(false, HOUR_MS)],
       tokens: [token((TOKEN_EXPIRY_NOTICE_DAYS + 1) * DAY_MS), token(DAY_MS, iso(-HOUR_MS)), token(-HOUR_MS)],
+      probes: [
+        probe({ last_result: { ...failedRun(), success: true, status_code: 200, error: null } }),
+        probe({ id: 'off', enabled: false, running: false, last_result: failedRun() }),
+      ],
+      deliveries: deliveries([
+        channelDeliveries({ last_success_at: iso(-HOUR_MS) }),
+        channelDeliveries({ id: 'off', enabled: false, last_failure_at: iso(-HOUR_MS), failures_in_window: 2 }),
+      ]),
+      security: security({
+        flood_defence: { threshold_rps: 500, proxy_rps: 100, active: false },
+        geoip_database: { loaded_at: iso(-HOUR_MS), built_at: iso(-(GEO_DATABASE_STALE_DAYS - 1) * DAY_MS), node_count: 1 },
+        asn_database: { loaded_at: iso(-HOUR_MS), built_at: null, node_count: 1 },
+      }),
+      blocklist: blocklist(iso(-BLOCKLIST_STALE_MS + HOUR_MS)),
     });
     expect(lines).toEqual([]);
+  });
+
+  it('turns a manual DNS-01 order red in the last share of its life, read from its own times', () => {
+    const life = 30 * 60_000;
+    const justInside = life * (1 - DNS_CHALLENGE_URGENT_SHARE) + 60_000;
+    expect(needsAttention({ now: NOW, pendingDns: [dnsOrder(justInside, life)] }).map((l) => l.kind)).toEqual([
+      'dns_challenge_expiring',
+    ]);
+    expect(needsAttention({ now: NOW, pendingDns: [dnsOrder(justInside - 2 * 60_000, life)] }).map((l) => l.kind)).toEqual([
+      'dns_challenge_pending',
+    ]);
+  });
+
+  it('links one failed renewal to its certificate and names the cause', () => {
+    const [line] = needsAttention({ now: NOW, ...RAISES.renewal_failed });
+    const cert = RAISES.renewal_failed.certificates![0];
+    expect(line.href).toBe(certificateHref(cert.id));
+    expect(line.text).toBe(`Renewal of ${cert.domain} failed (rate_limited)`);
+    const two = needsAttention({ now: NOW, certificates: [cert, { ...cert, id: 'c2', domain: 'app.example.com' }] });
+    expect(two[0].text).toBe('2 certificate renewals failed');
+    expect(two[0].href).toBe('#/certificates');
+  });
+
+  it('keeps a channel that delivered after its failure out of the red line', () => {
+    const recovered = { ...failingChannel, last_success_at: iso(-60_000) };
+    expect(needsAttention({ now: NOW, deliveries: deliveries([recovered]) }).map((l) => l.kind)).toEqual([
+      'alert_delivery_failing',
+    ]);
+  });
+
+  it('names the probe and why its newest run failed', () => {
+    const [line] = needsAttention({
+      now: NOW,
+      probes: [probe({ path: '/health', last_result: { ...failedRun(null), status_code: 503 } })],
+    });
+    expect(line.detail).toBe('GET /health: status 503, expected 200');
   });
 
   it('reads the certificate tiers from the thresholds it is given', () => {
@@ -316,14 +493,53 @@ describe('needsAttention', () => {
 });
 
 describe('figures', () => {
-  it('adds the backends without a verdict so the parts add up', () => {
-    expect(backendHealth(status({ backends_count: 5, backends_healthy: 2, backends_degraded: 1, backends_down: 1 }))).toEqual({
-      total: 5,
-      healthy: 2,
-      degraded: 1,
-      down: 1,
-      unknown: 1,
-    });
+  it('reads the backends without a verdict and the draining ones from the status', () => {
+    const health = backendHealth(
+      status({
+        backends_count: 5,
+        backends_healthy: 2,
+        backends_degraded: 1,
+        backends_down: 1,
+        backends_unknown: 1,
+        backends_draining: 2,
+      }),
+    );
+    expect(health).toEqual({ total: 5, healthy: 2, degraded: 1, down: 1, unknown: 1, draining: 2 });
+    expect(backendHealthDetail(health)).toBe('1 down, 1 degraded, 1 unknown, 2 draining');
+  });
+
+  it('splits the backends by use only once a stream uses one', () => {
+    expect(backendUseDetail(status().backends_by_use)).toBe('');
+    expect(
+      backendUseDetail({
+        routes: healthCounts({ total: 4, healthy: 3, down: 1 }),
+        streams: healthCounts({ total: 2, unknown: 2 }),
+        both: healthCounts(),
+        unused: healthCounts({ total: 1, unknown: 1 }),
+      }),
+    ).toBe('routes 3/4, streams 0/2 healthy');
+  });
+
+  it('says how long in the largest whole unit', () => {
+    expect(durationText(30_000)).toBe('1 minute');
+    expect(durationText(90 * 60_000)).toBe('90 minutes');
+    expect(durationText(5 * HOUR_MS)).toBe('5 hours');
+    expect(durationText(3 * DAY_MS)).toBe('3 days');
+  });
+
+  it('labels a security window since start while the process is younger than it', () => {
+    expect(securityWindowLabel(windowCounts({ covered_seconds: 600 }), '1h', 3600)).toBe('since start');
+    expect(securityWindowLabel(windowCounts(), '1h', 3600)).toBe('1h');
+  });
+
+  it('counts a blocklist never loaded from the process start, and an off one never', () => {
+    const uptime = (BLOCKLIST_STALE_MS + HOUR_MS) / 1000;
+    expect(blocklistStaleFor(blocklist(null), BLOCKLIST_REFRESH_DEFAULT_HOURS, uptime, NOW)).toBe(uptime * 1000);
+    expect(blocklistStaleFor(blocklist(null), BLOCKLIST_REFRESH_DEFAULT_HOURS, 60, NOW)).toBeNull();
+    expect(blocklistStaleFor(blocklist(null), BLOCKLIST_REFRESH_DEFAULT_HOURS, null, NOW)).toBeNull();
+    const off = { ...blocklist(iso(-10 * DAY_MS)), enabled: false };
+    expect(blocklistStaleFor(off, BLOCKLIST_REFRESH_DEFAULT_HOURS, uptime, NOW)).toBeNull();
+    expect(blocklistStaleFor(blocklist(iso(-3 * HOUR_MS)), 1, null, NOW)).toBe(3 * HOUR_MS);
   });
 
   it('weighs every request the same across routes and counts the breaches', () => {

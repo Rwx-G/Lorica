@@ -12,8 +12,11 @@
     type CertificateResponse,
     type LoadTestProgress,
     type NotificationConfigResponse,
+    type NotificationDeliveries,
+    type PendingDnsChallenge,
     type ProbeConfigResponse,
     type RouteResponse,
+    type SecuritySummary,
     type SlaSummary,
     type StatusResponse,
     type StreamBudgetView,
@@ -30,11 +33,19 @@
   import {
     armedCaptures,
     backendHealth,
+    backendHealthDetail,
+    backendUseDetail,
     certificateSources,
+    countsDetail,
+    databaseAgeMs,
+    durationText,
+    failingChannels,
+    failingProbes,
     liveTokens,
     needsAttention,
     plural,
     routeSlaHour,
+    securityWindowLabel,
     streamSamples,
     streamSlaHour,
     summedStreamRates,
@@ -70,6 +81,10 @@
   let streamBudget = $state<StreamBudgetView | null>(null);
   /** Operator and above. */
   let captures = $state<CaptureRuleResponse[] | null>(null);
+  /** Operator and above. */
+  let pendingDns = $state<PendingDnsChallenge[] | null>(null);
+  let deliveries = $state<NotificationDeliveries | null>(null);
+  let security = $state<SecuritySummary | null>(null);
   /** Operator and above, control plane only. */
   let drift = $state<DriftReport | null>(null);
   /** Operator and above, control plane only. */
@@ -232,7 +247,7 @@
     security: {
       key: 'security',
       title: 'Security',
-      description: 'WAF events show detected or blocked attacks. Active bans are IPs temporarily blocked by the auto-ban system (triggered when an IP exceeds the rate limit threshold repeatedly). You can configure per-route rate limiting, IP allowlists/denylists, and an IPv4 blocklist of known malicious IPs.',
+      description: 'What this node refused. WAF events show detected or blocked attacks. Active bans are IPs temporarily blocked by the auto-ban system (triggered when an IP exceeds the rate limit threshold repeatedly). The IPv4 blocklist holds known malicious IPs. Bot challenges, AI crawler denials and GeoIP blocks appear once a route uses them; hover a card for the last 24 hours.',
     },
     fleet: {
       key: 'fleet',
@@ -276,6 +291,10 @@
       loadTest,
       tokens,
       streamBudget,
+      pendingDns,
+      deliveries,
+      security,
+      blocklist,
     }),
   );
 
@@ -290,7 +309,9 @@
   const workersUnhealthy = $derived((workers ?? []).filter((w) => !w.healthy).length);
   const probesEnabled = $derived((probes ?? []).filter((p) => p.enabled).length);
   const probesRunning = $derived((probes ?? []).filter((p) => p.running).length);
+  const probesFailing = $derived(failingProbes(probes ?? []).length);
   const channelsEnabled = $derived((notifications ?? []).filter((n) => n.enabled).length);
+  const channelsFailing = $derived(deliveries ? failingChannels(deliveries).length : 0);
   const capturesArmed = $derived(captures ? armedCaptures(captures, now).length : 0);
   const tokensLive = $derived(tokens ? liveTokens(tokens, now) : []);
   const tokensExpiring = $derived(
@@ -304,6 +325,18 @@
     return [...wafStats.by_category_1h].sort((a, b) => b.count - a.count)[0];
   });
 
+  const hourLabel = $derived(security ? securityWindowLabel(security.last_hour, '1h', 3600) : '1h');
+  const dayLabel = $derived(security ? securityWindowLabel(security.last_24h, 'over the last 24 hours', 86_400) : '');
+  const geoBlocked = (counts: SecuritySummary['last_hour']) =>
+    counts.geoip_blocked_requests + counts.geoip_refused_stream_connections;
+
+  /** `GeoIP database built 12 days ago`, or why the age is unknown. */
+  function databaseAge(name: string, database: SecuritySummary['geoip_database']): string | null {
+    if (!database) return null;
+    const age = databaseAgeMs(database, now);
+    return age === null ? `${name} database: build date unknown` : `${name} database built ${durationText(age)} ago`;
+  }
+
   const bansByReason = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const ban of bans?.bans ?? []) counts[ban.reason] = (counts[ban.reason] ?? 0) + 1;
@@ -315,10 +348,6 @@
     const disks = [system?.host.disk_root, system?.host.disk_data].filter((d) => d != null);
     return disks.length === 0 ? null : disks.reduce((worst, d) => (d.usage_percent > worst.usage_percent ? d : worst));
   });
-
-  function detailOf(parts: [number, string][]): string {
-    return parts.filter(([count]) => count > 0).map(([count, label]) => `${count} ${label}`).join(', ');
-  }
 
   function percent(value: number | null): string {
     return value === null ? 'no traffic' : `${value.toFixed(2)}%`;
@@ -359,6 +388,9 @@
         blocklist: api.getBlocklistStatus(),
         budget: operator ? api.getStreamBudget() : NOT_READ,
         captures: operator ? api.listCaptureRules() : NOT_READ,
+        pendingDns: operator ? api.listPendingAcmeDnsManual() : NOT_READ,
+        deliveries: api.notificationDeliveries(),
+        security: api.getSecuritySummary(),
         drift: $canReadFleet ? api.getClusterDrift() : NOT_READ,
         replication: $canReadFleet ? api.getClusterReplication() : NOT_READ,
         tokens: $isSuperAdminRole ? api.listAutomationTokens() : NOT_READ,
@@ -398,6 +430,9 @@
       blocklist = take('blocklist', r.blocklist);
       streamBudget = take('stream budget', r.budget);
       captures = take('capture rules', r.captures)?.rules ?? null;
+      pendingDns = take('manual DNS-01 orders', r.pendingDns)?.pending ?? null;
+      deliveries = take('alert deliveries', r.deliveries);
+      security = take('security summary', r.security);
       drift = take('fleet drift', r.drift);
       replication = take('replication', r.replication);
       tokens = take('automation tokens', r.tokens)?.tokens ?? null;
@@ -611,13 +646,14 @@
             href="#/streams"
           />
         {/if}
-        {#if health}
+        {#if health && status}
           <Card
             title="Backends Healthy"
             value="{health.healthy}/{health.total}"
-            detail={detailOf([[health.degraded, 'degraded'], [health.down, 'down'], [health.unknown, 'unknown']])}
+            detail={[backendHealthDetail(health), backendUseDetail(status.backends_by_use)]}
             color={health.down > 0 ? 'red' : health.degraded > 0 ? 'orange' : health.total > 0 && health.healthy === health.total ? 'green' : 'default'}
             href="#/backends"
+            tooltip="Unknown: not checked yet, or never checked actively (a backend only UDP streams use). Draining: being removed, counted in its health too."
           />
         {/if}
       </div>
@@ -638,7 +674,7 @@
             <Card
               title="Expiring"
               value={certTiers.expired + certTiers.critical + certTiers.warning}
-              detail={detailOf([[certTiers.expired, 'expired'], [certTiers.critical, 'critical'], [certTiers.warning, 'warning']]) ||
+              detail={countsDetail([[certTiers.expired, 'expired'], [certTiers.critical, 'critical'], [certTiers.warning, 'warning']]) ||
                 `none within ${plural(certThresholds.warningDays, 'day')}`}
               color={certTiers.expired + certTiers.critical > 0 ? 'red' : certTiers.warning > 0 ? 'orange' : 'green'}
               href="#/certificates"
@@ -673,7 +709,45 @@
           tooltip={bansByReason ? `By reason: ${bansByReason}` : 'Clients banned on this node right now'}
         />
         {#if blocklist?.enabled}
-          <Card title="Blocklist IPs" value={blocklist.ip_count.toLocaleString()} href="#/security" />
+          <Card
+            title="Blocklist IPs"
+            value={blocklist.ip_count.toLocaleString()}
+            detail={blocklist.last_refreshed_at
+              ? `refreshed ${durationText(now - Date.parse(blocklist.last_refreshed_at))} ago`
+              : 'not loaded yet'}
+            href="#/security"
+          />
+        {/if}
+        {#if security && security.last_24h.bot_challenges_shown > 0}
+          <Card
+            title="Bot Challenges ({hourLabel})"
+            value={security.last_hour.bot_challenges_shown}
+            detail="{security.last_hour.bot_challenges_solved} solved"
+            href="#/routes"
+            tooltip="Challenges served on this node; {dayLabel}: {security.last_24h.bot_challenges_shown} served, {security.last_24h.bot_challenges_solved} solved, {security.last_24h.bot_challenges_failed} failed"
+          />
+        {/if}
+        {#if security && security.last_24h.ai_crawlers_denied > 0}
+          <Card
+            title="AI Crawlers Denied ({hourLabel})"
+            value={security.last_hour.ai_crawlers_denied}
+            href="#/settings"
+            tooltip="AI crawler requests this node refused; {dayLabel}: {security.last_24h.ai_crawlers_denied}"
+          />
+        {/if}
+        {#if security?.geoip_database}
+          <Card
+            title="GeoIP Blocks ({hourLabel})"
+            value={geoBlocked(security.last_hour)}
+            detail={databaseAge('GeoIP', security.geoip_database) ?? undefined}
+            href="#/routes"
+            tooltip={[
+              `Requests and stream connections this node refused by country; ${dayLabel}: ${geoBlocked(security.last_24h)}`,
+              databaseAge('ASN', security.asn_database),
+            ]
+              .filter((part) => part !== null)
+              .join('. ')}
+          />
         {/if}
       </div>
     </div>
@@ -739,16 +813,19 @@
           <Card
             title="Probes Running"
             value="{probesRunning}/{probesEnabled}"
-            color={probesRunning < probesEnabled ? 'orange' : 'green'}
+            detail={probesFailing > 0 ? `${probesFailing} failing` : undefined}
+            color={probesFailing > 0 ? 'red' : probesRunning < probesEnabled ? 'orange' : 'green'}
             href="#/probes"
-            tooltip="Enabled probes this node's scheduler runs, within the active probe limit"
+            tooltip="Enabled probes this node's scheduler runs, within the active probe limit; failing: the newest run did not get the expected status"
           />
         {/if}
         <Card
           title="Alert Channels"
           value={notifications ? channelsEnabled : '-'}
-          detail={notifications ? `enabled, of ${notifications.length}` : undefined}
-          color={notifications && channelsEnabled === 0 ? 'orange' : 'default'}
+          detail={notifications
+            ? `enabled, of ${notifications.length}${channelsFailing > 0 ? `; ${channelsFailing} failing` : ''}`
+            : undefined}
+          color={notifications && (channelsEnabled === 0 || channelsFailing > 0) ? 'orange' : 'default'}
           href="#/settings"
         />
         {#if capturesArmed > 0}
