@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { sortedByKey } from './sort';
+import { nextSort, sortedByKey } from './sort';
 
 const rows = [
   { name: 'beta', n: 2 },
@@ -35,5 +35,17 @@ describe('sortedByKey', () => {
     const before = rows.map((r) => r.name);
     sortedByKey(rows, (r) => r.name, 'desc');
     expect(rows.map((r) => r.name)).toEqual(before);
+  });
+});
+
+describe('nextSort', () => {
+  it('flips the direction of the column already sorted on', () => {
+    expect(nextSort('name', 'asc', 'name')).toEqual({ column: 'name', direction: 'desc' });
+    expect(nextSort('name', 'desc', 'name')).toEqual({ column: 'name', direction: 'asc' });
+  });
+
+  it('starts another column ascending, whatever the direction was', () => {
+    expect(nextSort('name', 'desc', 'health')).toEqual({ column: 'health', direction: 'asc' });
+    expect(nextSort('', 'asc', 'health')).toEqual({ column: 'health', direction: 'asc' });
   });
 });

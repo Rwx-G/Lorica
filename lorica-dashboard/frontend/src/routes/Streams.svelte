@@ -33,7 +33,7 @@
   import RefreshControl from '../components/RefreshControl.svelte';
   import { visibleInterval } from '../lib/visible-interval';
   import GroupPill from '../components/GroupPill.svelte';
-  import { sortedByKey, type SortKey } from '../lib/sort';
+  import { nextSort, sortedByKey, type SortKey } from '../lib/sort';
 
   /** As on the System page: the live counters move every 5 s. */
   const REFRESH_MS = 5000;
@@ -224,12 +224,7 @@
   };
 
   function toggleSort(col: string) {
-    if (sortColumn === col) {
-      sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
-    } else {
-      sortColumn = col;
-      sortDirection = 'asc';
-    }
+    ({ column: sortColumn, direction: sortDirection } = nextSort(sortColumn, sortDirection, col));
   }
 
   const availableGroups: string[] = $derived.by(() => {

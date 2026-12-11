@@ -18,7 +18,7 @@
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
-  import { sortedByKey, type SortKey } from '../lib/sort';
+  import { nextSort, sortedByKey, type SortKey } from '../lib/sort';
 
   let routes: RouteResponse[] = $state([]);
   let backends: BackendResponse[] = $state([]);
@@ -54,12 +54,7 @@
   };
 
   function toggleSort(col: string) {
-    if (sortColumn === col) {
-      sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
-    } else {
-      sortColumn = col;
-      sortDirection = 'asc';
-    }
+    ({ column: sortColumn, direction: sortDirection } = nextSort(sortColumn, sortDirection, col));
   }
 
   // Delete state

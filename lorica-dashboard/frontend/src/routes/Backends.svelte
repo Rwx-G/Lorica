@@ -39,7 +39,7 @@
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
-  import { sortedByKey, type SortKey } from '../lib/sort';
+  import { nextSort, sortedByKey, type SortKey } from '../lib/sort';
   import Modal from '../components/Modal.svelte';
 
   let backends: BackendResponse[] = $state([]);
@@ -116,12 +116,7 @@
   };
 
   function toggleSort(col: string) {
-    if (sortColumn === col) {
-      sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
-    } else {
-      sortColumn = col;
-      sortDirection = 'asc';
-    }
+    ({ column: sortColumn, direction: sortDirection } = nextSort(sortColumn, sortDirection, col));
   }
 
   let filteredBackends: BackendResponse[] = $derived.by(() => {
