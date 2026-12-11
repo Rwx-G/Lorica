@@ -8,12 +8,12 @@
 //!
 //! # Why not `import_to_store`
 //!
-//! The TOML import path calls `clear_all`, which deletes `users` and
-//! `global_settings` (the follower's own operators and machine
-//! configuration) while NOT deleting `waf_custom_rules`,
-//! `cert_export_acls`, `ai_crawlers_custom`, `probe_configs` or
-//! `sla_configs`, so those would go stale on the follower forever.
-//! Destructive where it must not be, incomplete where it must be.
+//! The TOML import replaces the tables its file carries, `users` and
+//! `global_settings` among them (the follower's own operators and
+//! machine configuration), and never touches the ones its format
+//! omits, `waf_custom_rules`, `cert_export_acls` and the like, which
+//! would then go stale on the follower forever. Destructive where it
+//! must not be, incomplete where it must be.
 //!
 //! # The table list is explicit (D2)
 //!
