@@ -1248,6 +1248,13 @@ pub(crate) fn build_notify_dispatcher(
 /// released before the dispatcher lock is taken, because the alert
 /// bridge holds the dispatcher lock across network sends. A store
 /// that cannot be read keeps the current channels.
+///
+/// What a channel's sends achieved (`lorica_notify::deliveries`) is
+/// forgotten here for each channel whose endpoint or credentials
+/// changed, or which is gone, on every node and whatever made the
+/// change: the save on this node or a replicated one. Under the
+/// dispatcher lock, after the new channels are in, so no send made
+/// with the previous configuration can record after the clear.
 pub(crate) async fn reload_notify_dispatcher(
     store: &Arc<Mutex<ConfigStore>>,
     dispatcher: &Mutex<lorica_notify::NotifyDispatcher>,
@@ -1261,8 +1268,15 @@ pub(crate) async fn reload_notify_dispatcher(
         }
     };
     let mut dispatcher = dispatcher.lock().await;
+    let before = dispatcher.channel_endpoints();
     dispatcher.clear_channels();
     register_notify_channels(&mut dispatcher, configs);
+    let after = dispatcher.channel_endpoints();
+    for (id, endpoint) in &before {
+        if after.get(id) != Some(endpoint) {
+            lorica_notify::deliveries::ledger().forget(id);
+        }
+    }
 }
 
 /// Add each stored channel to `dispatcher`. A channel whose stored
@@ -2037,6 +2051,50 @@ mod tests {
             Arc::ptr_eq(&history_at_boot, &d.history()),
             "the boot-time history alias still points at the live ring"
         );
+    }
+
+    /// A reload forgets the delivery record of a channel whose endpoint
+    /// changed or that is gone, and keeps the record of one left as it
+    /// was, whoever saved the change.
+    #[tokio::test]
+    async fn a_reload_forgets_the_deliveries_of_the_channels_it_changed() {
+        use std::sync::Arc;
+        let ledger = lorica_notify::deliveries::ledger();
+        let store = Arc::new(tokio::sync::Mutex::new(
+            lorica_config::ConfigStore::open_in_memory().expect("test setup: config store"),
+        ));
+        let ids = ["nc-ledger-kept", "nc-ledger-moved", "nc-ledger-gone"];
+        {
+            let s = store.lock().await;
+            for id in ids {
+                s.create_notification_config(&webhook_config(id, true))
+                    .expect("test setup: notification config");
+            }
+        }
+        let dispatcher = {
+            let s = store.lock().await;
+            tokio::sync::Mutex::new(super::build_notify_dispatcher(&s))
+        };
+        let failed = Err(lorica_notify::deliveries::FailureClass::Timeout);
+        for id in ids {
+            ledger.record(id, failed, chrono::Utc::now());
+        }
+        {
+            let s = store.lock().await;
+            let mut moved = webhook_config("nc-ledger-moved", true);
+            moved.config =
+                r#"{"url":"https://hooks.example.com/moved","auth_header":null}"#.to_string();
+            s.update_notification_config(&moved)
+                .expect("test setup: update");
+            s.delete_notification_config("nc-ledger-gone")
+                .expect("test setup: delete");
+        }
+        super::reload_notify_dispatcher(&store, &dispatcher).await;
+
+        let failures = |id: &str| ledger.status(id, chrono::Utc::now()).failures_in_window;
+        assert_eq!(failures("nc-ledger-kept"), 1, "unchanged, kept");
+        assert_eq!(failures("nc-ledger-moved"), 0, "endpoint changed");
+        assert_eq!(failures("nc-ledger-gone"), 0, "deleted");
     }
 
     #[test]

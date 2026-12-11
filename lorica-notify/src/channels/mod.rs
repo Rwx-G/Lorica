@@ -131,6 +131,22 @@ enum ChannelType {
 }
 
 impl ChannelType {
+    /// The kind and the configuration, serialised: equal for two
+    /// channels that send the same way to the same endpoint.
+    fn endpoint(&self) -> ChannelEndpoint {
+        let config = match self {
+            ChannelType::Email(config) => serde_json::to_string(config),
+            ChannelType::Webhook(config) | ChannelType::Slack(config) => {
+                serde_json::to_string(config)
+            }
+        };
+        ChannelEndpoint(format!(
+            "{}:{}",
+            self.as_config().kind(),
+            config.unwrap_or_default()
+        ))
+    }
+
     fn as_config(&self) -> ChannelConfig<'_> {
         match self {
             ChannelType::Email(config) => ChannelConfig::Email(config),
@@ -139,6 +155,13 @@ impl ChannelType {
         }
     }
 }
+
+/// What a registered channel sends through: its kind and its whole
+/// configuration, credentials included, so it has no `Debug` and is only
+/// ever compared. Two values are equal when the channel would reach the
+/// same endpoint the same way ([`NotifyDispatcher::channel_endpoints`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChannelEndpoint(String);
 
 /// One notification channel's configuration, by kind, as
 /// [`send_recorded`] takes it.
@@ -367,6 +390,16 @@ impl NotifyDispatcher {
             alert_types,
             enabled,
         });
+    }
+
+    /// Each registered channel's id with what it sends through, to
+    /// tell, across a reload, a channel whose endpoint or credentials
+    /// changed from one kept as it was.
+    pub fn channel_endpoints(&self) -> HashMap<String, ChannelEndpoint> {
+        self.channels
+            .iter()
+            .map(|ch| (ch.id.clone(), ch.channel_type.endpoint()))
+            .collect()
     }
 
     /// Remove every registered channel.

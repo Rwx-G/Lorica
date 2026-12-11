@@ -1933,6 +1933,9 @@ pub async fn create_notification(
         Ok::<_, ApiError>(masked)
     })
     .await?;
+    // The dispatcher is rebuilt from the store on a reload, and a new
+    // channel received no alert until something else triggered one.
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // body carries credentials: not even a hash
@@ -2248,10 +2251,9 @@ pub async fn update_notification(
         Ok::<_, ApiError>(masked)
     })
     .await?;
-    // What the channel's previous configuration achieved says nothing of
-    // the new one: a fixed endpoint must not stay "failing" until its
-    // next alert.
-    lorica_notify::deliveries::ledger().forget(&masked.id);
+    // The reload applies the channel to the dispatcher and, when its
+    // endpoint changed, forgets what the previous one achieved.
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // body carries credentials: not even a hash
@@ -2281,7 +2283,7 @@ pub async fn delete_notification(
         store.delete_notification_config(&id)
     })
     .await?;
-    lorica_notify::deliveries::ledger().forget(&notification_id);
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
@@ -3573,5 +3575,45 @@ mod tests {
         )
         .await;
         assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Creating, changing or deleting a channel reloads the dispatcher,
+    /// which applies it: before, a channel saved on the Settings page
+    /// received nothing until another change triggered a reload.
+    #[tokio::test]
+    async fn every_channel_write_reloads_the_dispatcher() {
+        let (mut state, sessions, limiter) = test_state().await;
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(0u64);
+        state.config_reload_tx = Some(reload_tx);
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let at_start = *reload_rx.borrow();
+        let body = channel(
+            "webhook",
+            serde_json::json!({ "url": "https://hooks.example.com/x" }),
+            &["backend_down"],
+        );
+        let created = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/notifications",
+            &admin,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(*reload_rx.borrow(), at_start + 1, "create");
+        let id = parse_data(created).await["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let uri = format!("/api/v1/notifications/{id}");
+        let updated = send(&state, &sessions, &limiter, "PUT", &uri, &admin, Some(body)).await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        assert_eq!(*reload_rx.borrow(), at_start + 2, "update");
+        let deleted = send(&state, &sessions, &limiter, "DELETE", &uri, &admin, None).await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(*reload_rx.borrow(), at_start + 3, "delete");
     }
 }

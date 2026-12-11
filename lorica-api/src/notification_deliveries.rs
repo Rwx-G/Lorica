@@ -56,7 +56,8 @@ struct DeliveriesResponse {
 ///
 /// Every send the dispatcher attempts is recorded, and so is a test send
 /// (`POST /notifications/{id}/test`); one the rate limiter held back is
-/// not an attempt. Saving or deleting a channel clears its record. The record is this process's, in
+/// not an attempt. A change to a channel's endpoint or credentials, or its
+/// deletion, clears its record, on every node. The record is this process's, in
 /// memory: it starts empty with the process (`since`), and on a fleet
 /// each node answers for the sends it made. Nothing of a message or of
 /// a channel's configuration is in the answer.
@@ -211,10 +212,10 @@ mod tests {
 
     /// A test send from Settings that delivers is the channel's last
     /// success, so a channel fixed after a failure stops reading as
-    /// failing; saving the channel forgets what its previous
-    /// configuration achieved.
+    /// failing. What a save forgets is the reload's, in the process that
+    /// dispatches (`reload_notify_dispatcher` in the `lorica` crate).
     #[tokio::test]
-    async fn a_test_send_is_recorded_and_a_saved_channel_starts_afresh() {
+    async fn a_test_send_is_recorded_as_the_channels_last_success() {
         let (state, sessions, limiter) = test_state().await;
         let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
         let config = format!(
@@ -260,26 +261,5 @@ mod tests {
         let status = ledger().status(&id, chrono::Utc::now());
         assert!(status.last_success_at.is_some_and(|at| at >= before));
         assert_eq!(status.last_failure_at, Some(failed_at));
-
-        let response = send(
-            &state,
-            &sessions,
-            &limiter,
-            "PUT",
-            &format!("/api/v1/notifications/{id}"),
-            &admin,
-            Some(serde_json::json!({
-                "channel": "webhook",
-                "config": config,
-                "alert_types": [],
-            })),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            ledger().status(&id, chrono::Utc::now()),
-            Default::default(),
-            "a saved channel starts afresh"
-        );
     }
 }

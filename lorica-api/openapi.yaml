@@ -6062,7 +6062,8 @@ paths:
         failed sends within the last `window_seconds`. Every send the
         dispatcher attempts is recorded, and so is a test send from
         `POST /notifications/{id}/test`; one the rate limiter held back is
-        not an attempt. Saving or deleting a channel clears its record. The
+        not an attempt. A change to a channel's endpoint or credentials, or
+        its deletion, clears its record, on every node. The
         record is held in memory by the process that
         dispatches: it starts empty with the process (`since`), and on a
         fleet each node answers for its own sends. Nothing of a message or
