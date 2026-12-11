@@ -618,7 +618,7 @@ answer different questions.
 | Setting | Scope | Default | Range | Answers |
 |---|---|---|---|---|
 | `max_request_body_bytes` | per route | unset | | what the proxy accepts at all |
-| `waf_body_scan_max_bytes` | per route | 1 MiB | 4 KiB to 64 MiB | how much of an accepted, inspectable body the WAF reads |
+| `waf_body_scan_max_bytes` | per route | 1 MiB | `WAF_BODY_SCAN_MAX_BYTES_MIN` to `WAF_BODY_SCAN_MAX_BYTES_MAX` (`lorica_config::validation::route`) | how much of an accepted, inspectable body the WAF reads |
 | `waf_body_scan_max_inflight_bytes` | global | 256 MiB | 1 MiB to 16 GiB | how much the node holds in scan buffers at once |
 
 A body the `Content-Type` rules above exclude is never buffered, so
