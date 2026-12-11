@@ -13,10 +13,9 @@ const sources = import.meta.glob('./**/*.svelte', {
 const SHELL = './components/Modal.svelte';
 
 const NOT_A_MODAL: Record<string, string> = {
-  './components/RouteDrawer.svelte':
-    'a drawer docked to the right edge, with its own backdrop branch, sticky header and footer, ' +
-    'and a discard confirmation on close',
-  './components/StreamDrawer.svelte': 'a drawer docked to the right edge, laid out like RouteDrawer',
+  './components/Drawer.svelte':
+    'the editor drawer docked to the right edge, with its own backdrop branch, sticky header, ' +
+    'tab bar and footer; its owner decides what closing means (a discard confirmation)',
 };
 
 // Every spelling that makes an element a modal dialog for assistive

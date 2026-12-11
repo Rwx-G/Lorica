@@ -18,8 +18,11 @@ import {
   fieldsFor,
   labelOf,
   newDraft,
+  refusedFieldId,
   tabsFor,
+  type ScalarField,
   type ScalarSpec,
+  type UdpField,
   type StreamField,
 } from './stream-form';
 import iv1Create from './stream-iv1-create.json';
@@ -233,6 +236,25 @@ describe('fieldTab', () => {
 
   it('falls back to General when no field is named', () => {
     expect(fieldTab('stream port conflict on host01')).toBe('general');
+  });
+});
+
+describe('refusedFieldId', () => {
+  it('names the control of each scalar field a refusal names', () => {
+    for (const field of Object.keys(SCALAR_SPECS) as ScalarField[]) {
+      expect(refusedFieldId(`stream \`${field}\`: ${field} is out of range`), field).toBe(`stream-${field}`);
+    }
+  });
+
+  it('names the control of each UDP setting', () => {
+    for (const field of Object.keys(UDP_SPECS) as UdpField[]) {
+      expect(refusedFieldId(`udp.${field} must be between 1 and 2`), field).toBe(`stream-udp-${field}`);
+    }
+  });
+
+  it('names no control for a list without one, or no field at all', () => {
+    expect(refusedFieldId('match_rules[0].backend_ids names no backend')).toBeNull();
+    expect(refusedFieldId('stream port conflict on host01')).toBeNull();
   });
 });
 

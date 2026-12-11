@@ -170,16 +170,37 @@ const FIELDS_LONGEST_FIRST = (Object.keys(FIELD_TAB) as StreamField[]).sort((a, 
  * field is named (a port conflict, the fd budget).
  */
 export function fieldTab(message: string): StreamTab {
-  // The server opens with the stream's own name (stream `udp`: ...),
-  // which may spell a field: only what follows names one.
-  const reason = message.replace(/^stream `[^`]*`:\s*/, '');
-  for (const field of FIELDS_LONGEST_FIRST) {
-    const named = new RegExp(`(^|[^a-z_])${field}([^a-z_]|$)`).test(reason);
-    if (!named) continue;
-    if (field === 'match_rules' && /backend/.test(reason)) return 'backends';
-    return FIELD_TAB[field];
-  }
-  return 'general';
+  const reason = reasonOf(message);
+  const field = fieldNamedIn(reason);
+  if (field === null) return 'general';
+  if (field === 'match_rules' && /backend/.test(reason)) return 'backends';
+  return FIELD_TAB[field];
+}
+
+/**
+ * The id of the control a server refusal names, for the drawer to focus
+ * it; `null` when the field it names has no control of its own (a
+ * rule's list, the links) or no field is named.
+ */
+export function refusedFieldId(message: string): string | null {
+  const reason = reasonOf(message);
+  const udp = /(?:^|[^a-z_])udp\.([a-z_]+)/.exec(reason);
+  if (udp && udp[1] in UDP_SPECS) return `stream-udp-${udp[1]}`;
+  const field = fieldNamedIn(reason);
+  return field !== null && field in SCALAR_SPECS ? `stream-${field}` : null;
+}
+
+/**
+ * The server opens with the stream's own name (stream `udp`: ...),
+ * which may spell a field: only what follows names one.
+ */
+function reasonOf(message: string): string {
+  return message.replace(/^stream `[^`]*`:\s*/, '');
+}
+
+/** The field a reason names, read whole (`max_connections` is not read inside `source_max_connections`). */
+function fieldNamedIn(reason: string): StreamField | null {
+  return FIELDS_LONGEST_FIRST.find((field) => new RegExp(`(^|[^a-z_])${field}([^a-z_]|$)`).test(reason)) ?? null;
 }
 
 // --- Scalar fields: how each is edited ---

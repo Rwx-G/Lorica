@@ -54,6 +54,8 @@ function tab(name: string): HTMLElement {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  // jsdom lays nothing out and has no scrollIntoView.
+  Element.prototype.scrollIntoView = vi.fn();
   signIn('operator');
 });
 
@@ -61,8 +63,8 @@ afterEach(() => {
   auth.set({ status: 'unauthenticated' });
 });
 
-// StreamDrawer is a listed exception in dialog-shell.test.ts, so it owes
-// the naming Modal would have given it.
+// StreamDrawer opens the Drawer shell, a listed exception in
+// dialog-shell.test.ts, so it owes the naming Modal would have given it.
 describe('StreamDrawer dialog', () => {
   it('is a modal dialog named after its heading', () => {
     render(StreamDrawer, { props: props() });
@@ -120,6 +122,30 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     await waitFor(() => expect(tab('UDP')).toHaveAttribute('aria-selected', 'true'));
     expect(screen.getByRole('alert')).toHaveTextContent('udp.max_sessions must be between');
     expect(screen.getByLabelText('Max sessions (per node)')).toBeInTheDocument();
+  });
+
+  it('marks the tab of a refusal and puts the operator on the field it names', async () => {
+    vi.spyOn(api, 'updateStream').mockResolvedValue({
+      error: { code: 'unprocessable', message: 'stream `pg`: connect_timeout_ms must be at least 1', status: 422 },
+    });
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await waitFor(() => expect(tab('Connection')).toHaveAttribute('aria-selected', 'true'));
+    expect(tab('Connection')).toHaveClass('has-error');
+    const field = screen.getByLabelText('Connect timeout (ms)');
+    await waitFor(() => expect(field).toHaveFocus());
+    expect(field.closest('.form-group')).toHaveClass('field-flash');
+  });
+
+  it('moves along the tabs with the arrow keys', async () => {
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    expect(tab('General')).toHaveAttribute('tabindex', '0');
+    await fireEvent.keyDown(tab('General'), { key: 'ArrowRight' });
+    expect(tab('Backends')).toHaveAttribute('aria-selected', 'true');
+    expect(tab('Backends')).toHaveFocus();
+    await fireEvent.keyDown(tab('Backends'), { key: 'ArrowLeft' });
+    await fireEvent.keyDown(tab('General'), { key: 'ArrowLeft' });
+    expect(tab('Protection')).toHaveAttribute('aria-selected', 'true');
   });
 
   it('shows a refusal naming a field on a tab this shape hides on General', async () => {
