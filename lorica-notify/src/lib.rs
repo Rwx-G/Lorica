@@ -24,6 +24,7 @@
 
 pub mod channels;
 pub mod coalesce;
+pub mod deliveries;
 pub mod events;
 pub mod metrics;
 

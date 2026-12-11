@@ -15,6 +15,7 @@
 //! Webhook notification channel via HTTP POST with JSON body.
 
 use super::{NotifyError, WebhookConfig};
+use crate::deliveries::{FailureClass, Undelivered};
 use crate::events::AlertEvent;
 
 /// POST an alert event as JSON to the configured webhook URL.
@@ -24,7 +25,18 @@ use crate::events::AlertEvent;
 /// `Authorization` header. Returns [`NotifyError::Webhook`] on transport
 /// failures or when the response status is not 2xx (a redirect included).
 pub async fn send(config: &WebhookConfig, event: &AlertEvent) -> Result<(), NotifyError> {
-    let mut request = super::http_client()?.post(&config.url).json(event);
+    deliver(config, event)
+        .await
+        .map_err(|undelivered| undelivered.error)
+}
+
+/// [`send`], with the class of a failure, for the dispatcher's
+/// [`crate::deliveries`] ledger. Counts exactly one
+/// `lorica_notification_dispatch_total{channel="webhook"}` sample.
+pub(crate) async fn deliver(config: &WebhookConfig, event: &AlertEvent) -> Result<(), Undelivered> {
+    let client = super::http_client()
+        .map_err(|error| Undelivered::counted("webhook", FailureClass::ConnectFailed, error))?;
+    let mut request = client.post(&config.url).json(event);
 
     if let Some(ref auth) = config.auth_header {
         request = request.header("Authorization", auth);
@@ -33,27 +45,26 @@ pub async fn send(config: &WebhookConfig, event: &AlertEvent) -> Result<(), Noti
     let response = match request.send().await {
         Ok(response) => response,
         Err(e) => {
-            crate::metrics::record_notification_dispatch(
+            return Err(Undelivered::counted(
                 "webhook",
                 crate::metrics::classify_reqwest_error(&e),
-            );
-            return Err(NotifyError::Webhook(format!("HTTP request failed: {e}")));
+                NotifyError::Webhook(format!("HTTP request failed: {e}")),
+            ));
         }
     };
 
     let status = response.status();
     if !status.is_success() {
-        crate::metrics::record_notification_dispatch(
-            "webhook",
-            crate::metrics::classify_response_status(status),
-        );
+        let class = crate::metrics::classify_response_status(status);
         let body = response
             .text()
             .await
             .unwrap_or_else(|_| "<no body>".to_string());
-        return Err(NotifyError::Webhook(format!(
-            "webhook returned {status}: {body}"
-        )));
+        return Err(Undelivered::counted(
+            "webhook",
+            class,
+            NotifyError::Webhook(format!("webhook returned {status}: {body}")),
+        ));
     }
 
     crate::metrics::record_notification_dispatch("webhook", "ok");
