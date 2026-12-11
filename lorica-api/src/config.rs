@@ -169,7 +169,10 @@ fn check_imported_rows(import: &ImportData) -> Result<(), ApiError> {
             &format!("route {} ({}) ", route.hostname, route.id),
         )?;
     }
-    crate::settings::validate_security_presets(&import.global_settings.custom_security_presets)?;
+    crate::settings::validate_security_presets(
+        &import.global_settings.custom_security_presets,
+        &[],
+    )?;
     crate::settings::validate_syslog_sink(&import.global_settings).map_err(|e| match e {
         ApiError::BadRequest(reason) => ApiError::BadRequest(format!("global_settings: {reason}")),
         other => other,

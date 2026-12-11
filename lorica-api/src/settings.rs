@@ -1306,29 +1306,37 @@ fn apply_string_choice(
 }
 
 /// Assign the custom security header presets when present, each
-/// checked by [`validate_security_presets`].
+/// checked by [`validate_security_presets`] against the stored list
+/// they replace.
 fn apply_security_presets(
     value: Option<Vec<lorica_config::models::SecurityHeaderPreset>>,
     target: &mut Vec<lorica_config::models::SecurityHeaderPreset>,
 ) -> Result<(), ApiError> {
     if let Some(presets) = value {
-        validate_security_presets(&presets)?;
+        validate_security_presets(&presets, target)?;
         *target = presets;
     }
     Ok(())
 }
 
 /// Refuse custom security header presets the proxy could not send.
-/// Each preset's headers answer to the rule a route's headers do: a
-/// name or value the proxy cannot send would be saved, then skipped on
-/// every response without a word. The first refusal names the preset
-/// and the header. Shared by `PUT /settings` and the config import.
+/// Their names answer to the name rules, a name two presets share
+/// included
+/// ([`lorica_config::validation::settings::validate_security_preset_names`]),
+/// except what `stored`, the list the write replaces, already holds: a
+/// list saved before those rules keeps taking an edit of another
+/// preset. The config import passes an empty list. Each preset's
+/// headers answer to the rule a route's headers do: a name or value the
+/// proxy cannot send would be saved, then skipped on every response
+/// without a word. The first refusal names the preset and the header.
+/// Shared by `PUT /settings` and the config import.
 pub(crate) fn validate_security_presets(
     presets: &[lorica_config::models::SecurityHeaderPreset],
+    stored: &[lorica_config::models::SecurityHeaderPreset],
 ) -> Result<(), ApiError> {
+    lorica_config::validation::settings::validate_security_preset_names(presets, stored)
+        .map_err(ApiError::BadRequest)?;
     for preset in presets {
-        lorica_config::validation::settings::validate_security_preset_name(&preset.name)
-            .map_err(ApiError::BadRequest)?;
         crate::routes::crud::validate_http_headers_map(
             &preset.headers,
             &format!("custom_security_presets[{}]", preset.name),

@@ -6084,6 +6084,91 @@ async fn test_a_header_name_with_surrounding_whitespace_is_refused_on_every_writ
     );
 }
 
+/// `PUT /api/v1/settings` carrying `names` as the custom presets, each
+/// with one header: its status and message.
+async fn put_presets(
+    state: &AppState,
+    sessions: &SessionStore,
+    limiter: &RateLimiter,
+    cookie: &str,
+    names: &[&str],
+) -> (StatusCode, String) {
+    let presets: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| serde_json::json!({ "name": name, "headers": { "X-Frame-Options": "DENY" } }))
+        .collect();
+    let response = send(
+        state,
+        sessions,
+        limiter,
+        "PUT",
+        "/api/v1/settings",
+        cookie,
+        Some(serde_json::json!({ "custom_security_presets": presets })),
+    )
+    .await;
+    let status = response.status();
+    let answer = body_json(response).await;
+    let message = answer["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    (status, message)
+}
+
+/// A route names its preset, so two custom presets of one name are
+/// refused naming it, compared as written as the dashboard compares
+/// them; the server used to store the list as sent.
+#[tokio::test]
+async fn two_custom_presets_of_one_name_are_refused_naming_it() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let (status, message) =
+        put_presets(&state, &sessions, &limiter, &admin, &["api", "web", "api"]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+    assert!(
+        message.contains("custom_security_presets[api]"),
+        "{message}"
+    );
+    let (status, message) = put_presets(&state, &sessions, &limiter, &admin, &["api", "API"]).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+}
+
+/// A list saved before the name rules (1.11.2) keeps saving: what it
+/// holds is not refused, a bad name or a twin a write adds is.
+#[tokio::test]
+async fn a_preset_list_saved_before_the_name_rules_keeps_taking_edits() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    {
+        let store = state.store.lock().await;
+        let mut settings = store.get_global_settings().expect("test setup: settings");
+        settings.custom_security_presets = ["my preset", "dup", "dup"]
+            .iter()
+            .map(|name| lorica_config::models::SecurityHeaderPreset {
+                name: (*name).to_string(),
+                headers: std::collections::HashMap::new(),
+            })
+            .collect();
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: a list from before the rules");
+    }
+    let kept = ["my preset", "dup", "dup", "added"];
+    let (status, message) = put_presets(&state, &sessions, &limiter, &admin, &kept).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+    for (added, named) in [("other preset", "other preset"), ("dup", "dup")] {
+        let mut names = kept.to_vec();
+        names.push(added);
+        let (status, message) = put_presets(&state, &sessions, &limiter, &admin, &names).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{added}: {message}");
+        assert!(
+            message.contains(&format!("custom_security_presets[{named}]")),
+            "{message}"
+        );
+    }
+}
+
 // ---- Settings Validation Error Tests ----
 
 #[tokio::test]

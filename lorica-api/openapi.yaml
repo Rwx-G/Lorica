@@ -13775,9 +13775,15 @@ components:
           maxLength: 64
           pattern: "^[A-Za-z0-9_-]+$"
           description: >-
-            What a route names the preset by. A custom preset's name
-            breaking this shape is refused (400) by `PUT /api/v1/settings`
-            and by the import.
+            What a route names the preset by, used by one custom preset
+            only (compared as written, case included). A custom preset's
+            name breaking this shape, or one another custom preset of the
+            same document already uses, is refused (400) by
+            `PUT /api/v1/settings` and by the import. A name or a twin
+            the stored list already holds (saved before 1.11.2) is not
+            refused on `PUT /api/v1/settings`, so a list from before the
+            rule keeps taking edits; the import refuses it whatever the
+            node stores.
         headers:
           type: object
           additionalProperties:

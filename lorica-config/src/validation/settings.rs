@@ -597,6 +597,78 @@ pub fn validate_security_preset_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Every refusal of the custom security header preset names a write
+/// sets, in list order: a name breaking [`validate_security_preset_name`],
+/// and a name two presets share (compared as written, case included,
+/// which is how a route's `security_headers` finds its preset).
+///
+/// `stored` is the list the write replaces. A name it holds is not
+/// refused for its shape, and a name it holds `n` times may still be
+/// sent `n` times: a list saved before these rules (1.11.2) keeps taking
+/// an edit of another preset, and loses a twin only when the operator
+/// renames or removes it. A write with nothing stored behind it, a file
+/// import, passes an empty list.
+pub fn security_preset_name_refusals(
+    presets: &[crate::models::SecurityHeaderPreset],
+    stored: &[crate::models::SecurityHeaderPreset],
+) -> Vec<String> {
+    let count = |list: &[crate::models::SecurityHeaderPreset], name: &str| {
+        list.iter().filter(|preset| preset.name == name).count()
+    };
+    let mut refusals = Vec::new();
+    let mut reported_twins = std::collections::HashSet::new();
+    for preset in presets {
+        let name = preset.name.as_str();
+        let kept = count(stored, name);
+        if kept == 0 {
+            if let Err(reason) = validate_security_preset_name(name) {
+                refusals.push(reason);
+                continue;
+            }
+        }
+        let sent = count(presets, name);
+        if sent > 1 && sent > kept && reported_twins.insert(name) {
+            refusals.push(format!(
+                "custom_security_presets[{name}]: {sent} presets are named {name}; a route \
+                 names its preset, so a name may be used once"
+            ));
+        }
+    }
+    refusals
+}
+
+/// Refuse custom security header preset names a write sets, with the
+/// first of [`security_preset_name_refusals`].
+///
+/// # Errors
+///
+/// The first rule broken, naming the preset.
+///
+/// # Examples
+///
+/// ```
+/// use lorica_config::models::SecurityHeaderPreset;
+/// use lorica_config::validation::settings::validate_security_preset_names;
+/// let preset = |name: &str| SecurityHeaderPreset {
+///     name: name.to_string(),
+///     headers: Default::default(),
+/// };
+/// assert!(validate_security_preset_names(&[preset("a"), preset("b")], &[]).is_ok());
+/// assert!(validate_security_preset_names(&[preset("a"), preset("a")], &[]).is_err());
+/// ```
+pub fn validate_security_preset_names(
+    presets: &[crate::models::SecurityHeaderPreset],
+    stored: &[crate::models::SecurityHeaderPreset],
+) -> Result<(), String> {
+    match security_preset_name_refusals(presets, stored)
+        .into_iter()
+        .next()
+    {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 /// Refuse an `otlp_sampling_ratio` outside `0.0..=1.0`, NaN and the
 /// infinities included.
 ///
@@ -730,9 +802,7 @@ pub fn validate_settings(settings: &GlobalSettings) -> Result<(), String> {
     }
     validate_otlp_service_name(&settings.otlp_service_name)?;
     validate_otlp_sampling_ratio(settings.otlp_sampling_ratio)?;
-    for preset in &settings.custom_security_presets {
-        validate_security_preset_name(&preset.name)?;
-    }
+    validate_security_preset_names(&settings.custom_security_presets, &[])?;
     // An empty source is stored as no source, the built-in feed, which
     // is what the API makes of one too.
     if let Some(source) = settings
@@ -811,6 +881,67 @@ mod tests {
             let reason = validate_settings(&with_preset(refused)).expect_err(refused);
             assert!(reason.starts_with("custom_security_presets"), "{reason}");
         }
+    }
+
+    fn presets(names: &[&str]) -> Vec<crate::models::SecurityHeaderPreset> {
+        names
+            .iter()
+            .map(|name| crate::models::SecurityHeaderPreset {
+                name: (*name).to_string(),
+                headers: std::collections::HashMap::new(),
+            })
+            .collect()
+    }
+
+    /// Two presets of one name are one too many, a route naming its
+    /// preset by it; the dashboard compares names as written, and so
+    /// does this.
+    #[test]
+    fn a_name_two_presets_share_is_refused_naming_it() {
+        let reason = validate_security_preset_names(&presets(&["api", "web", "api"]), &[])
+            .expect_err("a twin");
+        assert!(
+            reason.starts_with("custom_security_presets[api]"),
+            "{reason}"
+        );
+        assert_eq!(
+            validate_security_preset_names(&presets(&["api", "API"]), &[]),
+            Ok(())
+        );
+        let twins = GlobalSettings {
+            custom_security_presets: presets(&["api", "api"]),
+            ..GlobalSettings::default()
+        };
+        assert!(validate_settings(&twins).is_err(), "the import's check");
+    }
+
+    /// A list saved before the rules keeps saving: what it already holds
+    /// is not refused, what a write adds is.
+    #[test]
+    fn a_stored_name_or_twin_is_not_refused_and_a_new_one_is() {
+        let stored = presets(&["my preset", "dup", "dup"]);
+        let kept = presets(&["my preset", "dup", "dup", "added"]);
+        assert_eq!(validate_security_preset_names(&kept, &stored), Ok(()));
+        for refused in [
+            presets(&["my preset", "dup", "dup", "other preset"]),
+            presets(&["my preset", "dup", "dup", "dup"]),
+            presets(&["my preset", "dup", "dup", "x", "x"]),
+        ] {
+            assert!(
+                validate_security_preset_names(&refused, &stored).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// Every refusal is listed, a twin once, so a replica apply can log
+    /// each preset it keeps.
+    #[test]
+    fn every_refusal_is_listed_and_a_twin_once() {
+        let refusals = security_preset_name_refusals(&presets(&["a b", "x", "x", "x"]), &[]);
+        assert_eq!(refusals.len(), 2, "{refusals:?}");
+        assert!(refusals[0].starts_with("custom_security_presets[a b]"));
+        assert!(refusals[1].starts_with("custom_security_presets[x]: 3 presets"));
     }
 
     #[test]
