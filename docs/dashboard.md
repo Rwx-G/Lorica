@@ -10,7 +10,7 @@ The dashboard ships inside the binary and is served on the management port (defa
 
 <p align="center">
   <img src="screenshots/overview.png" alt="Overview Dashboard" width="100%">
-  <br><em>Overview cockpit with system health, routes, security, and performance at a glance</em>
+  <br><em>Overview with the Needs attention block, then traffic, routes, streams and backends, certificates, and security at a glance</em>
 </p>
 
 <p align="center">
@@ -24,8 +24,8 @@ The dashboard ships inside the binary and is served on the management port (defa
 </p>
 
 <p align="center">
-  <img src="screenshots/security.png" alt="Security - WAF Rules" width="100%">
-  <br><em>WAF rules with per-rule toggle, covering SQLi, XSS, SSRF, Log4Shell, XXE, and more</em>
+  <img src="screenshots/security.png" alt="Security - WAF Events" width="100%">
+  <br><em>WAF counters by category and the event table, with the rules, blocklist, bans, and audit log one tab away</em>
 </p>
 
 <p align="center">
