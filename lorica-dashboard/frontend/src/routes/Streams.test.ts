@@ -108,6 +108,24 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     expect(screen.getByText('0.0.0.0:5432')).toBeInTheDocument();
   });
 
+  it('sorts by name, and reverses on a second click', async () => {
+    render(Streams);
+    await screen.findByText('[::]:53');
+    const order = () => screen.getAllByRole('button', { name: /^Edit / }).map((b) => b.getAttribute('aria-label'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Stream' }));
+    expect(order()).toEqual(['Edit dns', 'Edit pg']);
+    await fireEvent.click(screen.getByRole('button', { name: /^Stream/ }));
+    expect(order()).toEqual(['Edit pg', 'Edit dns']);
+  });
+
+  it('dims a disabled stream', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...PG, enabled: false }, DNS] } });
+    render(Streams);
+    await screen.findByText('[::]:53');
+    expect(rowOf('pg')).toHaveClass('row-disabled');
+    expect(rowOf('dns')).not.toHaveClass('row-disabled');
+  });
+
   it('links each stream to its log table and its SLA', async () => {
     render(Streams);
     await screen.findByText('[::]:53');

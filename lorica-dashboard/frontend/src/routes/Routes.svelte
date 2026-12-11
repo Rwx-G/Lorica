@@ -11,6 +11,7 @@
   import RouteDrawer from '../components/RouteDrawer.svelte';
   import NginxImportWizard from '../components/NginxImportWizard.svelte';
   import AutomationBadge from '../components/AutomationBadge.svelte';
+  import GroupPill from '../components/GroupPill.svelte';
   import { managedEditHint } from '../lib/managed-by';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
@@ -184,20 +185,6 @@
     return c ? c.domain : id.slice(0, 8);
   }
 
-  /**
-   * FNV-1a 32-bit hash of the group name mapped to an HSL hue so each
-   * group gets a stable, visually distinct pill color without the
-   * operator picking colors. Deterministic: same input -> same hue.
-   */
-  function groupHue(name: string): number {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < name.length; i++) {
-      hash = (hash ^ name.charCodeAt(i)) >>> 0;
-      hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-    return hash % 360;
-  }
-
   function resolveHealthStatus(route: RouteResponse): 'healthy' | 'degraded' | 'down' | 'unknown' {
     if (route.backends.length === 0) return 'unknown';
     const statuses = route.backends.map((bid) => {
@@ -305,14 +292,14 @@
         </thead>
         <tbody>
           {#each filteredRoutes as route (route.id)}
-            <tr class:row-maintenance={route.maintenance_mode}>
+            <tr class:row-maintenance={route.maintenance_mode} class:row-disabled={!route.enabled}>
               <td class="hostname">
                 {route.hostname}
                 {#if route.hostname_aliases.length > 0}
                   <span class="alias-badge" title={route.hostname_aliases.join(', ')}>+{route.hostname_aliases.length}</span>
                 {/if}
                 {#if route.group_name}
-                  <span class="group-pill" style="--pill-hue: {groupHue(route.group_name)}" title="Group: {route.group_name}">{route.group_name}</span>
+                  <GroupPill name={route.group_name} />
                 {/if}
                 {#if route.maintenance_mode}
                   <span class="maintenance-badge" title="Route is in maintenance: all requests return 503">MAINT</span>
@@ -345,7 +332,7 @@
               </td>
               <td><StatusBadge status={resolveHealthStatus(route)} /></td>
               <td>
-                <span class="enabled-indicator" class:on={route.enabled} class:off={!route.enabled}>
+                <span class="enabled-indicator" class:on={route.enabled}>
                   {route.enabled ? 'Yes' : 'No'}
                 </span>
               </td>
@@ -455,19 +442,6 @@
     cursor: help;
   }
 
-  .group-pill {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    margin-left: var(--space-2);
-    border-radius: var(--radius-full, 9999px);
-    background: hsl(var(--pill-hue) 55% 35% / 0.18);
-    color: hsl(var(--pill-hue) 60% 45%);
-    border: 1px solid hsl(var(--pill-hue) 55% 35% / 0.35);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: help;
-  }
-
   .backend-count {
     color: var(--color-text);
   }
@@ -497,14 +471,6 @@
   }
 
   .waf-off {
-    color: var(--color-text-muted);
-  }
-
-  .enabled-indicator.on {
-    color: var(--color-green);
-  }
-
-  .enabled-indicator.off {
     color: var(--color-text-muted);
   }
 

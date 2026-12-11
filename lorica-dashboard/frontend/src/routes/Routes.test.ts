@@ -203,3 +203,22 @@ describe('Routes page sort', () => {
     expect(order()).toEqual(['Edit gamma.example.com/', 'Edit beta.example.com/', 'Edit Alpha.example.com/']);
   });
 });
+
+describe('Routes page rows', () => {
+  it('dims a disabled route and colours its group', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue({
+      data: {
+        routes: [
+          route({ id: 'r-on', hostname: 'on.example.com', group_name: 'infra' }),
+          route({ id: 'r-off', hostname: 'off.example.com', enabled: false }),
+        ],
+      },
+    });
+    render(Routes);
+    const off = (await screen.findByText('off.example.com')).closest('tr') as HTMLElement;
+    const on = screen.getByText('on.example.com').closest('tr') as HTMLElement;
+    expect(off).toHaveClass('row-disabled');
+    expect(on).not.toHaveClass('row-disabled');
+    expect(screen.getByTitle('Group: infra')).toHaveTextContent('infra');
+  });
+});

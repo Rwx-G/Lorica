@@ -29,6 +29,8 @@
   import { showToast } from '../lib/toast';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
+  import GroupPill from '../components/GroupPill.svelte';
+  import { sortedByKey, type SortKey } from '../lib/sort';
 
   /** As on the System page: the live counters move every 5 s. */
   const REFRESH_MS = 5000;
@@ -189,16 +191,6 @@
       : 'Enable';
   }
 
-  /** Same pill colour as Routes for the same group name. */
-  function groupHue(name: string): number {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < name.length; i++) {
-      hash = (hash ^ name.charCodeAt(i)) >>> 0;
-      hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-    return hash % 360;
-  }
-
   function endpointOf(s: StreamReadResponse): string {
     return streamEndpoint(s.listen_address, s.port_first, s.port_last);
   }
@@ -208,11 +200,15 @@
     return unit === 'bytes' ? `${formatBytes(value)}/s` : `${value.toFixed(1)}/s`;
   }
 
-  const SORT_KEYS: Record<string, (s: StreamReadResponse) => string | number> = {
+  /** What each sortable column orders the streams by. */
+  const SORT_KEYS: Partial<Record<string, (s: StreamReadResponse) => SortKey>> = {
     name: (s) => s.name,
     protocol: (s) => s.protocol,
     endpoint: (s) => endpointOf(s),
-    backends: (s) => streamBackendCounts(s).primaries + streamBackendCounts(s).backups,
+    backends: (s) => {
+      const counts = streamBackendCounts(s);
+      return counts.primaries + counts.backups;
+    },
     bind: (s) => bindSummary(statuses[s.id] ?? null)?.state ?? '',
     traffic: (s) => statuses[s.id]?.counters?.active ?? -1,
     enabled: (s) => (s.enabled ? 1 : 0),
@@ -246,16 +242,8 @@
     }
     if (groupFilter === '_none') result = result.filter((s) => !s.group_name);
     else if (groupFilter) result = result.filter((s) => s.group_name === groupFilter);
-    const key = SORT_KEYS[sortColumn];
-    if (key) {
-      result = [...result].sort((a, b) => {
-        const va = key(a);
-        const vb = key(b);
-        if (va < vb) return sortDirection === 'asc' ? -1 : 1;
-        if (va > vb) return sortDirection === 'asc' ? 1 : -1;
-        return 0;
-      });
-    }
+    const keyOf = SORT_KEYS[sortColumn];
+    if (keyOf) result = sortedByKey(result, keyOf, sortDirection);
     return result;
   });
 
@@ -347,7 +335,7 @@
               <td class="name">
                 {stream.name}
                 {#if stream.group_name}
-                  <span class="group-pill" style="--pill-hue: {groupHue(stream.group_name)}" title="Group: {stream.group_name}">{stream.group_name}</span>
+                  <GroupPill name={stream.group_name} />
                 {/if}
                 <div class="badges">
                   {#each streamBadges(stream, status) as b (b.kind)}
@@ -474,21 +462,7 @@
   .name { font-weight: 600; color: var(--color-text-heading); }
   .badges { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); font-weight: 400; }
   .badges .badge { cursor: help; font-size: var(--text-xs); }
-  .group-pill {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    margin-left: var(--space-2);
-    border-radius: var(--radius-full, 9999px);
-    background: hsl(var(--pill-hue) 55% 35% / 0.18);
-    color: hsl(var(--pill-hue) 60% 45%);
-    border: 1px solid hsl(var(--pill-hue) 55% 35% / 0.35);
-    font-size: var(--text-xs);
-    font-weight: 600;
-  }
   .failure { font-size: var(--text-xs); color: var(--color-red-text); margin-top: var(--space-1); cursor: help; }
   .traffic { font-size: var(--text-sm); white-space: nowrap; }
   .outcomes span { cursor: help; }
-  .enabled-indicator { color: var(--color-text-muted); }
-  .enabled-indicator.on { color: var(--color-green); }
-  tr.row-disabled td { opacity: 0.7; }
 </style>

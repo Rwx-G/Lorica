@@ -444,6 +444,20 @@ tbody tr:hover td {
   background: var(--color-bg-hover);
 }
 
+/* A list row whose item is configured but switched off. */
+tr.row-disabled td {
+  opacity: 0.7;
+}
+
+/* A list's Enabled column: green when on, muted when off. */
+.enabled-indicator {
+  color: var(--color-text-muted);
+}
+
+.enabled-indicator.on {
+  color: var(--color-green);
+}
+
 .mono {
   font-family: var(--mono);
   font-size: var(--text-base);
