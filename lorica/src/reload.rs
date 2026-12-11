@@ -353,7 +353,7 @@ fn blocklist_source_to_fetch(
         if *current == source {
             return false;
         }
-        list_moved = current.url != source.url || current.protected != source.protected;
+        list_moved = current.origin() != source.origin();
         *current = source.clone();
         true
     });

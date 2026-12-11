@@ -52,10 +52,10 @@ pub fn share_with_workers(
     let (publish, follow) =
         tokio::sync::watch::channel(Arc::new(SharedBlocklist { chunks: Vec::new() }));
     let list_ids = AtomicU64::new(0);
-    blocklist.observe_loads(move |addresses| {
+    blocklist.observe_loads(move |list| {
         let list_id = list_ids.fetch_add(1, Ordering::Relaxed);
         publish.send_replace(Arc::new(SharedBlocklist {
-            chunks: lorica_command::blocklist::chunks(list_id, addresses),
+            chunks: lorica_command::blocklist::chunks(list_id, list.addresses),
         }));
     });
     follow

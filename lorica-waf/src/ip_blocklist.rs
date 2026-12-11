@@ -76,33 +76,98 @@ fn listed_addresses(text: &str) -> impl Iterator<Item = IpAddr> + '_ {
 pub enum LoadOutcome {
     /// The list is in place; it holds this many addresses.
     Loaded(usize),
-    /// The blocklist was turned on or off, or its source moved, while
+    /// The blocklist was turned on or off, or its origin moved, while
     /// the list was being fetched: the list in place stays, and the
     /// load that the change started is the one that counts.
     Superseded,
 }
 
-/// A load in flight: what it fetches from, and the state of the
-/// blocklist when it started. Handed back to [`IpBlocklist::install`]
-/// and [`IpBlocklist::record_failure`], which refuse it once the
-/// blocklist has moved on.
+/// Where a fetched list comes from and what its loader left out of it:
+/// the URL fetched, and the networks no listed address inside of which
+/// is kept (the node's trusted proxies and PROXY protocol peers).
+///
+/// A list is installed only under the origin it was fetched for. Both
+/// halves count: a list fetched before the operator declared the load
+/// balancer trusted still holds the load balancer's address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListOrigin {
+    url: String,
+    protected: Vec<String>,
+}
+
+impl ListOrigin {
+    /// The origin of a list fetched from `url` with the addresses inside
+    /// `protected` left out. The networks are compared as a set, in their
+    /// text form: give them canonical (`192.0.2.0/24`, not
+    /// `192.0.2.7/24`).
+    pub fn new<N: ToString>(url: &str, protected: impl IntoIterator<Item = N>) -> Self {
+        let mut protected: Vec<String> = protected.into_iter().map(|net| net.to_string()).collect();
+        protected.sort_unstable();
+        protected.dedup();
+        Self {
+            url: url.to_string(),
+            protected,
+        }
+    }
+
+    /// The URL fetched.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The networks left out, sorted.
+    pub fn protected(&self) -> &[String] {
+        &self.protected
+    }
+}
+
+/// A load in flight: what it fetches, and the state of the blocklist
+/// when it started. Handed back to [`IpBlocklist::install`] and
+/// [`IpBlocklist::record_failure`], which refuse it once the blocklist
+/// has moved on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadTicket {
     generation: u64,
-    source: String,
+    origin: ListOrigin,
 }
 
 /// What a fetch result must still match to be installed: bumped by a
-/// toggle and by a change of source.
+/// toggle and by a change of origin.
 #[derive(Debug, Default)]
 struct Fence {
     generation: u64,
-    source: Option<String>,
+    origin: Option<ListOrigin>,
+}
+
+/// The list in place, as the observers of installs see it
+/// ([`IpBlocklist::observe_loads`]).
+#[derive(Debug, Clone, Copy)]
+pub struct InstalledList<'a> {
+    /// The addresses enforced.
+    pub addresses: &'a HashSet<IpAddr>,
+    /// What the list was fetched for; `None` for a list not fetched by
+    /// this process (a worker's copy from its supervisor) and before the
+    /// first load.
+    pub origin: Option<&'a ListOrigin>,
+    /// When the list was loaded, `None` before the first load
+    /// ([`IpBlocklist::loaded_at`]).
+    pub loaded_at: Option<DateTime<Utc>>,
+    /// How many listed addresses the loader left out
+    /// ([`IpBlocklist::excluded_count`]).
+    pub excluded: usize,
 }
 
 /// Called with the new list on every install, under the list's write
 /// lock, so two installs reach it in the order they were made.
-type InstallObserver = Box<dyn Fn(&HashSet<IpAddr>) + Send + Sync>;
+type InstallObserver = Box<dyn Fn(&InstalledList<'_>) + Send + Sync>;
+
+/// The list in place and what describes it, changed together.
+#[derive(Debug, Default)]
+struct Installed {
+    origin: Option<ListOrigin>,
+    loaded_at: Option<DateTime<Utc>>,
+    excluded: usize,
+}
 
 /// Thread-safe IP blocklist with O(1) lookup.
 ///
@@ -116,9 +181,8 @@ pub struct IpBlocklist {
     enabled: RwLock<bool>,
     fence: Mutex<Fence>,
     last_failure: RwLock<Option<LoadFailure>>,
-    loaded_at: RwLock<Option<DateTime<Utc>>>,
-    excluded: RwLock<usize>,
-    observer: RwLock<Option<InstallObserver>>,
+    installed: RwLock<Installed>,
+    observers: RwLock<Vec<InstallObserver>>,
 }
 
 impl IpBlocklist {
@@ -129,9 +193,8 @@ impl IpBlocklist {
             enabled: RwLock::new(false),
             fence: Mutex::new(Fence::default()),
             last_failure: RwLock::new(None),
-            loaded_at: RwLock::new(None),
-            excluded: RwLock::new(0),
-            observer: RwLock::new(None),
+            installed: RwLock::new(Installed::default()),
+            observers: RwLock::new(Vec::new()),
         }
     }
 
@@ -169,28 +232,29 @@ impl IpBlocklist {
     /// from its supervisor. A fetch goes through [`Self::begin_load`]
     /// and [`Self::install`].
     pub fn load_addresses(&self, set: HashSet<IpAddr>) -> usize {
-        self.replace(set, 0)
+        self.replace(set, 0, None, Utc::now())
     }
 
-    /// Start a load from `source`: the ticket [`Self::install`] and
+    /// Start a load for `origin`: the ticket [`Self::install`] and
     /// [`Self::record_failure`] check the outcome against.
-    pub fn begin_load(&self, source: &str) -> LoadTicket {
+    pub fn begin_load(&self, origin: &ListOrigin) -> LoadTicket {
         LoadTicket {
             generation: self.fence.lock().generation,
-            source: source.to_string(),
+            origin: origin.clone(),
         }
     }
 
     /// Install `set`, fetched under `ticket`, unless the blocklist was
-    /// toggled or its source moved since the ticket was taken, or the
-    /// ticket names another source than the current one. `excluded` is
+    /// toggled or its origin moved since the ticket was taken, or the
+    /// ticket names another origin than the current one. `excluded` is
     /// how many addresses the source listed that the loader left out
     /// ([`Self::excluded_count`]).
     ///
     /// Without this check a fetch that started before an operator turned
-    /// the blocklist off turned it back on when it landed, and one from
-    /// a source the operator had just replaced overwrote the new
-    /// source's list for a whole interval.
+    /// the blocklist off turned it back on when it landed, one from a
+    /// source the operator had just replaced overwrote the new source's
+    /// list for a whole interval, and one that started before the
+    /// operator declared a proxy trusted installed a list that blocks it.
     pub fn install(
         &self,
         ticket: &LoadTicket,
@@ -201,7 +265,26 @@ impl IpBlocklist {
         if !Self::still_current(&fence, ticket) {
             return LoadOutcome::Superseded;
         }
-        LoadOutcome::Loaded(self.replace(set, excluded))
+        LoadOutcome::Loaded(self.replace(set, excluded, Some(ticket.origin.clone()), Utc::now()))
+    }
+
+    /// Install a list loaded at `loaded_at` and kept since (a node's
+    /// last list, read back at start), under the same check as
+    /// [`Self::install`], and only while no list was loaded: anything a
+    /// fetch brings is newer. The list keeps its load time, so its age
+    /// is what the status reports.
+    pub fn install_saved(
+        &self,
+        ticket: &LoadTicket,
+        set: HashSet<IpAddr>,
+        excluded: usize,
+        loaded_at: DateTime<Utc>,
+    ) -> LoadOutcome {
+        let fence = self.fence.lock();
+        if !Self::still_current(&fence, ticket) || self.loaded_at().is_some() {
+            return LoadOutcome::Superseded;
+        }
+        LoadOutcome::Loaded(self.replace(set, excluded, Some(ticket.origin.clone()), loaded_at))
     }
 
     /// Record that the load under `ticket` failed, unless the blocklist
@@ -221,38 +304,62 @@ impl IpBlocklist {
     fn still_current(fence: &Fence, ticket: &LoadTicket) -> bool {
         fence.generation == ticket.generation
             && fence
-                .source
-                .as_deref()
-                .is_none_or(|source| source == ticket.source)
+                .origin
+                .as_ref()
+                .is_none_or(|origin| *origin == ticket.origin)
     }
 
-    fn replace(&self, set: HashSet<IpAddr>, excluded: usize) -> usize {
+    fn replace(
+        &self,
+        set: HashSet<IpAddr>,
+        excluded: usize,
+        origin: Option<ListOrigin>,
+        loaded_at: DateTime<Utc>,
+    ) -> usize {
         let count = set.len();
         {
             let mut ips = self.ips.write();
             *ips = set;
-            if let Some(observer) = self.observer.read().as_ref() {
-                observer(&ips);
+            let mut installed = self.installed.write();
+            *installed = Installed {
+                origin,
+                loaded_at: Some(loaded_at),
+                excluded,
+            };
+            let list = Self::described(&ips, &installed);
+            for observer in self.observers.read().iter() {
+                observer(&list);
             }
         }
         *self.last_failure.write() = None;
-        *self.loaded_at.write() = Some(Utc::now());
-        *self.excluded.write() = excluded;
         info!(count = count, excluded, "IP blocklist loaded");
         count
+    }
+
+    fn described<'a>(ips: &'a HashSet<IpAddr>, installed: &'a Installed) -> InstalledList<'a> {
+        InstalledList {
+            addresses: ips,
+            origin: installed.origin.as_ref(),
+            loaded_at: installed.loaded_at,
+            excluded: installed.excluded,
+        }
     }
 
     /// Have `observer` called with the list on every load from now on,
     /// and once now with the list in place.
     ///
     /// For a supervisor, which hands the list it enforces to its
-    /// workers. The observer runs under the list's write lock, so it
+    /// workers, and for the process that keeps the node's list across
+    /// restarts. The observer runs under the list's write lock, so it
     /// sees loads in the order they were made and must not call back
     /// into this blocklist.
-    pub fn observe_loads(&self, observer: impl Fn(&HashSet<IpAddr>) + Send + Sync + 'static) {
+    pub fn observe_loads(&self, observer: impl Fn(&InstalledList<'_>) + Send + Sync + 'static) {
         let ips = self.ips.write();
-        observer(&ips);
-        *self.observer.write() = Some(Box::new(observer));
+        {
+            let installed = self.installed.read();
+            observer(&Self::described(&ips, &installed));
+        }
+        self.observers.write().push(Box::new(observer));
     }
 
     /// Why the last load attempt failed, or `None` when the last attempt
@@ -265,14 +372,14 @@ impl IpBlocklist {
     /// refresh that fails leaves it where it was, so its age is the age
     /// of the list being enforced.
     pub fn loaded_at(&self) -> Option<DateTime<Utc>> {
-        *self.loaded_at.read()
+        self.installed.read().loaded_at
     }
 
     /// How many addresses the source of the list in place listed that
     /// its loader left out, because blocking them would cut the node
     /// off from itself or from what is in front of it.
     pub fn excluded_count(&self) -> usize {
-        *self.excluded.read()
+        self.installed.read().excluded
     }
 
     /// Enable or disable the blocklist. A change of state supersedes the
@@ -287,13 +394,14 @@ impl IpBlocklist {
         }
     }
 
-    /// Record the source the list is fetched from. A different source
-    /// than the one recorded supersedes the loads in flight, and a load
-    /// from any other source is refused from then on.
-    pub fn set_source(&self, source: &str) {
+    /// Record the origin the list is fetched for: its URL and the
+    /// networks left out of it. A different origin than the one recorded
+    /// supersedes the loads in flight, and a load for any other origin
+    /// is refused from then on.
+    pub fn set_source(&self, origin: &ListOrigin) {
         let mut fence = self.fence.lock();
-        if fence.source.as_deref() != Some(source) {
-            fence.source = Some(source.to_string());
+        if fence.origin.as_ref() != Some(origin) {
+            fence.origin = Some(origin.clone());
             fence.generation += 1;
         }
     }
@@ -317,9 +425,9 @@ impl IpBlocklist {
     /// [`Self::loaded_at`] goes back to `None`.
     pub fn clear(&self) {
         self.set_enabled(false);
-        self.ips.write().clear();
-        *self.loaded_at.write() = None;
-        *self.excluded.write() = 0;
+        let mut ips = self.ips.write();
+        ips.clear();
+        *self.installed.write() = Installed::default();
     }
 }
 
@@ -335,6 +443,11 @@ mod tests {
 
     const FEED: &str = "https://feed.example.com/v4.txt";
     const MIRROR: &str = "https://mirror.example.com/v4.txt";
+
+    /// The origin of a list fetched from `url`, nothing protected.
+    fn origin(url: &str) -> ListOrigin {
+        ListOrigin::new(url, Vec::<String>::new())
+    }
 
     const SAMPLE_LIST: &str = "\
 1.0.164.165
@@ -404,7 +517,7 @@ invalid-line
             class: "too_large",
             message: "the blocklist source is larger than the cap".into(),
         };
-        assert!(bl.record_failure(&bl.begin_load(FEED), failure.clone()));
+        assert!(bl.record_failure(&bl.begin_load(&origin(FEED)), failure.clone()));
         assert_eq!(bl.last_load_failure(), Some(failure));
         assert_eq!(bl.len(), 5, "the list in place stays");
         assert!(bl.is_blocked_str("10.0.0.1"));
@@ -601,8 +714,8 @@ invalid-line
     #[test]
     fn a_fetch_that_started_before_a_toggle_is_not_installed() {
         let bl = enabled_with("192.0.2.1\n");
-        bl.set_source(FEED);
-        let in_flight = bl.begin_load(FEED);
+        bl.set_source(&origin(FEED));
+        let in_flight = bl.begin_load(&origin(FEED));
         bl.set_enabled(false);
         assert_eq!(
             bl.install(&in_flight, parse_addresses("192.0.2.2\n"), 0),
@@ -625,7 +738,7 @@ invalid-line
         assert!(!bl.record_failure(&in_flight, failure));
         assert_eq!(bl.last_load_failure(), None);
 
-        let fresh = bl.begin_load(FEED);
+        let fresh = bl.begin_load(&origin(FEED));
         assert_eq!(
             bl.install(&fresh, parse_addresses("192.0.2.3\n"), 0),
             LoadOutcome::Loaded(1)
@@ -639,10 +752,10 @@ invalid-line
     fn re_applying_the_same_state_keeps_the_fetch_in_flight() {
         let bl = IpBlocklist::new();
         bl.set_enabled(true);
-        bl.set_source(FEED);
-        let in_flight = bl.begin_load(FEED);
+        bl.set_source(&origin(FEED));
+        let in_flight = bl.begin_load(&origin(FEED));
         bl.set_enabled(true);
-        bl.set_source(FEED);
+        bl.set_source(&origin(FEED));
         assert_eq!(
             bl.install(&in_flight, parse_addresses("192.0.2.1\n"), 0),
             LoadOutcome::Loaded(1)
@@ -655,10 +768,10 @@ invalid-line
     #[test]
     fn a_list_from_a_source_that_is_no_longer_current_is_not_installed() {
         let bl = enabled_with("192.0.2.1\n");
-        bl.set_source(FEED);
-        let old = bl.begin_load(FEED);
-        bl.set_source(MIRROR);
-        let new = bl.begin_load(MIRROR);
+        bl.set_source(&origin(FEED));
+        let old = bl.begin_load(&origin(FEED));
+        bl.set_source(&origin(MIRROR));
+        let new = bl.begin_load(&origin(MIRROR));
         assert_eq!(
             bl.install(&new, parse_addresses("198.51.100.1\n"), 0),
             LoadOutcome::Loaded(1)
@@ -669,7 +782,11 @@ invalid-line
         );
         assert!(bl.is_blocked_str("198.51.100.1"));
         assert_eq!(
-            bl.install(&bl.begin_load(FEED), parse_addresses("192.0.2.9\n"), 0),
+            bl.install(
+                &bl.begin_load(&origin(FEED)),
+                parse_addresses("192.0.2.9\n"),
+                0
+            ),
             LoadOutcome::Superseded,
             "a ticket for another source than the current one"
         );
@@ -687,10 +804,10 @@ invalid-line
         let bl = enabled_with("192.0.2.1\n");
         let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let observed = std::sync::Arc::clone(&seen);
-        bl.observe_loads(move |set| observed.lock().push(set.len()));
+        bl.observe_loads(move |list| observed.lock().push(list.addresses.len()));
         assert_eq!(*seen.lock(), vec![1], "the list in place, at once");
         bl.install(
-            &bl.begin_load(FEED),
+            &bl.begin_load(&origin(FEED)),
             parse_addresses("192.0.2.1\n192.0.2.2\n"),
             3,
         );
@@ -698,5 +815,110 @@ invalid-line
         bl.load_from_text("192.0.2.5\n");
         assert_eq!(bl.excluded_count(), 0);
         assert_eq!(*seen.lock(), vec![1, 2, 1]);
+    }
+
+    /// A fetch that started before the operator declared a proxy trusted
+    /// lands after it: its list may hold the proxy, so it is not
+    /// installed, though the URL did not move (finding V1-2).
+    #[test]
+    fn a_fetch_that_started_before_a_change_of_protected_networks_is_not_installed() {
+        let bl = enabled_with("192.0.2.1\n");
+        let before = ListOrigin::new(FEED, Vec::<String>::new());
+        bl.set_source(&before);
+        let in_flight = bl.begin_load(&before);
+        let after = ListOrigin::new(FEED, ["203.0.113.0/24"]);
+        bl.set_source(&after);
+        assert_eq!(
+            bl.install(&in_flight, parse_addresses("203.0.113.5\n"), 0),
+            LoadOutcome::Superseded
+        );
+        assert!(
+            !bl.is_blocked_str("203.0.113.5"),
+            "the load balancer stays reachable"
+        );
+        assert_eq!(
+            bl.install(&bl.begin_load(&after), parse_addresses("192.0.2.9\n"), 0),
+            LoadOutcome::Loaded(1)
+        );
+    }
+
+    #[test]
+    fn an_origin_compares_its_networks_as_a_set() {
+        assert_eq!(
+            ListOrigin::new(
+                FEED,
+                ["198.51.100.0/24", "203.0.113.0/24", "203.0.113.0/24"]
+            ),
+            ListOrigin::new(FEED, ["203.0.113.0/24", "198.51.100.0/24"])
+        );
+        assert_ne!(
+            ListOrigin::new(FEED, ["203.0.113.0/24"]),
+            ListOrigin::new(MIRROR, ["203.0.113.0/24"])
+        );
+    }
+
+    /// A list kept from before a restart goes in with its own load time,
+    /// for its origin only, and never over a list a fetch already
+    /// installed.
+    #[test]
+    fn a_saved_list_installs_with_its_age_only_before_any_load() {
+        let bl = IpBlocklist::new();
+        bl.set_enabled(true);
+        bl.set_source(&origin(FEED));
+        let saved_at = Utc::now() - chrono::Duration::hours(3);
+        assert_eq!(
+            bl.install_saved(
+                &bl.begin_load(&origin(MIRROR)),
+                parse_addresses("192.0.2.1\n"),
+                0,
+                saved_at
+            ),
+            LoadOutcome::Superseded,
+            "saved for another origin"
+        );
+        assert_eq!(
+            bl.install_saved(
+                &bl.begin_load(&origin(FEED)),
+                parse_addresses("192.0.2.1\n"),
+                2,
+                saved_at
+            ),
+            LoadOutcome::Loaded(1)
+        );
+        assert_eq!(bl.loaded_at(), Some(saved_at));
+        assert_eq!(bl.excluded_count(), 2);
+        assert_eq!(
+            bl.install_saved(
+                &bl.begin_load(&origin(FEED)),
+                parse_addresses("192.0.2.2\n"),
+                0,
+                saved_at
+            ),
+            LoadOutcome::Superseded,
+            "a list is in place"
+        );
+    }
+
+    #[test]
+    fn an_observer_sees_the_origin_and_the_age_of_each_list() {
+        let bl = IpBlocklist::new();
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let observed = std::sync::Arc::clone(&seen);
+        bl.observe_loads(move |list| {
+            observed
+                .lock()
+                .push((list.origin.cloned(), list.loaded_at.is_some()))
+        });
+        bl.set_source(&origin(FEED));
+        bl.install(
+            &bl.begin_load(&origin(FEED)),
+            parse_addresses("192.0.2.1\n"),
+            0,
+        );
+        bl.load_from_text("192.0.2.2\n");
+        assert_eq!(
+            *seen.lock(),
+            vec![(None, false), (Some(origin(FEED)), true), (None, true)]
+        );
     }
 }

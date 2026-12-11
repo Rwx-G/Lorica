@@ -761,6 +761,16 @@ impl BlocklistSource {
         }
     }
 
+    /// What a list fetched from this source is installed for: the URL
+    /// and the protected networks. A change of either supersedes the
+    /// fetches in flight ([`lorica_waf::ip_blocklist::ListOrigin`]).
+    pub fn origin(&self) -> lorica_waf::ip_blocklist::ListOrigin {
+        lorica_waf::ip_blocklist::ListOrigin::new(
+            &self.url,
+            self.protected.iter().map(ipnet::IpNet::trunc),
+        )
+    }
+
     /// The source `store` holds, or the shipped defaults when its
     /// settings cannot be read, which is logged.
     pub fn stored(store: &lorica_config::ConfigStore) -> Self {
@@ -889,7 +899,7 @@ pub async fn toggle_blocklist(
 
     let blocklist = engine.ip_blocklist();
     let turned_on = enabled && !blocklist.is_enabled();
-    blocklist.set_source(&source.url);
+    blocklist.set_source(&source.origin());
     blocklist.set_enabled(enabled);
     let load_error = if turned_on {
         fetch_and_load_blocklist(blocklist, &source).await.err()
@@ -954,7 +964,7 @@ pub fn apply_waf_state(
             let blocklist = engine.ip_blocklist();
             let source = BlocklistSource::from_settings(&settings);
             blocklist_turned_on = settings.ip_blocklist_enabled && !blocklist.is_enabled();
-            blocklist.set_source(&source.url);
+            blocklist.set_source(&source.origin());
             blocklist.set_enabled(settings.ip_blocklist_enabled);
             blocklist_source = Some(source);
         }
@@ -1021,8 +1031,9 @@ pub fn apply_waf_state(
 /// body is never returned, logged or recorded.
 ///
 /// The list is installed only if the blocklist was neither toggled nor
-/// pointed at another source while it was fetched
-/// ([`lorica_waf::ip_blocklist::LoadOutcome::Superseded`] otherwise).
+/// pointed at another source, nor given other protected networks, while
+/// it was fetched ([`lorica_waf::ip_blocklist::LoadOutcome::Superseded`]
+/// otherwise).
 ///
 /// # Errors
 ///
@@ -1031,7 +1042,7 @@ pub async fn fetch_and_load_blocklist(
     blocklist: &lorica_waf::IpBlocklist,
     source: &BlocklistSource,
 ) -> Result<lorica_waf::ip_blocklist::LoadOutcome, BlocklistFetchError> {
-    let ticket = blocklist.begin_load(&source.url);
+    let ticket = blocklist.begin_load(&source.origin());
     let fetched =
         fetch_blocklist_addresses(&source.url, BLOCKLIST_MAX_BYTES, BLOCKLIST_MAX_ADDRESSES)
             .await
@@ -1963,6 +1974,49 @@ mod tests {
             "a list of nothing but protected addresses loads nothing"
         );
         assert!(blocklist.is_blocked_str("192.0.2.10"));
+    }
+
+    /// A fetch that started before the trusted proxies changed carries
+    /// the old exclusions: once the change is applied it is not
+    /// installed, though the URL is the same (finding V1-2).
+    #[tokio::test]
+    async fn a_fetch_started_before_a_trusted_proxy_was_declared_does_not_land() {
+        let url = serve_list(Answer::ok("192.0.2.10\n203.0.113.7\n")).await;
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+        let mut settings = store.get_global_settings().expect("settings");
+        settings.ip_blocklist_enabled = true;
+        settings.ip_blocklist_source_url = Some(url.clone());
+        store.update_global_settings(&settings).expect("write");
+        let engine = lorica_waf::WafEngine::new();
+        let before = apply_waf_state(&store, &engine)
+            .blocklist_source
+            .expect("readable");
+        let ticket = engine.ip_blocklist().begin_load(&before.origin());
+
+        settings.trusted_proxies = vec!["203.0.113.7/24".into()];
+        store.update_global_settings(&settings).expect("write");
+        let after = apply_waf_state(&store, &engine)
+            .blocklist_source
+            .expect("readable");
+        assert_eq!(after.url, before.url);
+        assert_eq!(
+            after.origin(),
+            lorica_waf::ip_blocklist::ListOrigin::new(&url, ["203.0.113.0/24"]),
+            "the network compared in its canonical form"
+        );
+        assert_eq!(
+            engine.ip_blocklist().install(
+                &ticket,
+                lorica_waf::ip_blocklist::parse_addresses("192.0.2.10\n203.0.113.7\n"),
+                0
+            ),
+            LoadOutcome::Superseded
+        );
+        assert_eq!(
+            fetch_and_load_blocklist(engine.ip_blocklist(), &after).await,
+            Ok(LoadOutcome::Loaded(1))
+        );
+        assert!(!engine.ip_blocklist().is_blocked_str("203.0.113.7"));
     }
 
     /// The vocabulary `openapi.yaml` publishes for a failed fetch is the
