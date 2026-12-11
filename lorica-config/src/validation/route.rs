@@ -10,8 +10,9 @@
 
 use crate::models::{
     builtin_security_presets, validate_node_selector_names, BotBypassRules, BotProtectionConfig,
-    HeaderMatchType, HeaderRule, MirrorConfig, PathRule, RateLimit, ResponseRewriteConfig, Route,
-    SecurityHeaderPreset, TrafficSplit,
+    GeoIpConfig, HeaderMatchType, HeaderRule, MirrorConfig, PathRule, RateLimit,
+    ResponseRewriteConfig, Route, SecurityHeaderPreset, TrafficSplit,
+    WAF_BODY_SCAN_MAX_BYTES_DEFAULT,
 };
 
 const ONE_DAY_S: i32 = 86_400;
@@ -285,7 +286,8 @@ macro_rules! named_bound {
 }
 
 /// The bounds of a route's nested configurations (rate limits, bot
-/// protection, mirroring, response rewriting, traffic splits): every
+/// protection, mirroring, response rewriting, traffic splits, mTLS,
+/// GeoIP): every
 /// public integer constant of this module that [`ROUTE_FIELD_BOUNDS`]
 /// does not read, and `RATE_LIMIT_MAX`, which a token bucket's own
 /// fields are held to as well. The dashboard reads them from
@@ -306,6 +308,10 @@ pub const NESTED_ROUTE_BOUNDS: &[NamedBound] = &[
     named_bound!(RESPONSE_REWRITE_PATTERN_MAX_LEN),
     named_bound!(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN),
     named_bound!(TRAFFIC_SPLIT_NAME_MAX),
+    named_bound!(MTLS_CA_PEM_MAX_BYTES),
+    named_bound!(MTLS_ALLOWED_ORGANIZATIONS_MAX),
+    named_bound!(MTLS_ORGANIZATION_MAX_LEN),
+    named_bound!(GEOIP_COUNTRIES_MAX),
 ];
 
 /// Refuse `value` outside `min..=max`, naming `field_label`.
@@ -505,8 +511,9 @@ pub fn validate_waf_body_scan_max_bytes(value: Option<u64>) -> Result<(), String
                 && !(WAF_BODY_SCAN_MAX_BYTES_MIN..=WAF_BODY_SCAN_MAX_BYTES_MAX).contains(&v) =>
         {
             Err(format!(
-                "waf_body_scan_max_bytes must be 0 (use the built-in 1 MiB default) or in \
-                 {WAF_BODY_SCAN_MAX_BYTES_MIN}..={WAF_BODY_SCAN_MAX_BYTES_MAX}"
+                "waf_body_scan_max_bytes must be 0 (use the built-in {} MiB default) or in \
+                 {WAF_BODY_SCAN_MAX_BYTES_MIN}..={WAF_BODY_SCAN_MAX_BYTES_MAX}",
+                WAF_BODY_SCAN_MAX_BYTES_DEFAULT / 1_048_576
             ))
         }
         _ => Ok(()),
@@ -1302,6 +1309,22 @@ pub const MIRROR_TIMEOUT_MS_MAX: u32 = 60_000;
 /// mirrors' buffered bodies amplify memory without the operator
 /// noticing. `0` mirrors headers only.
 pub const MIRROR_MAX_BODY_BYTES_MAX: u32 = 128 * 1_048_576;
+
+/// Largest `mtls.ca_cert_pem`, in bytes once trimmed (1 MiB): a deep CA
+/// bundle fits well inside it, and the bundle is loaded into the
+/// listener's shared root store.
+pub const MTLS_CA_PEM_MAX_BYTES: usize = 1_048_576;
+
+/// Most entries of `mtls.allowed_organizations`.
+pub const MTLS_ALLOWED_ORGANIZATIONS_MAX: usize = 100;
+
+/// Longest `mtls.allowed_organizations` entry, in bytes once trimmed.
+pub const MTLS_ORGANIZATION_MAX_LEN: usize = 256;
+
+/// Most country codes of a route's `geoip.countries`, the cap
+/// [`GeoIpConfig::normalised`] applies, under a name this module's table
+/// can carry.
+pub const GEOIP_COUNTRIES_MAX: usize = GeoIpConfig::COUNTRIES_MAX;
 
 /// Refuse a mirror configuration that would be silently broken: no
 /// shadow backend, a blank backend id, a sample outside 0..=100, a zero

@@ -18,7 +18,10 @@ use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use lorica_config::models::{
-    default_compression_encodings, CompressionEncoding, DEFAULT_COMPRESSION_LEVEL,
+    default_compression_encodings, CompressionEncoding, AUTO_BAN_DURATION_S_DEFAULT,
+    CACHE_MAX_BYTES_DEFAULT, CACHE_TTL_S_DEFAULT, CONNECT_TIMEOUT_S_DEFAULT,
+    DEFAULT_COMPRESSION_LEVEL, READ_TIMEOUT_S_DEFAULT, SEND_TIMEOUT_S_DEFAULT,
+    SLOWLORIS_THRESHOLD_MS_DEFAULT, STALE_IF_ERROR_S_DEFAULT, STALE_WHILE_REVALIDATE_S_DEFAULT,
 };
 use lorica_config::route_selection::{
     canonical_hostname, same_name, validate_hostname_syntax, HostnameShape, ROUTE_ALIAS_SHAPE,
@@ -3728,16 +3731,25 @@ pub(crate) async fn create_route_as(
         body.connect_timeout_s,
         body.read_timeout_s,
         body.send_timeout_s,
-        Some(body.cache_ttl_s.unwrap_or(300)),
-        Some(body.cache_max_bytes.unwrap_or(52_428_800)),
+        Some(body.cache_ttl_s.unwrap_or(CACHE_TTL_S_DEFAULT)),
+        Some(body.cache_max_bytes.unwrap_or(CACHE_MAX_BYTES_DEFAULT)),
         body.max_connections,
-        Some(body.slowloris_threshold_ms.unwrap_or(5000)),
+        Some(
+            body.slowloris_threshold_ms
+                .unwrap_or(SLOWLORIS_THRESHOLD_MS_DEFAULT),
+        ),
         body.auto_ban_threshold,
-        Some(body.auto_ban_duration_s.unwrap_or(3600)),
+        Some(
+            body.auto_ban_duration_s
+                .unwrap_or(AUTO_BAN_DURATION_S_DEFAULT),
+        ),
         body.return_status,
         body.retry_attempts,
-        Some(body.stale_while_revalidate_s.unwrap_or(10)),
-        Some(body.stale_if_error_s.unwrap_or(60)),
+        Some(
+            body.stale_while_revalidate_s
+                .unwrap_or(STALE_WHILE_REVALIDATE_S_DEFAULT),
+        ),
+        Some(body.stale_if_error_s.unwrap_or(STALE_IF_ERROR_S_DEFAULT)),
         body.cors_max_age_s,
         body.max_request_body_bytes,
     )?;
@@ -3796,9 +3808,9 @@ pub(crate) async fn create_route_as(
         security_headers: body
             .security_headers
             .unwrap_or_else(|| "moderate".to_string()),
-        connect_timeout_s: body.connect_timeout_s.unwrap_or(5),
-        read_timeout_s: body.read_timeout_s.unwrap_or(60),
-        send_timeout_s: body.send_timeout_s.unwrap_or(60),
+        connect_timeout_s: body.connect_timeout_s.unwrap_or(CONNECT_TIMEOUT_S_DEFAULT),
+        read_timeout_s: body.read_timeout_s.unwrap_or(READ_TIMEOUT_S_DEFAULT),
+        send_timeout_s: body.send_timeout_s.unwrap_or(SEND_TIMEOUT_S_DEFAULT),
         strip_path_prefix,
         add_path_prefix,
         path_rewrite_pattern,
@@ -3842,12 +3854,16 @@ pub(crate) async fn create_route_as(
             .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
         retry_attempts: body.retry_attempts,
         cache_enabled: body.cache_enabled.unwrap_or(false),
-        cache_ttl_s: body.cache_ttl_s.unwrap_or(300),
-        cache_max_bytes: body.cache_max_bytes.unwrap_or(52428800),
+        cache_ttl_s: body.cache_ttl_s.unwrap_or(CACHE_TTL_S_DEFAULT),
+        cache_max_bytes: body.cache_max_bytes.unwrap_or(CACHE_MAX_BYTES_DEFAULT),
         max_connections: body.max_connections.filter(|&v| v != 0),
-        slowloris_threshold_ms: body.slowloris_threshold_ms.unwrap_or(5000),
+        slowloris_threshold_ms: body
+            .slowloris_threshold_ms
+            .unwrap_or(SLOWLORIS_THRESHOLD_MS_DEFAULT),
         auto_ban_threshold: body.auto_ban_threshold.filter(|&v| v != 0),
-        auto_ban_duration_s: body.auto_ban_duration_s.unwrap_or(3600),
+        auto_ban_duration_s: body
+            .auto_ban_duration_s
+            .unwrap_or(AUTO_BAN_DURATION_S_DEFAULT),
         path_rules,
         return_status: body.return_status.filter(|&v| v != 0),
         sticky_session: body.sticky_session.unwrap_or(false),
@@ -3856,8 +3872,10 @@ pub(crate) async fn create_route_as(
             .clone()
             .filter(|username| !username.is_empty()),
         basic_auth_password_hash,
-        stale_while_revalidate_s: body.stale_while_revalidate_s.unwrap_or(10),
-        stale_if_error_s: body.stale_if_error_s.unwrap_or(60),
+        stale_while_revalidate_s: body
+            .stale_while_revalidate_s
+            .unwrap_or(STALE_WHILE_REVALIDATE_S_DEFAULT),
+        stale_if_error_s: body.stale_if_error_s.unwrap_or(STALE_IF_ERROR_S_DEFAULT),
         retry_on_methods: {
             let raw = body.retry_on_methods.clone().unwrap_or_default();
             for m in &raw {

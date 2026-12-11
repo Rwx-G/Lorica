@@ -225,7 +225,8 @@ pub struct ResponseRewriteConfig {
     /// renames an internal host, rule B strips a trailing marker).
     pub rules: Vec<ResponseRewriteRule>,
     /// Maximum buffered body size, in bytes. Responses larger than
-    /// this stream through unchanged. Default 1 MiB.
+    /// this stream through unchanged. Default
+    /// [`RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT`].
     #[serde(default = "default_rewrite_max_body_bytes")]
     pub max_body_bytes: u32,
     /// Response Content-Type prefixes that enable rewriting. Empty
@@ -234,8 +235,11 @@ pub struct ResponseRewriteConfig {
     pub content_type_prefixes: Vec<String>,
 }
 
+/// `response_rewrite.max_body_bytes` when a write leaves it out: 1 MiB.
+pub const RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT: u32 = 1024 * 1024;
+
 fn default_rewrite_max_body_bytes() -> u32 {
-    1_048_576 // 1 MiB
+    RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT
 }
 
 /// Request mirroring: duplicate incoming requests to one or more
@@ -289,28 +293,38 @@ pub struct MirrorConfig {
     #[serde(default = "default_mirror_sample_percent")]
     pub sample_percent: u8,
     /// Per-mirror-request timeout in milliseconds. Mirrors slower than
-    /// this are dropped silently. Default 5000.
+    /// this are dropped silently. Default [`MIRROR_TIMEOUT_MS_DEFAULT`].
     #[serde(default = "default_mirror_timeout_ms")]
     pub timeout_ms: u32,
     /// Maximum request body size to buffer for mirroring, in bytes.
     /// Requests with bodies larger than this are sent to the primary
     /// normally but NOT mirrored (a truncated body would produce
-    /// misleading shadow behaviour). Default 1 MiB. Set to 0 to
+    /// misleading shadow behaviour). Default
+    /// [`MIRROR_MAX_BODY_BYTES_DEFAULT`]. Set to 0 to
     /// explicitly skip body mirroring (headers-only mode).
     #[serde(default = "default_mirror_max_body_bytes")]
     pub max_body_bytes: u32,
 }
 
+/// `mirror.sample_percent` when a write leaves it out: every request.
+pub const MIRROR_SAMPLE_PERCENT_DEFAULT: u8 = 100;
+
+/// `mirror.timeout_ms` when a write leaves it out.
+pub const MIRROR_TIMEOUT_MS_DEFAULT: u32 = 5_000;
+
+/// `mirror.max_body_bytes` when a write leaves it out: 1 MiB.
+pub const MIRROR_MAX_BODY_BYTES_DEFAULT: u32 = 1024 * 1024;
+
 fn default_mirror_sample_percent() -> u8 {
-    100
+    MIRROR_SAMPLE_PERCENT_DEFAULT
 }
 
 fn default_mirror_timeout_ms() -> u32 {
-    5_000
+    MIRROR_TIMEOUT_MS_DEFAULT
 }
 
 fn default_mirror_max_body_bytes() -> u32 {
-    1_048_576 // 1 MiB
+    MIRROR_MAX_BODY_BYTES_DEFAULT
 }
 
 /// Forward-authentication config: before proxying to upstream, issue a
@@ -342,7 +356,8 @@ pub struct ForwardAuthConfig {
     /// optional port + path). Example: `http://authelia.internal:9091/api/verify`.
     pub address: String,
     /// Per-sub-request timeout in milliseconds. Applies to the total
-    /// round-trip (connect + response). Default 5000.
+    /// round-trip (connect + response). Default
+    /// [`FORWARD_AUTH_TIMEOUT_MS_DEFAULT`].
     #[serde(default = "default_forward_auth_timeout_ms")]
     pub timeout_ms: u32,
     /// Header names to copy from the auth service's 2xx response into
@@ -373,8 +388,11 @@ pub struct ForwardAuthConfig {
     pub verdict_cache_ttl_ms: u32,
 }
 
+/// `forward_auth.timeout_ms` when a write leaves it out.
+pub const FORWARD_AUTH_TIMEOUT_MS_DEFAULT: u32 = 5_000;
+
 fn default_forward_auth_timeout_ms() -> u32 {
-    5_000
+    FORWARD_AUTH_TIMEOUT_MS_DEFAULT
 }
 
 /// Per-route token-bucket rate limit. Cross-worker under `--workers N`
@@ -1225,21 +1243,24 @@ pub struct BotProtectionConfig {
     /// Which challenge mode the proxy issues when the bypass matrix
     /// does not match.
     pub mode: BotProtectionMode,
-    /// Verdict cookie lifetime in seconds. Default 86400 (24 h);
-    /// the API validator caps at 604800 (7 days) so a compromised
-    /// cookie cannot live longer than one week regardless of
-    /// operator misconfiguration.
+    /// Verdict cookie lifetime in seconds. Default
+    /// [`BOT_COOKIE_TTL_S_DEFAULT`]; the API validator caps it
+    /// (`validation::route::BOT_COOKIE_TTL_MAX`) so a compromised
+    /// cookie cannot outlive the cap regardless of operator
+    /// misconfiguration.
     #[serde(default = "default_cookie_ttl_s")]
     pub cookie_ttl_s: u32,
     /// PoW difficulty (leading-zero bits of the SHA-256 result).
-    /// Must be in 14..=22. Default 18 ≈ 800 ms median solve on
-    /// desktop, 2 s on mobile. Ignored for non-Javascript modes
+    /// Held to `validation::route::BOT_POW_DIFFICULTY_MIN..=MAX`.
+    /// Default [`BOT_POW_DIFFICULTY_DEFAULT`], about an 800 ms median
+    /// solve on desktop and 2 s on mobile. Ignored for non-Javascript modes
     /// but persisted so flipping modes does not lose the tuning.
     #[serde(default = "default_pow_difficulty")]
     pub pow_difficulty: u8,
     /// Captcha code alphabet. Default excludes confusables and the
     /// two glyphs the default `captcha` crate font cannot render.
-    /// API validator rejects strings shorter than 10 chars, non-
+    /// API validator rejects a length outside
+    /// `validation::route::BOT_CAPTCHA_ALPHABET_MIN..=MAX`, non-
     /// ASCII-printable chars, and duplicates. Ignored for non-
     /// Captcha modes but persisted.
     #[serde(default = "default_captcha_alphabet")]
@@ -1258,16 +1279,28 @@ pub struct BotProtectionConfig {
     pub only_country: Option<Vec<String>>,
 }
 
+/// `bot_protection.cookie_ttl_s` when a write leaves it out: a day.
+pub const BOT_COOKIE_TTL_S_DEFAULT: u32 = 86_400;
+
+/// `bot_protection.pow_difficulty` when a write leaves it out.
+pub const BOT_POW_DIFFICULTY_DEFAULT: u8 = 18;
+
+/// `bot_protection.captcha_alphabet` when a write leaves it out: no
+/// confusables (`0/O/1/l/I`), and none of the glyphs the bundled font
+/// cannot render (`L/o`).
+pub const BOT_CAPTCHA_ALPHABET_DEFAULT: &str =
+    "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ";
+
 fn default_cookie_ttl_s() -> u32 {
-    86_400
+    BOT_COOKIE_TTL_S_DEFAULT
 }
 
 fn default_pow_difficulty() -> u8 {
-    18
+    BOT_POW_DIFFICULTY_DEFAULT
 }
 
 fn default_captcha_alphabet() -> String {
-    "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ".to_string()
+    BOT_CAPTCHA_ALPHABET_DEFAULT.to_string()
 }
 
 /// Hard cap on [`Route::node_selector`] length. A selector names the
@@ -1571,24 +1604,56 @@ fn default_security_headers() -> String {
     "moderate".to_string()
 }
 
+/// `stale_while_revalidate_s` when a write leaves it out.
+pub const STALE_WHILE_REVALIDATE_S_DEFAULT: i32 = 10;
+
+/// `stale_if_error_s` when a write leaves it out.
+pub const STALE_IF_ERROR_S_DEFAULT: i32 = 60;
+
+/// `connect_timeout_s` when a write leaves it out.
+pub const CONNECT_TIMEOUT_S_DEFAULT: i32 = 5;
+
+/// `read_timeout_s` when a write leaves it out.
+pub const READ_TIMEOUT_S_DEFAULT: i32 = 60;
+
+/// `send_timeout_s` when a write leaves it out.
+pub const SEND_TIMEOUT_S_DEFAULT: i32 = 60;
+
+/// `cache_ttl_s` when a write leaves it out.
+pub const CACHE_TTL_S_DEFAULT: i32 = 300;
+
+/// `cache_max_bytes` when a write leaves it out: 50 MiB.
+pub const CACHE_MAX_BYTES_DEFAULT: i64 = 50 * 1024 * 1024;
+
+/// `slowloris_threshold_ms` when a write leaves it out.
+pub const SLOWLORIS_THRESHOLD_MS_DEFAULT: i32 = 5_000;
+
+/// `auto_ban_duration_s` when a write leaves it out: an hour.
+pub const AUTO_BAN_DURATION_S_DEFAULT: i32 = 3_600;
+
+/// How much of an inspectable request body the WAF scans on a route
+/// whose `waf_body_scan_max_bytes` is unset: 1 MiB. Applied by the
+/// proxy at request time, not stored on the route.
+pub const WAF_BODY_SCAN_MAX_BYTES_DEFAULT: u64 = 1024 * 1024;
+
 fn default_stale_while_revalidate_s() -> i32 {
-    10
+    STALE_WHILE_REVALIDATE_S_DEFAULT
 }
 
 fn default_stale_if_error_s() -> i32 {
-    60
+    STALE_IF_ERROR_S_DEFAULT
 }
 
 fn default_connect_timeout_s() -> i32 {
-    5
+    CONNECT_TIMEOUT_S_DEFAULT
 }
 
 fn default_read_timeout_s() -> i32 {
-    60
+    READ_TIMEOUT_S_DEFAULT
 }
 
 fn default_send_timeout_s() -> i32 {
-    60
+    SEND_TIMEOUT_S_DEFAULT
 }
 
 fn default_access_log_enabled() -> bool {
@@ -1604,20 +1669,67 @@ fn default_compression_enabled() -> bool {
 }
 
 fn default_cache_ttl_s() -> i32 {
-    300
+    CACHE_TTL_S_DEFAULT
 }
 
 fn default_cache_max_bytes() -> i64 {
-    52428800
+    CACHE_MAX_BYTES_DEFAULT
 }
 
 fn default_slowloris_threshold_ms() -> i32 {
-    5000
+    SLOWLORIS_THRESHOLD_MS_DEFAULT
 }
 
 fn default_auto_ban_duration_s() -> i32 {
-    3600
+    AUTO_BAN_DURATION_S_DEFAULT
 }
+
+/// A numeric default of this module under its constant's name.
+#[derive(Debug, Clone, Copy)]
+pub struct NamedDefault {
+    /// The constant's name in this module.
+    pub name: &'static str,
+    /// Its value.
+    pub value: i64,
+}
+
+/// `$constant` under its own name, so the name a surface exports cannot
+/// drift from the value it reads.
+macro_rules! named_default {
+    ($constant:ident) => {
+        NamedDefault {
+            name: stringify!($constant),
+            value: $constant as i64,
+        }
+    };
+}
+
+/// The value each numeric field of a route, and of its nested
+/// configurations, takes when a write leaves it out: every public
+/// integer constant of this module named `*_DEFAULT`. The dashboard's
+/// route form starts a new route from them and marks a field that
+/// differs (`route-bounds.generated.ts`, rendered from this table by
+/// `lorica-api/tests/route_bounds_fixture.rs`, which also refuses such
+/// a constant left out of it).
+pub const ROUTE_NUMERIC_DEFAULTS: &[NamedDefault] = &[
+    named_default!(CONNECT_TIMEOUT_S_DEFAULT),
+    named_default!(READ_TIMEOUT_S_DEFAULT),
+    named_default!(SEND_TIMEOUT_S_DEFAULT),
+    named_default!(CACHE_TTL_S_DEFAULT),
+    named_default!(CACHE_MAX_BYTES_DEFAULT),
+    named_default!(SLOWLORIS_THRESHOLD_MS_DEFAULT),
+    named_default!(AUTO_BAN_DURATION_S_DEFAULT),
+    named_default!(WAF_BODY_SCAN_MAX_BYTES_DEFAULT),
+    named_default!(STALE_WHILE_REVALIDATE_S_DEFAULT),
+    named_default!(STALE_IF_ERROR_S_DEFAULT),
+    named_default!(FORWARD_AUTH_TIMEOUT_MS_DEFAULT),
+    named_default!(MIRROR_SAMPLE_PERCENT_DEFAULT),
+    named_default!(MIRROR_TIMEOUT_MS_DEFAULT),
+    named_default!(MIRROR_MAX_BODY_BYTES_DEFAULT),
+    named_default!(RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT),
+    named_default!(BOT_COOKIE_TTL_S_DEFAULT),
+    named_default!(BOT_POW_DIFFICULTY_DEFAULT),
+];
 
 #[cfg(test)]
 mod geoip_config_tests {

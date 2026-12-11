@@ -1,5 +1,6 @@
 //! Response body rewrite configuration types and validator.
 
+use lorica_config::models::RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
@@ -38,7 +39,7 @@ pub struct ResponseRewriteConfigRequest {
 }
 
 fn default_rewrite_max_body_bytes() -> u32 {
-    1_048_576
+    RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT
 }
 
 /// Validate a ResponseRewriteConfigRequest and convert to stored model,

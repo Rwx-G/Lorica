@@ -3,6 +3,9 @@
 
 use axum::extract::Extension;
 use axum::Json;
+use lorica_config::validation::route::{
+    MTLS_ALLOWED_ORGANIZATIONS_MAX, MTLS_CA_PEM_MAX_BYTES, MTLS_ORGANIZATION_MAX_LEN,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{json_data, ApiError};
@@ -40,12 +43,10 @@ pub(crate) fn build_mtls_config(
             "mtls.ca_cert_pem must not be empty (use null/missing to disable)".into(),
         ));
     }
-    // 1 MiB covers a deep CA bundle; well above normal single-CA use.
-    const MTLS_PEM_CEILING: usize = 1_048_576;
-    if pem_text.len() > MTLS_PEM_CEILING {
+    if pem_text.len() > MTLS_CA_PEM_MAX_BYTES {
         return Err(ApiError::BadRequest(format!(
-            "mtls.ca_cert_pem must be <= {MTLS_PEM_CEILING} bytes ({} MiB); trim the bundle to just the issuing CAs",
-            MTLS_PEM_CEILING / 1_048_576
+            "mtls.ca_cert_pem must be <= {MTLS_CA_PEM_MAX_BYTES} bytes ({} MiB); trim the bundle to just the issuing CAs",
+            MTLS_CA_PEM_MAX_BYTES / 1_048_576
         )));
     }
     // Parse once to catch malformed PEM before a reload. We also
@@ -72,11 +73,9 @@ pub(crate) fn build_mtls_config(
         ));
     }
 
-    const ORG_MAX_LEN: usize = 256;
-    const ORGS_CAP: usize = 100;
-    if body.allowed_organizations.len() > ORGS_CAP {
+    if body.allowed_organizations.len() > MTLS_ALLOWED_ORGANIZATIONS_MAX {
         return Err(ApiError::BadRequest(format!(
-            "mtls.allowed_organizations: at most {ORGS_CAP} entries allowed"
+            "mtls.allowed_organizations: at most {MTLS_ALLOWED_ORGANIZATIONS_MAX} entries allowed"
         )));
     }
     let mut seen = std::collections::HashSet::new();
@@ -88,9 +87,9 @@ pub(crate) fn build_mtls_config(
                 "mtls.allowed_organizations[{i}] must not be empty"
             )));
         }
-        if t.len() > ORG_MAX_LEN {
+        if t.len() > MTLS_ORGANIZATION_MAX_LEN {
             return Err(ApiError::BadRequest(format!(
-                "mtls.allowed_organizations[{i}] is longer than {ORG_MAX_LEN} characters"
+                "mtls.allowed_organizations[{i}] is longer than {MTLS_ORGANIZATION_MAX_LEN} characters"
             )));
         }
         // The X.509 subject/issuer O= RDN is a utf8String or printableString
@@ -326,13 +325,13 @@ mod tests {
 
     #[test]
     fn build_mtls_rejects_oversize_pem() {
-        // Pad above the 1 MiB cap by repeating the PEM itself, since
-        // the validator trims outer whitespace before measuring.
+        // Pad above the cap by repeating the PEM itself, since the
+        // validator trims outer whitespace before measuring.
         let single = gen_ca_pem();
-        let copies = (1_048_577 / single.len()) + 1;
+        let copies = (MTLS_CA_PEM_MAX_BYTES + 1) / single.len() + 1;
         let pem = single.repeat(copies);
         assert!(
-            pem.trim().len() > 1_048_576,
+            pem.trim().len() > MTLS_CA_PEM_MAX_BYTES,
             "test did not actually exceed cap"
         );
         let err = build_mtls_config(&mtls_req(&pem, false, vec![])).expect_err("test setup");
@@ -361,9 +360,11 @@ mod tests {
     #[test]
     fn build_mtls_rejects_organization_too_long() {
         let pem = gen_ca_pem();
-        let long = "a".repeat(300);
+        let long = "a".repeat(MTLS_ORGANIZATION_MAX_LEN + 1);
         let err = build_mtls_config(&mtls_req(&pem, false, vec![&long])).expect_err("test setup");
-        assert!(matches!(err, ApiError::BadRequest(ref m) if m.contains("256")));
+        assert!(
+            matches!(err, ApiError::BadRequest(ref m) if m.contains(&MTLS_ORGANIZATION_MAX_LEN.to_string()))
+        );
     }
 
     #[test]

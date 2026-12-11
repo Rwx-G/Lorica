@@ -109,8 +109,15 @@ pub use probes::{
 pub use route::{
     organizations_admitted, validate_node_selector_names, AiBotPolicy, BotBypassRules,
     BotProtectionConfig, BotProtectionMode, ForwardAuthConfig, GeoIpConfig, GeoIpMode, HeaderRule,
-    MirrorConfig, MtlsConfig, PathRule, RateLimit, RateLimitScope, ResponseRewriteConfig,
-    ResponseRewriteRule, Route, SpoofedFallback, TrafficSplit, NODE_SELECTOR_MAX_ENTRIES,
+    MirrorConfig, MtlsConfig, NamedDefault, PathRule, RateLimit, RateLimitScope,
+    ResponseRewriteConfig, ResponseRewriteRule, Route, SpoofedFallback, TrafficSplit,
+    AUTO_BAN_DURATION_S_DEFAULT, BOT_CAPTCHA_ALPHABET_DEFAULT, BOT_COOKIE_TTL_S_DEFAULT,
+    BOT_POW_DIFFICULTY_DEFAULT, CACHE_MAX_BYTES_DEFAULT, CACHE_TTL_S_DEFAULT,
+    CONNECT_TIMEOUT_S_DEFAULT, FORWARD_AUTH_TIMEOUT_MS_DEFAULT, MIRROR_MAX_BODY_BYTES_DEFAULT,
+    MIRROR_SAMPLE_PERCENT_DEFAULT, MIRROR_TIMEOUT_MS_DEFAULT, NODE_SELECTOR_MAX_ENTRIES,
+    READ_TIMEOUT_S_DEFAULT, RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT, ROUTE_NUMERIC_DEFAULTS,
+    SEND_TIMEOUT_S_DEFAULT, SLOWLORIS_THRESHOLD_MS_DEFAULT, STALE_IF_ERROR_S_DEFAULT,
+    STALE_WHILE_REVALIDATE_S_DEFAULT, WAF_BODY_SCAN_MAX_BYTES_DEFAULT,
 };
 pub use route_protection_record::RouteProtectionRecord;
 pub use settings::{

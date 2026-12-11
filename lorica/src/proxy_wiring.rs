@@ -83,7 +83,8 @@ const CACHE_SIZE_LIMIT: usize = 128 * 1024 * 1024; // 128 MiB
 /// payload and slip past every WAF rule. That padding bypass stays
 /// closed: the prefix is text, so the body is inspectable, so the cap
 /// still applies to it, at whatever value the route set.
-const WAF_BODY_SCAN_DEFAULT: usize = 1_048_576;
+const WAF_BODY_SCAN_DEFAULT: usize =
+    lorica_config::models::WAF_BODY_SCAN_MAX_BYTES_DEFAULT as usize;
 
 /// In-memory cache storage backend (leaked to 'static for the Storage trait).
 pub static CACHE_BACKEND: Lazy<MemCache> = Lazy::new(MemCache::new);

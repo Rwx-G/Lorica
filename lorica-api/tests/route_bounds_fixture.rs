@@ -12,15 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The guard on the route bounds the dashboard checks before a save:
+//! The guard on the route bounds the dashboard checks before a save and
+//! the route defaults it starts a form from:
 //! `route-bounds.generated.ts`, which the route form and its tabs read,
 //! rendered here from `lorica_config::validation::route` (the field
-//! table and the table of the nested configurations' bounds) and from
+//! table and the table of the nested configurations' bounds), from the
+//! route model's defaults (`lorica_config::models::ROUTE_NUMERIC_DEFAULTS`
+//! and `BOT_CAPTCHA_ALPHABET_DEFAULT`) and from
 //! `lorica_waf::SEVERITY_SCALE` and `DEFAULT_CUSTOM_RULE_SEVERITY`, and
 //! compared with the committed file
-//! byte for byte. A bound moved in Rust turns this red until the file
-//! says the same. Nothing is auto-written.
+//! byte for byte. A bound or a default moved in Rust turns this red
+//! until the file says the same. Nothing is auto-written.
 
+use lorica_config::models::{NamedDefault, BOT_CAPTCHA_ALPHABET_DEFAULT, ROUTE_NUMERIC_DEFAULTS};
 use lorica_config::validation::route::{
     NamedBound, RouteFieldBound, NESTED_ROUTE_BOUNDS, ROUTE_FIELD_BOUNDS,
 };
@@ -50,14 +54,23 @@ const ROUTE_RULES_SOURCE: &str = include_str!(concat!(
     "/../lorica-config/src/validation/route.rs"
 ));
 
+/// The source of the route model, read to find the `*_DEFAULT`
+/// constants it declares: a default added there and left out of
+/// `ROUTE_NUMERIC_DEFAULTS` is a default the dashboard never learns.
+const ROUTE_MODEL_SOURCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../lorica-config/src/models/route.rs"
+));
+
 /// The whole TypeScript module as it must read.
 fn rendered_module() -> String {
     let mut out = String::new();
     out.push_str(
-        "// Rendered from lorica-config's `validation::route` bounds and lorica-waf's\n\
-         // `SEVERITY_SCALE` by lorica-api/tests/route_bounds_fixture.rs, which prints the\n\
-         // whole file as it must read when the committed one differs. Replace the file with\n\
-         // that output; never edit it by hand.\n\n",
+        "// Rendered from lorica-config's `validation::route` bounds and route model\n\
+         // defaults and lorica-waf's `SEVERITY_SCALE` by\n\
+         // lorica-api/tests/route_bounds_fixture.rs, which prints the whole file as it\n\
+         // must read when the committed one differs. Replace the file with that output;\n\
+         // never edit it by hand.\n\n",
     );
     out.push_str(
         "/** The range a route field accepts, both ends inclusive. */\n\
@@ -89,6 +102,18 @@ fn rendered_module() -> String {
             "/** `{name}` of lorica-config's `validation::route`. */\nexport const {name} = {value};\n\n"
         ));
     }
+    for NamedDefault { name, value } in ROUTE_NUMERIC_DEFAULTS {
+        out.push_str(&format!(
+            "/** `{name}` of lorica-config's route model, applied when the field is left unset. */\n\
+             export const {name} = {value};\n\n"
+        ));
+    }
+    // The alphabet is printable ASCII (`validate_bot_protection`), for
+    // which Rust's string escaping is a valid JavaScript string literal.
+    out.push_str(&format!(
+        "/** `BOT_CAPTCHA_ALPHABET_DEFAULT` of lorica-config's route model. */\n\
+         export const BOT_CAPTCHA_ALPHABET_DEFAULT = {BOT_CAPTCHA_ALPHABET_DEFAULT:?};\n\n"
+    ));
     out.push_str(
         "/** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */\n",
     );
@@ -235,6 +260,31 @@ fn every_bound_of_the_route_rules_is_rendered() {
             "`{name}` is a bound of lorica-config's validation::route that neither \
              ROUTE_FIELD_BOUNDS reads nor NESTED_ROUTE_BOUNDS carries: add it to \
              NESTED_ROUTE_BOUNDS so the dashboard can hold a form to it"
+        );
+    }
+}
+
+/// A default added to the route model reaches the dashboard: each
+/// public integer constant of the model named `*_DEFAULT` is carried by
+/// `ROUTE_NUMERIC_DEFAULTS`, which the module above renders.
+#[test]
+fn every_numeric_default_of_the_route_model_is_rendered() {
+    let declared: Vec<&str> = declared_integer_constants(ROUTE_MODEL_SOURCE)
+        .into_iter()
+        .filter(|name| name.ends_with("_DEFAULT"))
+        .collect();
+    assert!(
+        declared.contains(&"CONNECT_TIMEOUT_S_DEFAULT"),
+        "the declaration scan reads the source: {declared:?}"
+    );
+    for name in declared {
+        assert!(
+            ROUTE_NUMERIC_DEFAULTS
+                .iter()
+                .any(|default| default.name == name),
+            "`{name}` is a default of lorica-config's route model that \
+             ROUTE_NUMERIC_DEFAULTS does not carry: add it so the dashboard's form \
+             starts from it"
         );
     }
 }

@@ -1,7 +1,8 @@
-// Rendered from lorica-config's `validation::route` bounds and lorica-waf's
-// `SEVERITY_SCALE` by lorica-api/tests/route_bounds_fixture.rs, which prints the
-// whole file as it must read when the committed one differs. Replace the file with
-// that output; never edit it by hand.
+// Rendered from lorica-config's `validation::route` bounds and route model
+// defaults and lorica-waf's `SEVERITY_SCALE` by
+// lorica-api/tests/route_bounds_fixture.rs, which prints the whole file as it
+// must read when the committed one differs. Replace the file with that output;
+// never edit it by hand.
 
 /** The range a route field accepts, both ends inclusive. */
 export interface RouteFieldBound {
@@ -94,6 +95,72 @@ export const RESPONSE_REWRITE_REPLACEMENT_MAX_LEN = 4096;
 
 /** `TRAFFIC_SPLIT_NAME_MAX` of lorica-config's `validation::route`. */
 export const TRAFFIC_SPLIT_NAME_MAX = 128;
+
+/** `MTLS_CA_PEM_MAX_BYTES` of lorica-config's `validation::route`. */
+export const MTLS_CA_PEM_MAX_BYTES = 1048576;
+
+/** `MTLS_ALLOWED_ORGANIZATIONS_MAX` of lorica-config's `validation::route`. */
+export const MTLS_ALLOWED_ORGANIZATIONS_MAX = 100;
+
+/** `MTLS_ORGANIZATION_MAX_LEN` of lorica-config's `validation::route`. */
+export const MTLS_ORGANIZATION_MAX_LEN = 256;
+
+/** `GEOIP_COUNTRIES_MAX` of lorica-config's `validation::route`. */
+export const GEOIP_COUNTRIES_MAX = 300;
+
+/** `CONNECT_TIMEOUT_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const CONNECT_TIMEOUT_S_DEFAULT = 5;
+
+/** `READ_TIMEOUT_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const READ_TIMEOUT_S_DEFAULT = 60;
+
+/** `SEND_TIMEOUT_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const SEND_TIMEOUT_S_DEFAULT = 60;
+
+/** `CACHE_TTL_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const CACHE_TTL_S_DEFAULT = 300;
+
+/** `CACHE_MAX_BYTES_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const CACHE_MAX_BYTES_DEFAULT = 52428800;
+
+/** `SLOWLORIS_THRESHOLD_MS_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const SLOWLORIS_THRESHOLD_MS_DEFAULT = 5000;
+
+/** `AUTO_BAN_DURATION_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const AUTO_BAN_DURATION_S_DEFAULT = 3600;
+
+/** `WAF_BODY_SCAN_MAX_BYTES_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const WAF_BODY_SCAN_MAX_BYTES_DEFAULT = 1048576;
+
+/** `STALE_WHILE_REVALIDATE_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const STALE_WHILE_REVALIDATE_S_DEFAULT = 10;
+
+/** `STALE_IF_ERROR_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const STALE_IF_ERROR_S_DEFAULT = 60;
+
+/** `FORWARD_AUTH_TIMEOUT_MS_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const FORWARD_AUTH_TIMEOUT_MS_DEFAULT = 5000;
+
+/** `MIRROR_SAMPLE_PERCENT_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const MIRROR_SAMPLE_PERCENT_DEFAULT = 100;
+
+/** `MIRROR_TIMEOUT_MS_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const MIRROR_TIMEOUT_MS_DEFAULT = 5000;
+
+/** `MIRROR_MAX_BODY_BYTES_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const MIRROR_MAX_BODY_BYTES_DEFAULT = 1048576;
+
+/** `RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT = 1048576;
+
+/** `BOT_COOKIE_TTL_S_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const BOT_COOKIE_TTL_S_DEFAULT = 86400;
+
+/** `BOT_POW_DIFFICULTY_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const BOT_POW_DIFFICULTY_DEFAULT = 18;
+
+/** `BOT_CAPTCHA_ALPHABET_DEFAULT` of lorica-config's route model. */
+export const BOT_CAPTCHA_ALPHABET_DEFAULT = "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ";
 
 /** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */
 export const WAF_SEVERITY_MIN = 1;

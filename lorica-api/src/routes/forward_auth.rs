@@ -38,9 +38,9 @@ pub struct ForwardAuthConfigRequest {
     pub verdict_cache_ttl_ms: u32,
 }
 
-/// Default forward-auth timeout (5 s).
+/// The forward-auth timeout a request leaves out, the stored model's.
 pub(super) fn default_forward_auth_timeout_ms() -> u32 {
-    5_000
+    lorica_config::models::FORWARD_AUTH_TIMEOUT_MS_DEFAULT
 }
 
 /// Validate and convert a `ForwardAuthConfigRequest` to the stored
