@@ -1,9 +1,10 @@
 /**
  * How close a certificate is to its end, by the two thresholds the
  * settings hold (`cert_warning_days`, `cert_critical_days`), the ones
- * the expiry alert reads. The Certificates page's badge and the Overview
- * both tier through here, so the two cannot disagree on which
- * certificate is critical.
+ * the expiry alert reads. The per-certificate badge tiers through here;
+ * the counts the Overview shows are the server's (`GET /status`). The
+ * two implementations are held together by `cert-tier-vectors.generated.ts`,
+ * rendered from the server's tiering and replayed in the tests.
  */
 
 /** A certificate's expiry tier, worst first. */
@@ -36,15 +37,4 @@ export function certExpiryTier(
   if (days <= thresholds.criticalDays) return 'critical';
   if (days <= thresholds.warningDays) return 'warning';
   return 'valid';
-}
-
-/** How many of `certificates` fall in each tier. */
-export function countByTier(
-  certificates: readonly { not_after: string }[],
-  thresholds: CertThresholds,
-  now: number = Date.now(),
-): Record<CertExpiryTier, number> {
-  const counts: Record<CertExpiryTier, number> = { expired: 0, critical: 0, warning: 0, valid: 0 };
-  for (const cert of certificates) counts[certExpiryTier(cert.not_after, thresholds, now)] += 1;
-  return counts;
 }

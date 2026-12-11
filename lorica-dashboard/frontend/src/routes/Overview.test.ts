@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   api,
   type CertificateResponse,
-  type GlobalSettingsResponse,
+  type ChannelDeliveries,
   type SecuritySummary,
   type SecurityWindowCounts,
   type SlaSummary,
@@ -56,6 +56,8 @@ function status(overrides: Partial<StatusResponse> = {}): StatusResponse {
     certificates_critical: 0,
     certificates_warning: 0,
     certificates_expiring_soon: 0,
+    cert_warning_days: 30,
+    cert_critical_days: 7,
     log_store: { persisting: true, cause: null },
     ...overrides,
   };
@@ -88,8 +90,21 @@ function certificate(daysLeft: number, source: CertificateResponse['source'] = '
   } as CertificateResponse;
 }
 
-function settings(warningDays: number, criticalDays: number): GlobalSettingsResponse {
-  return { cert_warning_days: warningDays, cert_critical_days: criticalDays } as GlobalSettingsResponse;
+function channel(overrides: Partial<ChannelDeliveries> = {}): ChannelDeliveries {
+  return {
+    id: 'n',
+    channel: 'email',
+    enabled: true,
+    last_success_at: null,
+    last_failure_at: null,
+    last_failure_class: null,
+    failures_in_window: 0,
+    ...overrides,
+  };
+}
+
+function deliveriesOf(channels: ChannelDeliveries[]) {
+  return { data: { since: new Date(Date.now() - DAY_MS).toISOString(), window_seconds: 86_400, channels } };
 }
 
 function controlPlane(overrides: Partial<ClusterStatus> = {}): ClusterStatus {
@@ -169,10 +184,6 @@ beforeEach(() => {
   vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
   vi.spyOn(api, 'getStreamStatus').mockResolvedValue({ data: { streams: [] } });
   vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
-  vi.spyOn(api, 'getSettings').mockResolvedValue({ data: settings(30, 7) });
-  vi.spyOn(api, 'listNotifications').mockResolvedValue({
-    data: { notifications: [{ id: 'n', channel: 'email', enabled: true, config: '{}', alert_types: [] }] },
-  });
   vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0 } });
   vi.spyOn(api, 'getLoadTestStatus').mockResolvedValue({ data: { active: false } as never });
   vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: { enabled: false, ip_count: 0, source: '' } });
@@ -187,9 +198,7 @@ beforeEach(() => {
   vi.spyOn(api, 'listAutomationTokens').mockResolvedValue({ data: { tokens: [] } });
   vi.spyOn(api, 'listRoutes').mockResolvedValue({ data: { routes: [] } });
   vi.spyOn(api, 'listPendingAcmeDnsManual').mockResolvedValue({ data: { pending: [] } });
-  vi.spyOn(api, 'notificationDeliveries').mockResolvedValue({
-    data: { since: new Date(Date.now() - DAY_MS).toISOString(), window_seconds: 86_400, channels: [] },
-  });
+  vi.spyOn(api, 'notificationDeliveries').mockResolvedValue(deliveriesOf([channel()]));
   vi.spyOn(api, 'getSecuritySummary').mockResolvedValue({ data: securitySummary() });
 });
 
@@ -391,25 +400,40 @@ describe('Overview certificates', () => {
     expect(screen.queryByText('Expiring')).toBeNull();
   });
 
-  it('tiers them by the thresholds of the settings and counts them by source', async () => {
+  it('shows the tiers the status counts and the certificates by source', async () => {
+    vi.mocked(api.getStatus).mockResolvedValue({
+      data: status({ certificates_count: 4, certificates_expired: 1, certificates_critical: 1, certificates_warning: 1 }),
+    });
     vi.mocked(api.listCertificates).mockResolvedValue({
       data: { certificates: [certificate(-1), certificate(3, 'adcs'), certificate(20, 'manual'), certificate(90)] },
     });
     render(Overview);
 
     await waitFor(() => expect(cardValue('Expiring')).toBe('3'));
+    expect(cardValue('Certificates')).toBe('4');
     expect(cardDetail('Expiring')).toBe('1 expired, 1 critical, 1 warning');
     expect(card('Expiring')?.classList.contains('red')).toBe(true);
     expect(cardDetail('Certificates')).toBe('ACME 2, AD CS 1, Manual 1');
   });
 
-  it('follows the settings rather than a fixed 30 days', async () => {
-    vi.mocked(api.listCertificates).mockResolvedValue({ data: { certificates: [certificate(45)] } });
-    vi.mocked(api.getSettings).mockResolvedValue({ data: settings(60, 14) });
+  it('names the thresholds the status counted on', async () => {
+    vi.mocked(api.getStatus).mockResolvedValue({
+      data: status({ certificates_count: 1, certificates_warning: 1, cert_warning_days: 60, cert_critical_days: 14 }),
+    });
     render(Overview);
 
     await waitFor(() => expect(cardDetail('Expiring')).toBe('1 warning'));
     expect(screen.getByText('1 certificate expiring within 60 days')).toBeInTheDocument();
+  });
+
+  it('keeps the tiers when the certificate list cannot be read', async () => {
+    vi.mocked(api.getStatus).mockResolvedValue({ data: status({ certificates_count: 2, certificates_critical: 1 }) });
+    vi.mocked(api.listCertificates).mockResolvedValue({ error: { code: 'internal', message: 'store busy' } });
+    render(Overview);
+
+    await waitFor(() => expect(cardValue('Expiring')).toBe('1'));
+    expect(cardValue('Certificates')).toBe('2');
+    expect(cardDetail('Certificates')).toBeUndefined();
   });
 });
 
@@ -424,7 +448,7 @@ describe('Overview needs attention', () => {
     vi.mocked(api.getStatus).mockResolvedValue({
       data: status({ backends_count: 3, backends_healthy: 1, backends_degraded: 1, backends_down: 1 }),
     });
-    vi.mocked(api.listNotifications).mockResolvedValue({ data: { notifications: [] } });
+    vi.mocked(api.notificationDeliveries).mockResolvedValue(deliveriesOf([]));
     render(Overview);
 
     const down = await screen.findByText('1 backend down');
@@ -439,8 +463,7 @@ describe('Overview needs attention', () => {
   });
 
   it('judges the blocklist stale against the interval the server reports', async () => {
-    // Three hours without a refresh: past two one-hour intervals, well
-    // within two of the six-hour default.
+    // Three hours without a refresh: past two one-hour intervals.
     const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
     vi.mocked(api.getBlocklistStatus).mockResolvedValue({
       data: { enabled: true, ip_count: 10, source: 'x', last_refreshed_at: threeHoursAgo, refresh_interval_s: 3600 },
@@ -449,7 +472,7 @@ describe('Overview needs attention', () => {
     expect(await screen.findByText(/^IP blocklist not refreshed for/)).toBeInTheDocument();
   });
 
-  it('leaves a blocklist refreshed within its interval off the list', async () => {
+  it('leaves a blocklist refreshed within two of its intervals off the list', async () => {
     const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
     vi.mocked(api.getBlocklistStatus).mockResolvedValue({
       data: { enabled: true, ip_count: 10, source: 'x', last_refreshed_at: threeHoursAgo, refresh_interval_s: 21_600 },
@@ -457,6 +480,27 @@ describe('Overview needs attention', () => {
     render(Overview);
     await waitFor(() => expect(cardDetail('Blocklist IPs')).toBe('refreshed 3 hours ago'));
     expect(screen.queryByText(/^IP blocklist not refreshed for/)).toBeNull();
+  });
+});
+
+describe('Overview reads', () => {
+  it('asks the SLA overviews for the hour alone, the only window it shows', async () => {
+    render(Overview);
+
+    await waitFor(() => expect(api.getStreamSlaOverview).toHaveBeenCalled());
+    expect(api.getSlaOverview).toHaveBeenCalledWith(undefined, '1h');
+    expect(api.getStreamSlaOverview).toHaveBeenCalledWith(undefined, '1h');
+  });
+
+  it('reads neither the settings nor the channel list, which other answers carry', async () => {
+    const settings = vi.spyOn(api, 'getSettings');
+    const channels = vi.spyOn(api, 'listNotifications');
+    signIn('super_admin');
+    render(Overview);
+
+    await waitFor(() => expect(api.notificationDeliveries).toHaveBeenCalled());
+    expect(settings).not.toHaveBeenCalled();
+    expect(channels).not.toHaveBeenCalled();
   });
 });
 
@@ -744,10 +788,11 @@ describe('Overview features that are off', () => {
   });
 
   it('still warns when no alert channel is enabled', async () => {
-    vi.mocked(api.listNotifications).mockResolvedValue({ data: { notifications: [] } });
+    vi.mocked(api.notificationDeliveries).mockResolvedValue(deliveriesOf([channel({ enabled: false })]));
     render(Overview);
 
     expect(await screen.findByText('No alert channel enabled: alerts reach no one')).toBeInTheDocument();
     expect(cardValue('Alert Channels')).toBe('0');
+    expect(cardDetail('Alert Channels')).toBe('enabled, of 1');
   });
 });

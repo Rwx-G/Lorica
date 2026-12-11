@@ -663,6 +663,23 @@ describe('api SLA reads with a node', () => {
   });
 });
 
+describe('api SLA overviews with a window', () => {
+  it('sends window= only when one is asked for, beside node=', async () => {
+    mockFetch([]);
+    await api.getSlaOverview(undefined, '1h');
+    expect(fetch).toHaveBeenCalledWith('/api/v1/sla/overview?window=1h', expect.objectContaining({ method: 'GET' }));
+    mockFetch([]);
+    await api.getStreamSlaOverview('node-a', '1h');
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/v1/sla/streams?node=node-a&window=1h',
+      expect.objectContaining({ method: 'GET' }),
+    );
+    mockFetch([]);
+    await api.getStreamSlaOverview();
+    expect(fetch).toHaveBeenCalledWith('/api/v1/sla/streams', expect.objectContaining({ method: 'GET' }));
+  });
+});
+
 describe('fleetQuery', () => {
   it('produces no query string at all when nothing is filtered', () => {
     expect(fleetQuery({})).toBe('');

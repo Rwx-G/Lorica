@@ -128,6 +128,22 @@ export function nodeQuery(node?: string): string {
   return node ? `?node=${encodeURIComponent(node)}` : '';
 }
 
+/**
+ * The windows the two SLA overviews compute, by the label their rows
+ * carry (`SlaOverviewWindow` in `openapi.yaml`, which a test pins).
+ */
+export const SLA_OVERVIEW_WINDOWS = ['1h', '24h'] as const;
+export type SlaOverviewWindow = (typeof SLA_OVERVIEW_WINDOWS)[number];
+
+/** `?node=` and `?window=` for an SLA overview; absent ones are not sent. */
+function overviewQuery(node?: string, window?: SlaOverviewWindow): string {
+  const query = new URLSearchParams();
+  if (node) query.set('node', node);
+  if (window) query.set('window', window);
+  const qs = query.toString();
+  return qs ? `?${qs}` : '';
+}
+
 export function fleetQuery(params: FleetQueryParams): string {
   const q = new URLSearchParams();
   if (params.node) q.set('node', params.node);
@@ -397,6 +413,10 @@ export interface StatusResponse {
   certificates_warning: number;
   /** @deprecated The three tiers above summed; read them instead. */
   certificates_expiring_soon: number;
+  /** The setting the tiers above were counted on. */
+  cert_warning_days: number;
+  /** The setting the tiers above were counted on. */
+  cert_critical_days: number;
   log_store: LogStoreStatus;
 }
 
@@ -2639,8 +2659,9 @@ export const api = {
     request<{ message: string; lifecycle_state?: string }>('DELETE', `/backends/${id}`),
 
   // SLA
-  getSlaOverview: (node?: string) =>
-    request<SlaSummary[]>('GET', `/sla/overview${nodeQuery(node)}`),
+  /** Every route's rows over the overview windows, or `window`'s alone. */
+  getSlaOverview: (node?: string, window?: SlaOverviewWindow) =>
+    request<SlaSummary[]>('GET', `/sla/overview${overviewQuery(node, window)}`),
 
   getRouteSla: (routeId: string, node?: string) =>
     request<SlaSummary[]>('GET', `/sla/routes/${routeId}${nodeQuery(node)}`),
@@ -2686,9 +2707,9 @@ export const api = {
   // Stream SLA (Story 12.9). The three reads take `node` as the route
   // reads do, a follower's own figures read over its session; the
   // configuration, export and clear act on this node only.
-  /** The 1h and 24h summaries of every stream with a target or data. */
-  getStreamSlaOverview: (node?: string) =>
-    request<StreamSlaSummary[]>('GET', `/sla/streams${nodeQuery(node)}`),
+  /** The 1h and 24h summaries of every stream with a target or data, or `window`'s alone. */
+  getStreamSlaOverview: (node?: string, window?: SlaOverviewWindow) =>
+    request<StreamSlaSummary[]>('GET', `/sla/streams${overviewQuery(node, window)}`),
 
   /** One stream's summaries over every standard window. */
   getStreamSla: (streamId: string, node?: string) =>

@@ -11,7 +11,6 @@
     type CaptureRuleResponse,
     type CertificateResponse,
     type LoadTestProgress,
-    type NotificationConfigResponse,
     type NotificationDeliveries,
     type PendingDnsChallenge,
     type ProbeConfigResponse,
@@ -27,7 +26,6 @@
     type WorkerStatus,
   } from '../lib/api';
   import { canReadFleet, canWriteRole, isSuperAdminRole } from '../lib/auth';
-  import { countByTier, type CertThresholds } from '../lib/cert-tiers';
   import { clusterStatus, versionSkew, type DriftReport, type ReplicationStatus } from '../lib/cluster';
   import { formatBytes } from '../lib/format';
   import {
@@ -36,6 +34,7 @@
     backendHealthDetail,
     backendUseDetail,
     certificateSources,
+    certificateTiers,
     countsDetail,
     databaseAgeMs,
     durationText,
@@ -71,9 +70,8 @@
   let workers = $state<WorkerStatus[] | null>(null);
   let probes = $state<ProbeConfigResponse[] | null>(null);
   let streams = $state<StreamStatus[] | null>(null);
+  /** For the renewal lines and the sources; the expiry tiers are the status's. */
   let certificates = $state<CertificateResponse[] | null>(null);
-  let certThresholds = $state<CertThresholds | null>(null);
-  let notifications = $state<NotificationConfigResponse[] | null>(null);
   let alerts = $state<AlertHistoryEntry[] | null>(null);
   let loadTest = $state<LoadTestProgress | null>(null);
   let blocklist = $state<BlocklistStatus | null>(null);
@@ -280,12 +278,10 @@
       streamSla,
       streams,
       certificates,
-      certThresholds,
       cluster: $clusterStatus,
       drift,
       replication,
       probes,
-      notifications,
       alerts,
       captures,
       loadTest,
@@ -295,8 +291,6 @@
       deliveries,
       security,
       blocklist,
-      // The interval the server applies (issue #74); the status carries it.
-      blocklistRefreshHours: blocklist?.refresh_interval_s ? blocklist.refresh_interval_s / 3600 : null,
     }),
   );
 
@@ -307,12 +301,12 @@
   const streamsBound = $derived((streams ?? []).filter((s) => bindSummary(s)?.state === 'bound').length);
   const streamsFailed = $derived((streams ?? []).some((s) => bindSummary(s)?.state === 'failed'));
   const streamActive = $derived((streams ?? []).reduce((sum, s) => sum + (s.counters?.active ?? 0), 0));
-  const certTiers = $derived(certificates && certThresholds ? countByTier(certificates, certThresholds, now) : null);
+  const certTiers = $derived(status ? certificateTiers(status) : null);
   const workersUnhealthy = $derived((workers ?? []).filter((w) => !w.healthy).length);
   const probesEnabled = $derived((probes ?? []).filter((p) => p.enabled).length);
   const probesRunning = $derived((probes ?? []).filter((p) => p.running).length);
   const probesFailing = $derived(failingProbes(probes ?? []).length);
-  const channelsEnabled = $derived((notifications ?? []).filter((n) => n.enabled).length);
+  const channelsEnabled = $derived((deliveries?.channels ?? []).filter((n) => n.enabled).length);
   const channelsFailing = $derived(deliveries ? failingChannels(deliveries).length : 0);
   const capturesArmed = $derived(captures ? armedCaptures(captures, now).length : 0);
   const tokensLive = $derived(tokens ? liveTokens(tokens, now) : []);
@@ -368,6 +362,13 @@
     return Object.fromEntries(entries) as { [K in keyof T]: Awaited<T[K]> };
   }
 
+  /**
+   * Every read of a refresh, one per answer the page shows: a figure
+   * another answer already carries is taken from it (the expiry tiers and
+   * their thresholds from the status, the alert channels from their
+   * deliveries), and the SLA overviews are asked for the hour alone,
+   * the only window shown, since the server computes each row on request.
+   */
   async function fetchAll() {
     try {
       const operator = $canWriteRole;
@@ -375,16 +376,14 @@
         status: api.getStatus(),
         system: api.getSystem(),
         waf: api.getWafStats(),
-        routeSla: api.getSlaOverview(),
-        streamSla: api.getStreamSlaOverview(),
+        routeSla: api.getSlaOverview(undefined, '1h'),
+        streamSla: api.getStreamSlaOverview(undefined, '1h'),
         cache: api.getCacheStats(),
         bans: api.listBans(),
         workers: api.getWorkers(),
         probes: api.listProbes(),
         streams: api.getStreamStatus(),
         certificates: api.listCertificates(),
-        settings: api.getSettings(),
-        notifications: api.listNotifications(),
         alerts: api.notificationHistory(),
         loadTest: api.getLoadTestStatus(),
         blocklist: api.getBlocklistStatus(),
@@ -422,11 +421,6 @@
       probes = take('probes', r.probes);
       streams = take('streams', r.streams)?.streams ?? null;
       certificates = take('certificates', r.certificates)?.certificates ?? null;
-      const settings = take('settings', r.settings);
-      certThresholds = settings
-        ? { warningDays: settings.cert_warning_days, criticalDays: settings.cert_critical_days }
-        : null;
-      notifications = take('alert channels', r.notifications)?.notifications ?? null;
       alerts = take('alert history', r.alerts)?.events ?? null;
       loadTest = take('load test', r.loadTest);
       blocklist = take('blocklist', r.blocklist);
@@ -662,29 +656,25 @@
     </div>
 
     <!-- CERTIFICATES -->
-    {#if failed('certificates') || (certificates?.length ?? 0) > 0}
+    {#if status && certTiers && status.certificates_count > 0}
       <div class="section-group">
         {@render sectionHeader('certificates')}
         <div class="card-grid">
           <Card
             title="Certificates"
-            value={certificates?.length ?? '-'}
+            value={status.certificates_count}
             detail={certificates ? certificateSources(certificates) : undefined}
             href="#/certificates"
           />
-          {#if certTiers && certThresholds}
-            <Card
-              title="Expiring"
-              value={certTiers.expired + certTiers.critical + certTiers.warning}
-              detail={countsDetail([[certTiers.expired, 'expired'], [certTiers.critical, 'critical'], [certTiers.warning, 'warning']]) ||
-                `none within ${plural(certThresholds.warningDays, 'day')}`}
-              color={certTiers.expired + certTiers.critical > 0 ? 'red' : certTiers.warning > 0 ? 'orange' : 'green'}
-              href="#/certificates"
-              tooltip="Critical within {plural(certThresholds.criticalDays, 'day')}, warning within {plural(certThresholds.warningDays, 'day')}, the thresholds of the settings"
-            />
-          {:else}
-            <Card title="Expiring" value="-" href="#/certificates" tooltip="The certificates or the settings could not be read" />
-          {/if}
+          <Card
+            title="Expiring"
+            value={certTiers.expired + certTiers.critical + certTiers.warning}
+            detail={countsDetail([[certTiers.expired, 'expired'], [certTiers.critical, 'critical'], [certTiers.warning, 'warning']]) ||
+              `none within ${plural(certTiers.thresholds.warningDays, 'day')}`}
+            color={certTiers.expired + certTiers.critical > 0 ? 'red' : certTiers.warning > 0 ? 'orange' : 'green'}
+            href="#/certificates"
+            tooltip="Critical within {plural(certTiers.thresholds.criticalDays, 'day')}, warning within {plural(certTiers.thresholds.warningDays, 'day')}, the thresholds of the settings"
+          />
         </div>
       </div>
     {/if}
@@ -823,11 +813,11 @@
         {/if}
         <Card
           title="Alert Channels"
-          value={notifications ? channelsEnabled : '-'}
-          detail={notifications
-            ? `enabled, of ${notifications.length}${channelsFailing > 0 ? `; ${channelsFailing} failing` : ''}`
+          value={deliveries ? channelsEnabled : '-'}
+          detail={deliveries
+            ? `enabled, of ${deliveries.channels.length}${channelsFailing > 0 ? `; ${channelsFailing} failing` : ''}`
             : undefined}
-          color={notifications && (channelsEnabled === 0 || channelsFailing > 0) ? 'orange' : 'default'}
+          color={deliveries && (channelsEnabled === 0 || channelsFailing > 0) ? 'orange' : 'default'}
           href="#/settings"
         />
         {#if capturesArmed > 0}

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 
 import { CERT_TIER_VECTORS } from './cert-tier-vectors.generated';
-import { certExpiryTier, countByTier, daysLeft, type CertThresholds } from './cert-tiers';
+import { certExpiryTier, daysLeft, type CertThresholds } from './cert-tiers';
 
 const NOW = Date.parse('2026-12-11T12:00:00Z');
 const DAY_MS = 86_400_000;
@@ -35,13 +35,6 @@ describe('certExpiryTier', () => {
     const wide: CertThresholds = { warningDays: 60, criticalDays: 20 };
     expect(certExpiryTier(endingIn(45), wide, NOW)).toBe('warning');
     expect(certExpiryTier(endingIn(15), wide, NOW)).toBe('critical');
-  });
-});
-
-describe('countByTier', () => {
-  it('counts every certificate once, in its own tier', () => {
-    const certs = [-2, 3, 20, 25, 90].map((days) => ({ not_after: endingIn(days) }));
-    expect(countByTier(certs, thresholds, NOW)).toEqual({ expired: 1, critical: 1, warning: 2, valid: 1 });
   });
 });
 

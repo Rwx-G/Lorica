@@ -17,7 +17,6 @@ import type {
   DiskUsage,
   GeoDatabaseFreshness,
   LoadTestProgress,
-  NotificationConfigResponse,
   NotificationDeliveries,
   PendingDnsChallenge,
   ProbeConfigResponse,
@@ -33,7 +32,7 @@ import type {
   WorkerStatus,
 } from './api';
 import { certificateHref } from './cert-links';
-import { countByTier, type CertExpiryTier, type CertThresholds } from './cert-tiers';
+import type { CertThresholds } from './cert-tiers';
 import { breakGlassActive, type ClusterStatus, type DriftReport, type ReplicationStatus } from './cluster';
 import { streamSlaHref } from './stream-links';
 import { bindFailures, describeBindFailure, ratesBetween, type CounterSample } from './streams';
@@ -114,15 +113,14 @@ export interface AttentionInputs {
   routeSla?: readonly SlaSummary[] | null;
   streamSla?: readonly StreamSlaSummary[] | null;
   streams?: readonly StreamStatus[] | null;
+  /** Read for the renewal lines alone; the expiry tiers come from `status`. */
   certificates?: readonly CertificateResponse[] | null;
-  certThresholds?: CertThresholds | null;
   cluster?: ClusterStatus | null;
   /** Operator and above, control plane only. */
   drift?: DriftReport | null;
   /** Operator and above, control plane only. */
   replication?: ReplicationStatus | null;
   probes?: readonly ProbeConfigResponse[] | null;
-  notifications?: readonly NotificationConfigResponse[] | null;
   alerts?: readonly AlertHistoryEntry[] | null;
   /** Operator and above. */
   captures?: readonly CaptureRuleResponse[] | null;
@@ -133,11 +131,10 @@ export interface AttentionInputs {
   streamBudget?: StreamBudgetView | null;
   /** Operator and above. */
   pendingDns?: readonly PendingDnsChallenge[] | null;
+  /** Every configured alert channel, enabled or not, with what its sends achieved. */
   deliveries?: NotificationDeliveries | null;
   security?: SecuritySummary | null;
   blocklist?: BlocklistStatus | null;
-  /** The blocklist's refresh interval in hours; `BLOCKLIST_REFRESH_DEFAULT_HOURS` when not given. */
-  blocklistRefreshHours?: number | null;
 }
 
 /** How long before its end an automation token is listed. */
@@ -160,17 +157,6 @@ export const DNS_CHALLENGE_URGENT_SHARE = 1 / 3;
  * listed only once an update has clearly not been installed.
  */
 export const GEO_DATABASE_STALE_DAYS = 45;
-
-/**
- * The blocklist's refresh interval when the caller passes none. The
- * Overview passes the interval the blocklist status reports (the stored
- * `ip_blocklist_refresh_interval_s`, issue #74), so this applies only to
- * a status that lacks it. It mirrors the server's default,
- * `GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S` in
- * lorica-config: no generated file carries settings defaults to the
- * dashboard, and the status already answers the value in force.
- */
-export const BLOCKLIST_REFRESH_DEFAULT_HOURS = 6;
 
 /**
  * How many refresh intervals the blocklist may miss before it is
@@ -299,6 +285,28 @@ export function backendUseDetail(byUse: StatusResponse['backends_by_use']): stri
   return `${parts.join(', ')} healthy`;
 }
 
+/** The certificates by expiry tier, and the thresholds they were counted on. */
+export interface CertificateTiers {
+  expired: number;
+  critical: number;
+  warning: number;
+  thresholds: CertThresholds;
+}
+
+/**
+ * The certificates by expiry tier as `/status` counts them, with the
+ * expiry reminders' tiering on the settings' thresholds: the Overview
+ * reads the server's counts rather than tiering a list again.
+ */
+export function certificateTiers(status: StatusResponse): CertificateTiers {
+  return {
+    expired: status.certificates_expired,
+    critical: status.certificates_critical,
+    warning: status.certificates_warning,
+    thresholds: { warningDays: status.cert_warning_days, criticalDays: status.cert_critical_days },
+  };
+}
+
 /** The certificates by where they come from, as a detail line (`ACME 3, Manual 1`). */
 export function certificateSources(certificates: readonly CertificateResponse[]): string {
   const counts = new Map<CertificateSource, number>();
@@ -416,18 +424,18 @@ export function databaseAgeMs(database: GeoDatabaseFreshness, now: number): numb
 
 /**
  * How long the enabled blocklist has gone without a refresh, or `null`
- * when it is off or within its interval. A list never loaded counts
- * from the process start, so a feed unreachable since boot is listed
- * too, once the process has been up long enough to have refreshed.
+ * when it is off or within its interval. The interval is the one the
+ * status reports, the one the refresh applies (issue #74). A list never
+ * loaded counts from the process start, so a feed unreachable since boot
+ * is listed too, once the process has been up long enough to have
+ * refreshed.
  */
-export function blocklistStaleFor(
-  blocklist: BlocklistStatus,
-  refreshHours: number,
-  uptimeSeconds: number | null,
-  now: number,
-): number | null {
-  if (!blocklist.enabled) return null;
-  const limit = BLOCKLIST_STALE_INTERVALS * refreshHours * HOUR_MS;
+export function blocklistStaleFor(blocklist: BlocklistStatus, uptimeSeconds: number | null, now: number): number | null {
+  // A status from before the interval was reported carries none, and no
+  // interval means no judgement rather than a guessed one.
+  const intervalS = blocklist.refresh_interval_s ?? null;
+  if (!blocklist.enabled || intervalS === null) return null;
+  const limit = BLOCKLIST_STALE_INTERVALS * intervalS * 1000;
   const since = blocklist.last_refreshed_at
     ? now - Date.parse(blocklist.last_refreshed_at)
     : uptimeSeconds === null
@@ -456,15 +464,14 @@ function alertLabelOf(type: string): string {
 type Draft = Omit<AttentionLine, 'level'>;
 
 function certificateLines(inputs: AttentionInputs): Draft[] {
-  const { certificates, certThresholds } = inputs;
-  if (!certificates || !certThresholds) return [];
-  const counts = countByTier(certificates, certThresholds, inputs.now);
-  const line = (kind: AttentionKind, tier: CertExpiryTier, text: (n: number) => string): Draft[] =>
-    counts[tier] > 0 ? [{ kind, text: text(counts[tier]), href: '#/certificates' }] : [];
+  if (!inputs.status) return [];
+  const { thresholds, ...counts } = certificateTiers(inputs.status);
+  const line = (kind: AttentionKind, count: number, text: (n: number) => string): Draft[] =>
+    count > 0 ? [{ kind, text: text(count), href: '#/certificates' }] : [];
   return [
-    ...line('certs_expired', 'expired', (n) => `${plural(n, 'certificate')} expired`),
-    ...line('certs_critical', 'critical', (n) => `${plural(n, 'certificate')} expiring within ${plural(certThresholds.criticalDays, 'day')}`),
-    ...line('certs_warning', 'warning', (n) => `${plural(n, 'certificate')} expiring within ${plural(certThresholds.warningDays, 'day')}`),
+    ...line('certs_expired', counts.expired, (n) => `${plural(n, 'certificate')} expired`),
+    ...line('certs_critical', counts.critical, (n) => `${plural(n, 'certificate')} expiring within ${plural(thresholds.criticalDays, 'day')}`),
+    ...line('certs_warning', counts.warning, (n) => `${plural(n, 'certificate')} expiring within ${plural(thresholds.warningDays, 'day')}`),
   ];
 }
 
@@ -549,12 +556,7 @@ function securityLines(inputs: AttentionInputs): Draft[] {
     });
   }
   if (blocklist) {
-    const staleFor = blocklistStaleFor(
-      blocklist,
-      inputs.blocklistRefreshHours ?? BLOCKLIST_REFRESH_DEFAULT_HOURS,
-      inputs.system?.proxy.uptime_seconds ?? null,
-      now,
-    );
+    const staleFor = blocklistStaleFor(blocklist, inputs.system?.proxy.uptime_seconds ?? null, now);
     if (staleFor !== null) {
       drafts.push({
         kind: 'blocklist_stale',
@@ -696,7 +698,7 @@ function operationLines(inputs: AttentionInputs): Draft[] {
   if (inputs.loadTest?.active) {
     drafts.push({ kind: 'load_test_running', text: `Load test running: ${inputs.loadTest.config_name}`, href: '#/loadtest' });
   }
-  if (inputs.notifications && !inputs.notifications.some((channel) => channel.enabled)) {
+  if (inputs.deliveries && !inputs.deliveries.channels.some((channel) => channel.enabled)) {
     drafts.push({ kind: 'no_alert_channel', text: 'No alert channel enabled: alerts reach no one', href: '#/settings' });
   }
   const expiring = liveTokens(inputs.tokens ?? [], now).filter(

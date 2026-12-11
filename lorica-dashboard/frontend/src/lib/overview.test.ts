@@ -21,11 +21,9 @@ import type {
   SystemResponse,
 } from './api';
 import { certificateHref } from './cert-links';
-import type { CertThresholds } from './cert-tiers';
 import type { ClusterStatus, DriftEntry, ReplicationRound } from './cluster';
 import {
   ATTENTION_KINDS,
-  BLOCKLIST_REFRESH_DEFAULT_HOURS,
   BLOCKLIST_STALE_INTERVALS,
   DNS_CHALLENGE_URGENT_SHARE,
   GEO_DATABASE_STALE_DAYS,
@@ -36,6 +34,7 @@ import {
   backendUseDetail,
   blocklistStaleFor,
   certificateSources,
+  certificateTiers,
   durationText,
   needsAttention,
   securityWindowLabel,
@@ -51,7 +50,6 @@ import { USAGE_CRITICAL_PERCENT } from './usage-tiers';
 const NOW = Date.parse('2026-12-11T12:00:00Z');
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
-const thresholds: CertThresholds = { warningDays: 30, criticalDays: 7 };
 
 function iso(offsetMs: number): string {
   return new Date(NOW + offsetMs).toISOString();
@@ -81,6 +79,8 @@ function status(overrides: Partial<StatusResponse> = {}): StatusResponse {
     certificates_critical: 0,
     certificates_warning: 0,
     certificates_expiring_soon: 0,
+    cert_warning_days: 30,
+    cert_critical_days: 7,
     log_store: { persisting: true, cause: null },
     ...overrides,
   };
@@ -254,11 +254,19 @@ function security(overrides: Partial<SecuritySummary> = {}): SecuritySummary {
   };
 }
 
+const BLOCKLIST_REFRESH_INTERVAL_S = 6 * 3600;
+
 function blocklist(lastRefreshedAt: string | null): BlocklistStatus {
-  return { enabled: true, ip_count: 1000, source: 'https://lists.example.com/ipv4.txt', last_refreshed_at: lastRefreshedAt };
+  return {
+    enabled: true,
+    ip_count: 1000,
+    source: 'https://lists.example.com/ipv4.txt',
+    refresh_interval_s: BLOCKLIST_REFRESH_INTERVAL_S,
+    last_refreshed_at: lastRefreshedAt,
+  };
 }
 
-const BLOCKLIST_STALE_MS = BLOCKLIST_STALE_INTERVALS * BLOCKLIST_REFRESH_DEFAULT_HOURS * HOUR_MS;
+const BLOCKLIST_STALE_MS = BLOCKLIST_STALE_INTERVALS * BLOCKLIST_REFRESH_INTERVAL_S * 1000;
 
 const problemType = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
 const infoType = ALERT_TYPES.find((definition) => definition.tone === 'info')!.value;
@@ -271,8 +279,8 @@ const infoType = ALERT_TYPES.find((definition) => definition.tone === 'info')!.v
 const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
   backends_down: { status: status({ backends_healthy: 3, backends_down: 1 }) },
   stream_bind_failed: { streams: [streamStatus({ bind: { state: 'failed', kind: 'address_in_use', port: 5432 } })] },
-  certs_expired: { certificates: [certificate(-HOUR_MS)], certThresholds: thresholds },
-  certs_critical: { certificates: [certificate(2 * DAY_MS)], certThresholds: thresholds },
+  certs_expired: { status: status({ certificates_count: 1, certificates_expired: 1 }) },
+  certs_critical: { status: status({ certificates_count: 1, certificates_critical: 1 }) },
   renewal_failed: {
     certificates: [
       {
@@ -326,7 +334,7 @@ const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
       policy_state_reset_by_restart: false,
     },
   },
-  certs_warning: { certificates: [certificate(20 * DAY_MS)], certThresholds: thresholds },
+  certs_warning: { status: status({ certificates_count: 1, certificates_warning: 1 }) },
   dns_challenge_pending: { pendingDns: [dnsOrder(60_000)] },
   backends_degraded: { status: status({ backends_healthy: 3, backends_degraded: 1 }) },
   break_glass: { cluster: cluster({ role: 'follower', connection_state: 'connected', break_glass_until: iso(HOUR_MS) }) },
@@ -347,7 +355,7 @@ const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
       abort_reason: null,
     },
   },
-  no_alert_channel: { notifications: [{ id: 'n', channel: 'email', enabled: false, config: '{}', alert_types: [] }] },
+  no_alert_channel: { deliveries: deliveries([channelDeliveries({ enabled: false })]) },
   alert_delivery_failing: {
     deliveries: deliveries([failingChannel, channelDeliveries({ id: 'n2', last_success_at: iso(-60_000) })]),
   },
@@ -391,10 +399,8 @@ describe('needsAttention', () => {
       workers: [{ worker_id: 1, pid: 10, last_heartbeat_ms: 0, last_heartbeat_ago_s: 1, healthy: true }],
       streams: [streamStatus()],
       streamSla: [streamHour()],
-      certificates: [certificate((thresholds.warningDays + 2) * DAY_MS)],
-      certThresholds: thresholds,
+      certificates: [certificate(90 * DAY_MS)],
       cluster: cluster({ role: 'follower', connection_state: 'connected' }),
-      notifications: [{ id: 'n', channel: 'slack', enabled: true, config: '{}', alert_types: [] }],
       alerts: [
         { alert_type: problemType, timestamp: iso(-(PROBLEM_ALERT_WINDOW_HOURS + 1) * HOUR_MS) },
         { alert_type: infoType, timestamp: iso(-HOUR_MS) },
@@ -455,12 +461,13 @@ describe('needsAttention', () => {
     expect(line.detail).toBe('GET /health: status 503, expected 200');
   });
 
-  it('reads the certificate tiers from the thresholds it is given', () => {
-    const certificates = [certificate(20 * DAY_MS)];
-    expect(needsAttention({ now: NOW, certificates, certThresholds: thresholds })[0].kind).toBe('certs_warning');
-    const narrow = { warningDays: 10, criticalDays: 3 };
-    expect(needsAttention({ now: NOW, certificates, certThresholds: narrow })).toEqual([]);
-    expect(needsAttention({ now: NOW, certificates })).toEqual([]);
+  it('reads the certificate tiers and their thresholds from the status, never from the list', () => {
+    const counted = status({ certificates_count: 2, certificates_critical: 2, cert_critical_days: 3 });
+    expect(needsAttention({ now: NOW, status: counted }).map((line) => line.text)).toEqual([
+      '2 certificates expiring within 3 days',
+    ]);
+    expect(needsAttention({ now: NOW, certificates: [certificate(-HOUR_MS)] })).toEqual([]);
+    expect(certificateTiers(counted).thresholds).toEqual({ warningDays: counted.cert_warning_days, criticalDays: 3 });
   });
 
   it('names the one failing stream and links one stream SLA breach to that stream', () => {
@@ -534,12 +541,17 @@ describe('figures', () => {
 
   it('counts a blocklist never loaded from the process start, and an off one never', () => {
     const uptime = (BLOCKLIST_STALE_MS + HOUR_MS) / 1000;
-    expect(blocklistStaleFor(blocklist(null), BLOCKLIST_REFRESH_DEFAULT_HOURS, uptime, NOW)).toBe(uptime * 1000);
-    expect(blocklistStaleFor(blocklist(null), BLOCKLIST_REFRESH_DEFAULT_HOURS, 60, NOW)).toBeNull();
-    expect(blocklistStaleFor(blocklist(null), BLOCKLIST_REFRESH_DEFAULT_HOURS, null, NOW)).toBeNull();
+    expect(blocklistStaleFor(blocklist(null), uptime, NOW)).toBe(uptime * 1000);
+    expect(blocklistStaleFor(blocklist(null), 60, NOW)).toBeNull();
+    expect(blocklistStaleFor(blocklist(null), null, NOW)).toBeNull();
     const off = { ...blocklist(iso(-10 * DAY_MS)), enabled: false };
-    expect(blocklistStaleFor(off, BLOCKLIST_REFRESH_DEFAULT_HOURS, uptime, NOW)).toBeNull();
-    expect(blocklistStaleFor(blocklist(iso(-3 * HOUR_MS)), 1, null, NOW)).toBe(3 * HOUR_MS);
+    expect(blocklistStaleFor(off, uptime, NOW)).toBeNull();
+  });
+
+  it('judges the blocklist by the interval its status reports', () => {
+    const hourly = { ...blocklist(iso(-3 * HOUR_MS)), refresh_interval_s: 3600 };
+    expect(blocklistStaleFor(hourly, null, NOW)).toBe(3 * HOUR_MS);
+    expect(blocklistStaleFor(blocklist(iso(-3 * HOUR_MS)), null, NOW)).toBeNull();
   });
 
   it('weighs every request the same across routes and counts the breaches', () => {
