@@ -74,9 +74,10 @@ pub mod bounds {
     pub const STREAM_LISTEN_SOCKET_CAP_MAX: u32 = GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX;
     /// Lowest `waf_ban_threshold`; 0 disables the auto-ban.
     pub const WAF_BAN_THRESHOLD_MIN: i32 = 0;
-    /// Highest `waf_ban_threshold`, the route-level
-    /// `auto_ban_threshold` ceiling.
-    pub const WAF_BAN_THRESHOLD_MAX: i32 = 10_000;
+    /// Highest `waf_ban_threshold`: the route-level
+    /// `auto_ban_threshold` ceiling,
+    /// [`AUTO_BAN_THRESHOLD_MAX`](crate::validation::route::AUTO_BAN_THRESHOLD_MAX).
+    pub const WAF_BAN_THRESHOLD_MAX: i32 = crate::validation::route::AUTO_BAN_THRESHOLD_MAX as i32;
     /// Lowest `waf_ban_duration_s`.
     pub const WAF_BAN_DURATION_S_MIN: i32 = 0;
     /// Highest `waf_ban_duration_s`: thirty days. Each ban copies the
@@ -349,6 +350,7 @@ pub const SETTING_BOUNDS: &[SettingBound] = &[
     bound("syslog_severity_access", 0, SYSLOG_SEVERITY_MAX as i64),
     bound("syslog_severity_waf", 0, SYSLOG_SEVERITY_MAX as i64),
     bound("syslog_severity_audit", 0, SYSLOG_SEVERITY_MAX as i64),
+    bound("management_port", 0, MANAGEMENT_PORT_MAX as i64),
 ];
 
 /// Refuse `value` when it is not one of `choices`.
@@ -650,6 +652,53 @@ mod tests {
                 assert!(value.is_null(), "{key} is an integer or unset");
             }
             assert!(min < max, "{key}");
+        }
+    }
+
+    /// The integer settings no entry of [`SETTING_BOUNDS`] names, each
+    /// with the reason it needs none.
+    const UNBOUNDED_INTEGER_SETTINGS: [(&str, &str); 2] = [
+        (
+            "cert_export_owner_uid",
+            "any uid is one; whether it exists is the export's to find out",
+        ),
+        (
+            "cert_export_group_gid",
+            "any gid is one; whether it exists is the export's to find out",
+        ),
+    ];
+
+    #[test]
+    fn every_integer_setting_has_a_bound_or_a_reason_to_have_none() {
+        let document = serde_json::to_value(GlobalSettings::default()).expect("serialises");
+        let fields = document.as_object().expect("settings are an object");
+        for (key, value) in fields {
+            // A setting unset by default is an integer when its type
+            // takes one.
+            let integer = value.is_i64()
+                || value.is_u64()
+                || (value.is_null()
+                    && serde_json::from_value::<GlobalSettings>({
+                        let mut probe = document.clone();
+                        probe[key] = serde_json::json!(0);
+                        probe
+                    })
+                    .is_ok());
+            if !integer {
+                continue;
+            }
+            let bounded = SETTING_BOUNDS.iter().any(|bound| bound.key == key);
+            let exempt = UNBOUNDED_INTEGER_SETTINGS
+                .iter()
+                .any(|(name, _)| name == key);
+            assert!(
+                bounded != exempt,
+                "`{key}` is an integer setting: give it a bound in SETTING_BOUNDS or a \
+                 reason in UNBOUNDED_INTEGER_SETTINGS, not both"
+            );
+        }
+        for (name, _) in UNBOUNDED_INTEGER_SETTINGS {
+            assert!(fields.contains_key(name), "`{name}` names no setting");
         }
     }
 

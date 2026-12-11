@@ -20,17 +20,19 @@ use crate::server::AppState;
 // holds a whole settings document to them. Defaults are read from
 // `GlobalSettings::default()`.
 use lorica_config::validation::settings::bounds::*;
+use lorica_config::validation::settings::{SettingBound, SETTING_BOUNDS};
 
 /// Build the machine-readable settings schema (Story 8.10 AC #7).
 ///
 /// Returns a JSON object keyed by field name; each value carries a
 /// `type` (`"integer"` / `"number"` / `"boolean"` / `"string"` /
 /// `"enum"`), optional numeric `min` / `max`, a `default`, and, for
-/// enum fields, the `choices` array. Numeric bounds come from the
-/// shared `*_MIN` / `*_MAX` constants that `update_settings` enforces;
-/// defaults come from [`GlobalSettings::default`]. Every integer field
-/// carries both bounds, and a test holds them to
-/// [`SETTING_BOUNDS`](lorica_config::validation::settings::SETTING_BOUNDS).
+/// enum fields, the `choices` array. Every integer field and its bounds
+/// come from
+/// [`SETTING_BOUNDS`](lorica_config::validation::settings::SETTING_BOUNDS),
+/// the list `update_settings` and the import are held to; the other
+/// bounds from the shared constants; defaults from
+/// [`GlobalSettings::default`].
 ///
 /// Two more keys describe the document rather than a field:
 /// [`BUILTIN_SECURITY_PRESETS_KEY`], the built-in presets with their
@@ -41,203 +43,27 @@ use lorica_config::validation::settings::bounds::*;
 ///
 /// ```
 /// let schema = lorica_api::settings::settings_schema();
-/// assert_eq!(schema["header_timeout_s"]["max"], 3600);
+/// assert_eq!(
+///     schema["header_timeout_s"]["max"],
+///     lorica_config::validation::settings::bounds::HEADER_TIMEOUT_S_MAX
+/// );
 /// ```
 pub fn settings_schema() -> serde_json::Value {
     let d: lorica_config::models::GlobalSettings = lorica_config::models::GlobalSettings::default();
+    let defaults: serde_json::Value = serde_json::to_value(&d).unwrap_or_default();
     let mut schema: serde_json::Value = serde_json::json!({
-        "management_port": {
-            "type": "integer",
-            "min": 0,
-            "max": MANAGEMENT_PORT_MAX,
-            "default": d.management_port,
-        },
         "log_level": {
             "type": "enum",
             "choices": LOG_LEVEL_CHOICES,
             "default": d.log_level,
         },
-        "default_health_check_interval_s": {
-            "type": "integer",
-            "min": DEFAULT_HEALTH_CHECK_INTERVAL_S_MIN,
-            "max": DEFAULT_HEALTH_CHECK_INTERVAL_S_MAX,
-            "default": d.default_health_check_interval_s,
-        },
-        "health_max_concurrent_probes": {
-            "type": "integer",
-            "min": HEALTH_MAX_CONCURRENT_PROBES_MIN,
-            "max": HEALTH_MAX_CONCURRENT_PROBES_MAX,
-            "default": d.health_max_concurrent_probes,
-        },
-        "cert_warning_days": {
-            "type": "integer",
-            "min": CERT_WARNING_DAYS_MIN,
-            "max": CERT_WARNING_DAYS_MAX,
-            "default": d.cert_warning_days,
-        },
-        "cert_critical_days": {
-            "type": "integer",
-            "min": CERT_CRITICAL_DAYS_MIN,
-            "max": CERT_CRITICAL_DAYS_MAX,
-            "default": d.cert_critical_days,
-        },
-        "max_global_connections": {
-            "type": "integer",
-            "min": MAX_GLOBAL_CONNECTIONS_MIN,
-            "max": MAX_GLOBAL_CONNECTIONS_MAX,
-            "default": d.max_global_connections,
-        },
-        "flood_threshold_rps": {
-            "type": "integer",
-            "min": FLOOD_THRESHOLD_RPS_MIN,
-            "max": FLOOD_THRESHOLD_RPS_MAX,
-            "default": d.flood_threshold_rps,
-        },
-        "flood_strict_rps": {
-            "type": "integer",
-            "min": FLOOD_STRICT_RPS_MIN,
-            "max": FLOOD_STRICT_RPS_MAX,
-            "default": d.flood_strict_rps,
-        },
-        "header_timeout_s": {
-            "type": "integer",
-            "min": HEADER_TIMEOUT_S_MIN,
-            "max": HEADER_TIMEOUT_S_MAX,
-            "default": d.header_timeout_s,
-        },
-        "downstream_idle_timeout_s": {
-            "type": "integer",
-            "min": DOWNSTREAM_IDLE_TIMEOUT_S_MIN,
-            "max": DOWNSTREAM_IDLE_TIMEOUT_S_MAX,
-            "default": d.downstream_idle_timeout_s,
-        },
-        "worker_drain_timeout_s": {
-            "type": "integer",
-            "min": WORKER_DRAIN_TIMEOUT_S_MIN,
-            "max": WORKER_DRAIN_TIMEOUT_S_MAX,
-            "default": d.worker_drain_timeout_s,
-        },
-        "stream_listen_socket_cap": {
-            "type": "integer",
-            "min": STREAM_LISTEN_SOCKET_CAP_MIN,
-            "max": STREAM_LISTEN_SOCKET_CAP_MAX,
-            "default": d.stream_listen_socket_cap,
-        },
-        "max_active_probes": {
-            "type": "integer",
-            "min": MAX_ACTIVE_PROBES_MIN,
-            "max": MAX_ACTIVE_PROBES_MAX,
-            "default": d.max_active_probes,
-        },
-        "loadtest_max_concurrency": {
-            "type": "integer",
-            "min": LOADTEST_MAX_CONCURRENCY_MIN,
-            "max": LOADTEST_MAX_CONCURRENCY_MAX,
-            "default": d.loadtest_max_concurrency,
-        },
-        "loadtest_max_duration_s": {
-            "type": "integer",
-            "min": LOADTEST_MAX_DURATION_S_MIN,
-            "max": LOADTEST_MAX_DURATION_S_MAX,
-            "default": d.loadtest_max_duration_s,
-        },
-        "loadtest_max_rps": {
-            "type": "integer",
-            "min": LOADTEST_MAX_RPS_MIN,
-            "max": LOADTEST_MAX_RPS_MAX,
-            "default": d.loadtest_max_rps,
-        },
-        "audit_log_retention_days": {
-            "type": "integer",
-            "min": AUDIT_LOG_RETENTION_DAYS_MIN,
-            "max": AUDIT_LOG_RETENTION_DAYS_MAX,
-            "default": d.audit_log_retention_days,
-        },
-        "connection_limits_per_ip": {
-            "type": "integer",
-            "min": CONNECTION_LIMITS_PER_IP_MIN,
-            "max": CONNECTION_LIMITS_PER_IP_MAX,
-            "default": d.connection_limits_per_ip.unwrap_or(0),
-        },
-        "bot_stash_max_entries": {
-            "type": "integer",
-            "min": BOT_STASH_MAX_ENTRIES_MIN,
-            "max": BOT_STASH_MAX_ENTRIES_MAX,
-            "default": d.bot_stash_max_entries,
-        },
-        "bot_stash_per_prefix_max": {
-            "type": "integer",
-            "min": BOT_STASH_PER_PREFIX_MAX_MIN,
-            "max": BOT_STASH_PER_PREFIX_MAX_MAX,
-            "default": d.bot_stash_per_prefix_max,
-        },
-        "mirror_max_concurrent_per_route": {
-            "type": "integer",
-            "min": MIRROR_MAX_CONCURRENT_MIN,
-            "max": MIRROR_MAX_CONCURRENT_MAX,
-            "default": d.mirror_max_concurrent_per_route,
-        },
-        "mirror_max_concurrent_global": {
-            "type": "integer",
-            "min": MIRROR_MAX_CONCURRENT_MIN,
-            "max": MIRROR_MAX_CONCURRENT_MAX,
-            "default": d.mirror_max_concurrent_global,
-        },
-        "waf_ban_threshold": {
-            "type": "integer",
-            "min": WAF_BAN_THRESHOLD_MIN,
-            "max": WAF_BAN_THRESHOLD_MAX,
-            "default": d.waf_ban_threshold,
-        },
-        "waf_ban_duration_s": {
-            "type": "integer",
-            "min": WAF_BAN_DURATION_S_MIN,
-            "max": WAF_BAN_DURATION_S_MAX,
-            "default": d.waf_ban_duration_s,
-        },
-        "access_log_retention": {
-            "type": "integer",
-            "min": ACCESS_LOG_RETENTION_MIN,
-            "max": ACCESS_LOG_RETENTION_MAX,
-            "default": d.access_log_retention,
-        },
-        "waf_event_retention": {
-            "type": "integer",
-            "min": WAF_EVENT_RETENTION_MIN,
-            "max": WAF_EVENT_RETENTION_MAX,
-            "default": d.waf_event_retention,
-        },
-        "stream_access_log_retention": {
-            "type": "integer",
-            "min": STREAM_ACCESS_LOG_RETENTION_MIN,
-            "max": STREAM_ACCESS_LOG_RETENTION_MAX,
-            "default": d.stream_access_log_retention,
-        },
-        "waf_body_scan_max_inflight_bytes": {
-            "type": "integer",
-            "min": WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MIN,
-            "max": WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MAX,
-            "default": d.waf_body_scan_max_inflight_bytes,
-        },
         "sla_purge_enabled": {
             "type": "boolean",
             "default": d.sla_purge_enabled,
         },
-        "password_min_length": {
-            "type": "integer",
-            "min": PASSWORD_MIN_LENGTH_MIN,
-            "max": PASSWORD_MIN_LENGTH_MAX,
-            "default": d.password_min_length,
-        },
         "password_require_complexity": {
             "type": "boolean",
             "default": d.password_require_complexity,
-        },
-        "sla_purge_retention_days": {
-            "type": "integer",
-            "min": SLA_PURGE_RETENTION_DAYS_MIN,
-            "max": SLA_PURGE_RETENTION_DAYS_MAX,
-            "default": d.sla_purge_retention_days,
         },
         "otlp_protocol": {
             "type": "enum",
@@ -250,18 +76,6 @@ pub fn settings_schema() -> serde_json::Value {
             "max": OTLP_SAMPLING_RATIO_MAX,
             "default": d.otlp_sampling_ratio,
         },
-        "cert_export_file_mode": {
-            "type": "integer",
-            "min": 0,
-            "max": CERT_EXPORT_MODE_MAX,
-            "default": d.cert_export_file_mode,
-        },
-        "cert_export_dir_mode": {
-            "type": "integer",
-            "min": 0,
-            "max": CERT_EXPORT_MODE_MAX,
-            "default": d.cert_export_dir_mode,
-        },
         "ai_bot_treat_spoofed_as": {
             "type": "enum",
             "choices": SPOOFED_FALLBACK_CHOICES,
@@ -272,34 +86,26 @@ pub fn settings_schema() -> serde_json::Value {
             "choices": SYSLOG_TRANSPORT_CHOICES,
             "default": d.syslog_transport,
         },
-        "syslog_facility": {
-            "type": "integer",
-            "min": 0,
-            "max": SYSLOG_FACILITY_MAX,
-            "default": d.syslog_facility,
-        },
-        "syslog_severity_access": {
-            "type": "integer",
-            "min": 0,
-            "max": SYSLOG_SEVERITY_MAX,
-            "default": d.syslog_severity_access,
-        },
-        "syslog_severity_waf": {
-            "type": "integer",
-            "min": 0,
-            "max": SYSLOG_SEVERITY_MAX,
-            "default": d.syslog_severity_waf,
-        },
-        "syslog_severity_audit": {
-            "type": "integer",
-            "min": 0,
-            "max": SYSLOG_SEVERITY_MAX,
-            "default": d.syslog_severity_audit,
-        },
     });
-    // Two keys that describe the document rather than one field of it.
-    // No setting carries either name, which a test holds.
     if let Some(fields) = schema.as_object_mut() {
+        for SettingBound { key, min, max } in SETTING_BOUNDS {
+            fields.insert(
+                (*key).to_string(),
+                serde_json::json!({
+                    "type": "integer",
+                    "min": min,
+                    "max": max,
+                    "default": defaults[*key],
+                }),
+            );
+        }
+        // The write spells the per-IP cap's "none" as 0 (a JSON `null`
+        // reads as an absent field), so that is the default a form
+        // starts from.
+        fields["connection_limits_per_ip"]["default"] =
+            serde_json::json!(d.connection_limits_per_ip.unwrap_or(0));
+        // Two keys that describe the document rather than one field of
+        // it. No setting carries either name, which a test holds.
         fields.insert(
             BUILTIN_SECURITY_PRESETS_KEY.to_string(),
             serde_json::to_value(lorica_config::models::builtin_security_presets())
@@ -3218,8 +3024,62 @@ mod tests {
         );
         let schema = super::settings_schema();
         for SettingBound { key, min, max } in SETTING_BOUNDS {
+            assert_eq!(schema[key]["type"], "integer", "{key}");
             assert_eq!(schema[key]["min"].as_i64(), Some(*min), "{key}");
             assert_eq!(schema[key]["max"].as_i64(), Some(*max), "{key}");
+
+            for value in [*min, *max] {
+                // A cross-field rule ties a few bounded settings to a
+                // partner: at an extreme the pair, not the bound, may
+                // refuse, and the stored document says which.
+                let pair_refusal = {
+                    let store = state.store.lock().await;
+                    let mut document =
+                        serde_json::to_value(store.get_global_settings().expect("settings read"))
+                            .expect("settings serialise");
+                    document[*key] = serde_json::json!(value);
+                    serde_json::from_value::<lorica_config::models::GlobalSettings>(document)
+                        .expect("a value inside the bounds fits the type")
+                        .validate_cross_fields()
+                        .err()
+                };
+                let written = send(
+                    &state,
+                    &sessions,
+                    &RateLimiter::new(),
+                    "PUT",
+                    "/api/v1/settings",
+                    &admin,
+                    Some(serde_json::json!({ *key: value })),
+                )
+                .await;
+                match pair_refusal {
+                    None => {
+                        assert_eq!(written.status(), StatusCode::OK, "PUT {key}={value}");
+                        let stored = parse_data(written).await[*key].clone();
+                        // The per-IP cap stores its "none" as `null`.
+                        assert!(
+                            stored == serde_json::json!(value) || (value == 0 && stored.is_null()),
+                            "PUT {key}={value} stored {stored}"
+                        );
+                    }
+                    Some(reason) => {
+                        assert_eq!(
+                            written.status(),
+                            StatusCode::BAD_REQUEST,
+                            "PUT {key}={value}"
+                        );
+                        let message = String::from_utf8(
+                            axum::body::to_bytes(written.into_body(), usize::MAX)
+                                .await
+                                .expect("body")
+                                .to_vec(),
+                        )
+                        .expect("utf-8");
+                        assert!(message.contains(&reason), "PUT {key}={value}: {message}");
+                    }
+                }
+            }
 
             let mut refused = vec![max + 1];
             if *min > 0 {
