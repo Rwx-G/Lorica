@@ -11,6 +11,7 @@
  */
 
 import { formatByteLimit } from './format';
+import { HEALTH_CHECK_PATH_MAX_BYTES } from './bench-limits.generated';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
 import {
   ABSOLUTE_PATH_MAX_LEN,
@@ -349,6 +350,22 @@ export function validateRoutePath(input: string): string | null {
     const code = c.codePointAt(0) ?? 0;
     if (code < 0x20 || code === 0x7f) return 'contains a control character';
   }
+  return null;
+}
+
+/**
+ * Validate the path of a backend's HTTP health check, as sent (the form
+ * trims it): required, starts with `/`, fits in
+ * `HEALTH_CHECK_PATH_MAX_BYTES` bytes, no whitespace or control
+ * character. Mirrors `validate_health_check_path` in lorica-config.
+ */
+export function validateHealthCheckPath(input: string): string | null {
+  const s = input.trim();
+  if (s === '') return 'an HTTP check needs a path';
+  if (!s.startsWith('/')) return "must start with '/'";
+  if (utf8Length(s) > HEALTH_CHECK_PATH_MAX_BYTES) return `must be <= ${HEALTH_CHECK_PATH_MAX_BYTES} bytes`;
+  if (/\s/.test(s)) return 'must not contain whitespace';
+  if (/\p{Cc}/u.test(s)) return 'contains a control character';
   return null;
 }
 

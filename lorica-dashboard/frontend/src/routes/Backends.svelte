@@ -13,6 +13,7 @@
     type UpdateBackendRequest,
   } from '../lib/api';
   import { validateBackendAddress } from '../lib/backend-address';
+  import { validateHealthCheckPath } from '../lib/validators';
   import {
     BACKEND_HEALTH_CHECK_INTERVAL_S_MAX,
     BACKEND_HEALTH_CHECK_INTERVAL_S_MIN,
@@ -205,7 +206,11 @@
     if (formHealthCheckInterval != null && (formHealthCheckInterval < BACKEND_HEALTH_CHECK_INTERVAL_S_MIN || formHealthCheckInterval > BACKEND_HEALTH_CHECK_INTERVAL_S_MAX)) {
       return `Health check interval must be between ${BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} and ${BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} seconds`;
     }
-    if (formHealthCheckKind === 'http' && !formHealthCheckPath.trim()) return 'An HTTP health check needs a path (e.g. /healthz)';
+    if (formHealthCheckKind === 'http') {
+      if (!formHealthCheckPath.trim()) return 'An HTTP health check needs a path (e.g. /healthz)';
+      const pathErr = validateHealthCheckPath(formHealthCheckPath);
+      if (pathErr) return `Health check path ${pathErr}`;
+    }
     if (formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect') {
       return validateExchange();
     }
@@ -380,12 +385,7 @@
     }
   }
   function handleHcPathBlur() {
-    const p = formHealthCheckPath.trim();
-    if (p === '') { hcPathError = ''; return; }
-    if (!p.startsWith('/')) { hcPathError = "must start with '/'"; return; }
-    if (p.length > 1024) { hcPathError = 'must be <= 1024 characters'; return; }
-    if (/\s/.test(p)) { hcPathError = 'must not contain whitespace'; return; }
-    hcPathError = '';
+    hcPathError = formHealthCheckPath.trim() === '' ? '' : (validateHealthCheckPath(formHealthCheckPath) ?? '');
   }
 
   async function loadData() {

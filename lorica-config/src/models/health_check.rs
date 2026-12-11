@@ -391,14 +391,17 @@ impl HealthCheck {
         }
     }
 
-    /// The check's own limits (Story 12.7, D-2), run on every write.
+    /// The check's own limits (Story 12.7, D-2), run on every write: an
+    /// `http` check's path answers to
+    /// [`crate::validation::backend::validate_health_check_path`].
     ///
     /// The error names the field path (`health_check.expect[2].bytes`)
     /// and the limit, never the payload. A template exists by
     /// construction ([`TcpCheckTemplateName`]).
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Http { .. } | Self::TcpConnect => Ok(()),
+            Self::Http { path } => crate::validation::backend::validate_health_check_path(path),
+            Self::TcpConnect => Ok(()),
             Self::TcpTemplate { timeout_ms, .. } => validate_probe_timeout(*timeout_ms),
             Self::TcpSendExpect {
                 send,
@@ -920,6 +923,21 @@ mod tests {
                     "{reason}"
                 );
             }
+        }
+    }
+
+    /// The path rule reaches every writer through `validate`, which the
+    /// store, the import and the replica apply all run.
+    #[test]
+    fn an_http_check_answers_to_the_path_rule() {
+        assert_eq!(http("/healthz").validate(), Ok(()));
+        for refused in ["healthz", "/a b", "/a\u{1}b"] {
+            let reason = refusal(&http(refused));
+            assert!(reason.starts_with("health_check.path"), "{reason}");
+            let reason = backend_with(http(refused), false)
+                .validate_health_check()
+                .expect_err(refused);
+            assert!(reason.starts_with("health_check.path"), "{reason}");
         }
     }
 

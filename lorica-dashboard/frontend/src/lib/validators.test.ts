@@ -15,6 +15,7 @@ import {
   validateRoutePath,
   validateExtraSd,
   validateHeadersMapText,
+  validateHealthCheckPath,
   validateHostPort,
   validateHttpHeaderName,
   validateHttpHeaderNameList,
@@ -24,6 +25,7 @@ import {
   validatePosixId,
 } from './validators';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+import { HEALTH_CHECK_PATH_MAX_BYTES } from './bench-limits.generated';
 import {
   ABSOLUTE_PATH_MAX_LEN,
   CORS_ORIGIN_MAX_LEN,
@@ -90,6 +92,8 @@ describe('text fields are held to the API lengths, in the unit the API counts', 
     ['route path', validateRoutePath, '/' + 'a'.repeat(ROUTE_PATH_MAX_LEN - 1), '/' + 'a'.repeat(ROUTE_PATH_MAX_LEN)],
     // Two bytes of UTF-8 each: the API counts bytes, not characters.
     ['route path in bytes', validateRoutePath, '/' + 'é'.repeat((ROUTE_PATH_MAX_LEN - 2) / 2), '/' + 'é'.repeat(ROUTE_PATH_MAX_LEN / 2)],
+    ['health check path', validateHealthCheckPath, '/' + 'a'.repeat(HEALTH_CHECK_PATH_MAX_BYTES - 1), '/' + 'a'.repeat(HEALTH_CHECK_PATH_MAX_BYTES)],
+    ['health check path in bytes', validateHealthCheckPath, '/' + 'é'.repeat((HEALTH_CHECK_PATH_MAX_BYTES - 2) / 2), '/' + 'é'.repeat(HEALTH_CHECK_PATH_MAX_BYTES / 2)],
     ['absolute path', validateAbsolutePath, '/' + 'a'.repeat(ABSOLUTE_PATH_MAX_LEN - 1), '/' + 'a'.repeat(ABSOLUTE_PATH_MAX_LEN)],
     ['error page', validateErrorPageHtml, 'a'.repeat(ERROR_PAGE_HTML_MAX_BYTES), 'é'.repeat(ERROR_PAGE_HTML_MAX_BYTES / 2 + 1)],
     ['path rewrite replacement', (s) => validateRewriteReplacement(s, ''), 'a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN), 'a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN + 1)],
@@ -112,6 +116,17 @@ describe('text fields are held to the API lengths, in the unit the API counts', 
     expect(
       validateRewriteReplacement('a'.repeat(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN + 1), '(a)', RESPONSE_REWRITE_REPLACEMENT_MAX_LEN),
     ).not.toBeNull();
+  });
+});
+
+describe('validateHealthCheckPath holds the path the API holds', () => {
+  it('refuses a path the probe request line cannot carry, an empty one included', () => {
+    for (const path of ['', 'healthz', '/a b', '/a\u0001b', '/a\u007fb']) {
+      expect(validateHealthCheckPath(path), JSON.stringify(path)).not.toBeNull();
+    }
+    for (const path of ['/', '/healthz', ' /ready?deep=1 ']) {
+      expect(validateHealthCheckPath(path), JSON.stringify(path)).toBeNull();
+    }
   });
 });
 

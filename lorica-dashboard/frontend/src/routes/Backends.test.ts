@@ -12,7 +12,7 @@ import {
   SEND_MAX_BYTES,
   TCP_CHECK_TEMPLATES,
 } from '../lib/health-check-templates.generated';
-import { BACKEND_WEIGHT_MAX } from '../lib/bench-limits.generated';
+import { BACKEND_WEIGHT_MAX, HEALTH_CHECK_PATH_MAX_BYTES } from '../lib/bench-limits.generated';
 import { toasts } from '../lib/toast';
 import { get } from 'svelte/store';
 import { stream, udpSettings } from '../test-stream-fixtures';
@@ -190,6 +190,21 @@ describe('Backends page: the typed health check (Story 12.1 AC #3)', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).not.toHaveBeenCalled();
     expect(screen.getByText('An HTTP health check needs a path (e.g. /healthz)')).toBeInTheDocument();
+  });
+
+  it('refuses a path past the bound the API publishes, or one the probe cannot send', async () => {
+    const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
+    await openCreateForm();
+    await fireEvent.change(screen.getByLabelText('Health Check Type'), { target: { value: 'http' } });
+    const path = screen.getByLabelText(/^Health Check Path/);
+    await fireEvent.input(path, { target: { value: '/' + 'a'.repeat(HEALTH_CHECK_PATH_MAX_BYTES) } });
+    expect(screen.getByText(`must be <= ${HEALTH_CHECK_PATH_MAX_BYTES} bytes`)).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).not.toHaveBeenCalled();
+    await fireEvent.input(path, { target: { value: 'healthz' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).not.toHaveBeenCalled();
+    expect(screen.getByText("Health check path must start with '/'")).toBeInTheDocument();
   });
 
   it('edits a backend whose row only a legacy path described, and sends it back typed', async () => {

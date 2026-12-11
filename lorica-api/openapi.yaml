@@ -10639,7 +10639,13 @@ components:
         path:
           type: string
           minLength: 1
-          description: The request path, query string included, e.g. `/healthz`.
+          maxLength: 1024
+          description: >-
+            The request path, query string included, e.g. `/healthz`:
+            it starts with `/`, holds no whitespace or control character,
+            and is at most `maxLength` bytes of UTF-8. A path breaking
+            one of these is refused (422) naming `health_check.path`,
+            the deprecated `health_check_path` alike.
 
     TcpConnectHealthCheck:
       type: object

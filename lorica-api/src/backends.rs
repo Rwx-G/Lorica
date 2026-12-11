@@ -1271,6 +1271,44 @@ mod tests {
             .is_some_and(|m| m.contains("health_check.path: an `http` check needs a path")));
     }
 
+    /// The dashboard held a probe path to its own rule; the API stored
+    /// any string, and a path the request line cannot carry failed every
+    /// probe.
+    #[tokio::test]
+    async fn an_http_path_the_probe_cannot_send_is_a_422_naming_the_field() {
+        use lorica_config::validation::backend::HEALTH_CHECK_PATH_MAX_BYTES;
+        let node = Node::new().await;
+        let too_long = format!("/{}", "a".repeat(HEALTH_CHECK_PATH_MAX_BYTES));
+        for path in ["healthz", "/a b", too_long.as_str()] {
+            for body in [
+                json!({ "address": "192.0.2.50:8080", "health_check": http(path) }),
+                json!({ "address": "192.0.2.50:8080", "health_check_path": path }),
+            ] {
+                let (status, answer) = node.create(body).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+                assert!(
+                    answer["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("health_check.path")),
+                    "{answer}"
+                );
+            }
+        }
+        let (status, created) = node
+            .create(json!({ "address": "192.0.2.50:8080", "health_check": http("/ready") }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["data"]["id"].as_str().expect("an id").to_string();
+        let (status, answer) = node
+            .update(&id, json!({ "health_check": http("/a b") }))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(
+            node.stored(&id).await.health_check_path.as_deref(),
+            Some("/ready")
+        );
+    }
+
     #[tokio::test]
     async fn an_update_moves_from_the_legacy_path_to_the_typed_check_and_back() {
         let node = Node::new().await;
