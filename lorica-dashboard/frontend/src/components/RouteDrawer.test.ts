@@ -88,7 +88,14 @@ function record(hostname: string): RouteProtectionRecord {
   };
 }
 
-function drawer(props: Partial<{ editing: RouteResponse | null; readOnly: boolean }> = {}) {
+type DrawerProps = {
+  editing: RouteResponse | null;
+  readOnly: boolean;
+  onsave: () => void | Promise<void>;
+  onclose: () => void;
+};
+
+function drawer(props: Partial<DrawerProps> = {}) {
   return render(RouteDrawer, {
     props: {
       open: true,
@@ -96,8 +103,8 @@ function drawer(props: Partial<{ editing: RouteResponse | null; readOnly: boolea
       readOnly: props.readOnly ?? false,
       backends: [],
       certificates: [],
-      onsave: () => {},
-      onclose: () => {},
+      onsave: props.onsave ?? (() => {}),
+      onclose: props.onclose ?? (() => {}),
     },
   });
 }
@@ -209,6 +216,22 @@ describe('RouteDrawer tabs', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
     await vi.waitFor(() => expect(screen.getByRole('tab', { name: /^Transform/ })).toHaveClass('has-error'));
     expect(screen.getByRole('tab', { name: /^Transform/ })).toHaveAttribute('aria-selected', 'true');
+  });
+});
+
+describe('RouteDrawer save', () => {
+  it('closes only once the list reload it triggers has finished', async () => {
+    vi.spyOn(api, 'updateRoute').mockResolvedValue({ data: route() });
+    let reloaded: () => void = () => {};
+    const onsave = vi.fn(() => new Promise<void>((resolve) => { reloaded = resolve; }));
+    const onclose = vi.fn();
+    drawer({ onsave, onclose });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await vi.waitFor(() => expect(onsave).toHaveBeenCalled());
+    expect(onclose).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+    reloaded();
+    await vi.waitFor(() => expect(onclose).toHaveBeenCalledTimes(1));
   });
 });
 

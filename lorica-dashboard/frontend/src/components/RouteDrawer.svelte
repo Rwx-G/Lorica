@@ -44,7 +44,8 @@
     importedFields?: Set<string>;
     /** Open the route to read it: every control disabled, no Save. */
     readOnly?: boolean;
-    onsave: () => void;
+    /** Reloads the list; awaited before the drawer closes, so the list it reveals is the saved one. */
+    onsave: () => void | Promise<void>;
     onclose: () => void;
   }
 
@@ -384,9 +385,9 @@
       showToast('Route created', 'success');
     }
 
+    await onsave();
     formSubmitting = false;
     onclose();
-    onsave();
   }
 </script>
 
