@@ -1,8 +1,10 @@
 <script lang="ts">
   import {
     api,
+    type ChannelDeliveries,
     type NotificationConfigResponse,
   } from '../../lib/api';
+  import { formatDateTime } from '../../lib/format';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
   import { validateUrl } from '../../lib/validators';
@@ -32,6 +34,19 @@
     toggleSection: (key: string) => void;
     onReload: () => Promise<void>;
   } = $props();
+
+  // What each channel's sends achieved on this node, re-read whenever
+  // the list is; a read that fails leaves the columns empty rather than
+  // hiding the channels.
+  let deliveries = $state<ReadonlyMap<string, ChannelDeliveries>>(new Map());
+  let deliveriesSince = $state<string | null>(null);
+  $effect(() => {
+    if (notifications.length === 0) return;
+    void api.notificationDeliveries().then((res) => {
+      deliveries = new Map((res.data?.channels ?? []).map((channel) => [channel.id, channel]));
+      deliveriesSince = res.data?.since ?? null;
+    });
+  });
 
   // Notification form state
   let showNotifForm = $state(false);
@@ -314,12 +329,14 @@
         <p class="settings-empty-text">No notification channels configured.</p>
       {:else}
         <div class="settings-table-wrap">
-          <table class="settings-table">
+          <table class="settings-table settings-table-wide">
             <thead>
               <tr>
                 <th>Channel</th>
                 <th>Alert Types</th>
                 <th>Enabled</th>
+                <th title={deliveriesSince ? `Recorded on this node since ${formatDateTime(deliveriesSince)}` : undefined}>Last delivered</th>
+                <th>Last failure</th>
                 <th class="col-actions">Actions</th>
               </tr>
             </thead>
@@ -332,6 +349,17 @@
                     <span class="settings-status-dot" class:enabled={nc.enabled} class:disabled={!nc.enabled}></span>
                     {nc.enabled ? 'Yes' : 'No'}
                   </td>
+                  {#if true}
+                    {@const delivery = deliveries.get(nc.id)}
+                    <td data-testid="channel-last-success">{delivery ? formatDateTime(delivery.last_success_at) : '-'}</td>
+                    <td data-testid="channel-last-failure">
+                      {#if delivery?.last_failure_at}
+                        {formatDateTime(delivery.last_failure_at)}{delivery.last_failure_class ? ` (${delivery.last_failure_class})` : ''}
+                      {:else}
+                        {delivery ? 'never' : '-'}
+                      {/if}
+                    </td>
+                  {/if}
                   <td class="col-actions">
                     <div class="row-actions">
                       <!-- The probe is served on a follower (`follower_local_request`), so it gates on the role alone. -->
