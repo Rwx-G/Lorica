@@ -1961,8 +1961,10 @@ mod tests {
         ));
         let (_blocklist_source, follow) =
             tokio::sync::watch::channel(lorica_api::waf::BlocklistSource {
-                url: lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL.into(),
                 refresh_interval: IDLE,
+                ..lorica_api::waf::BlocklistSource::from_settings(
+                    &lorica_config::models::GlobalSettings::default(),
+                )
             });
         let blocklist = lorica_api::waf::spawn_blocklist_refresh(
             Arc::new(lorica_waf::WafEngine::new()),

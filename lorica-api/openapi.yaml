@@ -3491,12 +3491,14 @@ paths:
       tags: [WAF]
       summary: Get blocklist status
       description: >-
-        `source` and `refresh_interval_s` are the stored settings (issue
-        #74), the source resolved to `default_source` when none is stored;
-        both are written through `PUT /api/v1/settings`. `enabled`,
-        `ip_count` and `last_error` describe the copy of the list the
-        answering process enforces. Nothing the source answered is ever
-        reported: a failure is its class and a sentence of this node's.
+        `source` and `refresh_interval_s` come from the stored settings
+        (issue #74), written through `PUT /api/v1/settings`. `enabled`,
+        `ip_count`, `excluded_count`, `last_error` and `last_refreshed_at`
+        describe the list this node enforces: under `--workers` the
+        supervisor is the one process that fetches it, and it hands every
+        worker a copy, a worker started later included. Nothing the source
+        answered is ever reported: a failure is its class and a sentence of
+        this node's.
       security:
         - sessionCookie: []
       responses:
@@ -3509,15 +3511,33 @@ paths:
                 properties:
                   data:
                     type: object
-                    required: [enabled, ip_count, source, default_source, refresh_interval_s, last_error, last_refreshed_at]
+                    required: [enabled, ip_count, excluded_count, source, source_plaintext, default_source, refresh_interval_s, last_error, last_refreshed_at]
                     properties:
                       enabled:
                         type: boolean
                       ip_count:
                         type: integer
+                      excluded_count:
+                        type: integer
+                        description: >-
+                          How many addresses the source listed that were
+                          left out of the list: loopback, unspecified and
+                          link-local addresses, and addresses inside
+                          `trusted_proxies` or `proxy_protocol_trusted_cidrs`,
+                          which a feed must not be able to ban.
                       source:
                         type: string
-                        description: The URL the list is fetched from.
+                        nullable: true
+                        description: >-
+                          The URL the list is fetched from, the stored one
+                          resolved to `default_source` when none is stored.
+                          `null` for a Viewer when a source is stored: the
+                          URL is shown to Operators and above.
+                      source_plaintext:
+                        type: boolean
+                        description: >-
+                          The source is fetched over plaintext `http`, so
+                          anyone on the path can rewrite the list.
                       default_source:
                         type: string
                         description: >-
@@ -3525,7 +3545,10 @@ paths:
                           stored.
                       refresh_interval_s:
                         type: integer
-                        description: Seconds between two fetches by one process.
+                        description: >-
+                          Seconds between two fetches by one node, as the
+                          refresh runs it: the stored interval held to its
+                          bounds.
                       last_error:
                         allOf:
                           - $ref: "#/components/schemas/BlocklistLoadError"
@@ -3539,22 +3562,22 @@ paths:
                         format: date-time
                         nullable: true
                         description: >
-                          When this process last loaded the list, null before
-                          the first load. A failed refresh keeps the previous
-                          list and leaves this time where it was. Under
-                          `--workers` each worker fetches its own copy on the
-                          same schedule; this is the supervisor's.
+                          When the list was last loaded, null before the
+                          first load. A failed refresh keeps the previous
+                          list and leaves this time where it was.
         "401":
           $ref: "#/components/responses/Unauthorized"
     put:
       tags: [WAF]
       summary: Toggle blocklist on/off
       description: >
-        Turning it on fetches the list from the stored source into this
-        process before answering, so `ip_count` is what is enforced; a
-        failed fetch leaves it on with the list it had and says why in
-        `load_error` and `load_error_class`. Every worker and a follower
-        fetch their own copy when the configuration reload reaches them.
+        Turning it on fetches the list from the stored source before
+        answering, so `ip_count` is what is enforced; a failed fetch leaves
+        it on with the list it had and says why in `load_error` and
+        `load_error_class`. Under `--workers` the list reaches every worker
+        from the supervisor; a follower fetches its own when the
+        configuration reload reaches it. Turning it off while a fetch runs
+        drops what that fetch brings.
       security:
         - sessionCookie: []
       requestBody:
@@ -3598,9 +3621,9 @@ paths:
       tags: [WAF]
       summary: Reload blocklist from source
       description: >
-        Fetches the list from the stored source into this process and,
-        under `--workers`, has every worker fetch its own copy. Rate
-        limited (6 per minute).
+        Fetches the list from the stored source into the list this node
+        enforces; under `--workers` the supervisor hands the new list to
+        every worker. Rate limited (6 per minute).
       security:
         - sessionCookie: []
       responses:
@@ -3631,6 +3654,16 @@ paths:
             `BlocklistLoadErrorClass`) and `error.message` a sentence of
             this node's; nothing the source answered is echoed. The list in
             place stays.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >-
+            The blocklist was turned on or off, or its source changed, while
+            the list was fetched (`blocklist_fetch_superseded`): the fetch is
+            dropped and the list in place stays; the load that change started
+            is the one that counts.
           content:
             application/json:
               schema:
@@ -14297,17 +14330,21 @@ components:
           description: >-
             Issue #74. Where the IP blocklist is fetched from: an `http` or
             `https` URL naming a host, with no credentials (`user:password@`);
-            any other scheme or a URL carrying credentials is a 400. Empty
+            any other scheme or a URL carrying credentials is a 400. A
+            plaintext `http` URL is accepted and logged at warn level. Empty
             returns to the built-in feed. The schema endpoint publishes the
-            default, the length bound and the schemes. Every process of
-            every node fetches it, blind: no redirect is followed, the body
-            is capped in size and never echoed. Not writable by an
+            default, the length bound and the schemes. Every node fetches
+            it once per interval (under `--workers`, the supervisor, which
+            hands the list to its workers), blind: no redirect is followed,
+            the body is capped in size and in addresses and never echoed.
+            Withheld (`null`) from a Viewer; stored and shown to Operators
+            and above, so not a place for a secret. Not writable by an
             automation token or the MCP tools.
         ip_blocklist_refresh_interval_s:
           type: integer
           description: >-
             Issue #74. Seconds between two blocklist fetches by one
-            process; applied on the reload the write signals, without a
+            node; applied on the reload the write signals, without a
             restart. Its bounds and default are the schema endpoint's
             `ip_blocklist_refresh_interval_s`, outside them a 422. Not
             writable by an automation token or the MCP tools.
@@ -14318,8 +14355,9 @@ components:
       description: >-
         Why a blocklist fetch failed: the source could not be reached, did
         not finish in time, answered a non-success status (redirects
-        included, none is followed), sent more than the size cap, held no
-        IP address, or this node could not build its HTTP client.
+        included, none is followed), sent more than the size cap or listed
+        more addresses than the address cap, held no IP address this node
+        would block, or this node could not build its HTTP client.
 
     BlocklistLoadError:
       type: object

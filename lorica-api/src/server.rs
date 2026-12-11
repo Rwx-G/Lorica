@@ -198,7 +198,7 @@ pub enum Mode {
         /// handoff.
         upgrade_trigger: UpgradeTrigger,
         /// The per-worker command tasks' feed of one-off instructions
-        /// (an unban, a blocklist refetch): the state that answers them
+        /// (an unban): the state that answers them
         /// lives in each worker, not in this process.
         worker_directives: tokio::sync::broadcast::Sender<crate::workers::WorkerDirective>,
     },

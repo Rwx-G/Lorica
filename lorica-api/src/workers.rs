@@ -139,15 +139,14 @@ pub struct CaptureGauges {
 /// A one-off instruction the management API hands every worker, through
 /// the supervisor's per-worker command tasks.
 ///
-/// Supervisor mode only: there the ban map and the IP blocklist the
-/// data plane consults live in each worker, so an operator action on
-/// them has to reach every worker rather than this process's copy.
+/// Supervisor mode only: there the ban map the data plane consults
+/// lives in each worker, so an operator action on it has to reach every
+/// worker rather than this process's copy. The IP blocklist needs none:
+/// the supervisor hands every list it loads to its workers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerDirective {
     /// Drop this client IP from the worker's ban map.
     Unban(String),
-    /// Fetch the IP blocklist again now, if the worker has it enabled.
-    RefreshBlocklist,
 }
 
 /// How many directives may wait for a slow worker before it starts

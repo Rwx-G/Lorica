@@ -38,6 +38,7 @@
 
 pub mod ai_bot;
 pub mod alerts;
+pub mod blocklist_share;
 pub mod bot;
 pub mod bot_rdns;
 pub mod byte_budget;

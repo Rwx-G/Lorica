@@ -24,7 +24,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tracing::info;
 
 /// Why the last attempt to load the list failed, as its loader
@@ -44,24 +44,81 @@ pub struct LoadFailure {
 /// `#` comments ignored. A line that does not parse as an `IpAddr`
 /// (CIDR notation included) is skipped.
 pub fn parse_addresses(text: &str) -> HashSet<IpAddr> {
+    listed_addresses(text).collect()
+}
+
+/// [`parse_addresses`], stopping past `max` distinct addresses: `None`
+/// when the list holds more than `max`.
+///
+/// A byte cap alone does not bound the set: short IPv6 forms put about
+/// three times as many addresses in a byte as IPv4 lines do.
+pub fn parse_addresses_up_to(text: &str, max: usize) -> Option<HashSet<IpAddr>> {
+    let mut set = HashSet::new();
+    for address in listed_addresses(text) {
+        set.insert(address);
+        if set.len() > max {
+            return None;
+        }
+    }
+    Some(set)
+}
+
+fn listed_addresses(text: &str) -> impl Iterator<Item = IpAddr> + '_ {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| line.parse::<IpAddr>().ok())
-        .collect()
 }
+
+/// What a load started with [`IpBlocklist::begin_load`] did with the
+/// list it fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadOutcome {
+    /// The list is in place; it holds this many addresses.
+    Loaded(usize),
+    /// The blocklist was turned on or off, or its source moved, while
+    /// the list was being fetched: the list in place stays, and the
+    /// load that the change started is the one that counts.
+    Superseded,
+}
+
+/// A load in flight: what it fetches from, and the state of the
+/// blocklist when it started. Handed back to [`IpBlocklist::install`]
+/// and [`IpBlocklist::record_failure`], which refuse it once the
+/// blocklist has moved on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadTicket {
+    generation: u64,
+    source: String,
+}
+
+/// What a fetch result must still match to be installed: bumped by a
+/// toggle and by a change of source.
+#[derive(Debug, Default)]
+struct Fence {
+    generation: u64,
+    source: Option<String>,
+}
+
+/// Called with the new list on every install, under the list's write
+/// lock, so two installs reach it in the order they were made.
+type InstallObserver = Box<dyn Fn(&HashSet<IpAddr>) + Send + Sync>;
 
 /// Thread-safe IP blocklist with O(1) lookup.
 ///
 /// Backed by a `HashSet<IpAddr>` so both IPv4 and IPv6 are supported.
 /// CIDR ranges are not expanded - callers must feed individual host
 /// addresses. The `enabled` flag lets the blocklist be toggled at
-/// runtime without dropping the loaded set.
+/// runtime without dropping the loaded set; loading a list never turns
+/// it on.
 pub struct IpBlocklist {
     ips: RwLock<HashSet<IpAddr>>,
     enabled: RwLock<bool>,
+    fence: Mutex<Fence>,
     last_failure: RwLock<Option<LoadFailure>>,
     loaded_at: RwLock<Option<DateTime<Utc>>>,
+    excluded: RwLock<usize>,
+    observer: RwLock<Option<InstallObserver>>,
 }
 
 impl IpBlocklist {
@@ -70,8 +127,11 @@ impl IpBlocklist {
         Self {
             ips: RwLock::new(HashSet::new()),
             enabled: RwLock::new(false),
+            fence: Mutex::new(Fence::default()),
             last_failure: RwLock::new(None),
             loaded_at: RwLock::new(None),
+            excluded: RwLock::new(0),
+            observer: RwLock::new(None),
         }
     }
 
@@ -94,31 +154,105 @@ impl IpBlocklist {
         }
     }
 
-    /// Load IPs from plain text, read by [`parse_addresses`].
-    ///
-    /// Replaces any previously loaded entries atomically and enables
-    /// the blocklist, as [`Self::load_addresses`] does. Returns the
-    /// number of unique IPs loaded.
+    /// Load IPs from plain text, read by [`parse_addresses`], as
+    /// [`Self::load_addresses`] does. Returns the number of unique IPs
+    /// loaded.
     pub fn load_from_text(&self, text: &str) -> usize {
         self.load_addresses(parse_addresses(text))
     }
 
-    /// Replace the list with `set` atomically, enable the blocklist and
-    /// clear the last load failure. Returns the number of addresses.
+    /// Replace the list with `set` atomically and clear the last load
+    /// failure, whatever loads are in flight. The enable flag is left
+    /// as it is. Returns the number of addresses.
+    ///
+    /// For a list that is not fetched here: the copy a worker receives
+    /// from its supervisor. A fetch goes through [`Self::begin_load`]
+    /// and [`Self::install`].
     pub fn load_addresses(&self, set: HashSet<IpAddr>) -> usize {
+        self.replace(set, 0)
+    }
+
+    /// Start a load from `source`: the ticket [`Self::install`] and
+    /// [`Self::record_failure`] check the outcome against.
+    pub fn begin_load(&self, source: &str) -> LoadTicket {
+        LoadTicket {
+            generation: self.fence.lock().generation,
+            source: source.to_string(),
+        }
+    }
+
+    /// Install `set`, fetched under `ticket`, unless the blocklist was
+    /// toggled or its source moved since the ticket was taken, or the
+    /// ticket names another source than the current one. `excluded` is
+    /// how many addresses the source listed that the loader left out
+    /// ([`Self::excluded_count`]).
+    ///
+    /// Without this check a fetch that started before an operator turned
+    /// the blocklist off turned it back on when it landed, and one from
+    /// a source the operator had just replaced overwrote the new
+    /// source's list for a whole interval.
+    pub fn install(
+        &self,
+        ticket: &LoadTicket,
+        set: HashSet<IpAddr>,
+        excluded: usize,
+    ) -> LoadOutcome {
+        let fence = self.fence.lock();
+        if !Self::still_current(&fence, ticket) {
+            return LoadOutcome::Superseded;
+        }
+        LoadOutcome::Loaded(self.replace(set, excluded))
+    }
+
+    /// Record that the load under `ticket` failed, unless the blocklist
+    /// has moved on since, so a failure of the old source is not
+    /// reported against the new one. The list in place stays; the next
+    /// successful load clears the failure. Returns whether it was
+    /// recorded.
+    pub fn record_failure(&self, ticket: &LoadTicket, failure: LoadFailure) -> bool {
+        let fence = self.fence.lock();
+        if !Self::still_current(&fence, ticket) {
+            return false;
+        }
+        *self.last_failure.write() = Some(failure);
+        true
+    }
+
+    fn still_current(fence: &Fence, ticket: &LoadTicket) -> bool {
+        fence.generation == ticket.generation
+            && fence
+                .source
+                .as_deref()
+                .is_none_or(|source| source == ticket.source)
+    }
+
+    fn replace(&self, set: HashSet<IpAddr>, excluded: usize) -> usize {
         let count = set.len();
-        *self.ips.write() = set;
-        *self.enabled.write() = true;
+        {
+            let mut ips = self.ips.write();
+            *ips = set;
+            if let Some(observer) = self.observer.read().as_ref() {
+                observer(&ips);
+            }
+        }
         *self.last_failure.write() = None;
         *self.loaded_at.write() = Some(Utc::now());
-        info!(count = count, "IP blocklist loaded");
+        *self.excluded.write() = excluded;
+        info!(count = count, excluded, "IP blocklist loaded");
         count
     }
 
-    /// Record that an attempt to load the list failed. The list in place
-    /// stays; the next successful load clears the failure.
-    pub fn record_load_failure(&self, failure: LoadFailure) {
-        *self.last_failure.write() = Some(failure);
+    /// Have `observer` called with the list on every load from now on,
+    /// and once now with the list in place.
+    ///
+    /// For a supervisor, which hands the list it enforces to its
+    /// workers. The observer runs under the list's write lock, so it
+    /// sees loads in the order they were made and must not call back
+    /// into this blocklist.
+    pub fn observe_loads(&self, observer: impl Fn(&HashSet<IpAddr>) + Send + Sync + 'static) {
+        let ips = self.ips.write();
+        observer(&ips);
+        *self.observer.write() = Some(Box::new(observer));
     }
 
     /// Why the last load attempt failed, or `None` when the last attempt
@@ -134,9 +268,34 @@ impl IpBlocklist {
         *self.loaded_at.read()
     }
 
-    /// Enable or disable the blocklist.
+    /// How many addresses the source of the list in place listed that
+    /// its loader left out, because blocking them would cut the node
+    /// off from itself or from what is in front of it.
+    pub fn excluded_count(&self) -> usize {
+        *self.excluded.read()
+    }
+
+    /// Enable or disable the blocklist. A change of state supersedes the
+    /// loads in flight ([`LoadOutcome::Superseded`]); setting the state
+    /// it already has does not.
     pub fn set_enabled(&self, enabled: bool) {
-        *self.enabled.write() = enabled;
+        let mut fence = self.fence.lock();
+        let mut current = self.enabled.write();
+        if *current != enabled {
+            *current = enabled;
+            fence.generation += 1;
+        }
+    }
+
+    /// Record the source the list is fetched from. A different source
+    /// than the one recorded supersedes the loads in flight, and a load
+    /// from any other source is refused from then on.
+    pub fn set_source(&self, source: &str) {
+        let mut fence = self.fence.lock();
+        if fence.source.as_deref() != Some(source) {
+            fence.source = Some(source.to_string());
+            fence.generation += 1;
+        }
     }
 
     /// Return whether the blocklist is enabled.
@@ -157,9 +316,10 @@ impl IpBlocklist {
     /// Clear the blocklist and disable it. An empty list has no age, so
     /// [`Self::loaded_at`] goes back to `None`.
     pub fn clear(&self) {
+        self.set_enabled(false);
         self.ips.write().clear();
-        *self.enabled.write() = false;
         *self.loaded_at.write() = None;
+        *self.excluded.write() = 0;
     }
 }
 
@@ -173,6 +333,9 @@ impl Default for IpBlocklist {
 mod tests {
     use super::*;
 
+    const FEED: &str = "https://feed.example.com/v4.txt";
+    const MIRROR: &str = "https://mirror.example.com/v4.txt";
+
     const SAMPLE_LIST: &str = "\
 1.0.164.165
 1.1.179.83
@@ -184,18 +347,25 @@ invalid-line
 10.0.0.1
 ";
 
+    /// A blocklist turned on, holding `text`.
+    fn enabled_with(text: &str) -> IpBlocklist {
+        let bl = IpBlocklist::new();
+        bl.set_enabled(true);
+        bl.load_from_text(text);
+        bl
+    }
+
     #[test]
     fn test_load_from_text() {
         let bl = IpBlocklist::new();
         let count = bl.load_from_text(SAMPLE_LIST);
         assert_eq!(count, 5);
-        assert!(bl.is_enabled());
+        assert!(!bl.is_enabled(), "loading a list never turns it on");
     }
 
     #[test]
     fn test_is_blocked() {
-        let bl = IpBlocklist::new();
-        bl.load_from_text(SAMPLE_LIST);
+        let bl = enabled_with(SAMPLE_LIST);
         assert!(bl.is_blocked_str("1.0.164.165"));
         assert!(bl.is_blocked_str("10.0.0.1"));
         assert!(!bl.is_blocked_str("8.8.8.8"));
@@ -203,8 +373,7 @@ invalid-line
 
     #[test]
     fn test_disabled_blocklist_passes_all() {
-        let bl = IpBlocklist::new();
-        bl.load_from_text(SAMPLE_LIST);
+        let bl = enabled_with(SAMPLE_LIST);
         bl.set_enabled(false);
         assert!(!bl.is_blocked_str("1.0.164.165"));
     }
@@ -220,8 +389,7 @@ invalid-line
 
     #[test]
     fn test_clear() {
-        let bl = IpBlocklist::new();
-        bl.load_from_text(SAMPLE_LIST);
+        let bl = enabled_with(SAMPLE_LIST);
         assert_eq!(bl.len(), 5);
         bl.clear();
         assert_eq!(bl.len(), 0);
@@ -230,14 +398,13 @@ invalid-line
 
     #[test]
     fn a_failed_load_is_recorded_beside_the_list_it_kept_and_a_load_clears_it() {
-        let bl = IpBlocklist::new();
+        let bl = enabled_with(SAMPLE_LIST);
         assert_eq!(bl.last_load_failure(), None);
-        bl.load_from_text(SAMPLE_LIST);
         let failure = LoadFailure {
             class: "too_large",
             message: "the blocklist source is larger than the cap".into(),
         };
-        bl.record_load_failure(failure.clone());
+        assert!(bl.record_failure(&bl.begin_load(FEED), failure.clone()));
         assert_eq!(bl.last_load_failure(), Some(failure));
         assert_eq!(bl.len(), 5, "the list in place stays");
         assert!(bl.is_blocked_str("10.0.0.1"));
@@ -249,6 +416,7 @@ invalid-line
     fn the_parser_and_the_loader_read_a_list_the_same_way() {
         let parsed = parse_addresses(SAMPLE_LIST);
         let bl = IpBlocklist::new();
+        bl.set_enabled(true);
         assert_eq!(bl.load_from_text(SAMPLE_LIST), parsed.len());
         assert!(parsed.iter().all(|ip| bl.is_blocked(ip)));
         assert!(parse_addresses("<html>\n# not a list\n10.0.0.0/8\n").is_empty());
@@ -287,6 +455,7 @@ invalid-line
     #[test]
     fn test_ipv6_supported() {
         let bl = IpBlocklist::new();
+        bl.set_enabled(true);
         let text = "1.2.3.4\n::1\nfe80::1";
         let count = bl.load_from_text(text);
         assert_eq!(count, 3);
@@ -295,8 +464,7 @@ invalid-line
 
     #[test]
     fn test_is_blocked_with_parsed_ip() {
-        let bl = IpBlocklist::new();
-        bl.load_from_text("192.168.1.1");
+        let bl = enabled_with("192.168.1.1");
         let ip: IpAddr = "192.168.1.1"
             .parse()
             .expect("test setup: literal IP parses");
@@ -305,8 +473,7 @@ invalid-line
 
     #[test]
     fn test_reload_replaces_list() {
-        let bl = IpBlocklist::new();
-        bl.load_from_text("1.2.3.4");
+        let bl = enabled_with("1.2.3.4");
         assert!(bl.is_blocked_str("1.2.3.4"));
 
         bl.load_from_text("5.6.7.8");
@@ -318,6 +485,7 @@ invalid-line
     fn test_cidr_entries_are_skipped() {
         // CIDR notation is not supported; entries like "10.0.0.0/8" are skipped
         let bl = IpBlocklist::new();
+        bl.set_enabled(true);
         let text = "10.0.0.0/8\n192.168.1.1";
         let count = bl.load_from_text(text);
         assert_eq!(count, 1);
@@ -328,6 +496,7 @@ invalid-line
     #[test]
     fn test_ipv4_and_ipv6_mixed() {
         let bl = IpBlocklist::new();
+        bl.set_enabled(true);
         let text = "192.168.1.1\n::1\nfe80::1\n10.0.0.1\n2001:db8::1";
         let count = bl.load_from_text(text);
         assert_eq!(count, 5);
@@ -340,8 +509,7 @@ invalid-line
 
     #[test]
     fn test_lookup_miss() {
-        let bl = IpBlocklist::new();
-        bl.load_from_text("1.2.3.4\n5.6.7.8");
+        let bl = enabled_with("1.2.3.4\n5.6.7.8");
         assert!(!bl.is_blocked_str("9.9.9.9"));
         assert!(!bl.is_blocked_str("255.255.255.255"));
         assert!(!bl.is_blocked_str("::2"));
@@ -349,8 +517,7 @@ invalid-line
 
     #[test]
     fn test_enable_disable_toggle() {
-        let bl = IpBlocklist::new();
-        bl.load_from_text("1.2.3.4");
+        let bl = enabled_with("1.2.3.4");
         assert!(bl.is_enabled());
         assert!(bl.is_blocked_str("1.2.3.4"));
 
@@ -378,6 +545,7 @@ invalid-line
     #[test]
     fn test_invalid_entries_skipped_gracefully() {
         let bl = IpBlocklist::new();
+        bl.set_enabled(true);
         let text = "not-an-ip\n999.999.999.999\nabc::xyz\n1.2.3.4\nhello world";
         let count = bl.load_from_text(text);
         assert_eq!(count, 1);
@@ -387,6 +555,7 @@ invalid-line
     #[test]
     fn test_large_list_performance() {
         let bl = IpBlocklist::new();
+        bl.set_enabled(true);
         // Generate 100k IPs
         let mut text = String::new();
         for i in 0..100u32 {
@@ -405,8 +574,7 @@ invalid-line
         // So the large list is timed against a one-entry list, side by
         // side on the same machine, and only a lookup that scales with
         // the list (a linear scan is ~100 000 times slower) fails.
-        let small = IpBlocklist::new();
-        small.load_from_text("50.128.2.1\n");
+        let small = enabled_with("50.128.2.1\n");
         let per_lookup = |list: &IpBlocklist| {
             (0..5)
                 .map(|_| {
@@ -426,5 +594,109 @@ invalid-line
             large_ns < small_ns * 50,
             "lookup scales with the list: {large_ns}ns on 100k entries against {small_ns}ns on one"
         );
+    }
+
+    /// A fetch that started before a toggle lands after it: it neither
+    /// turns the blocklist back on nor replaces the list (finding 1).
+    #[test]
+    fn a_fetch_that_started_before_a_toggle_is_not_installed() {
+        let bl = enabled_with("192.0.2.1\n");
+        bl.set_source(FEED);
+        let in_flight = bl.begin_load(FEED);
+        bl.set_enabled(false);
+        assert_eq!(
+            bl.install(&in_flight, parse_addresses("192.0.2.2\n"), 0),
+            LoadOutcome::Superseded
+        );
+        assert!(!bl.is_enabled(), "the operator's off stands");
+        bl.set_enabled(true);
+        assert_eq!(
+            bl.install(&in_flight, parse_addresses("192.0.2.2\n"), 0),
+            LoadOutcome::Superseded,
+            "turned back on is a new state, not the one the fetch started in"
+        );
+        assert!(bl.is_blocked_str("192.0.2.1"), "the list in place stays");
+        assert!(!bl.is_blocked_str("192.0.2.2"));
+
+        let failure = LoadFailure {
+            class: "timeout",
+            message: "late".into(),
+        };
+        assert!(!bl.record_failure(&in_flight, failure));
+        assert_eq!(bl.last_load_failure(), None);
+
+        let fresh = bl.begin_load(FEED);
+        assert_eq!(
+            bl.install(&fresh, parse_addresses("192.0.2.3\n"), 0),
+            LoadOutcome::Loaded(1)
+        );
+    }
+
+    /// A setting the blocklist already has moves nothing: a reload that
+    /// re-applies the stored state does not throw away the fetch the
+    /// toggle that triggered it started.
+    #[test]
+    fn re_applying_the_same_state_keeps_the_fetch_in_flight() {
+        let bl = IpBlocklist::new();
+        bl.set_enabled(true);
+        bl.set_source(FEED);
+        let in_flight = bl.begin_load(FEED);
+        bl.set_enabled(true);
+        bl.set_source(FEED);
+        assert_eq!(
+            bl.install(&in_flight, parse_addresses("192.0.2.1\n"), 0),
+            LoadOutcome::Loaded(1)
+        );
+    }
+
+    /// The old source's list landing after the source moved is dropped,
+    /// and a fetch from a source that is not the current one is refused
+    /// outright (finding 1).
+    #[test]
+    fn a_list_from_a_source_that_is_no_longer_current_is_not_installed() {
+        let bl = enabled_with("192.0.2.1\n");
+        bl.set_source(FEED);
+        let old = bl.begin_load(FEED);
+        bl.set_source(MIRROR);
+        let new = bl.begin_load(MIRROR);
+        assert_eq!(
+            bl.install(&new, parse_addresses("198.51.100.1\n"), 0),
+            LoadOutcome::Loaded(1)
+        );
+        assert_eq!(
+            bl.install(&old, parse_addresses("192.0.2.9\n"), 0),
+            LoadOutcome::Superseded
+        );
+        assert!(bl.is_blocked_str("198.51.100.1"));
+        assert_eq!(
+            bl.install(&bl.begin_load(FEED), parse_addresses("192.0.2.9\n"), 0),
+            LoadOutcome::Superseded,
+            "a ticket for another source than the current one"
+        );
+    }
+
+    #[test]
+    fn the_address_cap_counts_distinct_addresses() {
+        let text = "192.0.2.1\n192.0.2.1\n192.0.2.2\n";
+        assert_eq!(parse_addresses_up_to(text, 2).map(|set| set.len()), Some(2));
+        assert_eq!(parse_addresses_up_to(text, 1), None);
+    }
+
+    #[test]
+    fn an_install_reports_what_it_left_out_and_reaches_the_observer_in_order() {
+        let bl = enabled_with("192.0.2.1\n");
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let observed = std::sync::Arc::clone(&seen);
+        bl.observe_loads(move |set| observed.lock().push(set.len()));
+        assert_eq!(*seen.lock(), vec![1], "the list in place, at once");
+        bl.install(
+            &bl.begin_load(FEED),
+            parse_addresses("192.0.2.1\n192.0.2.2\n"),
+            3,
+        );
+        assert_eq!(bl.excluded_count(), 3);
+        bl.load_from_text("192.0.2.5\n");
+        assert_eq!(bl.excluded_count(), 0);
+        assert_eq!(*seen.lock(), vec![1, 2, 1]);
     }
 }

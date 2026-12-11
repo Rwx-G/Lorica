@@ -692,6 +692,17 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // shutdown).
         let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+        // Create WAF engine in supervisor for API access (rules listing,
+        // blocklist toggle, events). Workers have their own engines for
+        // real-time evaluation in the proxy pipeline. The IP blocklist is
+        // the exception: this process is the only one that fetches it,
+        // and every list it loads reaches each worker through its
+        // command task (`blocklist_share`), so the node enforces one list.
+        let waf_engine = Arc::new(lorica_waf::WafEngine::new());
+        let waf_event_buffer = waf_engine.event_buffer();
+        let waf_rule_count = waf_engine.rule_count();
+        let blocklist_share = lorica::blocklist_share::share_with_workers(waf_engine.ip_blocklist());
+
         // Spawn a per-worker task that handles both config reload and heartbeat
         // No shared Mutex - each worker has its own channel and task
         for (worker_id, worker_pid, raw_fd, rpc_raw_fd) in worker_fds {
@@ -738,6 +749,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 ban_rx,
                 directive_rx,
                 reload_rx,
+                blocklist_share.clone(),
                 hb_seq,
                 hb_shutting_down,
                 hb_metrics,
@@ -757,13 +769,6 @@ pub(crate) fn run_supervisor(cli: Cli) {
 
         // Create non-blocking alert sender (broadcast channel for proxy/health/acme -> dispatcher)
         let alert_sender = lorica_notify::AlertSender::new(256);
-
-        // Create WAF engine in supervisor for API access (rules listing,
-        // blocklist toggle, events). Workers have their own engines for
-        // real-time evaluation in the proxy pipeline.
-        let waf_engine = Arc::new(lorica_waf::WafEngine::new());
-        let waf_event_buffer = waf_engine.event_buffer();
-        let waf_rule_count = waf_engine.rule_count();
 
         // UDS WAF event stream: workers forward WAF events to the supervisor
         let waf_sock_path = data_dir.join("waf.sock");
@@ -828,7 +833,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
             }
         });
 
-        // Restore WAF state (IP blocklist + initial fetch, disabled + custom rules)
+        // Restore WAF state (IP blocklist flag and source, disabled + custom rules)
         supervisor_restore_waf_state(&store, &waf_engine).await;
 
         // Tracker shared by every background task that must drain on
@@ -837,8 +842,10 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // calls `close(); wait().await` on its clone.
         let task_tracker = tokio_util::task::TaskTracker::new();
 
-        // IP blocklist auto-refresh in the supervisor, from the stored
-        // source at the stored interval, both followed across reloads.
+        // IP blocklist: the first fetch at once, then the refresh, from
+        // the stored source at the stored interval, both followed across
+        // reloads. Spawned, so an unreachable source delays nothing else
+        // of the start.
         let _blocklist_refresh = lorica_api::waf::spawn_blocklist_refresh(
             Arc::clone(&waf_engine),
             lorica::reload::follow_blocklist_source(&store).await,
@@ -1334,6 +1341,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         let monitor_reload_tx = reload_bc_tx.clone();
         let monitor_ban_tx = ban_bc_tx.clone();
         let monitor_directive_tx = directive_bc_tx.clone();
+        let monitor_blocklist_share = blocklist_share.clone();
         let monitor_seq = Arc::clone(&sequence);
         let monitor_hb_metrics = Arc::clone(&worker_metrics);
         let monitor_agg_metrics = Arc::clone(&aggregated_metrics);
@@ -1541,6 +1549,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                         ban_rx,
                                         directive_rx,
                                         rx,
+                                        monitor_blocklist_share.clone(),
                                         seq,
                                         Arc::clone(&monitor_shutting_down),
                                         hb_metrics,
@@ -2027,26 +2036,15 @@ async fn record_received_drain_report(
 }
 
 /// Restore WAF runtime state for the supervisor from persisted settings:
-/// the IP blocklist (enable flag plus an initial fetch from its source
-/// when on), the disabled-rule set, and custom rules. Each worker
-/// fetches its own copy of the list.
+/// the IP blocklist's enable flag and source, the disabled-rule set, and
+/// custom rules. The list itself is fetched by the refresh task
+/// (`spawn_blocklist_refresh`), which loads it at once, and handed to
+/// the workers from there.
 async fn supervisor_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
-    if let (true, Some(source)) = (applied.blocklist_turned_on, applied.blocklist_source) {
-        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist(), &source.url)
-            .await
-        {
-            Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
-            Err(e) => warn!(
-                class = e.class(),
-                error = %e,
-                "supervisor: IP blocklist initial load failed"
-            ),
-        }
-    }
+    lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
     // From here every reload re-reads the WAF state, so the engine the
     // WAF API answers from follows what replication writes.
     lorica::reload::register_waf_engine(Arc::clone(waf_engine));
@@ -2065,6 +2063,7 @@ fn spawn_worker_channel_task(
     mut ban_rx: tokio::sync::broadcast::Receiver<(String, u64, i32)>,
     mut directive_rx: tokio::sync::broadcast::Receiver<lorica_api::workers::WorkerDirective>,
     mut reload_rx: tokio::sync::broadcast::Receiver<u64>,
+    mut blocklist_rx: tokio::sync::watch::Receiver<Arc<lorica::blocklist_share::SharedBlocklist>>,
     hb_seq: Arc<std::sync::atomic::AtomicU64>,
     hb_shutting_down: Arc<std::sync::atomic::AtomicBool>,
     hb_metrics: Arc<lorica_api::workers::WorkerMetrics>,
@@ -2076,6 +2075,15 @@ fn spawn_worker_channel_task(
         let heartbeat_interval = Duration::from_secs(5);
         let mut heartbeat_timer = tokio::time::interval(heartbeat_interval);
         heartbeat_timer.tick().await; // skip first immediate tick
+
+        // A worker started after the list was loaded, a respawned one
+        // included, is sent the list in place first.
+        blocklist_rx.mark_changed();
+        let mut blocklist_open = true;
+        // A list whose parts did not all get through is sent again once
+        // a heartbeat shows the channel answers, rather than leaving the
+        // worker on its previous list until the next refresh.
+        let mut blocklist_resend = false;
 
         loop {
             tokio::select! {
@@ -2138,9 +2146,6 @@ fn spawn_worker_channel_task(
                         lorica_api::workers::WorkerDirective::Unban(ip) => {
                             Command::unban_ip(seq, ip.as_str())
                         }
-                        lorica_api::workers::WorkerDirective::RefreshBlocklist => {
-                            Command::new(CommandType::BlocklistRefresh, seq)
-                        }
                     };
                     if let Err(e) = channel.send(&cmd).await {
                         warn!(worker_id, ?directive, error = %e, "worker directive send failed");
@@ -2152,6 +2157,41 @@ fn spawn_worker_channel_task(
                         }
                         Ok(_) => info!(worker_id, ?directive, "worker applied a directive"),
                         Err(e) => warn!(worker_id, ?directive, error = %e, "worker directive response failed"),
+                    }
+                }
+                // The IP blocklist this process loaded. Only the latest
+                // list matters, so one loaded while an older one is
+                // being sent is sent whole after it.
+                changed = blocklist_rx.changed(), if blocklist_open => {
+                    if changed.is_err() {
+                        blocklist_open = false;
+                        continue;
+                    }
+                    let shared = Arc::clone(&blocklist_rx.borrow_and_update());
+                    for chunk in &shared.chunks {
+                        let seq = hb_seq.fetch_add(1, Ordering::Relaxed);
+                        let cmd = Command::rpc(
+                            seq,
+                            CommandType::BlocklistChunk,
+                            lorica_command::command::Payload::BlocklistChunk(chunk.clone()),
+                        );
+                        if let Err(e) = channel.send(&cmd).await {
+                            warn!(worker_id, error = %e, "IP blocklist part send failed");
+                            blocklist_resend = true;
+                            break;
+                        }
+                        match channel.recv::<Response>().await {
+                            Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
+                                error!(worker_id, message = %resp.message, "worker refused an IP blocklist part");
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!(worker_id, error = %e, "IP blocklist part response failed");
+                                blocklist_resend = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 // Config reload triggered by API.
@@ -2229,6 +2269,9 @@ fn spawn_worker_channel_task(
                         Ok(_) => {
                             let latency_ms = start.elapsed().as_millis() as u64;
                             hb_metrics.record_heartbeat(worker_id, worker_pid, latency_ms).await;
+                            if std::mem::take(&mut blocklist_resend) {
+                                blocklist_rx.mark_changed();
+                            }
 
                             // Request metrics from this worker
                             let m_seq = hb_seq.fetch_add(1, Ordering::Relaxed);

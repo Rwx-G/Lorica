@@ -300,6 +300,18 @@ pub fn register_waf_engine(engine: Arc<lorica_waf::WafEngine>) {
     let _ = WAF_ENGINE.set(engine);
 }
 
+/// Set in a worker: the supervisor fetches the IP blocklist and sends
+/// it ([`crate::blocklist_share`]), so a reload here never fetches it.
+static BLOCKLIST_FROM_SUPERVISOR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Mark this process as one that receives the IP blocklist from its
+/// supervisor rather than fetching it: a worker, before it registers its
+/// WAF engine. Its reloads then apply the blocklist's flag and leave the
+/// list to the supervisor.
+pub fn take_blocklist_from_supervisor() {
+    let _ = BLOCKLIST_FROM_SUPERVISOR.set(());
+}
+
 /// The IP blocklist source this process's refresh task follows,
 /// published by every reload ([`apply_waf_state_from_store`]).
 static BLOCKLIST_SOURCE: std::sync::OnceLock<
@@ -324,51 +336,62 @@ pub async fn follow_blocklist_source(
 }
 
 /// Publish the source `applied` read from the store on `publisher`, and
-/// say which URL the reload must fetch now, if any: the stored one when
-/// the store just turned the blocklist on, or when the URL moved while
-/// it is on, since the list in place came from somewhere the operator
-/// no longer points at. An interval change only reschedules.
-fn blocklist_url_to_fetch(
+/// say which source the reload must fetch now, if any: the stored one
+/// when the store just turned the blocklist on, or when the URL or the
+/// networks the list must leave out moved while it is on: the list in
+/// place came from somewhere the operator no longer points at, or still
+/// holds a proxy the operator just declared trusted. An interval change
+/// only reschedules.
+fn blocklist_source_to_fetch(
     applied: &lorica_api::waf::WafStateApplied,
     publisher: &tokio::sync::watch::Sender<lorica_api::waf::BlocklistSource>,
     blocklist_enabled: bool,
-) -> Option<String> {
+) -> Option<lorica_api::waf::BlocklistSource> {
     let source = applied.blocklist_source.clone()?;
-    let url = source.url.clone();
-    let mut url_moved = false;
+    let mut list_moved = false;
     publisher.send_if_modified(|current| {
         if *current == source {
             return false;
         }
-        url_moved = current.url != source.url;
-        *current = source;
+        list_moved = current.url != source.url || current.protected != source.protected;
+        *current = source.clone();
         true
     });
-    (applied.blocklist_turned_on || (url_moved && blocklist_enabled)).then_some(url)
+    (applied.blocklist_turned_on || (list_moved && blocklist_enabled)).then_some(source)
 }
 
 /// Bring the registered WAF engine in line with the store, publish the
 /// blocklist source to the refresh task, and fetch the IP blocklist
 /// when the store just turned it on or moved its source (the list
 /// itself is not in the store). A no-op in a process that registered
-/// no engine.
+/// no engine; a worker applies the flag and leaves the list to its
+/// supervisor ([`take_blocklist_from_supervisor`]).
 async fn apply_waf_state_from_store(store: &Arc<Mutex<ConfigStore>>) {
     let Some(engine) = WAF_ENGINE.get() else {
         return;
     };
     let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, engine);
+    if BLOCKLIST_FROM_SUPERVISOR.get().is_some() {
+        return;
+    }
     let Some(source) = applied.blocklist_source.clone() else {
         return;
     };
     let publisher = BLOCKLIST_SOURCE.get_or_init(|| tokio::sync::watch::channel(source).0);
-    let Some(url) = blocklist_url_to_fetch(&applied, publisher, engine.ip_blocklist().is_enabled())
+    let Some(source) =
+        blocklist_source_to_fetch(&applied, publisher, engine.ip_blocklist().is_enabled())
     else {
         return;
     };
     let engine = Arc::clone(engine);
     tokio::spawn(async move {
-        match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist(), &url).await {
-            Ok(count) => info!(count, "IP blocklist loaded from its source"),
+        match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist(), &source).await {
+            Ok(lorica_waf::ip_blocklist::LoadOutcome::Loaded(count)) => {
+                info!(count, "IP blocklist loaded from its source")
+            }
+            Ok(lorica_waf::ip_blocklist::LoadOutcome::Superseded) => {
+                info!("IP blocklist load superseded by a later change of state or source")
+            }
             Err(e) => warn!(
                 class = e.class(),
                 error = %e,
@@ -2494,34 +2517,46 @@ mod blocklist_source_tests {
 
     use lorica_api::waf::{BlocklistSource, WafStateApplied};
 
-    use super::blocklist_url_to_fetch;
+    use super::blocklist_source_to_fetch;
 
     const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    fn source(url: &str, refresh_interval: std::time::Duration) -> BlocklistSource {
+        BlocklistSource {
+            url: url.to_string(),
+            refresh_interval,
+            ..BlocklistSource::from_settings(&lorica_config::models::GlobalSettings::default())
+        }
+    }
 
     fn read(url: &str, refresh_interval: std::time::Duration, turned_on: bool) -> WafStateApplied {
         WafStateApplied {
             blocklist_turned_on: turned_on,
-            blocklist_source: Some(BlocklistSource {
-                url: url.to_string(),
-                refresh_interval,
-            }),
+            blocklist_source: Some(source(url, refresh_interval)),
         }
+    }
+
+    /// The URL of the source a reload would fetch.
+    fn url_to_fetch(
+        applied: &WafStateApplied,
+        publisher: &tokio::sync::watch::Sender<BlocklistSource>,
+        enabled: bool,
+    ) -> Option<String> {
+        blocklist_source_to_fetch(applied, publisher, enabled).map(|source| source.url)
     }
 
     #[test]
     fn a_new_url_is_fetched_while_the_blocklist_is_on_and_an_interval_only_reschedules() {
-        let (publisher, mut follower) = tokio::sync::watch::channel(BlocklistSource {
-            url: "https://feed.example.com/v4.txt".into(),
-            refresh_interval: HOUR * 6,
-        });
+        let (publisher, mut follower) =
+            tokio::sync::watch::channel(source("https://feed.example.com/v4.txt", HOUR * 6));
         follower.mark_unchanged();
 
         let same = read("https://feed.example.com/v4.txt", HOUR * 6, false);
-        assert_eq!(blocklist_url_to_fetch(&same, &publisher, true), None);
+        assert_eq!(url_to_fetch(&same, &publisher, true), None);
         assert!(!follower.has_changed().expect("open"), "nothing moved");
 
         let rescheduled = read("https://feed.example.com/v4.txt", HOUR, false);
-        assert_eq!(blocklist_url_to_fetch(&rescheduled, &publisher, true), None);
+        assert_eq!(url_to_fetch(&rescheduled, &publisher, true), None);
         assert!(
             follower.has_changed().expect("open"),
             "the interval reaches the task"
@@ -2530,7 +2565,7 @@ mod blocklist_source_tests {
 
         let moved = read("https://mirror.example.com/v4.txt", HOUR, false);
         assert_eq!(
-            blocklist_url_to_fetch(&moved, &publisher, true).as_deref(),
+            url_to_fetch(&moved, &publisher, true).as_deref(),
             Some("https://mirror.example.com/v4.txt"),
             "a new URL is fetched at once"
         );
@@ -2541,7 +2576,7 @@ mod blocklist_source_tests {
 
         let moved_while_off = read("https://other.example.com/v4.txt", HOUR, false);
         assert_eq!(
-            blocklist_url_to_fetch(&moved_while_off, &publisher, false),
+            url_to_fetch(&moved_while_off, &publisher, false),
             None,
             "a blocklist that is off fetches nothing"
         );
@@ -2549,23 +2584,46 @@ mod blocklist_source_tests {
 
         let turned_on = read("https://other.example.com/v4.txt", HOUR, true);
         assert_eq!(
-            blocklist_url_to_fetch(&turned_on, &publisher, true).as_deref(),
+            url_to_fetch(&turned_on, &publisher, true).as_deref(),
             Some("https://other.example.com/v4.txt"),
             "turning it on fetches from the stored source"
         );
     }
 
+    /// A proxy declared trusted while the blocklist is on is left out at
+    /// once, not at the next refresh: the reload fetches again.
+    #[test]
+    fn a_new_trusted_proxy_is_fetched_again_while_the_blocklist_is_on() {
+        let (publisher, _follower) =
+            tokio::sync::watch::channel(source("https://feed.example.com/v4.txt", HOUR));
+        let settings = lorica_config::models::GlobalSettings {
+            trusted_proxies: vec!["203.0.113.0/24".into()],
+            ..Default::default()
+        };
+        let trusted = WafStateApplied {
+            blocklist_turned_on: false,
+            blocklist_source: Some(BlocklistSource {
+                url: "https://feed.example.com/v4.txt".into(),
+                refresh_interval: HOUR,
+                ..BlocklistSource::from_settings(&settings)
+            }),
+        };
+        assert_eq!(
+            url_to_fetch(&trusted, &publisher, true).as_deref(),
+            Some("https://feed.example.com/v4.txt")
+        );
+        assert_eq!(url_to_fetch(&trusted, &publisher, true), None, "once");
+    }
+
     #[test]
     fn unreadable_settings_publish_nothing_and_fetch_nothing() {
-        let (publisher, follower) = tokio::sync::watch::channel(BlocklistSource {
-            url: "https://feed.example.com/v4.txt".into(),
-            refresh_interval: HOUR,
-        });
+        let (publisher, follower) =
+            tokio::sync::watch::channel(source("https://feed.example.com/v4.txt", HOUR));
         let unread = WafStateApplied {
             blocklist_turned_on: false,
             blocklist_source: None,
         };
-        assert_eq!(blocklist_url_to_fetch(&unread, &publisher, true), None);
+        assert_eq!(url_to_fetch(&unread, &publisher, true), None);
         assert!(!follower.has_changed().expect("open"));
     }
 }

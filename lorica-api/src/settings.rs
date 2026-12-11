@@ -182,8 +182,18 @@ pub async fn get_settings(
     mask_settings_secrets(&mut settings);
     if session.role < lorica_config::models::Role::Operator {
         withhold_sink_topology(&mut settings);
+        withhold_blocklist_source(&mut settings);
     }
     Ok(json_data(settings))
+}
+
+/// Blank the configured IP blocklist source for a Viewer, as
+/// `GET /waf/blocklist` does: an internal mirror's address, or a feed
+/// whose query string its owner treats as a key, is shown to the roles
+/// that act on the blocklist, not to the least-trusted one. A Viewer
+/// reads `null`, as for the built-in feed.
+fn withhold_blocklist_source(settings: &mut lorica_config::models::GlobalSettings) {
+    settings.ip_blocklist_source_url = None;
 }
 
 /// Blank the log pipeline's topology for a Viewer (Epic 9 close,
@@ -489,11 +499,12 @@ pub struct UpdateSettingsRequest {
     /// Issue #74. Where the IP blocklist is fetched from: `http` or
     /// `https`, a host, no credentials. Empty (after trim) returns to the
     /// built-in feed. Any other scheme, a URL carrying credentials or one
-    /// past the schema's `max_length` is a 400. A change makes every
-    /// process fetch the list from it on the reload it signals, when the
-    /// blocklist is on.
+    /// past the schema's `max_length` is a 400; a plaintext `http` URL is
+    /// accepted and logged. A change makes every node fetch the list from
+    /// it on the reload it signals, when the blocklist is on. Shown to
+    /// Operators and above, withheld from a Viewer.
     pub ip_blocklist_source_url: Option<String>,
-    /// Issue #74. Seconds between two blocklist fetches by one process.
+    /// Issue #74. Seconds between two blocklist fetches by one node.
     /// Bounds: the schema's `ip_blocklist_refresh_interval_s`. Applied on
     /// the reload the write signals, without a restart.
     pub ip_blocklist_refresh_interval_s: Option<u32>,
@@ -1553,7 +1564,8 @@ fn apply_otlp_endpoint(value: Option<String>, target: &mut Option<String>) -> Re
 /// it must pass
 /// [`validate_ip_blocklist_source_url`](lorica_config::validation::settings::validate_ip_blocklist_source_url),
 /// the rule the import and a follower's blob check are held to, or the
-/// write is a 400.
+/// write is a 400. A plaintext `http://` source is accepted but logged at
+/// `warn` level, without the URL, which may carry a key.
 fn apply_ip_blocklist_source_url(
     value: Option<String>,
     target: &mut Option<String>,
@@ -1568,6 +1580,12 @@ fn apply_ip_blocklist_source_url(
     }
     lorica_config::validation::settings::validate_ip_blocklist_source_url(trimmed)
         .map_err(ApiError::BadRequest)?;
+    if lorica_config::validation::settings::ip_blocklist_source_is_plaintext(trimmed) {
+        tracing::warn!(
+            "IP blocklist source uses plaintext HTTP; anyone on the path can rewrite \
+             the list and choose who this fleet blocks. Use https:// in production."
+        );
+    }
     *target = Some(trimmed.to_string());
     Ok(())
 }

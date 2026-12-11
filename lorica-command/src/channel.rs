@@ -31,7 +31,8 @@ use tokio::time::timeout;
 use crate::ChannelError;
 
 /// Maximum allowed message size (1 MB). Prevents OOM from corrupt framing.
-const MAX_MESSAGE_SIZE: u64 = 1024 * 1024;
+/// Public so a sender of large payloads can size its parts against it.
+pub const MAX_MESSAGE_SIZE: u64 = 1024 * 1024;
 
 /// Default timeout for send/recv operations.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);

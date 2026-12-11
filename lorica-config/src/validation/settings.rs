@@ -166,11 +166,10 @@ pub mod bounds {
     /// Highest syslog severity code (RFC 5424).
     pub const SYSLOG_SEVERITY_MAX: u32 = 7;
     /// Lowest `ip_blocklist_refresh_interval_s`: a quarter of an hour.
-    /// The supervisor and every worker of every node fetch their own
-    /// copy, so the source answers that many requests per interval; an
-    /// internal mirror may update faster than the six-hourly public
-    /// feed, but a reputation list that moves faster than this is not
-    /// one a fleet should poll for.
+    /// Every node fetches its own copy, so the source answers one
+    /// request per node per interval; an internal mirror may update
+    /// faster than the six-hourly public feed, but a reputation list
+    /// that moves faster than this is not one a fleet should poll for.
     pub const IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN: u32 = 900;
     /// Highest `ip_blocklist_refresh_interval_s`: a week. Past it the
     /// list enforced is older than any reputation feed stays accurate
@@ -513,6 +512,21 @@ pub fn validate_ip_blocklist_source_url(url: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Whether the blocklist source `url` is fetched over plaintext `http`,
+/// read by the parser the fetch resolves it with: anyone on the path can
+/// then rewrite the list, and so choose who the node blocks.
+///
+/// # Examples
+///
+/// ```
+/// use lorica_config::validation::settings::ip_blocklist_source_is_plaintext;
+/// assert!(ip_blocklist_source_is_plaintext("HTTP://mirror.example.com/list.txt"));
+/// assert!(!ip_blocklist_source_is_plaintext("https://mirror.example.com/list.txt"));
+/// ```
+pub fn ip_blocklist_source_is_plaintext(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "http")
 }
 
 /// Refuse an `otlp_service_name` that is empty, longer than 256

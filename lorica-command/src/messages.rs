@@ -62,10 +62,11 @@ pub enum CommandType {
     /// from `DELETE /api/v1/bans/{ip}`, which in supervisor mode has no
     /// map of its own to remove it from.
     UnbanIp = 15,
-    /// Supervisor -> worker, legacy channel: fetch the IP blocklist
-    /// again now, as `POST /api/v1/waf/blocklist/reload` asked, rather
-    /// than at the next periodic refresh.
-    BlocklistRefresh = 16,
+    /// Supervisor -> worker, legacy channel: one part of the IP
+    /// blocklist the supervisor enforces ([`BlocklistChunk`]). The
+    /// supervisor is the only process that fetches the list; each
+    /// worker installs the copy these parts carry.
+    BlocklistChunk = 16,
     /// Supervisor -> worker: the supervisor is about to clear stored
     /// telemetry; hand over or drop what this worker still holds of it
     /// ([`TelemetryClear`]), then reply.
@@ -90,7 +91,7 @@ impl CommandType {
             13 => Self::ConfigReloadCommit,
             14 => Self::ConfigReloadAbort,
             15 => Self::UnbanIp,
-            16 => Self::BlocklistRefresh,
+            16 => Self::BlocklistChunk,
             17 => Self::TelemetryClear,
             _ => Self::Unspecified,
         }
@@ -186,7 +187,7 @@ pub struct Command {
     /// None for legacy variants.
     #[prost(
         oneof = "command::Payload",
-        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109"
+        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110"
     )]
     pub payload: ::core::option::Option<command::Payload>,
 }
@@ -194,8 +195,9 @@ pub struct Command {
 /// Typed payload variants for pipelined RPC commands.
 pub mod command {
     use super::{
-        BreakerQuery, BreakerReport, ConfigReloadAbort, ConfigReloadCommit, ConfigReloadPrepare,
-        RateLimitDelta, RateLimitQuery, TelemetryClear, VerdictLookup, VerdictPush,
+        BlocklistChunk, BreakerQuery, BreakerReport, ConfigReloadAbort, ConfigReloadCommit,
+        ConfigReloadPrepare, RateLimitDelta, RateLimitQuery, TelemetryClear, VerdictLookup,
+        VerdictPush,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -220,6 +222,8 @@ pub mod command {
         ConfigReloadAbort(ConfigReloadAbort),
         #[prost(message, tag = "109")]
         TelemetryClear(TelemetryClear),
+        #[prost(message, tag = "110")]
+        BlocklistChunk(BlocklistChunk),
     }
 }
 
@@ -890,6 +894,33 @@ pub struct TelemetryClear {
     pub sla_stream_id: ::prost::alloc::string::String,
 }
 
+/// Supervisor -> worker: part `index` of the `total` parts of one IP
+/// blocklist, list `list_id`.
+///
+/// A list of a million addresses does not fit one frame of the legacy
+/// channel ([`crate::channel::MAX_MESSAGE_SIZE`]), so the supervisor
+/// sends it in parts, in order, and the worker installs the list when
+/// the last part of one `list_id` arrives. Addresses travel packed:
+/// `ipv4` holds 4 bytes per address and `ipv6` 16, network order.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BlocklistChunk {
+    /// Which list this part belongs to; a new list restarts the count.
+    #[prost(uint64, tag = "1")]
+    pub list_id: u64,
+    /// This part's place, from 0.
+    #[prost(uint32, tag = "2")]
+    pub index: u32,
+    /// How many parts the list has, at least one.
+    #[prost(uint32, tag = "3")]
+    pub total: u32,
+    /// IPv4 addresses, 4 bytes each.
+    #[prost(bytes = "vec", tag = "4")]
+    pub ipv4: ::prost::alloc::vec::Vec<u8>,
+    /// IPv6 addresses, 16 bytes each.
+    #[prost(bytes = "vec", tag = "5")]
+    pub ipv6: ::prost::alloc::vec::Vec<u8>,
+}
+
 // ---------------------------------------------------------------------------
 // RPC response payload types (used with `response::Payload`).
 // ---------------------------------------------------------------------------
@@ -993,7 +1024,8 @@ mod tests {
             CommandType::ConfigReloadCommit,
             CommandType::ConfigReloadAbort,
             CommandType::UnbanIp,
-            CommandType::BlocklistRefresh,
+            CommandType::BlocklistChunk,
+            CommandType::TelemetryClear,
         ] {
             assert_eq!(CommandType::from_i32(ct as i32), ct);
         }

@@ -343,6 +343,8 @@ pub(crate) fn run_worker(
             channel.set_timeout(std::time::Duration::from_secs(30));
 
             info!(worker_id = id, "command channel listener started");
+            // The IP blocklist the supervisor is sending, part by part.
+            let mut blocklist_parts = lorica_command::blocklist::Assembly::default();
 
             loop {
                 let cmd: Command = match channel.recv().await {
@@ -485,23 +487,30 @@ pub(crate) fn run_worker(
                             warn!(error = %e, "failed to send UnbanIp response");
                         }
                     }
-                    CommandType::BlocklistRefresh => {
-                        // The fetch takes seconds; the channel answers
-                        // now and the list is swapped in when it lands.
-                        if cmd_waf_engine.ip_blocklist().is_enabled() {
-                            let engine = Arc::clone(&cmd_waf_engine);
-                            let store = Arc::clone(&cmd_store);
-                            tokio::spawn(async move {
-                                let source = lorica_api::waf::BlocklistSource::stored(&*store.lock().await);
-                                match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist(), &source.url).await {
-                                    Ok(count) => info!(worker_id = id, count, "IP blocklist refetched on request"),
-                                    Err(e) => warn!(worker_id = id, error = %e, "IP blocklist refetch failed, keeping the previous list"),
+                    CommandType::BlocklistChunk => {
+                        // One part of the list the supervisor enforces;
+                        // the last one installs it. Handled in order on
+                        // this loop, so an older list never lands after
+                        // a newer one.
+                        let resp = match cmd.payload {
+                            Some(lorica_command::command::Payload::BlocklistChunk(chunk)) => {
+                                match blocklist_parts.accept(chunk) {
+                                    Ok(Some(addresses)) => {
+                                        let count = cmd_waf_engine.ip_blocklist().load_addresses(addresses);
+                                        info!(worker_id = id, count, "IP blocklist received from the supervisor");
+                                        Response::ok(cmd.sequence)
+                                    }
+                                    Ok(None) => Response::ok(cmd.sequence),
+                                    Err(e) => {
+                                        warn!(worker_id = id, error = %e, "IP blocklist part refused");
+                                        Response::error(cmd.sequence, e.to_string())
+                                    }
                                 }
-                            });
-                        }
-                        let resp = Response::ok(cmd.sequence);
+                            }
+                            _ => Response::error(cmd.sequence, "IP blocklist part without its payload"),
+                        };
                         if let Err(e) = channel.send(&resp).await {
-                            warn!(error = %e, "failed to send BlocklistRefresh response");
+                            warn!(error = %e, "failed to send BlocklistChunk response");
                         }
                     }
                     CommandType::Unspecified => {
@@ -555,7 +564,6 @@ pub(crate) fn run_worker(
     let sla_flush_collector = Arc::clone(&sla_collector);
     let stream_sla_flush_collector = Arc::clone(&stream_sla_collector);
     let sla_flush_store = Arc::clone(&store);
-    let blocklist_store = Arc::clone(&store);
     let log_sock_path = PathBuf::from(&data_dir).join("log.sock");
     let waf_fwd_engine = Arc::clone(&waf_engine);
     let waf_sock_path_worker = PathBuf::from(&data_dir).join("waf.sock");
@@ -573,34 +581,6 @@ pub(crate) fn run_worker(
                 std::future::pending(),
             );
             sla_flush_collector.start_flush_task(sla_flush_store, None, std::future::pending());
-
-            // IP blocklist: initial load, then a periodic refresh, from
-            // the stored source at the stored interval, both followed
-            // across reloads.
-            let blocklist_source = lorica::reload::follow_blocklist_source(&blocklist_store).await;
-            if waf_fwd_engine.ip_blocklist().is_enabled() {
-                let url = blocklist_source.borrow().url.clone();
-                match lorica_api::waf::fetch_and_load_blocklist(waf_fwd_engine.ip_blocklist(), &url)
-                    .await
-                {
-                    Ok(count) => tracing::info!(count, "worker: IP blocklist loaded at startup"),
-                    Err(e) => tracing::warn!(
-                        class = e.class(),
-                        error = %e,
-                        "worker: IP blocklist initial load failed"
-                    ),
-                }
-            }
-            let blocklist_engine = Arc::clone(&waf_fwd_engine);
-            // Worker mode has no supervisor drain; a local tracker
-            // is fine (worker shutdown is orchestrated by the
-            // supervisor via SIGTERM + drain-timeout anyway).
-            let worker_blocklist_tracker = tokio_util::task::TaskTracker::new();
-            lorica_api::waf::spawn_blocklist_refresh(
-                blocklist_engine,
-                blocklist_source,
-                &worker_blocklist_tracker,
-            );
 
             // Forward WAF events and rate-limit bans to supervisor. A
             // write error reconnects: forwarding is what alerts and
@@ -1206,9 +1186,8 @@ fn boot_install(member: lorica::reload::ReloadMember) -> BootInstall {
         ReloadMember::RouteSlaConfigs | ReloadMember::StreamSlaConfigs => {
             BootInstall::WorkerSpecific
         }
-        // `worker_restore_waf_state`; the background thread then
-        // fetches the list and subscribes the refresh task to the
-        // source (`follow_blocklist_source`).
+        // `worker_restore_waf_state`; the list itself arrives from the
+        // supervisor on the command channel.
         ReloadMember::WafState => BootInstall::WorkerSpecific,
         // The automation listener runs in the supervisor only.
         ReloadMember::AutomationAllowlist => BootInstall::NotInWorkers,
@@ -1248,16 +1227,16 @@ fn worker_load_geoip(store: &Arc<Mutex<ConfigStore>>, resolver: &Arc<lorica_geoi
 }
 
 /// Restore WAF runtime state for a worker from persisted settings: the IP
-/// blocklist enable flag (the worker then fetches its own copy of the
-/// list, at start and on refresh, when the flag is on), the
-/// disabled-rule set, and any custom rules. Synchronous - called outside
-/// a runtime, so it takes the store's blocking lock.
+/// blocklist enable flag, the disabled-rule set, and any custom rules.
+/// The list itself is the supervisor's: it is the one process that
+/// fetches it, and sends every list it loads, the one in place when this
+/// worker starts included, on the command channel. Synchronous - called
+/// outside a runtime, so it takes the store's blocking lock.
 fn worker_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    // The blocklist itself is fetched by the background thread once the
-    // runtime runs, when the flag restored here says so.
+    lorica::reload::take_blocklist_from_supervisor();
     lorica_api::waf::apply_waf_state(&store.blocking_lock(), waf_engine);
     // From here both reload paths (two-phase commit and the legacy
     // ConfigReload) re-read the WAF state through the per-process
