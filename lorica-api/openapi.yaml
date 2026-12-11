@@ -3435,9 +3435,25 @@ paths:
                 properties:
                   data:
                     type: object
+                    required: [enabled, ip_count, source, last_refreshed_at]
                     properties:
                       enabled:
                         type: boolean
+                      ip_count:
+                        type: integer
+                      source:
+                        type: string
+                        description: The URL the list is fetched from.
+                      last_refreshed_at:
+                        type: string
+                        format: date-time
+                        nullable: true
+                        description: >
+                          When this process last loaded the list, null before
+                          the first load. A failed refresh keeps the previous
+                          list and leaves this time where it was. Under
+                          `--workers` each worker fetches its own copy on the
+                          same schedule; this is the supervisor's.
         "401":
           $ref: "#/components/responses/Unauthorized"
     put:

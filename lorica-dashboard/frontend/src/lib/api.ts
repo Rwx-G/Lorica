@@ -3176,6 +3176,8 @@ export interface BlocklistStatus {
   enabled: boolean;
   ip_count: number;
   source: string;
+  /** When this process last loaded the list (RFC 3339), null before the first load; a failed refresh leaves it unchanged. */
+  last_refreshed_at?: string | null;
 }
 
 export interface WorkerStatus {

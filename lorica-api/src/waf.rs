@@ -584,19 +584,26 @@ pub async fn delete_custom_rule(
 // ---- IP Blocklist endpoints ----
 
 /// GET /api/v1/waf/blocklist - get IP blocklist status
+///
+/// `last_refreshed_at` is when this process last loaded the list, null
+/// before the first load. A failed refresh keeps the previous list and
+/// does not move it, so a stale time is a refresh that keeps failing.
+/// Under `--workers` each worker fetches its own copy on the same
+/// schedule; the time answered is the supervisor's.
 pub async fn get_blocklist_status(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (enabled, count) = if let Some(ref engine) = state.waf_engine {
+    let (enabled, count, last_refreshed_at) = if let Some(ref engine) = state.waf_engine {
         let bl = engine.ip_blocklist();
-        (bl.is_enabled(), bl.len())
+        (bl.is_enabled(), bl.len(), bl.loaded_at())
     } else {
-        (false, 0)
+        (false, 0, None)
     };
     Ok(json_data(serde_json::json!({
         "enabled": enabled,
         "ip_count": count,
         "source": lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL,
+        "last_refreshed_at": last_refreshed_at,
     })))
 }
 
@@ -1019,6 +1026,29 @@ mod tests {
 
         store.clear_waf_events().expect("clear");
         assert_eq!(dashboard_total(state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn the_blocklist_status_answers_when_the_list_was_last_loaded() {
+        let (mut state, _sessions, _limiter) = crate::tests::test_state().await;
+        let engine = Arc::new(lorica_waf::WafEngine::new());
+        state.waf_engine = Some(Arc::clone(&engine));
+        let status = |state: AppState| async move {
+            let Json(body) = get_blocklist_status(Extension(state))
+                .await
+                .expect("status");
+            body["data"].clone()
+        };
+
+        assert!(status(state.clone()).await["last_refreshed_at"].is_null());
+
+        engine.ip_blocklist().load_from_text("192.0.2.10\n");
+        let loaded = engine.ip_blocklist().loaded_at().expect("loaded");
+        let data = status(state).await;
+        assert_eq!(data["ip_count"], 1);
+        let answered: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(data["last_refreshed_at"].clone()).expect("a timestamp");
+        assert_eq!(answered, loaded);
     }
 
     /// A node whose API runs a WAF engine, and an operator's cookie.

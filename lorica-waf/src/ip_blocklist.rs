@@ -21,6 +21,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use tracing::info;
 
@@ -37,6 +38,7 @@ pub const DEFAULT_BLOCKLIST_URL: &str =
 pub struct IpBlocklist {
     ips: RwLock<HashSet<IpAddr>>,
     enabled: RwLock<bool>,
+    loaded_at: RwLock<Option<DateTime<Utc>>>,
 }
 
 impl IpBlocklist {
@@ -45,6 +47,7 @@ impl IpBlocklist {
         Self {
             ips: RwLock::new(HashSet::new()),
             enabled: RwLock::new(false),
+            loaded_at: RwLock::new(None),
         }
     }
 
@@ -92,8 +95,16 @@ impl IpBlocklist {
         let count = set.len();
         *self.ips.write() = set;
         *self.enabled.write() = true;
+        *self.loaded_at.write() = Some(Utc::now());
         info!(count = count, "IP blocklist loaded");
         count
+    }
+
+    /// When the list was last loaded, `None` before the first load. A
+    /// refresh that fails leaves it where it was, so its age is the age
+    /// of the list being enforced.
+    pub fn loaded_at(&self) -> Option<DateTime<Utc>> {
+        *self.loaded_at.read()
     }
 
     /// Enable or disable the blocklist.
@@ -116,10 +127,12 @@ impl IpBlocklist {
         self.ips.read().is_empty()
     }
 
-    /// Clear the blocklist and disable it.
+    /// Clear the blocklist and disable it. An empty list has no age, so
+    /// [`Self::loaded_at`] goes back to `None`.
     pub fn clear(&self) {
         self.ips.write().clear();
         *self.enabled.write() = false;
+        *self.loaded_at.write() = None;
     }
 }
 
@@ -186,6 +199,20 @@ invalid-line
         bl.clear();
         assert_eq!(bl.len(), 0);
         assert!(!bl.is_enabled());
+    }
+
+    #[test]
+    fn a_load_stamps_its_time_a_toggle_keeps_it_and_a_clear_drops_it() {
+        let bl = IpBlocklist::new();
+        assert_eq!(bl.loaded_at(), None);
+        let before = Utc::now();
+        bl.load_from_text(SAMPLE_LIST);
+        let loaded = bl.loaded_at().expect("a load stamps its time");
+        assert!(loaded >= before);
+        bl.set_enabled(false);
+        assert_eq!(bl.loaded_at(), Some(loaded));
+        bl.clear();
+        assert_eq!(bl.loaded_at(), None);
     }
 
     #[test]
