@@ -156,7 +156,10 @@ async fn due_reminders(state: &AppState) -> Vec<lorica_notify::AlertEvent> {
     // Single store acquisition for both reads, as before; the inner
     // Results come back out so each failure keeps its own log line.
     let (certs_result, settings_result) = match db_blocking(&state.store, |store| {
-        Ok::<_, ApiError>((store.list_certificates(), store.get_global_settings()))
+        Ok::<_, ApiError>((
+            store.list_certificates_without_private_keys(),
+            store.get_global_settings(),
+        ))
     })
     .await
     {
