@@ -323,7 +323,6 @@ pub fn spawn_renewal_task(
     state: AppState,
     check_interval: std::time::Duration,
     renewal_threshold_days: i64,
-    alert_sender: Option<lorica_notify::AlertSender>,
 ) -> tokio::task::JoinHandle<()> {
     let tracker = state.task_tracker.clone();
     tracker.spawn(async move {
@@ -332,7 +331,7 @@ pub fn spawn_renewal_task(
         // token asking for a certificate this loop is ordering or the
         // CA has refused is told so. Not persisted across restarts.
         while crate::shutdown::sleep(check_interval).await {
-            renewal_tick(&state, renewal_threshold_days, alert_sender.as_ref()).await;
+            renewal_tick(&state, renewal_threshold_days).await;
         }
     })
 }
@@ -343,20 +342,21 @@ pub fn spawn_renewal_task(
 /// Both sources renew the certificates a route or a stream uses
 /// (unbound certs are never auto-renewed, see [`is_bound`]), opted in
 /// with `acme_auto_renew`, with at most `renewal_threshold_days` left.
+/// That window decides when to renew, not when to remind: the loop
+/// sends no `CertExpiring` for either source, `check_cert_expiry` is
+/// the one sender, on the operator's thresholds. It used to send its
+/// own for every ACME certificate inside this window, so an operator
+/// who set a shorter warning threshold was still reminded at the
+/// window's edge, and twice per sweep inside both.
 ///
 /// - AD CS ([`should_auto_renew_adcs`]): handed, after the ACME arm,
 ///   to `crate::adcs::renew_due`, which renews them in place one at a
-///   time on one session under the D15 guard and breaker, and sends no
-///   `CertExpiring`: `check_cert_expiry` speaks for them (Story 13.4
+///   time on one session under the D15 guard and breaker (Story 13.4
 ///   AC #6, decided in the `adcs::renew` module docs).
 /// - ACME: on a Let's Encrypt rate-limit error the cert is put on a
 ///   per-process cooldown (see [`cooldown_from_error`]) so the loop
 ///   stops hammering the ACME endpoint until the quota window reopens.
-pub(crate) async fn renewal_tick(
-    state: &AppState,
-    renewal_threshold_days: i64,
-    alert_sender: Option<&lorica_notify::AlertSender>,
-) {
+pub(crate) async fn renewal_tick(state: &AppState, renewal_threshold_days: i64) {
     let certs = match db_blocking(&state.store, |store| store.list_certificates()).await {
         Ok(c) => c,
         Err(e) => {
@@ -390,15 +390,8 @@ pub(crate) async fn renewal_tick(
             continue;
         }
 
-        // Pre-filter via the pure `should_auto_renew` helper so
-        // the branching stays unit-testable. The helper already
-        // rules out non-ACME, opt-out, dns01-manual, and out-of-
-        // window certs ; we add a separate notification arm
-        // below for the "inside window but not eligible for
-        // auto" case (dns01-manual), which the helper collapses
-        // to `false` but the operator still wants to be alerted
-        // about. Only the ACME source from here on: the AD CS
-        // certificates were dispatched above.
+        // Only the ACME source from here on: the AD CS certificates
+        // are dispatched after this arm.
         if cert.source() != CertificateSource::Acme || !cert.acme_auto_renew {
             continue;
         }
@@ -427,27 +420,9 @@ pub(crate) async fn renewal_tick(
             "ACME certificate approaching expiry, attempting renewal"
         );
 
-        // Dispatch cert_expiring notification (fires for both
-        // auto-renewable and dns01-manual certs, since the
-        // operator wants to know about the upcoming expiry in
-        // both cases).
-        if let Some(sender) = alert_sender {
-            sender.send(
-                lorica_notify::AlertEvent::new(
-                    lorica_notify::events::AlertType::CertExpiring,
-                    format!(
-                        "Certificate for {} expires in {} days",
-                        cert.domain, days_remaining
-                    ),
-                )
-                .with_detail("domain", cert.domain.clone())
-                .with_detail("days_remaining", days_remaining.to_string())
-                .with_detail("cert_id", cert.id.clone()),
-            );
-        }
-
-        // Skip dns01-manual certs from the ACME renewal call
-        // itself - the operator must confirm the new TXT.
+        // A dns01-manual certificate is renewed by its operator, who
+        // must publish the new TXT record; the expiry check reminds
+        // them inside their warning threshold, as for any other.
         if !should_auto_renew(cert, now, renewal_threshold_days) {
             info!(
                 domain = %cert.domain,

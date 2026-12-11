@@ -84,7 +84,7 @@ impl Fixture {
     }
 
     async fn tick(&self) {
-        crate::acme::renewal_tick(&self.state, THRESHOLD_DAYS, None).await;
+        crate::acme::renewal_tick(&self.state, THRESHOLD_DAYS).await;
     }
 
     /// Audit rows of `actor` under `prefix`.
@@ -399,7 +399,7 @@ async fn an_adcs_certificate_gets_one_expiry_alert_from_the_expiry_check_only() 
     alerts_of(&mut received);
     stub.set_answer(Answer::Pending);
 
-    crate::acme::renewal_tick(&f.state, THRESHOLD_DAYS, Some(&alerts)).await;
+    crate::acme::renewal_tick(&f.state, THRESHOLD_DAYS).await;
     let from_loop = alerts_of(&mut received);
     assert_eq!(of_type(&from_loop, AlertType::CertExpiring), 0);
     assert_eq!(of_type(&from_loop, AlertType::CertIssuanceFailed), 1);
@@ -413,6 +413,63 @@ async fn an_adcs_certificate_gets_one_expiry_alert_from_the_expiry_check_only() 
         })
         .collect();
     assert_eq!(expiring.len(), 1);
+}
+
+/// The ACME arm reminds of nothing either: a manual DNS-01 certificate
+/// inside the renewal window, which the loop leaves to its operator,
+/// gets its one reminder from `check_cert_expiry`, never from the loop.
+#[tokio::test]
+async fn the_acme_arm_of_the_loop_sends_no_expiry_reminder() {
+    let stub = StubAuthority::new(issue_v2());
+    let alerts = lorica_notify::AlertSender::new(64);
+    let mut received = alerts.subscribe();
+    let f = issuing(&stub, Some(alerts.clone())).await;
+    let name = "acme.example.com";
+    let cert = Certificate {
+        not_after: Utc::now() + Duration::days(10),
+        ..crate::acme::issued_certificate(
+            "acme-manual".to_string(),
+            &[name.to_string()],
+            "---CERT---".to_string(),
+            "---KEY---".to_string(),
+            "dns01-manual",
+            None,
+            true,
+        )
+    };
+    f.state
+        .store
+        .lock()
+        .await
+        .create_certificate(&cert)
+        .expect("certificate stored");
+    let resp = f
+        .send(
+            "POST",
+            "/api/v1/routes",
+            &f.admin,
+            Some(serde_json::json!({ "hostname": name, "certificate_id": cert.id })),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    alerts_of(&mut received);
+
+    crate::acme::renewal_tick(&f.state, THRESHOLD_DAYS).await;
+    assert_eq!(
+        of_type(&alerts_of(&mut received), AlertType::CertExpiring),
+        0
+    );
+
+    crate::acme::check_cert_expiry(&f.state, &alerts).await;
+    let reminders: Vec<_> = alerts_of(&mut received)
+        .into_iter()
+        .filter(|a| a.alert_type == AlertType::CertExpiring)
+        .collect();
+    assert_eq!(reminders.len(), 1);
+    assert_eq!(
+        reminders[0].details.get("cert_id").map(String::as_str),
+        Some(cert.id.as_str())
+    );
 }
 
 /// AC #2, #7, #8: "Renew now" from the dashboard renews in place and

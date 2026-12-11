@@ -50,13 +50,12 @@
 //! # Expiry alerts (AC #6)
 //!
 //! `check_cert_expiry` speaks for an AD CS certificate, as it does for
-//! an uploaded one: it alerts on every certificate in the operator's
+//! every other: it alerts on every certificate in the operator's
 //! warning window, with the warning and critical thresholds the
-//! operator set. The loop's own `CertExpiring` is the ACME arm's and is
-//! never sent for an AD CS certificate, so an operator receives one
-//! expiry alert per certificate per check, not two; what the loop adds
-//! for an AD CS certificate is `cert_issuance_failed` when its renewal
-//! fails, which is the alert an operator acts on.
+//! operator set. The loop sends no `CertExpiring` for any source, so an
+//! operator receives one expiry alert per certificate per check; what
+//! the loop adds for an AD CS certificate is `cert_issuance_failed`
+//! when its renewal fails, which is the alert an operator acts on.
 
 use std::collections::{HashMap, HashSet};
 

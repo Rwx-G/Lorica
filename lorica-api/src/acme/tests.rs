@@ -347,6 +347,83 @@ async fn test_check_cert_expiry_dispatches_alerts() {
     );
 }
 
+/// A certificate with `left` before it expires, as an ACME issuance
+/// stores it.
+fn certificate_expiring_in(id: &str, left: chrono::Duration) -> lorica_config::models::Certificate {
+    lorica_config::models::Certificate {
+        not_after: chrono::Utc::now() + left,
+        ..super::issued_certificate(
+            id.to_string(),
+            &[format!("{id}.example.com")],
+            "---CERT---".to_string(),
+            "---KEY---".to_string(),
+            "http01",
+            None,
+            true,
+        )
+    }
+}
+
+/// More certificates inside the warning window than one channel may
+/// send reminders for in one rate-limit window: every one still gets
+/// its reminder, and no window of the dispatcher's limiter ever holds
+/// as many as it refuses at. A sweep used to send them in a burst, and
+/// the dispatcher silently dropped every one past its budget.
+#[tokio::test(start_paused = true)]
+async fn a_sweep_reminds_every_certificate_within_the_channel_budget() {
+    let rate = lorica_notify::RateLimitConfig::default();
+    let (state, _, _) = crate::tests::test_state().await;
+    let due = rate.max_per_window * 2 + 1;
+    {
+        let store = state.store.lock().await;
+        for n in 0..due {
+            store
+                .create_certificate(&certificate_expiring_in(
+                    &format!("due-{n}"),
+                    chrono::Duration::days(5),
+                ))
+                .expect("certificate stored");
+        }
+        store
+            .create_certificate(&certificate_expiring_in("far", chrono::Duration::days(365)))
+            .expect("certificate stored");
+    }
+    let alert_sender = lorica_notify::AlertSender::new(due * 2);
+    let mut rx = alert_sender.subscribe();
+    let sweep = tokio::spawn({
+        let state = state.clone();
+        let alert_sender = alert_sender.clone();
+        async move { check_cert_expiry(&state, &alert_sender).await }
+    });
+
+    let mut received: Vec<(tokio::time::Instant, String)> = Vec::new();
+    while received.len() < due {
+        let event = rx.recv().await.expect("a reminder");
+        let cert_id = event.details.get("cert_id").expect("cert_id").clone();
+        received.push((tokio::time::Instant::now(), cert_id));
+    }
+    sweep.await.expect("the sweep ends");
+    assert!(
+        rx.try_recv().is_err(),
+        "the far certificate is not reminded"
+    );
+
+    let ids: std::collections::BTreeSet<&str> =
+        received.iter().map(|(_, id)| id.as_str()).collect();
+    assert_eq!(ids.len(), due, "one reminder per certificate");
+    for (at, _) in &received {
+        let in_window = received
+            .iter()
+            .filter(|(other, _)| *other <= *at && at.duration_since(*other) <= rate.window)
+            .count();
+        assert!(
+            in_window < rate.max_per_window,
+            "{in_window} reminders inside one window of {:?}",
+            rate.window
+        );
+    }
+}
+
 // --- is_valid_dns_server ---
 //
 // The predicate guards the DNS server an operator names for the

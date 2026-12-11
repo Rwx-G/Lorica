@@ -318,7 +318,6 @@ async fn start_issuance_duties(state: &AppState, alert_sender: lorica_notify::Al
         state.clone(),
         std::time::Duration::from_secs(12 * 3600),
         30,
-        Some(alert_sender.clone()),
     );
     let _cert_expiry_check = lorica_api::acme::spawn_cert_expiry_check_task(
         state.clone(),

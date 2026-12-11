@@ -936,7 +936,7 @@ async fn iv2_an_adopted_bound_certificate_is_renewed_in_place_by_the_loop() {
         cert
     };
 
-    crate::acme::renewal_tick(&f.state, 30, None).await;
+    crate::acme::renewal_tick(&f.state, 30).await;
 
     assert_eq!(stub.calls(), 1, "one renewal");
     let after = stored(&f, &id).await;
