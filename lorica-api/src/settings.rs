@@ -1999,28 +1999,22 @@ fn mask_sensitive_config(
     channel: &lorica_config::models::NotificationChannel,
     config: &str,
 ) -> String {
-    use lorica_config::models::NotificationChannel;
+    use lorica_config::models::NotificationConfig;
 
     let mut val = match serde_json::from_str::<serde_json::Value>(config) {
         Ok(v) => v,
         Err(_) => return config.to_string(),
     };
 
-    // Mirror the v1.5.1 audit L-5 TOML-export scrub : non-empty
-    // `smtp_password` (Email), `url` + `auth_header` (Webhook + Slack)
-    // are bearer-style credentials that the JSON GET path was leaking
-    // verbatim. v1.5.2 audit M-1 closure : same field set, same
-    // sentinel (`********`), same accept-back contract on PUT.
-    let secret_fields: &[&str] = match channel {
-        NotificationChannel::Email => &["smtp_password"],
-        NotificationChannel::Webhook | NotificationChannel::Slack => &["url", "auth_header"],
-    };
-    for field in secret_fields {
+    // The secrets the TOML export scrubs (v1.5.1 audit L-5), with the
+    // sentinel an update reads back as "keep" (v1.5.2 audit M-1): the
+    // JSON GET path was leaking them verbatim.
+    for field in channel.secret_fields() {
         if val
             .get(field)
             .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
         {
-            val[*field] = serde_json::json!("********");
+            val[*field] = serde_json::json!(NotificationConfig::MASKED_SECRET);
         }
     }
     serde_json::to_string(&val).unwrap_or_else(|_| config.to_string())
@@ -2079,7 +2073,9 @@ pub(crate) fn validate_notification_config(
     Ok(())
 }
 
-/// PUT /api/v1/notifications/:id - update channel config; `********` placeholders preserve stored secrets.
+/// PUT /api/v1/notifications/:id - update channel config; a secret sent
+/// back as [`NotificationConfig::MASKED_SECRET`](lorica_config::models::NotificationConfig::MASKED_SECRET)
+/// keeps its stored value.
 pub async fn update_notification(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -2097,27 +2093,19 @@ pub async fn update_notification(
         return Err(ApiError::BadRequest("config must not be empty".into()));
     }
 
-    // If the submitted config carries the `"********"` sentinel for
-    // any secret field, restore the previously stored value for that
-    // field. Any failure in the restore path must surface as an error
-    // - silently falling through would persist the literal mask
-    // string and erase the real secret. Email gets `smtp_password` ;
-    // Webhook + Slack get `url` + `auth_header` (v1.5.2 audit M-1
-    // closes the asymmetry between TOML export scrub and JSON GET
-    // scrub).
-    let restore_fields: &[&str] = match channel {
-        lorica_config::models::NotificationChannel::Email => &["smtp_password"],
-        lorica_config::models::NotificationChannel::Webhook
-        | lorica_config::models::NotificationChannel::Slack => &["url", "auth_header"],
-    };
+    // If the submitted config carries the masking sentinel for any of
+    // the channel's secret fields, restore the previously stored value
+    // for that field. Any failure in the restore path must surface as
+    // an error - silently falling through would persist the literal
+    // mask string and erase the real secret.
+    let masked = lorica_config::models::NotificationConfig::MASKED_SECRET;
+    let restore_fields = channel.secret_fields();
     let mut config = body.config.clone();
     if !restore_fields.is_empty() {
         if let Ok(mut new_val) = serde_json::from_str::<serde_json::Value>(&config) {
-            let needs_restore = restore_fields.iter().any(|f| {
-                new_val
-                    .get(*f)
-                    .is_some_and(|v| v.as_str() == Some("********"))
-            });
+            let needs_restore = restore_fields
+                .iter()
+                .any(|f| new_val.get(*f).is_some_and(|v| v.as_str() == Some(masked)));
             if needs_restore {
                 let lookup_id = id.clone();
                 config = db_blocking(&state.store, move |store| {
@@ -2136,7 +2124,7 @@ pub async fn update_notification(
                     for field in restore_fields {
                         if new_val
                             .get(*field)
-                            .is_some_and(|v| v.as_str() == Some("********"))
+                            .is_some_and(|v| v.as_str() == Some(masked))
                         {
                             let v = existing_val.get(*field).ok_or_else(|| {
                                 ApiError::BadRequest(format!(
@@ -3318,7 +3306,9 @@ mod tests {
             channel("webhook", config, alert_types)
         };
         let uri = format!("/api/v1/notifications/{id}");
-        let masked = serde_json::json!({ "url": "********" });
+        let masked = serde_json::json!({
+            "url": lorica_config::models::NotificationConfig::MASKED_SECRET,
+        });
         let answer = send(
             &state,
             &sessions,
