@@ -275,10 +275,14 @@ pub async fn update_user(
     .await?;
 
     // Immediate effect: a demoted / disabled / password-reset account
-    // is logged out everywhere (Story 8.3 Dev Notes decision).
-    if sessions_stale {
-        session_store.remove_all_for_user(&updated.id).await?;
-    }
+    // is logged out everywhere (Story 8.3 Dev Notes decision). The
+    // update has committed whatever the revocation answers, so its audit
+    // row is written before a failed revocation is reported.
+    let revoked = if sessions_stale {
+        session_store.remove_all_for_user(&updated.id).await
+    } else {
+        Ok(())
+    };
 
     let response = UserResponse::from(updated);
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
@@ -295,6 +299,7 @@ pub async fn update_user(
         after.as_ref(),
     )
     .await;
+    revoked?;
 
     Ok(json_data(response))
 }
@@ -339,7 +344,9 @@ pub async fn delete_user(
     })
     .await?;
 
-    session_store.remove_all_for_user(&id).await?;
+    // The delete has committed: its audit row is written before a failed
+    // revocation is reported.
+    let revoked = session_store.remove_all_for_user(&id).await;
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // `before` uses the hash-free response view, never the stored model
@@ -354,6 +361,7 @@ pub async fn delete_user(
         None,
     )
     .await;
+    revoked?;
 
     Ok(json_data(serde_json::json!({ "message": "user deleted" })))
 }
