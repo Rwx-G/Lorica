@@ -21,6 +21,7 @@
     fieldsFor,
     newDraft,
     refusedFieldId,
+    riskyDraftChanges,
     shapeOf,
     tabsFor,
     type StreamDraft,
@@ -95,6 +96,7 @@
   const badges = $derived(editing ? streamBadges(editing, status) : []);
   const locked = $derived(readOnly || !$canWrite);
   const lockedHint = $derived(locked ? readOnlyHint('streams') : '');
+  const risks = $derived(editing && !locked ? riskyDraftChanges(editing, draft) : []);
 
   // A switch of protocol or TLS mode can hide the tab on show: General,
   // which every shape has, stands in.
@@ -145,6 +147,7 @@
     {lockedHint}
     error={refusal?.message ?? ''}
     tabs={drawerTabs}
+    {risks}
     bind:activeTab={() => shownTab, (id) => { activeTab = id as StreamTab; }}
     bind:panel={drawerEl}
     onclose={handleClose}

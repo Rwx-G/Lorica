@@ -22,6 +22,7 @@ import {
   newDraft,
   pairRows,
   refusedFieldId,
+  riskyDraftChanges,
   scalarRows,
   tabsFor,
   type ScalarField,
@@ -239,6 +240,33 @@ describe('the drawer header', () => {
     draft.scalars.protocol = 'tcp';
     draft.scalars.tls_mode = 'terminate';
     expect(draftChips(draft).map((c) => c.label)).toContain('TLS terminate');
+  });
+});
+
+describe('riskyDraftChanges', () => {
+  it('says nothing of an untouched stream, nor of an emptied port the save keeps', () => {
+    const saved = stream();
+    const draft = draftOf(saved);
+    expect(riskyDraftChanges(saved, draft)).toEqual([]);
+    draft.scalars.port_first = null;
+    expect(riskyDraftChanges(saved, draft)).toEqual([]);
+  });
+
+  it('names a protocol switch, a TLS mode switch, a new listener and a disable', () => {
+    const saved = stream();
+    const udp = draftOf(saved);
+    udp.scalars.protocol = 'udp';
+    expect(riskyDraftChanges(saved, udp)).toEqual([expect.stringMatching(/^Protocol: TCP -> UDP\. Saving resets/)]);
+    const tls = draftOf(saved);
+    tls.scalars.tls_mode = 'passthrough';
+    expect(riskyDraftChanges(saved, tls)).toEqual([expect.stringMatching(/^TLS mode: None \(forward bytes\) -> Passthrough/)]);
+    const moved = draftOf(saved);
+    moved.scalars.port_first = 5433;
+    moved.scalars.enabled = false;
+    expect(riskyDraftChanges(saved, moved)).toEqual([
+      expect.stringMatching(/^Listener: 0\.0\.0\.0:5432 -> 0\.0\.0\.0:5433\./),
+      expect.stringMatching(/^Stream disabled/),
+    ]);
   });
 });
 

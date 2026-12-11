@@ -291,6 +291,13 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(within(chips).getByText('TCP')).toBeInTheDocument();
   });
 
+  it('lists a risky change above Save, in place of a standing warning', async () => {
+    render(StreamDrawer, { props: props({ editing: stream() }) });
+    expect(screen.queryByText(/Risky change/)).toBeNull();
+    await fireEvent.click(screen.getByLabelText('Enabled'));
+    expect(screen.getByRole('note')).toHaveTextContent(/Risky change before save:.*Stream disabled/);
+  });
+
   it('leaves Enabled to the server on a create and offers it on an edit', () => {
     const { unmount } = render(StreamDrawer, { props: props() });
     expect(screen.queryByLabelText('Enabled')).toBeNull();

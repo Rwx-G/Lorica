@@ -835,3 +835,31 @@ export function draftChips(draft: StreamDraft): DrawerChip[] {
   }
   return chips;
 }
+
+/**
+ * The changes of an edit with a large blast radius if saved by mistake,
+ * one sentence each, for the drawer's footer.
+ */
+export function riskyDraftChanges(saved: StreamResponse, draft: StreamDraft): string[] {
+  const risks: string[] = [];
+  const before = { protocol: saved.protocol, tlsMode: saved.protocol === 'udp' ? 'none' : saved.tls_mode };
+  const after = shapeOf(draft);
+  if (before.protocol !== after.protocol) {
+    risks.push(
+      `Protocol: ${PROTOCOLS[before.protocol]} -> ${PROTOCOLS[after.protocol]}. Saving resets every setting the old protocol held that the new one does not take: the UDP settings, the TLS rules and termination, and the TCP settings UDP keeps at their default.`,
+    );
+  } else if (before.tlsMode !== after.tlsMode) {
+    risks.push(
+      `TLS mode: ${TLS_MODES[before.tlsMode]} -> ${TLS_MODES[after.tlsMode]}. Saving resets every setting the old mode held that the new one does not take: the TLS rules, the termination, or the stream-level backends.`,
+    );
+  }
+  const was = streamEndpoint(saved.listen_address, saved.port_first, saved.port_last);
+  const will = draftEndpoint(draft, saved);
+  if (will !== null && will !== was) {
+    risks.push(`Listener: ${was} -> ${will}. Clients still pointed at the old address or port can no longer connect.`);
+  }
+  if (saved.enabled && draft.scalars.enabled === false) {
+    risks.push('Stream disabled: its listeners close on every node, so it takes no new client; its ports stay reserved.');
+  }
+  return risks;
+}
