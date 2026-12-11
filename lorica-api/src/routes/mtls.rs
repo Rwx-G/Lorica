@@ -19,12 +19,17 @@ pub struct MtlsConfigRequest {
     /// Whether a missing / untrusted client cert is rejected with
     /// HTTP 496 (`true`) or the request continues without a cert
     /// (`false`).
-    #[serde(default)]
+    #[serde(default = "default_mtls_required")]
     pub required: bool,
     /// Optional subject-organization allowlist ; empty accepts any
     /// cert that chains to `ca_cert_pem`.
     #[serde(default)]
     pub allowed_organizations: Vec<String>,
+}
+
+/// `required` when a request leaves it out, the stored model's.
+fn default_mtls_required() -> bool {
+    lorica_config::models::MTLS_REQUIRED_DEFAULT
 }
 
 /// Validate and convert a `MtlsConfigRequest` to the stored model.

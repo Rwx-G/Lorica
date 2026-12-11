@@ -60,6 +60,24 @@ export const ROUTE_FIELD_BOUNDS: Readonly<Record<RouteBoundedField, RouteFieldBo
 /** `RATE_LIMIT_MAX` of lorica-config's `validation::route`. */
 export const RATE_LIMIT_MAX = 1000000;
 
+/** `HEADER_NAME_MAX_LEN` of lorica-config's `validation::route`. */
+export const HEADER_NAME_MAX_LEN = 256;
+
+/** `HEADER_VALUE_MAX_BYTES` of lorica-config's `validation::route`. */
+export const HEADER_VALUE_MAX_BYTES = 4096;
+
+/** `HTTP_METHOD_MAX_LEN` of lorica-config's `validation::route`. */
+export const HTTP_METHOD_MAX_LEN = 32;
+
+/** `FORWARD_AUTH_TIMEOUT_MS_MIN` of lorica-config's `validation::route`. */
+export const FORWARD_AUTH_TIMEOUT_MS_MIN = 1;
+
+/** `FORWARD_AUTH_TIMEOUT_MS_MAX` of lorica-config's `validation::route`. */
+export const FORWARD_AUTH_TIMEOUT_MS_MAX = 60000;
+
+/** `FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX` of lorica-config's `validation::route`. */
+export const FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX = 60000;
+
 /** `BOT_COOKIE_TTL_MAX` of lorica-config's `validation::route`. */
 export const BOT_COOKIE_TTL_MAX = 604800;
 
@@ -141,6 +159,9 @@ export const STALE_IF_ERROR_S_DEFAULT = 60;
 /** `FORWARD_AUTH_TIMEOUT_MS_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
 export const FORWARD_AUTH_TIMEOUT_MS_DEFAULT = 5000;
 
+/** `FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT = 0;
+
 /** `MIRROR_SAMPLE_PERCENT_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
 export const MIRROR_SAMPLE_PERCENT_DEFAULT = 100;
 
@@ -159,8 +180,56 @@ export const BOT_COOKIE_TTL_S_DEFAULT = 86400;
 /** `BOT_POW_DIFFICULTY_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
 export const BOT_POW_DIFFICULTY_DEFAULT = 18;
 
-/** `BOT_CAPTCHA_ALPHABET_DEFAULT` of lorica-config's route model. */
+/** `WAF_ENABLED_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const WAF_ENABLED_DEFAULT = false;
+
+/** `FORCE_HTTPS_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const FORCE_HTTPS_DEFAULT = false;
+
+/** `ACCESS_LOG_ENABLED_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const ACCESS_LOG_ENABLED_DEFAULT = true;
+
+/** `WEBSOCKET_ENABLED_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const WEBSOCKET_ENABLED_DEFAULT = true;
+
+/** `COMPRESSION_ENABLED_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const COMPRESSION_ENABLED_DEFAULT = false;
+
+/** `CACHE_ENABLED_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const CACHE_ENABLED_DEFAULT = false;
+
+/** `STICKY_SESSION_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const STICKY_SESSION_DEFAULT = false;
+
+/** `SERVE_ROBOTS_TXT_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const SERVE_ROBOTS_TXT_DEFAULT = false;
+
+/** `CASE_INSENSITIVE_PATHS_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const CASE_INSENSITIVE_PATHS_DEFAULT = false;
+
+/** `MTLS_REQUIRED_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const MTLS_REQUIRED_DEFAULT = false;
+
+/** `PATH_PREFIX_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const PATH_PREFIX_DEFAULT = "/";
+
+/** `SECURITY_HEADERS_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const SECURITY_HEADERS_DEFAULT = "moderate";
+
+/** `RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
+export const RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT = "text/";
+
+/** `BOT_CAPTCHA_ALPHABET_DEFAULT` of lorica-config's route model, applied when the field is left unset. */
 export const BOT_CAPTCHA_ALPHABET_DEFAULT = "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ";
+
+/** `LoadBalancing::default()` of lorica-config's route model, applied when the field is left unset. */
+export const LOAD_BALANCING_DEFAULT = "round_robin";
+
+/** `WafMode::default()` of lorica-config's route model, applied when the field is left unset. */
+export const WAF_MODE_DEFAULT = "detection";
+
+/** `RateLimitScope::default()` of lorica-config's route model, applied when the field is left unset. */
+export const RATE_LIMIT_SCOPE_DEFAULT = "per_ip";
 
 /** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */
 export const WAF_SEVERITY_MIN = 1;

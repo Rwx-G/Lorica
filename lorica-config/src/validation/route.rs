@@ -119,6 +119,32 @@ pub const MAX_REQUEST_BODY_BYTES_MIN: u64 = 0;
 /// Largest `max_request_body_bytes`: 128 GiB.
 pub const MAX_REQUEST_BODY_BYTES_MAX: u64 = GIB_128;
 
+/// Longest HTTP header name a route may carry, in bytes: a header rule's
+/// name, and every name of the route's header maps and lists. Only
+/// RFC 7230 token characters are accepted, all ASCII, so bytes and
+/// characters agree.
+pub const HEADER_NAME_MAX_LEN: usize = 256;
+
+/// Longest HTTP header value a route's header maps may carry, in bytes
+/// of UTF-8.
+pub const HEADER_VALUE_MAX_BYTES: usize = 4096;
+
+/// Longest HTTP method a route's method lists may carry.
+pub const HTTP_METHOD_MAX_LEN: usize = 32;
+
+/// Lowest `forward_auth.timeout_ms`.
+pub const FORWARD_AUTH_TIMEOUT_MS_MIN: u32 = 1;
+
+/// Highest `forward_auth.timeout_ms`: a longer subrequest timeout
+/// stalls the request pipeline.
+pub const FORWARD_AUTH_TIMEOUT_MS_MAX: u32 = 60_000;
+
+/// Highest `forward_auth.verdict_cache_ttl_ms`. A cached "Allow" verdict
+/// survives a session revocation for up to its TTL, so anything longer
+/// turns the cache into an authentication bypass after logout. 0
+/// disables the cache (the strict zero-trust default).
+pub const FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX: u32 = 60_000;
+
 /// Maximum bot-protection cookie TTL (7 days).
 pub const BOT_COOKIE_TTL_MAX: u32 = 604_800;
 
@@ -285,9 +311,9 @@ macro_rules! named_bound {
     };
 }
 
-/// The bounds of a route's nested configurations (rate limits, bot
-/// protection, mirroring, response rewriting, traffic splits, mTLS,
-/// GeoIP): every
+/// The bounds of a route's nested configurations (rate limits, header
+/// names, values and methods, forward authentication, bot protection,
+/// mirroring, response rewriting, traffic splits, mTLS, GeoIP): every
 /// public integer constant of this module that [`ROUTE_FIELD_BOUNDS`]
 /// does not read, and `RATE_LIMIT_MAX`, which a token bucket's own
 /// fields are held to as well. The dashboard reads them from
@@ -296,6 +322,12 @@ macro_rules! named_bound {
 /// public integer constant of this module that neither table reads.
 pub const NESTED_ROUTE_BOUNDS: &[NamedBound] = &[
     named_bound!(RATE_LIMIT_MAX),
+    named_bound!(HEADER_NAME_MAX_LEN),
+    named_bound!(HEADER_VALUE_MAX_BYTES),
+    named_bound!(HTTP_METHOD_MAX_LEN),
+    named_bound!(FORWARD_AUTH_TIMEOUT_MS_MIN),
+    named_bound!(FORWARD_AUTH_TIMEOUT_MS_MAX),
+    named_bound!(FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX),
     named_bound!(BOT_COOKIE_TTL_MAX),
     named_bound!(BOT_POW_DIFFICULTY_MIN),
     named_bound!(BOT_POW_DIFFICULTY_MAX),
@@ -723,9 +755,9 @@ pub fn validate_http_method(method: &str, field_label: &str) -> Result<(), Strin
     if method.is_empty() {
         return Err(format!("{field_label}: method must not be empty"));
     }
-    if method.len() > 32 {
+    if method.len() > HTTP_METHOD_MAX_LEN {
         return Err(format!(
-            "{field_label}: method {method:?} is longer than 32 characters"
+            "{field_label}: method {method:?} is longer than {HTTP_METHOD_MAX_LEN} characters"
         ));
     }
     if !method.chars().all(|c| c.is_ascii_uppercase()) {
@@ -1138,8 +1170,8 @@ fn is_token(name: &str) -> Option<char> {
     })
 }
 
-/// Validate a header-routing rule: a header name of 1 to 256 token
-/// characters, a non-empty value for an exact or prefix match (an
+/// Validate a header-routing rule: a header name of 1 to
+/// [`HEADER_NAME_MAX_LEN`] token characters, a non-empty value for an exact or prefix match (an
 /// empty one would match every request), and a regex the `regex` crate
 /// compiles.
 ///
@@ -1151,8 +1183,10 @@ pub fn validate_header_rule(rule: &HeaderRule) -> Result<(), String> {
     if name.is_empty() {
         return Err("header_rules: header_name must not be empty".into());
     }
-    if name.len() > 256 {
-        return Err("header_rules: header_name must be <= 256 characters".into());
+    if name.len() > HEADER_NAME_MAX_LEN {
+        return Err(format!(
+            "header_rules: header_name must be <= {HEADER_NAME_MAX_LEN} characters"
+        ));
     }
     if let Some(c) = is_token(name) {
         return Err(format!(

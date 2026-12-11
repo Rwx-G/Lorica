@@ -18,15 +18,20 @@ use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use lorica_config::models::{
-    default_compression_encodings, CompressionEncoding, AUTO_BAN_DURATION_S_DEFAULT,
-    CACHE_MAX_BYTES_DEFAULT, CACHE_TTL_S_DEFAULT, CONNECT_TIMEOUT_S_DEFAULT,
-    DEFAULT_COMPRESSION_LEVEL, READ_TIMEOUT_S_DEFAULT, SEND_TIMEOUT_S_DEFAULT,
-    SLOWLORIS_THRESHOLD_MS_DEFAULT, STALE_IF_ERROR_S_DEFAULT, STALE_WHILE_REVALIDATE_S_DEFAULT,
+    default_compression_encodings, CompressionEncoding, LoadBalancing, WafMode,
+    ACCESS_LOG_ENABLED_DEFAULT, AUTO_BAN_DURATION_S_DEFAULT, CACHE_ENABLED_DEFAULT,
+    CACHE_MAX_BYTES_DEFAULT, CACHE_TTL_S_DEFAULT, CASE_INSENSITIVE_PATHS_DEFAULT,
+    COMPRESSION_ENABLED_DEFAULT, CONNECT_TIMEOUT_S_DEFAULT, DEFAULT_COMPRESSION_LEVEL,
+    FORCE_HTTPS_DEFAULT, PATH_PREFIX_DEFAULT, READ_TIMEOUT_S_DEFAULT, SECURITY_HEADERS_DEFAULT,
+    SEND_TIMEOUT_S_DEFAULT, SERVE_ROBOTS_TXT_DEFAULT, SLOWLORIS_THRESHOLD_MS_DEFAULT,
+    STALE_IF_ERROR_S_DEFAULT, STALE_WHILE_REVALIDATE_S_DEFAULT, STICKY_SESSION_DEFAULT,
+    WAF_ENABLED_DEFAULT, WEBSOCKET_ENABLED_DEFAULT,
 };
 use lorica_config::route_selection::{
     canonical_hostname, same_name, validate_hostname_syntax, HostnameShape, ROUTE_ALIAS_SHAPE,
     ROUTE_HOSTNAME_SHAPE, ROUTE_REDIRECT_HOSTNAME_SHAPE,
 };
+use lorica_config::validation::route::{HEADER_NAME_MAX_LEN, HEADER_VALUE_MAX_BYTES};
 
 use super::forward_auth::{build_forward_auth, ForwardAuthConfigRequest};
 use super::header_rules::{build_header_rule, HeaderRuleRequest};
@@ -333,9 +338,9 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
              which an HTTP header name cannot carry"
         )));
     }
-    if name.len() > 256 {
+    if name.len() > HEADER_NAME_MAX_LEN {
         return Err(ApiError::BadRequest(format!(
-            "{field_label}: header name must be <= 256 characters"
+            "{field_label}: header name must be <= {HEADER_NAME_MAX_LEN} characters"
         )));
     }
     for c in name.chars() {
@@ -373,11 +378,11 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
 /// was skipped by the proxy without a word; asking the same function
 /// keeps the two from drifting. CR and LF are among what it refuses,
 /// which keeps response splitting out; UTF-8 is accepted and sent as
-/// its bytes. Length capped at 4096 bytes of UTF-8.
+/// its bytes. Length capped at [`HEADER_VALUE_MAX_BYTES`] bytes of UTF-8.
 fn validate_http_header_value(value: &str, field_label: &str) -> Result<(), ApiError> {
-    if value.len() > 4096 {
+    if value.len() > HEADER_VALUE_MAX_BYTES {
         return Err(ApiError::BadRequest(format!(
-            "{field_label}: header value must be <= 4096 bytes of UTF-8"
+            "{field_label}: header value must be <= {HEADER_VALUE_MAX_BYTES} bytes of UTF-8"
         )));
     }
     if http::HeaderValue::from_bytes(value.as_bytes()).is_ok() {
@@ -3646,10 +3651,13 @@ pub(crate) async fn create_route_as(
     };
 
     let path_prefix = {
-        let raw = body.path_prefix.clone().unwrap_or_else(|| "/".to_string());
+        let raw = body
+            .path_prefix
+            .clone()
+            .unwrap_or_else(|| PATH_PREFIX_DEFAULT.to_string());
         let v = validate_route_path(&raw, "path_prefix")?;
         if v.is_empty() {
-            "/".to_string()
+            PATH_PREFIX_DEFAULT.to_string()
         } else {
             v
         }
@@ -3696,16 +3704,18 @@ pub(crate) async fn create_route_as(
     let lb = body
         .load_balancing
         .as_deref()
-        .unwrap_or("round_robin")
-        .parse::<lorica_config::models::LoadBalancing>()
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        .map(str::parse::<LoadBalancing>)
+        .transpose()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .unwrap_or_default();
 
     let waf_mode = body
         .waf_mode
         .as_deref()
-        .unwrap_or("detection")
-        .parse::<lorica_config::models::WafMode>()
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        .map(str::parse::<WafMode>)
+        .transpose()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .unwrap_or_default();
 
     if let Some(ref origins) = body.cors_allowed_origins {
         for o in origins {
@@ -3786,10 +3796,10 @@ pub(crate) async fn create_route_as(
         path_prefix,
         certificate_id: body.certificate_id,
         load_balancing: lb,
-        waf_enabled: body.waf_enabled.unwrap_or(false),
+        waf_enabled: body.waf_enabled.unwrap_or(WAF_ENABLED_DEFAULT),
         waf_mode,
         enabled: true,
-        force_https: body.force_https.unwrap_or(false),
+        force_https: body.force_https.unwrap_or(FORCE_HTTPS_DEFAULT),
         redirect_hostname,
         redirect_to,
         hostname_aliases: {
@@ -3807,7 +3817,7 @@ pub(crate) async fn create_route_as(
         response_headers: body.response_headers.unwrap_or_default(),
         security_headers: body
             .security_headers
-            .unwrap_or_else(|| "moderate".to_string()),
+            .unwrap_or_else(|| SECURITY_HEADERS_DEFAULT.to_string()),
         connect_timeout_s: body.connect_timeout_s.unwrap_or(CONNECT_TIMEOUT_S_DEFAULT),
         read_timeout_s: body.read_timeout_s.unwrap_or(READ_TIMEOUT_S_DEFAULT),
         send_timeout_s: body.send_timeout_s.unwrap_or(SEND_TIMEOUT_S_DEFAULT),
@@ -3815,7 +3825,9 @@ pub(crate) async fn create_route_as(
         add_path_prefix,
         path_rewrite_pattern,
         path_rewrite_replacement,
-        access_log_enabled: body.access_log_enabled.unwrap_or(true),
+        access_log_enabled: body
+            .access_log_enabled
+            .unwrap_or(ACCESS_LOG_ENABLED_DEFAULT),
         proxy_headers_remove: body.proxy_headers_remove.unwrap_or_default(),
         response_headers_remove: body.response_headers_remove.unwrap_or_default(),
         // Six fields below honour the "0 = clear" convention that
@@ -3831,7 +3843,7 @@ pub(crate) async fn create_route_as(
         // (no retries / preflight-uncached).
         max_request_body_bytes: body.max_request_body_bytes.filter(|&v| v != 0),
         waf_body_scan_max_bytes: body.waf_body_scan_max_bytes.filter(|&v| v != 0),
-        websocket_enabled: body.websocket_enabled.unwrap_or(true),
+        websocket_enabled: body.websocket_enabled.unwrap_or(WEBSOCKET_ENABLED_DEFAULT),
         rate_limit_rps: body.rate_limit_rps.filter(|&v| v != 0),
         rate_limit_burst: body.rate_limit_burst.filter(|&v| v != 0),
         ip_allowlist: body.ip_allowlist.unwrap_or_default(),
@@ -3839,7 +3851,9 @@ pub(crate) async fn create_route_as(
         cors_allowed_origins: body.cors_allowed_origins.unwrap_or_default(),
         cors_allowed_methods: body.cors_allowed_methods.unwrap_or_default(),
         cors_max_age_s: body.cors_max_age_s,
-        compression_enabled: body.compression_enabled.unwrap_or(false),
+        compression_enabled: body
+            .compression_enabled
+            .unwrap_or(COMPRESSION_ENABLED_DEFAULT),
         compression_encodings: body
             .compression_encodings
             .unwrap_or_else(default_compression_encodings),
@@ -3853,7 +3867,7 @@ pub(crate) async fn create_route_as(
             .compression_zstd_level
             .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
         retry_attempts: body.retry_attempts,
-        cache_enabled: body.cache_enabled.unwrap_or(false),
+        cache_enabled: body.cache_enabled.unwrap_or(CACHE_ENABLED_DEFAULT),
         cache_ttl_s: body.cache_ttl_s.unwrap_or(CACHE_TTL_S_DEFAULT),
         cache_max_bytes: body.cache_max_bytes.unwrap_or(CACHE_MAX_BYTES_DEFAULT),
         max_connections: body.max_connections.filter(|&v| v != 0),
@@ -3866,7 +3880,7 @@ pub(crate) async fn create_route_as(
             .unwrap_or(AUTO_BAN_DURATION_S_DEFAULT),
         path_rules,
         return_status: body.return_status.filter(|&v| v != 0),
-        sticky_session: body.sticky_session.unwrap_or(false),
+        sticky_session: body.sticky_session.unwrap_or(STICKY_SESSION_DEFAULT),
         basic_auth_username: body
             .basic_auth_username
             .clone()
@@ -3956,8 +3970,10 @@ pub(crate) async fn create_route_as(
         // server-side check beyond passthrough.
         ai_bot_policy: body.ai_bot_policy,
         ai_bot_spoofed_fallback: body.ai_bot_spoofed_fallback,
-        serve_robots_txt: body.serve_robots_txt.unwrap_or(false),
-        case_insensitive_paths: body.case_insensitive_paths.unwrap_or(false),
+        serve_robots_txt: body.serve_robots_txt.unwrap_or(SERVE_ROBOTS_TXT_DEFAULT),
+        case_insensitive_paths: body
+            .case_insensitive_paths
+            .unwrap_or(CASE_INSENSITIVE_PATHS_DEFAULT),
         // The dashboard and the operator API only ever create
         // operator-managed rows; the automation API sets the mark.
         managed_by: None,

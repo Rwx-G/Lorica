@@ -12,7 +12,10 @@
     DEFAULT_COMPRESSION_LEVEL,
     type CompressionEncodingSpec,
   } from '../../lib/compression.generated';
-  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
+  import {
+    RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT,
+    ROUTE_FIELD_BOUNDS,
+  } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -517,8 +520,8 @@
     <p>
       Globally you control <code>max_body_bytes</code> (responses bigger
       than this pass through unmodified) and
-      <code>content_type_prefixes</code> (which MIME types to touch -
-      default <code>text/</code> + <code>application/json</code>).
+      <code>content_type_prefixes</code> (which MIME types to touch; left
+      empty, <code>{RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT}</code> alone).
     </p>
     <p>
       <strong>Mutually exclusive with caching</strong>. If a rule exists

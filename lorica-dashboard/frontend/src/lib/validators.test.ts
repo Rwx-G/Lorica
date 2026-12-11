@@ -11,10 +11,12 @@ import {
   validateHttpHeaderName,
   validateHttpHeaderNameList,
   validateHttpHeaderValue,
+  validateHttpMethod,
   validateOctalMode,
   validatePosixId,
 } from './validators';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+import { HEADER_NAME_MAX_LEN, HEADER_VALUE_MAX_BYTES, HTTP_METHOD_MAX_LEN } from './route-bounds.generated';
 
 describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
   it('holds a vector set to replay', () => {
@@ -42,12 +44,27 @@ describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
 
 describe('validateHttpHeaderValue caps the length as the API does', () => {
   it('counts bytes of UTF-8, not UTF-16 units', () => {
-    expect(validateHttpHeaderValue('a'.repeat(4096))).toBeNull();
-    expect(validateHttpHeaderValue('a'.repeat(4097))).not.toBeNull();
-    // 2048 two-byte characters fill the cap; one more passes it, though
-    // the string is only 2049 UTF-16 units long.
-    expect(validateHttpHeaderValue('é'.repeat(2048))).toBeNull();
-    expect(validateHttpHeaderValue('é'.repeat(2049))).toBe('header value must be <= 4096 bytes of UTF-8');
+    const half = HEADER_VALUE_MAX_BYTES / 2;
+    expect(validateHttpHeaderValue('a'.repeat(HEADER_VALUE_MAX_BYTES))).toBeNull();
+    expect(validateHttpHeaderValue('a'.repeat(HEADER_VALUE_MAX_BYTES + 1))).not.toBeNull();
+    // Half as many two-byte characters fill the cap; one more passes
+    // it, though the string is far shorter in UTF-16 units.
+    expect(validateHttpHeaderValue('é'.repeat(half))).toBeNull();
+    expect(validateHttpHeaderValue('é'.repeat(half + 1))).toBe(
+      `header value must be <= ${HEADER_VALUE_MAX_BYTES} bytes of UTF-8`,
+    );
+  });
+});
+
+describe('header names and methods are held to the API lengths', () => {
+  it('takes a header name up to the API bound and refuses one longer', () => {
+    expect(validateHttpHeaderName('X'.repeat(HEADER_NAME_MAX_LEN))).toBeNull();
+    expect(validateHttpHeaderName('X'.repeat(HEADER_NAME_MAX_LEN + 1))).not.toBeNull();
+  });
+
+  it('takes a method up to the API bound and refuses one longer', () => {
+    expect(validateHttpMethod('G'.repeat(HTTP_METHOD_MAX_LEN))).toBeNull();
+    expect(validateHttpMethod('G'.repeat(HTTP_METHOD_MAX_LEN + 1))).not.toBeNull();
   });
 });
 

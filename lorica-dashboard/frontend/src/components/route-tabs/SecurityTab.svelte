@@ -1,8 +1,13 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { FORWARD_AUTH_TIMEOUT_MAX_MS, FORWARD_AUTH_VERDICT_CACHE_MAX_MS, ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { ROUTE_DEFAULTS } from '../../lib/route-form';
   import { formatByteLimit } from '../../lib/format';
-  import { MTLS_CA_PEM_MAX_BYTES } from '../../lib/route-bounds.generated';
+  import {
+    FORWARD_AUTH_TIMEOUT_MS_MAX,
+    FORWARD_AUTH_TIMEOUT_MS_MIN,
+    FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX,
+    MTLS_CA_PEM_MAX_BYTES,
+  } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import ChipListInput from '../ChipListInput.svelte';
   import {
@@ -114,8 +119,8 @@
   }
   function checkForwardAuthTimeout() {
     const n = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(n) || n < 1 || n > FORWARD_AUTH_TIMEOUT_MAX_MS) {
-      forwardAuthTimeoutError = `must be an integer in 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} (ms)`;
+    if (!Number.isInteger(n) || n < FORWARD_AUTH_TIMEOUT_MS_MIN || n > FORWARD_AUTH_TIMEOUT_MS_MAX) {
+      forwardAuthTimeoutError = `must be an integer in ${FORWARD_AUTH_TIMEOUT_MS_MIN}..${FORWARD_AUTH_TIMEOUT_MS_MAX} (ms)`;
     } else {
       forwardAuthTimeoutError = null;
     }
@@ -357,15 +362,15 @@
       <input
         id="fa-timeout"
         type="number"
-        min="1"
-        max={FORWARD_AUTH_TIMEOUT_MAX_MS}
+        min={FORWARD_AUTH_TIMEOUT_MS_MIN}
+        max={FORWARD_AUTH_TIMEOUT_MS_MAX}
         bind:value={form.forward_auth_timeout_ms}
         disabled={!form.forward_auth_address}
         title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
         onblur={checkForwardAuthTimeout} oninput={checkForwardAuthTimeout}
       />
       {#if forwardAuthTimeoutError}<span class="field-error" role="alert">{forwardAuthTimeoutError}</span>{/if}
-      <span class="hint">Per-request total timeout. 1..{FORWARD_AUTH_TIMEOUT_MAX_MS} ms. Default {ROUTE_DEFAULTS.forward_auth_timeout_ms}.</span>
+      <span class="hint">Per-request total timeout. {FORWARD_AUTH_TIMEOUT_MS_MIN}..{FORWARD_AUTH_TIMEOUT_MS_MAX} ms. Default {ROUTE_DEFAULTS.forward_auth_timeout_ms}.</span>
     </div>
     <div class="form-group" class:modified={form.forward_auth_response_headers !== ''}>
       <label for="fa-response-headers">Response headers to inject</label>
@@ -381,13 +386,13 @@
     </div>
   </div>
 
-  <div class="form-group" class:modified={form.forward_auth_verdict_cache_ttl_ms !== 0}>
+  <div class="form-group" class:modified={form.forward_auth_verdict_cache_ttl_ms !== ROUTE_DEFAULTS.forward_auth_verdict_cache_ttl_ms}>
     <label for="fa-verdict-cache">Cache allow verdicts (ms)</label>
     <input
       id="fa-verdict-cache"
       type="number"
       min="0"
-      max={FORWARD_AUTH_VERDICT_CACHE_MAX_MS}
+      max={FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX}
       bind:value={form.forward_auth_verdict_cache_ttl_ms}
       disabled={!form.forward_auth_address}
       title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
@@ -396,7 +401,7 @@
       How long an allow answer is reused for an identical request (same
       method, host, path, client, cookie and authorization) before the auth
       service is asked again; a request without a cookie is always asked. 0 = ask on every request (default). At most
-      {FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms; a session revoked at the auth
+      {FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX} ms; a session revoked at the auth
       service stays admitted until its cached verdict expires.
     </span>
   </div>

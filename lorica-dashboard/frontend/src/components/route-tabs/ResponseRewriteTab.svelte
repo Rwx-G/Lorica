@@ -3,6 +3,7 @@
   import Icon from '../Icon.svelte';
   import { formatByteLimit } from '../../lib/format';
   import {
+    RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT,
     RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
     RESPONSE_REWRITE_MAX_BODY_CEILING,
   } from '../../lib/route-bounds.generated';
@@ -122,7 +123,7 @@
           bind:value={form.response_rewrite_content_type_prefixes}
           placeholder="text/, application/json"
         />
-        <span class="hint">Only responses matching one of these prefixes are rewritten. Empty defaults to <code>text/</code>.</span>
+        <span class="hint">Only responses matching one of these prefixes are rewritten. Empty matches <code>{RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT}</code> alone.</span>
       </div>
     </div>
 

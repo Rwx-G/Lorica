@@ -26,30 +26,49 @@ import {
   type CompressionEncoding,
 } from './compression.generated';
 import {
+  ACCESS_LOG_ENABLED_DEFAULT,
   AUTO_BAN_DURATION_S_DEFAULT,
   BOT_CAPTCHA_ALPHABET_DEFAULT,
   BOT_COOKIE_TTL_MAX,
   BOT_COOKIE_TTL_S_DEFAULT,
   BOT_POW_DIFFICULTY_DEFAULT,
+  CACHE_ENABLED_DEFAULT,
   CACHE_MAX_BYTES_DEFAULT,
   CACHE_TTL_S_DEFAULT,
+  CASE_INSENSITIVE_PATHS_DEFAULT,
+  COMPRESSION_ENABLED_DEFAULT,
   CONNECT_TIMEOUT_S_DEFAULT,
+  FORCE_HTTPS_DEFAULT,
   FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
+  FORWARD_AUTH_TIMEOUT_MS_MAX,
+  FORWARD_AUTH_TIMEOUT_MS_MIN,
+  FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT,
+  FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX,
+  LOAD_BALANCING_DEFAULT,
   MIRROR_MAX_BODY_BYTES_DEFAULT,
   MIRROR_MAX_BODY_BYTES_MAX,
   MIRROR_SAMPLE_PERCENT_DEFAULT,
   MIRROR_TIMEOUT_MS_DEFAULT,
   MIRROR_TIMEOUT_MS_MAX,
+  MTLS_REQUIRED_DEFAULT,
+  PATH_PREFIX_DEFAULT,
+  RATE_LIMIT_SCOPE_DEFAULT,
   READ_TIMEOUT_S_DEFAULT,
   RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
   RESPONSE_REWRITE_MAX_BODY_CEILING,
   RESPONSE_REWRITE_PATTERN_MAX_LEN,
   RESPONSE_REWRITE_REPLACEMENT_MAX_LEN,
   ROUTE_FIELD_BOUNDS,
+  SECURITY_HEADERS_DEFAULT,
   SEND_TIMEOUT_S_DEFAULT,
+  SERVE_ROBOTS_TXT_DEFAULT,
   SLOWLORIS_THRESHOLD_MS_DEFAULT,
   STALE_IF_ERROR_S_DEFAULT,
   STALE_WHILE_REVALIDATE_S_DEFAULT,
+  STICKY_SESSION_DEFAULT,
+  WAF_ENABLED_DEFAULT,
+  WAF_MODE_DEFAULT,
+  WEBSOCKET_ENABLED_DEFAULT,
   type RouteBoundedField,
 } from './route-bounds.generated';
 
@@ -372,23 +391,29 @@ export interface RouteFormState {
   node_selector: string;
 }
 
+/**
+ * A new route's form: every field the API fills in when a create leaves
+ * it out holds the API's own default (`route-bounds.generated.ts`), so a
+ * field the operator does not touch saves as the server would have set
+ * it, and `getModifiedFields` marks exactly what differs from it.
+ */
 export const ROUTE_DEFAULTS: RouteFormState = {
   hostname: '',
-  path_prefix: '/',
+  path_prefix: PATH_PREFIX_DEFAULT,
   backend_ids: [],
   certificate_id: '',
-  load_balancing: 'round_robin',
-  waf_enabled: false,
-  waf_mode: 'detection',
+  load_balancing: LOAD_BALANCING_DEFAULT,
+  waf_enabled: WAF_ENABLED_DEFAULT,
+  waf_mode: WAF_MODE_DEFAULT,
   enabled: true,
-  force_https: false,
+  force_https: FORCE_HTTPS_DEFAULT,
   redirect_hostname: '',
   redirect_to: '',
   hostname_aliases: '',
   group_name: '',
-  websocket_enabled: true,
-  access_log_enabled: true,
-  compression_enabled: false,
+  websocket_enabled: WEBSOCKET_ENABLED_DEFAULT,
+  access_log_enabled: ACCESS_LOG_ENABLED_DEFAULT,
+  compression_enabled: COMPRESSION_ENABLED_DEFAULT,
   compression_encodings: COMPRESSION_ENCODINGS.map((e) => e.token),
   compression_gzip_level: DEFAULT_COMPRESSION_LEVEL,
   compression_brotli_level: DEFAULT_COMPRESSION_LEVEL,
@@ -401,7 +426,7 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   path_rewrite_pattern: '',
   path_rewrite_replacement: '',
   retry_attempts: '',
-  security_headers: 'moderate',
+  security_headers: SECURITY_HEADERS_DEFAULT,
   max_body_mb: '',
   waf_body_scan_max_mb: '',
   ip_allowlist: '',
@@ -413,7 +438,7 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   cors_allowed_origins: '',
   cors_allowed_methods: '',
   cors_max_age_s: '',
-  cache_enabled: false,
+  cache_enabled: CACHE_ENABLED_DEFAULT,
   cache_ttl_s: CACHE_TTL_S_DEFAULT,
   cache_max_mb: CACHE_MAX_BYTES_DEFAULT / MIB,
   max_connections: '',
@@ -422,7 +447,7 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   auto_ban_duration_s: AUTO_BAN_DURATION_S_DEFAULT,
   path_rules: [],
   return_status: '',
-  sticky_session: false,
+  sticky_session: STICKY_SESSION_DEFAULT,
   basic_auth_username: '',
   basic_auth_password: '',
   basic_auth_has_password: false,
@@ -436,7 +461,7 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   forward_auth_address: '',
   forward_auth_timeout_ms: FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
   forward_auth_response_headers: '',
-  forward_auth_verdict_cache_ttl_ms: 0,
+  forward_auth_verdict_cache_ttl_ms: FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT,
   mirror_backend_ids: [],
   mirror_sample_percent: MIRROR_SAMPLE_PERCENT_DEFAULT,
   mirror_timeout_ms: MIRROR_TIMEOUT_MS_DEFAULT,
@@ -445,11 +470,11 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   response_rewrite_max_body_bytes: RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
   response_rewrite_content_type_prefixes: '',
   mtls_ca_cert_pem: '',
-  mtls_required: false,
+  mtls_required: MTLS_REQUIRED_DEFAULT,
   mtls_allowed_organizations: '',
   rate_limit_capacity: '',
   rate_limit_refill_per_sec: '',
-  rate_limit_scope: 'per_ip',
+  rate_limit_scope: RATE_LIMIT_SCOPE_DEFAULT,
   geoip_mode: 'denylist',
   geoip_countries: '',
   bot_enabled: false,
@@ -465,8 +490,8 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   bot_only_country: '',
   ai_bot_policy: 'off',
   ai_bot_spoofed_fallback: '',
-  serve_robots_txt: false,
-  case_insensitive_paths: false,
+  serve_robots_txt: SERVE_ROBOTS_TXT_DEFAULT,
+  case_insensitive_paths: CASE_INSENSITIVE_PATHS_DEFAULT,
   node_selector: '',
 };
 
@@ -698,7 +723,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     certificate_id: route.certificate_id ?? '',
     load_balancing: route.load_balancing,
     waf_enabled: route.waf_enabled,
-    waf_mode: route.waf_mode ?? 'detection',
+    waf_mode: route.waf_mode ?? WAF_MODE_DEFAULT,
     enabled: route.enabled,
     force_https: route.force_https,
     redirect_hostname: route.redirect_hostname ?? '',
@@ -755,7 +780,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
       return_status: r.return_status != null ? String(r.return_status) : '',
     })),
     return_status: route.return_status != null ? String(route.return_status) : '',
-    sticky_session: route.sticky_session ?? false,
+    sticky_session: route.sticky_session ?? STICKY_SESSION_DEFAULT,
     basic_auth_username: route.basic_auth_username ?? '',
     basic_auth_password: '',
     basic_auth_has_password: !!route.basic_auth_username,
@@ -779,7 +804,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     forward_auth_address: route.forward_auth?.address ?? '',
     forward_auth_timeout_ms: route.forward_auth?.timeout_ms ?? FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
     forward_auth_response_headers: (route.forward_auth?.response_headers ?? []).join(', '),
-    forward_auth_verdict_cache_ttl_ms: route.forward_auth?.verdict_cache_ttl_ms ?? 0,
+    forward_auth_verdict_cache_ttl_ms: route.forward_auth?.verdict_cache_ttl_ms ?? FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT,
     mirror_backend_ids: [...(route.mirror?.backend_ids ?? [])],
     mirror_sample_percent: route.mirror?.sample_percent ?? MIRROR_SAMPLE_PERCENT_DEFAULT,
     mirror_timeout_ms: route.mirror?.timeout_ms ?? MIRROR_TIMEOUT_MS_DEFAULT,
@@ -793,7 +818,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     response_rewrite_max_body_bytes: route.response_rewrite?.max_body_bytes ?? RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
     response_rewrite_content_type_prefixes: (route.response_rewrite?.content_type_prefixes ?? []).join(', '),
     mtls_ca_cert_pem: route.mtls?.ca_cert_pem ?? '',
-    mtls_required: route.mtls?.required ?? false,
+    mtls_required: route.mtls?.required ?? MTLS_REQUIRED_DEFAULT,
     mtls_allowed_organizations: (route.mtls?.allowed_organizations ?? []).join('\n'),
     ...rateLimitFormFields(route),
     geoip_mode: route.geoip?.mode ?? 'denylist',
@@ -811,8 +836,8 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     bot_only_country: (route.bot_protection?.only_country ?? []).join(', '),
     ai_bot_policy: route.ai_bot_policy ?? 'off',
     ai_bot_spoofed_fallback: route.ai_bot_spoofed_fallback ?? '',
-    serve_robots_txt: route.serve_robots_txt ?? false,
-    case_insensitive_paths: route.case_insensitive_paths ?? false,
+    serve_robots_txt: route.serve_robots_txt ?? SERVE_ROBOTS_TXT_DEFAULT,
+    case_insensitive_paths: route.case_insensitive_paths ?? CASE_INSENSITIVE_PATHS_DEFAULT,
     node_selector: (route.node_selector ?? []).join(', '),
   };
 }
@@ -845,7 +870,7 @@ function rateLimitFormFields(
       rate_limit_scope: 'per_ip',
     };
   }
-  return { rate_limit_capacity: '', rate_limit_refill_per_sec: '', rate_limit_scope: 'per_ip' };
+  return { rate_limit_capacity: '', rate_limit_refill_per_sec: '', rate_limit_scope: RATE_LIMIT_SCOPE_DEFAULT };
 }
 
 function headerRuleFormToRequest(rules: HeaderRuleFormState[]): HeaderRuleRequest[] | undefined {
@@ -1305,21 +1330,6 @@ export function headerRuleError(rule: HeaderRuleFormState): string | null {
 const HOSTNAME_PATTERN = /^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
 /**
- * Upper bound of the forward-auth verdict cache. The API refuses more
- * (`FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS` in
- * `lorica-api/src/routes/forward_auth.rs`); this value only spares the
- * round trip, and `forward-auth-bounds.test.ts` reads that file to hold the two
- * equal.
- */
-export const FORWARD_AUTH_VERDICT_CACHE_MAX_MS = 60_000;
-
-/**
- * Upper bound of the forward-auth timeout, held equal to
- * `FORWARD_AUTH_TIMEOUT_CEILING_MS` the same way.
- */
-export const FORWARD_AUTH_TIMEOUT_MAX_MS = 60_000;
-
-/**
  * Upper bound of a path rule's `rate_limit_rps` and `rate_limit_burst`,
  * the route-level fields' (`route-bounds.generated.ts`). The floor,
  * the route-level one too, is 0, which the runtime reads as a value,
@@ -1592,12 +1602,15 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     if (!/^https?:\/\/[^\s/]+/.test(addr)) {
       return r('Forward auth URL must start with http:// or https:// and include a host', 'security', 'fa-address');
     }
-    const t = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(t) || t < 1 || t > FORWARD_AUTH_TIMEOUT_MAX_MS) {
-      return r(`Forward auth timeout must be 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} ms`, 'security', 'fa-timeout');
+    if (intOutside(form.forward_auth_timeout_ms, FORWARD_AUTH_TIMEOUT_MS_MIN, FORWARD_AUTH_TIMEOUT_MS_MAX)) {
+      return r(
+        `Forward auth timeout must be ${FORWARD_AUTH_TIMEOUT_MS_MIN}..${FORWARD_AUTH_TIMEOUT_MS_MAX} ms`,
+        'security',
+        'fa-timeout',
+      );
     }
-    if (intOutside(form.forward_auth_verdict_cache_ttl_ms, 0, FORWARD_AUTH_VERDICT_CACHE_MAX_MS)) {
-      return r(`Forward auth verdict cache must be 0..${FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms`, 'security', 'fa-verdict-cache');
+    if (intOutside(form.forward_auth_verdict_cache_ttl_ms, 0, FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX)) {
+      return r(`Forward auth verdict cache must be 0..${FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX} ms`, 'security', 'fa-verdict-cache');
     }
   }
   // Mirror (absorbed into Routing tab in the v1.4.0 UX refactor)

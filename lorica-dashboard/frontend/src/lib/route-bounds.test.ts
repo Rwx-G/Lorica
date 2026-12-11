@@ -5,6 +5,9 @@ import {
   BOT_CAPTCHA_ALPHABET_MAX,
   BOT_CAPTCHA_ALPHABET_MIN,
   BOT_COOKIE_TTL_MAX,
+  FORWARD_AUTH_TIMEOUT_MS_MAX,
+  FORWARD_AUTH_TIMEOUT_MS_MIN,
+  FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX,
   MIRROR_MAX_BODY_BYTES_MAX,
   MIRROR_TIMEOUT_MS_MAX,
   RESPONSE_REWRITE_MAX_BODY_CEILING,
@@ -60,7 +63,20 @@ describe('route form bounds rendered from the API', () => {
   }
 
   it('holds the nested configurations to their ceilings', () => {
+    const forwardAuth = { forward_auth_address: 'https://auth.example.com/check' };
     const cases: [Partial<RouteFormState>, Partial<RouteFormState>][] = [
+      [
+        { ...forwardAuth, forward_auth_timeout_ms: FORWARD_AUTH_TIMEOUT_MS_MIN },
+        { ...forwardAuth, forward_auth_timeout_ms: FORWARD_AUTH_TIMEOUT_MS_MIN - 1 },
+      ],
+      [
+        { ...forwardAuth, forward_auth_timeout_ms: FORWARD_AUTH_TIMEOUT_MS_MAX },
+        { ...forwardAuth, forward_auth_timeout_ms: FORWARD_AUTH_TIMEOUT_MS_MAX + 1 },
+      ],
+      [
+        { ...forwardAuth, forward_auth_verdict_cache_ttl_ms: FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX },
+        { ...forwardAuth, forward_auth_verdict_cache_ttl_ms: FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX + 1 },
+      ],
       [
         { bot_enabled: true, bot_cookie_ttl_s: BOT_COOKIE_TTL_MAX },
         { bot_enabled: true, bot_cookie_ttl_s: BOT_COOKIE_TTL_MAX + 1 },

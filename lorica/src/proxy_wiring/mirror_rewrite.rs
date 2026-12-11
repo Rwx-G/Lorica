@@ -308,7 +308,8 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
 ///     (`text/event-stream`, `multipart/x-mixed-replace`,
 ///     `application/grpc[-web[-text]]`)
 ///   - the Content-Type matches one of the configured prefixes
-///     (case-insensitive), or defaults to "text/" when the list is empty
+///     (case-insensitive), or to `RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT`
+///     when the list is empty
 pub(crate) fn should_rewrite_response(
     cfg: &lorica_config::models::ResponseRewriteConfig,
     content_type: &str,
@@ -331,7 +332,10 @@ pub(crate) fn should_rewrite_response(
     // mean "for HTML/text responses". Both branches are allocation-free
     // via the case-insensitive prefix compare.
     if cfg.content_type_prefixes.is_empty() {
-        return starts_with_ignore_ascii_case(content_type, "text/");
+        return starts_with_ignore_ascii_case(
+            content_type,
+            lorica_config::models::RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT,
+        );
     }
     cfg.content_type_prefixes
         .iter()

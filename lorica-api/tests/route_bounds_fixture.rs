@@ -17,17 +17,22 @@
 //! `route-bounds.generated.ts`, which the route form and its tabs read,
 //! rendered here from `lorica_config::validation::route` (the field
 //! table and the table of the nested configurations' bounds), from the
-//! route model's defaults (`lorica_config::models::ROUTE_NUMERIC_DEFAULTS`
-//! and `BOT_CAPTCHA_ALPHABET_DEFAULT`) and from
+//! route model's defaults (`lorica_config::models::ROUTE_NUMERIC_DEFAULTS`,
+//! `ROUTE_FLAG_DEFAULTS`, `ROUTE_TEXT_DEFAULTS` and the `Default` of the
+//! route's enums) and from
 //! `lorica_waf::SEVERITY_SCALE` and `DEFAULT_CUSTOM_RULE_SEVERITY`, and
 //! compared with the committed file
 //! byte for byte. A bound or a default moved in Rust turns this red
 //! until the file says the same. Nothing is auto-written.
 
-use lorica_config::models::{NamedDefault, BOT_CAPTCHA_ALPHABET_DEFAULT, ROUTE_NUMERIC_DEFAULTS};
+use lorica_config::models::{
+    LoadBalancing, NamedDefault, RateLimitScope, WafMode, ROUTE_FLAG_DEFAULTS,
+    ROUTE_NUMERIC_DEFAULTS, ROUTE_TEXT_DEFAULTS,
+};
 use lorica_config::validation::route::{
     NamedBound, RouteFieldBound, NESTED_ROUTE_BOUNDS, ROUTE_FIELD_BOUNDS,
 };
+use serde_json::Value;
 
 /// The generated module, read through `include_str!` so a rename or a
 /// move is a compile error naming the path.
@@ -108,12 +113,28 @@ fn rendered_module() -> String {
              export const {name} = {value};\n\n"
         ));
     }
-    // The alphabet is printable ASCII (`validate_bot_protection`), for
-    // which Rust's string escaping is a valid JavaScript string literal.
-    out.push_str(&format!(
-        "/** `BOT_CAPTCHA_ALPHABET_DEFAULT` of lorica-config's route model. */\n\
-         export const BOT_CAPTCHA_ALPHABET_DEFAULT = {BOT_CAPTCHA_ALPHABET_DEFAULT:?};\n\n"
-    ));
+    for NamedDefault { name, value } in ROUTE_FLAG_DEFAULTS {
+        out.push_str(&format!(
+            "/** `{name}` of lorica-config's route model, applied when the field is left unset. */\n\
+             export const {name} = {value};\n\n"
+        ));
+    }
+    // Each text is printable ASCII (the captcha alphabet is held to it
+    // by `validate_bot_protection`, the others are names and a media
+    // type), for which Rust's string escaping is a valid JavaScript
+    // string literal; `text_defaults_are_printable_ascii` holds it.
+    for NamedDefault { name, value } in ROUTE_TEXT_DEFAULTS {
+        out.push_str(&format!(
+            "/** `{name}` of lorica-config's route model, applied when the field is left unset. */\n\
+             export const {name} = {value:?};\n\n"
+        ));
+    }
+    for (name, rust_type, value) in enum_defaults() {
+        out.push_str(&format!(
+            "/** `{rust_type}::default()` of lorica-config's route model, applied when the field is left unset. */\n\
+             export const {name} = {value};\n\n"
+        ));
+    }
     out.push_str(
         "/** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */\n",
     );
@@ -129,6 +150,40 @@ fn rendered_module() -> String {
         lorica_waf::DEFAULT_CUSTOM_RULE_SEVERITY
     ));
     out
+}
+
+/// The route enums whose `Default` the form starts from: the exported
+/// name, the Rust type, and its default as the API spells it (a JSON
+/// string, which is a JavaScript string literal).
+fn enum_defaults() -> [(&'static str, &'static str, String); 3] {
+    let spelled = |value: Value| value.to_string();
+    [
+        (
+            "LOAD_BALANCING_DEFAULT",
+            "LoadBalancing",
+            spelled(serde_json::to_value(LoadBalancing::default()).expect("serialises")),
+        ),
+        (
+            "WAF_MODE_DEFAULT",
+            "WafMode",
+            spelled(serde_json::to_value(WafMode::default()).expect("serialises")),
+        ),
+        (
+            "RATE_LIMIT_SCOPE_DEFAULT",
+            "RateLimitScope",
+            spelled(serde_json::to_value(RateLimitScope::default()).expect("serialises")),
+        ),
+    ]
+}
+
+#[test]
+fn text_defaults_are_printable_ascii() {
+    for NamedDefault { name, value } in ROUTE_TEXT_DEFAULTS {
+        assert!(
+            value.bytes().all(|b| b.is_ascii_graphic() || b == b' '),
+            "`{name}` must stay printable ASCII to be rendered as it is"
+        );
+    }
 }
 
 /// The first line where `committed` and `expected` differ, for a
@@ -220,19 +275,26 @@ fn the_openapi_route_schemas_state_the_enforced_bounds() {
     }
 }
 
-/// The names `pub const` declares with an integer type in `source`.
-fn declared_integer_constants(source: &str) -> Vec<&str> {
-    const INTEGER_TYPES: [&str; 10] = [
-        "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
-    ];
+/// The integer types a bound or a numeric default is declared with.
+const INTEGER_TYPES: [&str; 10] = [
+    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
+];
+
+/// The names `pub const` declares in `source` with one of `types`.
+fn declared_constants<'a>(source: &'a str, types: &[&str]) -> Vec<&'a str> {
     source
         .lines()
         .filter_map(|line| {
             let (name, rest) = line.strip_prefix("pub const ")?.split_once(':')?;
             let declared_type = rest.trim_start().split([' ', '=', ';']).next()?;
-            INTEGER_TYPES.contains(&declared_type).then_some(name)
+            types.contains(&declared_type).then_some(name)
         })
         .collect()
+}
+
+/// The names `pub const` declares with an integer type in `source`.
+fn declared_integer_constants(source: &str) -> Vec<&str> {
+    declared_constants(source, &INTEGER_TYPES)
 }
 
 /// A bound added to the route rules reaches the dashboard: each public
@@ -286,6 +348,50 @@ fn every_numeric_default_of_the_route_model_is_rendered() {
              ROUTE_NUMERIC_DEFAULTS does not carry: add it so the dashboard's form \
              starts from it"
         );
+    }
+}
+
+/// A flag or text default added to the route model reaches the
+/// dashboard: each public `bool` or `&str` constant of the model named
+/// `*_DEFAULT` is carried by `ROUTE_FLAG_DEFAULTS` or
+/// `ROUTE_TEXT_DEFAULTS`, which the module above renders.
+#[test]
+fn every_flag_and_text_default_of_the_route_model_is_rendered() {
+    for (types, table, table_name, witness) in [
+        (
+            &["bool"][..],
+            ROUTE_FLAG_DEFAULTS
+                .iter()
+                .map(|d| d.name)
+                .collect::<Vec<_>>(),
+            "ROUTE_FLAG_DEFAULTS",
+            "ACCESS_LOG_ENABLED_DEFAULT",
+        ),
+        (
+            &["&str"][..],
+            ROUTE_TEXT_DEFAULTS
+                .iter()
+                .map(|d| d.name)
+                .collect::<Vec<_>>(),
+            "ROUTE_TEXT_DEFAULTS",
+            "SECURITY_HEADERS_DEFAULT",
+        ),
+    ] {
+        let declared: Vec<&str> = declared_constants(ROUTE_MODEL_SOURCE, types)
+            .into_iter()
+            .filter(|name| name.ends_with("_DEFAULT"))
+            .collect();
+        assert!(
+            declared.contains(&witness),
+            "the declaration scan reads the source: {declared:?}"
+        );
+        for name in declared {
+            assert!(
+                table.contains(&name),
+                "`{name}` is a default of lorica-config's route model that {table_name} \
+                 does not carry: add it so the dashboard's form starts from it"
+            );
+        }
     }
 }
 

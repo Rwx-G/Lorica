@@ -884,7 +884,7 @@ mod tests {
             forward_auth("ftp://auth.example.com/check", 1_000),
             forward_auth(
                 "https://auth.example.com/check",
-                crate::routes::forward_auth::FORWARD_AUTH_TIMEOUT_CEILING_MS + 1,
+                lorica_config::validation::route::FORWARD_AUTH_TIMEOUT_MS_MAX + 1,
             ),
             serde_json::json!({ "mtls": {
                 "ca_cert_pem": not_a_certificate, "required": true, "allowed_organizations": [],

@@ -13,6 +13,9 @@
 import { formatByteLimit } from './format';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
 import {
+  HEADER_NAME_MAX_LEN,
+  HEADER_VALUE_MAX_BYTES,
+  HTTP_METHOD_MAX_LEN,
   MTLS_ALLOWED_ORGANIZATIONS_MAX,
   MTLS_CA_PEM_MAX_BYTES,
   MTLS_ORGANIZATION_MAX_LEN,
@@ -192,7 +195,7 @@ export function validateIso3166Alpha2(input: string): string | null {
 export function validateHttpHeaderName(s: string): string | null {
   if (s.length === 0) return 'header name must not be empty';
   if (s.trim() !== s) return 'header name has whitespace around it, which an HTTP header name cannot carry';
-  if (s.length > 256) return 'header name must be <= 256 characters';
+  if (s.length > HEADER_NAME_MAX_LEN) return `header name must be <= ${HEADER_NAME_MAX_LEN} characters`;
   // RFC 7230 token: letters, digits, and !#$%&'*+-.^_`|~
   if (!/^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/.test(s)) {
     return 'header name contains a character that is not a valid HTTP field-name (RFC 7230 token)';
@@ -203,14 +206,14 @@ export function validateHttpHeaderName(s: string): string | null {
 /**
  * Validate an HTTP field-value: refused when one of its UTF-8 bytes is
  * one `http::HeaderValue::from_bytes` refuses, read from the vector set
- * the API's own check is pinned to, plus any value longer than 4096
- * bytes of UTF-8, counted as the API counts them (a JavaScript string's
- * length counts UTF-16 units). Mirrors `validate_http_header_value` in
- * lorica-api.
+ * the API's own check is pinned to, plus any value longer than
+ * `HEADER_VALUE_MAX_BYTES` bytes of UTF-8, counted as the API counts
+ * them (a JavaScript string's length counts UTF-16 units). Mirrors
+ * `validate_http_header_value` in lorica-api.
  */
 export function validateHttpHeaderValue(input: string): string | null {
   const bytes = UTF8.encode(input);
-  if (bytes.length > 4096) return 'header value must be <= 4096 bytes of UTF-8';
+  if (bytes.length > HEADER_VALUE_MAX_BYTES) return `header value must be <= ${HEADER_VALUE_MAX_BYTES} bytes of UTF-8`;
   const refused = bytes.find((byte) => HEADER_VALUE_REFUSED.has(byte));
   if (refused !== undefined) {
     const code = refused.toString(16).toUpperCase().padStart(2, '0');
@@ -221,14 +224,14 @@ export function validateHttpHeaderValue(input: string): string | null {
 
 /**
  * Validate an HTTP method token. Accepts any all-uppercase ASCII
- * letter sequence up to 32 chars (covers `GET`, `POST`, `PATCH`,
- * `MKCOL`, and operator-defined verbs). Mirrors
- * `validate_http_method` in lorica-api.
+ * letter sequence up to `HTTP_METHOD_MAX_LEN` characters (covers `GET`,
+ * `POST`, `PATCH`, `MKCOL`, and operator-defined verbs). Mirrors
+ * `validate_http_method` in lorica-config.
  */
 export function validateHttpMethod(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return 'method must not be empty';
-  if (s.length > 32) return 'method is longer than 32 characters';
+  if (s.length > HTTP_METHOD_MAX_LEN) return `method is longer than ${HTTP_METHOD_MAX_LEN} characters`;
   if (!/^[A-Z]+$/.test(s)) return 'method must be ASCII uppercase letters only (e.g. `GET`, `POST`)';
   return null;
 }
