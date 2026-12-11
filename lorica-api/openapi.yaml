@@ -5907,6 +5907,49 @@ paths:
                   total:
                     type: integer
 
+  /api/v1/notifications/deliveries:
+    get:
+      tags: [Notifications]
+      summary: What each notification channel's sends achieved on this node
+      description: >
+        One entry per configured channel: the last send that delivered,
+        the last that failed and the class it is filed under (the
+        `outcome` word of `lorica_notification_dispatch_total`), and the
+        failed sends within the last `window_seconds`. Every send the
+        dispatcher attempts is recorded; one its rate limiter held back is
+        not an attempt. The record is held in memory by the process that
+        dispatches: it starts empty with the process (`since`), and on a
+        fleet each node answers for its own sends. Nothing of a message or
+        of a channel's configuration is answered. Viewer, like the channel
+        listing.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: Delivery results per channel
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [since, window_seconds, channels]
+                    properties:
+                      since:
+                        type: string
+                        format: date-time
+                        description: When this process started recording; nothing before it is known.
+                      window_seconds:
+                        type: integer
+                        description: The window `failures_in_window` counts over.
+                      channels:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NotificationChannelDeliveries"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   # ---------------------------------------------------------------------------
   # SLA bucket clear (v1.5.1 audit M-14 backfill)
   # ---------------------------------------------------------------------------
@@ -7237,6 +7280,42 @@ components:
         format: uuid
 
   schemas:
+    NotificationChannelDeliveries:
+      type: object
+      description: What one configured notification channel's sends achieved on this node.
+      required:
+        - id
+        - channel
+        - enabled
+        - last_success_at
+        - last_failure_at
+        - last_failure_class
+        - failures_in_window
+      properties:
+        id:
+          type: string
+        channel:
+          type: string
+          description: The channel's transport, as the channel listing names it.
+        enabled:
+          type: boolean
+        last_success_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_failure_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_failure_class:
+          type: string
+          nullable: true
+          description: >
+            The `outcome` word `lorica_notification_dispatch_total` files the
+            last failure under.
+        failures_in_window:
+          type: integer
+          description: Failed sends within the response's `window_seconds`.
     LogEntry:
       type: object
       description: One access-log entry of this node.

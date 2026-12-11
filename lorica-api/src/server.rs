@@ -1476,6 +1476,10 @@ pub fn build_router(
             get(crate::settings::notification_history),
         )
         .route(
+            "/api/v1/notifications/deliveries",
+            get(crate::notification_deliveries::list_notification_deliveries),
+        )
+        .route(
             "/api/v1/preferences",
             get(crate::settings::list_preferences),
         )

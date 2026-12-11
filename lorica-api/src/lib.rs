@@ -44,6 +44,7 @@ pub mod logs;
 pub mod management_tls;
 pub mod metrics;
 pub mod middleware;
+pub mod notification_deliveries;
 pub mod oidc_issuers;
 pub mod password_policy;
 pub mod preview;

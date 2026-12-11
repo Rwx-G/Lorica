@@ -1683,6 +1683,26 @@ export interface CreateNotificationRequest {
   alert_types: string[];
 }
 
+/** What one configured channel's sends achieved on this node. */
+export interface ChannelDeliveries {
+  id: string;
+  channel: string;
+  enabled: boolean;
+  last_success_at: string | null;
+  last_failure_at: string | null;
+  /** The `outcome` word `lorica_notification_dispatch_total` files the last failure under. */
+  last_failure_class: string | null;
+  /** Failed sends within `window_seconds`. */
+  failures_in_window: number;
+}
+
+/** `GET /notifications/deliveries`. The record starts with the process (`since`). */
+export interface NotificationDeliveries {
+  since: string;
+  window_seconds: number;
+  channels: ChannelDeliveries[];
+}
+
 // ---- DNS Providers ----
 
 export interface DnsProviderResponse {
@@ -2411,6 +2431,9 @@ export const api = {
 
   notificationHistory: () =>
     request<{ events: { alert_type: string; summary: string; timestamp: string; details: Record<string, string> }[]; total: number }>('GET', '/notifications/history'),
+
+  notificationDeliveries: () =>
+    request<NotificationDeliveries>('GET', '/notifications/deliveries'),
 
   // DNS Providers
   listDnsProviders: () =>
