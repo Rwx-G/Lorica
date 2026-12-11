@@ -42,6 +42,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use chrono::Datelike;
+use lorica_api::metrics::NotifierDropReason;
 use lorica_api::middleware::auth::SessionStore;
 use lorica_api::middleware::rate_limit::RateLimiter;
 use lorica_api::server::AppState;
@@ -1090,11 +1091,14 @@ fn spawn_persisted_alert_dispatcher(
                             dropped = n,
                             "alert dispatcher lagged, some notifications were dropped"
                         );
-                        lorica_api::metrics::inc_notifier_events_dropped("lag", n);
+                        lorica_api::metrics::inc_notifier_events_dropped(NotifierDropReason::Lag, n);
                         continue;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        lorica_api::metrics::inc_notifier_events_dropped("closed", 1);
+                        lorica_api::metrics::inc_notifier_events_dropped(
+                            NotifierDropReason::Closed,
+                            1,
+                        );
                         break;
                     }
                 },
@@ -1168,7 +1172,7 @@ async fn dispatch_held_alerts_at_exit(
         events = lost,
         "certificate alerts held for a digest were not sent before the exit"
     );
-    lorica_api::metrics::inc_notifier_events_dropped("exit", lost);
+    lorica_api::metrics::inc_notifier_events_dropped(NotifierDropReason::Exit, lost);
     lost
 }
 
@@ -1198,16 +1202,22 @@ async fn persist_notification(
         Ok((insert, retention)) => {
             if let Err(e) = insert {
                 tracing::warn!(error = %e, "failed to persist notification event");
-                lorica_api::metrics::inc_notifier_events_dropped("persist_failed", 1);
+                lorica_api::metrics::inc_notifier_events_dropped(
+                    NotifierDropReason::PersistFailed,
+                    1,
+                );
             }
             if let Err(e) = retention {
                 tracing::warn!(error = %e, "notification retention enforcement failed");
-                lorica_api::metrics::inc_notifier_events_dropped("retention_failed", 1);
+                lorica_api::metrics::inc_notifier_events_dropped(
+                    NotifierDropReason::RetentionFailed,
+                    1,
+                );
             }
         }
         Err(e) => {
             tracing::warn!(error = %e, "notification persistence task join failed");
-            lorica_api::metrics::inc_notifier_events_dropped("join_failed", 1);
+            lorica_api::metrics::inc_notifier_events_dropped(NotifierDropReason::JoinFailed, 1);
         }
     }
 }

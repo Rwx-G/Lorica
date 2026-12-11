@@ -1769,21 +1769,55 @@ pub fn reset_generic_counter_snapshot_for_test() {
     lorica_metrics::reset_generic_counter_snapshot_for_test();
 }
 
-/// Counter: notification events dropped by the bounded broadcast
-/// channel, labeled by drop reason (`lag` = subscriber fell behind,
-/// `closed` = channel closed). Bounded-cardinality: only two labels.
+/// Why the notifier dropped alert events: the `reason` label of
+/// `lorica_notifier_events_dropped_total`, which the metric's help
+/// lists from [`VariantArray::VARIANTS`](strum::VariantArray::VARIANTS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(serialize_all = "snake_case")]
+pub enum NotifierDropReason {
+    /// The dispatcher fell behind the broadcast channel.
+    Lag,
+    /// The broadcast channel closed.
+    Closed,
+    /// Events held for a digest were not sent before the process
+    /// exited.
+    Exit,
+    /// A dispatched event could not be written to the log store.
+    PersistFailed,
+    /// The notification history retention could not be enforced.
+    RetentionFailed,
+    /// The blocking persistence task did not complete.
+    JoinFailed,
+}
+
+impl NotifierDropReason {
+    /// The label word.
+    pub fn as_str(self) -> &'static str {
+        self.into()
+    }
+}
+
+/// Counter: alert events the notifier dropped, labeled by
+/// [`NotifierDropReason`]. Bounded cardinality: one series per reason.
 static NOTIFIER_EVENTS_DROPPED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    let reasons: Vec<&str> = <NotifierDropReason as strum::VariantArray>::VARIANTS
+        .iter()
+        .map(|reason| reason.as_str())
+        .collect();
     lorica_metrics::register_int_counter_vec(
         "notifier_events_dropped_total",
-        "Alert events dropped by the notifier broadcast channel (reason=lag|closed)",
+        &format!(
+            "Alert events the notifier dropped (reason={})",
+            reasons.join("|")
+        ),
         &["reason"],
     )
 });
 
 /// Record one or more dropped notification events.
-pub fn inc_notifier_events_dropped(reason: &str, count: u64) {
+pub fn inc_notifier_events_dropped(reason: NotifierDropReason, count: u64) {
     NOTIFIER_EVENTS_DROPPED_TOTAL
-        .with_label_values(&[reason])
+        .with_label_values(&[reason.as_str()])
         .inc_by(count);
 }
 
@@ -3232,6 +3266,25 @@ pub async fn get_metrics(Extension(state): Extension<AppState>) -> impl IntoResp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The help a scrape shows names every reason a series can carry,
+    /// the one the exit flush added included.
+    #[test]
+    fn the_notifier_drop_help_names_every_reason() {
+        inc_notifier_events_dropped(NotifierDropReason::Exit, 0);
+        let families = REGISTRY.gather();
+        let family = families
+            .iter()
+            .find(|family| family.name() == "lorica_notifier_events_dropped_total")
+            .expect("the family is registered once a reason is counted");
+        for reason in <NotifierDropReason as strum::VariantArray>::VARIANTS {
+            assert!(
+                family.help().contains(reason.as_str()),
+                "{reason:?}: {}",
+                family.help()
+            );
+        }
+    }
 
     // ---- Traffic-capture gauges under --workers ----
 
