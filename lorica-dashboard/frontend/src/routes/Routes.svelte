@@ -181,12 +181,15 @@
     return c ? c.domain : id.slice(0, 8);
   }
 
+  // By id, so the health column reads each backend once rather than
+  // scanning the whole list per backend per route on every render.
+  const healthById: Partial<Record<string, BackendResponse['health_status']>> = $derived(
+    Object.fromEntries(backends.map((b) => [b.id, b.health_status])),
+  );
+
   function resolveHealthStatus(route: RouteResponse): 'healthy' | 'degraded' | 'down' | 'unknown' {
     if (route.backends.length === 0) return 'unknown';
-    const statuses = route.backends.map((bid) => {
-      const b = backends.find((b) => b.id === bid);
-      return b?.health_status ?? 'unknown';
-    });
+    const statuses = route.backends.map((bid) => healthById[bid] ?? 'unknown');
     if (statuses.every((s) => s === 'healthy')) return 'healthy';
     if (statuses.some((s) => s === 'healthy')) return 'degraded';
     if (statuses.every((s) => s === 'down')) return 'down';
