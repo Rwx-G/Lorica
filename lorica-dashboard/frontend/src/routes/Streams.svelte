@@ -387,9 +387,9 @@
                   {@const dropped = reasonTotals(counters.datagrams_dropped)}
                   <div>{counters.active} active{counters.pending > 0 ? `, ${counters.pending} pending` : ''}</div>
                   <div class="text-muted">
-                    {perSecond(rates[stream.id]?.accepted_per_s, 'count')} new,
-                    up {perSecond(rates[stream.id]?.upload_bytes_per_s, 'bytes')},
-                    down {perSecond(rates[stream.id]?.download_bytes_per_s, 'bytes')}
+                    <span>{perSecond(rates[stream.id]?.accepted_per_s, 'count')} new</span>,
+                    <span>up {perSecond(rates[stream.id]?.upload_bytes_per_s, 'bytes')}</span>,
+                    <span>down {perSecond(rates[stream.id]?.download_bytes_per_s, 'bytes')}</span>
                   </div>
                   <div class="text-muted outcomes">
                     <span title={refused.detail || 'Nothing refused'}>{refused.total} refused</span>,
@@ -481,6 +481,9 @@
   .badges { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); font-weight: 400; }
   .badges .badge { cursor: help; font-size: var(--text-xs); }
   .failure { font-size: var(--text-xs); color: var(--color-red-text); margin-top: var(--space-1); cursor: help; }
-  .traffic { font-size: var(--text-sm); white-space: nowrap; }
+  /* The line breaks between figures, never inside one ("1.2 KB/s"), so
+     the column takes the width the table has instead of widening it. */
+  .traffic { font-size: var(--text-sm); }
+  .traffic span { white-space: nowrap; }
   .outcomes span { cursor: help; }
 </style>
