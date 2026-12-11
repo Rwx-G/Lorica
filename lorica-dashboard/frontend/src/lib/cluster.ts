@@ -413,9 +413,30 @@ export const ALL_FOLLOWERS = '*';
 /**
  * Longest fleet ban the API accepts, in the minutes the form takes
  * (`MAX_FLEET_BAN_DURATION_S` in `lorica-api/src/cluster/mod.rs`;
- * `fleet-ban-bounds.test.ts` reads that file to hold the two equal).
+ * `cluster-bounds.test.ts` reads that file to hold the two equal).
  */
 export const FLEET_BAN_MAX_MINUTES = 24 * 60;
+
+/**
+ * Lifetime the mint dialog offers a join token
+ * (`DEFAULT_TOKEN_TTL_S` in `lorica-api/src/cluster/mod.rs`; held equal
+ * by `cluster-bounds.test.ts`).
+ */
+export const JOIN_TOKEN_TTL_DEFAULT_S = 3600;
+
+/**
+ * Longest join token lifetime the API mints
+ * (`MAX_TOKEN_TTL_S` in `lorica-api/src/cluster/mod.rs`; held equal by
+ * `cluster-bounds.test.ts`).
+ */
+export const JOIN_TOKEN_TTL_MAX_S = 24 * 3600;
+
+/**
+ * Longest break-glass window the API opens
+ * (`MAX_BREAK_GLASS_SECS` in `lorica-fleet/src/runtime.rs`; held equal
+ * by `cluster-bounds.test.ts`).
+ */
+export const BREAK_GLASS_MAX_S = 24 * 3600;
 
 /**
  * The audit tab's choice of every chain, this node's included.

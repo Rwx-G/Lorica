@@ -8,6 +8,9 @@
   import type { CertificateResponse, MintedTokenResponse, NodeStreamPlane } from '../lib/api';
   import { canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import {
+    BREAK_GLASS_MAX_S,
+    JOIN_TOKEN_TTL_DEFAULT_S,
+    JOIN_TOKEN_TTL_MAX_S,
     clusterStatus,
     breakGlassActive,
     gaugePercent,
@@ -138,7 +141,7 @@
   // Token dialog.
   let showMint = $state(false);
   let mintName = $state('');
-  let mintTtl = $state(3600);
+  let mintTtl = $state(JOIN_TOKEN_TTL_DEFAULT_S);
   let mintCidr = $state('');
   let minting = $state(false);
   let minted = $state<MintedTokenResponse | null>(null);
@@ -196,14 +199,11 @@
     if (res.data) clusterStatus.set(res.data);
   }
 
-  /** The longest window the server accepts (`MAX_BREAK_GLASS_SECS`), as the input states it. */
-  const GLASS_MAX_S = 86_400;
-
   async function openGlass() {
     // An emptied number input binds `null`, which the server's JSON
     // extractor refuses with a body this client cannot read.
-    if (!Number.isInteger(glassDuration) || glassDuration < 1 || glassDuration > GLASS_MAX_S) {
-      showToast(`The window must be a whole number of seconds from 1 to ${GLASS_MAX_S}`, 'error');
+    if (!Number.isInteger(glassDuration) || glassDuration < 1 || glassDuration > BREAK_GLASS_MAX_S) {
+      showToast(`The window must be a whole number of seconds from 1 to ${BREAK_GLASS_MAX_S}`, 'error');
       return;
     }
     glassBusy = true;
@@ -917,7 +917,7 @@
       </div>
       <div class="form-group">
         <label for="mint-ttl">Valid for (seconds)</label>
-        <input id="mint-ttl" type="number" bind:value={mintTtl} min="1" max="86400" />
+        <input id="mint-ttl" type="number" bind:value={mintTtl} min="1" max={JOIN_TOKEN_TTL_MAX_S} />
       </div>
       <div class="form-group">
         <label for="mint-cidr">Source CIDR (optional)</label>
@@ -1043,7 +1043,7 @@
         type="number"
         bind:value={glassDuration}
         min="1"
-        max="86400"
+        max={BREAK_GLASS_MAX_S}
       />
       <button class="btn btn-secondary" disabled={glassBusy} onclick={() => void openGlass()}>
         Open break-glass
