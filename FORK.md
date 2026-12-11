@@ -321,7 +321,7 @@ lives in.
   `SliceRandom::choose` is `IndexedRandom::choose`, `distributions` is
   `distr`, `Uniform::new` returns a `Result`); `nix` 0.31 in
   `lorica-core` (`transfer_fd` passes `AT_FDCWD` to `fchmodat` where it
-  passed `None`); `sfv` 0.16 in `lorica-core` (the Accept-Encoding parser
+  passed `None`); `sfv` 0.17 in `lorica-core` (the Accept-Encoding parser
   calls `Parser::new(..).parse::<List>()` and reads tokens through
   `as_str`). `openssl-probe` left `lorica-core` altogether: its one call
   site was the never-compiled OpenSSL connector, deleted with the other
