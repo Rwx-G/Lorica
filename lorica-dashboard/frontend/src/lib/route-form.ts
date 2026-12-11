@@ -38,6 +38,8 @@ import {
   CASE_INSENSITIVE_PATHS_DEFAULT,
   COMPRESSION_ENABLED_DEFAULT,
   CONNECT_TIMEOUT_S_DEFAULT,
+  DNS_LABEL_MAX_LEN,
+  DNS_NAME_MAX_LEN,
   FORCE_HTTPS_DEFAULT,
   FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
   FORWARD_AUTH_TIMEOUT_MS_MAX,
@@ -1419,11 +1421,11 @@ export function validateRedirectHostname(value: string): string {
   if (/[\s?#:@]/.test(trimmed)) {
     return 'Hostname contains an invalid character (whitespace, `?`, `#`, `:`, `@`)';
   }
-  if (trimmed.length > 253) return 'Hostname is longer than 253 characters (DNS limit)';
+  if (trimmed.length > DNS_NAME_MAX_LEN) return `Hostname is longer than ${DNS_NAME_MAX_LEN} characters (DNS limit)`;
   if (trimmed.startsWith('.') || trimmed.endsWith('.')) return 'Hostname must not start or end with a dot';
   for (const label of trimmed.split('.')) {
     if (label === '') return 'Hostname contains an empty DNS label (consecutive dots)';
-    if (label.length > 63) return 'Hostname contains a DNS label longer than 63 characters';
+    if (label.length > DNS_LABEL_MAX_LEN) return `Hostname contains a DNS label longer than ${DNS_LABEL_MAX_LEN} characters`;
     if (label.startsWith('-') || label.endsWith('-')) return 'Hostname contains a DNS label that starts or ends with `-`';
     if (!/^[A-Za-z0-9-]+$/.test(label)) return 'Hostname may only contain ASCII letters, digits, `-` and `.`';
   }
