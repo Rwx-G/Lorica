@@ -149,9 +149,24 @@ fn validate_structure(data: &ImportData) -> Result<()> {
     validate_route_backend_references(data)?;
     validate_unique_hostnames(data)?;
 
+    // A node keeps a stored row the domain rule refuses (one written
+    // before the rule), but cannot import it back from its own export: an
+    // import is a write that sets the domain, and the domain names the
+    // certificate's export directory. The message says which certificate
+    // and what to change in the file.
     for cert in &data.certificates {
+        crate::validation::certificate::validate_certificate_id(&cert.id).map_err(|reason| {
+            ConfigError::Validation(format!("certificate '{}': {reason}", cert.id))
+        })?;
         crate::validation::certificate::validate_certificate_domain(&cert.domain).map_err(
-            |reason| ConfigError::Validation(format!("certificate '{}': {reason}", cert.id)),
+            |reason| {
+                ConfigError::Validation(format!(
+                    "certificate '{}': {reason}; a certificate stored before 1.11.2 can carry \
+                     such a domain: set the name it covers in the file, or remove the \
+                     certificate from it",
+                    cert.id
+                ))
+            },
         )?;
     }
 
@@ -523,6 +538,10 @@ pub fn import_to_store(store: &ConfigStore, data: &ImportData) -> Result<Vec<Str
     let mut certificates = Vec::with_capacity(data.certificates.len());
     for cert in &data.certificates {
         let mut stored = cert.clone();
+        // Checked by `validate_structure` above; stored as the rule
+        // returns it, trimmed, as the API stores a domain.
+        stored.domain = crate::validation::certificate::validate_certificate_domain(&cert.domain)
+            .map_err(ConfigError::Validation)?;
         if let Some(authority_id) = cert.adcs_authority_id.as_deref() {
             if Some(authority_id) != local_authority_id.as_deref() {
                 warnings.push(format!(
@@ -1074,6 +1093,51 @@ mod tests {
             "role": role, "must_change_password": false, "created_at": "2026-01-01T00:00:00Z",
         }))
         .expect("test setup: a user")
+    }
+
+    fn certificate(id: &str, domain: &str) -> crate::models::Certificate {
+        let now = chrono::Utc::now();
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "domain": domain,
+            "san_domains": [],
+            "fingerprint": id,
+            "cert_pem": "---CERT---",
+            "key_pem": "---KEY---",
+            "issuer": "test",
+            "not_before": now,
+            "not_after": now + chrono::Duration::days(30),
+            "is_acme": false,
+            "acme_auto_renew": false,
+            "created_at": now,
+        }))
+        .expect("test setup: a certificate")
+    }
+
+    /// A certificate's domain is stored as the rule returns it, trimmed;
+    /// an id that could name another certificate's export directory and
+    /// a domain the rule refuses are refused, naming the certificate.
+    #[test]
+    fn imported_certificates_are_held_to_the_id_and_domain_rules() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut data = parse_toml(&export_to_toml(&store).expect("export")).expect("parses");
+        data.certificates = vec![certificate("c-1", "  padded.example.com ")];
+        import_to_store(&store, &data).expect("imported");
+        let stored = store.get_certificate("c-1").expect("read").expect("stored");
+        assert_eq!(stored.domain, "padded.example.com");
+
+        data.certificates = vec![certificate("a.example.com", "cert-a.example.com")];
+        let err = import_to_store(&store, &data).expect_err("an id with a dot");
+        assert!(
+            err.to_string().contains("certificate 'a.example.com': id"),
+            "{err}"
+        );
+
+        data.certificates = vec![certificate("c-2", "victim.example!")];
+        let err = import_to_store(&store, &data).expect_err("a domain the rule refuses");
+        let message = err.to_string();
+        assert!(message.contains("certificate 'c-2': domain"), "{message}");
+        assert!(message.contains("before 1.11.2"), "{message}");
     }
 
     /// The same id twice: the "keep an enabled super admin" rule saw the
