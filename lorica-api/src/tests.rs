@@ -2852,6 +2852,106 @@ created_at = "2025-01-01T00:00:00Z"
 
 // ---- Self-signed certificate generation test ----
 
+/// A domain outside the hostname charset is refused by every write that
+/// sets one (it names the certificate's export directory, whose ACL is
+/// matched on it), while a row stored before the rule keeps its domain
+/// through an update that does not change it.
+#[tokio::test]
+async fn a_certificate_domain_outside_the_hostname_charset_is_refused() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let refused = "victim.example!";
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "POST",
+        "/api/v1/certificates/self-signed",
+        &admin,
+        Some(serde_json::json!({ "domain": refused })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "self-signed");
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "POST",
+        "/api/v1/certificates",
+        &admin,
+        Some(serde_json::json!({ "domain": refused, "cert_pem": "x", "key_pem": "y" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "upload");
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "POST",
+        "/api/v1/certificates/self-signed",
+        &admin,
+        Some(serde_json::json!({ "domain": "legacy.example.com" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = body_json(response).await["data"]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let uri = format!("/api/v1/certificates/{id}");
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "PUT",
+        &uri,
+        &admin,
+        Some(serde_json::json!({ "domain": refused })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "a changed domain"
+    );
+
+    let legacy = "legacy_name.example.com";
+    {
+        let store = state.store.lock().await;
+        let mut cert = store.get_certificate(&id).expect("reads").expect("stored");
+        cert.domain = legacy.into();
+        store
+            .update_certificate(&cert)
+            .expect("test setup: a row from before the rule");
+    }
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "PUT",
+        &uri,
+        &admin,
+        Some(serde_json::json!({ "domain": legacy })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "the domain it keeps");
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "GET",
+        "/api/v1/certificates",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "the list reads the row");
+}
+
 #[tokio::test]
 async fn test_generate_self_signed_certificate() {
     let (state, session_store, rate_limiter) = test_state().await;

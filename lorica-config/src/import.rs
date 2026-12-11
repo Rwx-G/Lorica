@@ -149,6 +149,12 @@ fn validate_structure(data: &ImportData) -> Result<()> {
     validate_route_backend_references(data)?;
     validate_unique_hostnames(data)?;
 
+    for cert in &data.certificates {
+        crate::validation::certificate::validate_certificate_domain(&cert.domain).map_err(
+            |reason| ConfigError::Validation(format!("certificate '{}': {reason}", cert.id)),
+        )?;
+    }
+
     validate_settings(data)?;
     validate_routes(data)?;
     validate_backend_health_checks(data)?;

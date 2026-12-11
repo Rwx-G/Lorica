@@ -1622,6 +1622,33 @@ created_at = "2026-01-01T00:00:00Z"
         assert_eq!(data.certificates[0].acme_contact_email, None);
     }
 
+    /// A certificate domain the API refuses is refused in a file too,
+    /// naming the certificate, before anything is written.
+    #[test]
+    fn test_import_refuses_a_certificate_domain_the_api_refuses() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let cert = make_certificate();
+        store
+            .create_certificate(&cert)
+            .expect("test setup: certificate");
+        let toml_str = export_to_toml(&store)
+            .expect("test setup: toml export succeeds")
+            .replace("**REDACTED**", &cert.key_pem.replace('\n', "\\n"));
+        let mut data = parse_toml(&toml_str).expect("the export parses");
+        data.certificates[0].domain = "victim.example!".into();
+        let err = import_to_store(&store, &data).expect_err("a domain outside the charset");
+        assert!(err.to_string().contains(&cert.id), "{err}");
+        assert!(err.to_string().contains("domain"), "{err}");
+        assert_eq!(
+            store
+                .get_certificate(&cert.id)
+                .expect("reads")
+                .expect("kept")
+                .domain,
+            cert.domain
+        );
+    }
+
     #[test]
     fn test_an_export_without_proxy_protocol_settings_imports_with_it_off() {
         let toml_str = "version = 1\n\n\

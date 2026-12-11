@@ -636,6 +636,16 @@ pub async fn list_certificates(
     Ok(json_data(serde_json::json!({ "certificates": responses })))
 }
 
+/// A certificate's `domain` as a write sets it, held to the shared rule
+/// ([`lorica_config::validation::certificate::validate_certificate_domain`]):
+/// it names the certificate's directory in the export zone, whose ACL is
+/// matched on it. A stored row is never refused for the domain it keeps,
+/// since only a write that sets one calls this.
+fn certificate_domain(raw: &str) -> Result<String, ApiError> {
+    lorica_config::validation::certificate::validate_certificate_domain(raw)
+        .map_err(ApiError::BadRequest)
+}
+
 /// POST /api/v1/certificates - upload a PEM cert + key. Metadata is parsed from the cert.
 pub async fn create_certificate(
     connect_info: crate::audit::ClientConnectInfo,
@@ -644,10 +654,7 @@ pub async fn create_certificate(
     Extension(session): Extension<Session>,
     Json(mut body): Json<CreateCertificateRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    body.domain = body.domain.trim().to_string();
-    if body.domain.is_empty() {
-        return Err(ApiError::BadRequest("domain is required".into()));
-    }
+    body.domain = certificate_domain(&body.domain)?;
     if body.cert_pem.is_empty() || body.key_pem.is_empty() {
         return Err(ApiError::BadRequest(
             "cert_pem and key_pem are required".into(),
@@ -791,11 +798,7 @@ pub async fn update_certificate(
     // The served pair changes: the bot cookie secret rotates, the export
     // zone and the followers holding the key receive the new one.
     let replaces_pair: bool = body.cert_pem.is_some() || body.key_pem.is_some();
-    let domain = match body.domain.as_deref().map(str::trim) {
-        Some("") => return Err(ApiError::BadRequest("domain must not be empty".into())),
-        Some(domain) => Some(domain.to_string()),
-        None => None,
-    };
+    let domain: Option<String> = body.domain.as_deref().map(|raw| raw.trim().to_string());
     let acme_contact_email: Option<Option<String>> = body
         .acme_contact_email
         .as_deref()
@@ -811,7 +814,9 @@ pub async fn update_certificate(
         let before_cert = cert.clone();
 
         if let Some(domain) = domain {
-            cert.domain = domain;
+            if domain != cert.domain {
+                cert.domain = certificate_domain(&domain)?;
+            }
         }
         // If either PEM is being replaced, re-validate the full bundle
         // (existing field + incoming field) so an UPDATE that touches
@@ -1027,10 +1032,7 @@ pub async fn generate_self_signed(
     Extension(session): Extension<Session>,
     Json(mut body): Json<GenerateSelfSignedRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    body.domain = body.domain.trim().to_string();
-    if body.domain.is_empty() {
-        return Err(ApiError::BadRequest("domain is required".into()));
-    }
+    body.domain = certificate_domain(&body.domain)?;
 
     let mut params = rcgen::CertificateParams::new(vec![body.domain.clone()])
         .map_err(|e| ApiError::Internal(format!("failed to create cert params: {e}")))?;
