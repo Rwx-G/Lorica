@@ -25,7 +25,8 @@
 //! verifies the directory with the shared outbound TLS policy
 //! (`lorica_tls::http_client::public`) rather than with instant-acme's
 //! own client, and names the product as every other outbound client
-//! does (`lorica_tls::http_client::user_agent`).
+//! does (`lorica_tls::http_client::user_agent`), followed by the ACME
+//! library.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -134,18 +135,21 @@ fn policy_http_client(
     HyperClient::builder(TokioExecutor::new()).build(https)
 }
 
-/// An ACME HTTP client whose every request carries the `User-Agent` the
-/// binary installed for all outbound traffic
+/// An ACME HTTP client whose every request names the product first, with
+/// the `User-Agent` the binary installed for all outbound traffic
 /// (`lorica_tls::http_client::user_agent`), so an egress proxy that lets
 /// `Lorica/<version>` through by name lets the CA through too.
 ///
-/// instant-acme writes its own value (`instant-acme/<version>`) on each
-/// request it builds, past whatever client it is handed, so the value is
-/// replaced here, on the way out, rather than set on the client. Before
-/// the binary installed one (a library test), instant-acme's own stays.
+/// instant-acme writes its own product token (`instant-acme/<version>`)
+/// on each request it builds, past whatever client it is handed. It is
+/// kept after Lorica's, as RFC 8555 section 6.1 asks an ACME client to
+/// name its software and the HTTP client under it; the version is the
+/// one the library itself sends, so it cannot go stale. Before the
+/// binary installed a value (a library test), the request is left as
+/// instant-acme built it.
 struct ProductNamed<C> {
     inner: C,
-    user_agent: Option<HeaderValue>,
+    product: Option<HeaderValue>,
 }
 
 impl<C: HttpClient> HttpClient for ProductNamed<C> {
@@ -153,8 +157,17 @@ impl<C: HttpClient> HttpClient for ProductNamed<C> {
         &self,
         mut request: Request<BodyWrapper<Bytes>>,
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
-        if let Some(value) = &self.user_agent {
-            request.headers_mut().insert(USER_AGENT, value.clone());
+        if let Some(product) = &self.product {
+            let named = match request.headers().get(USER_AGENT) {
+                Some(library) => {
+                    let mut both = product.as_bytes().to_vec();
+                    both.push(b' ');
+                    both.extend_from_slice(library.as_bytes());
+                    HeaderValue::from_bytes(&both).unwrap_or_else(|_| product.clone())
+                }
+                None => product.clone(),
+            };
+            request.headers_mut().insert(USER_AGENT, named);
         }
         self.inner.request(request)
     }
@@ -163,11 +176,11 @@ impl<C: HttpClient> HttpClient for ProductNamed<C> {
 /// `inner` wrapped in [`ProductNamed`] with the value installed for this
 /// process.
 fn product_named<C: HttpClient>(inner: C) -> Result<ProductNamed<C>, AcmeError> {
-    let user_agent: Option<HeaderValue> = lorica_tls::http_client::user_agent()
+    let product: Option<HeaderValue> = lorica_tls::http_client::user_agent()
         .map(HeaderValue::from_str)
         .transpose()
         .map_err(|e| AcmeError::Account(format!("the ACME client's User-Agent: {e}")))?;
-    Ok(ProductNamed { inner, user_agent })
+    Ok(ProductNamed { inner, product })
 }
 
 /// An account builder on [`policy_http_client`] with the public trust
@@ -767,54 +780,76 @@ mod tests {
         assert_eq!(*challenger.deleted.lock(), ["example.com"]);
     }
 
-    /// Every request the ACME client sends, from the directory read to the
-    /// order, carries the product's `User-Agent` once, in place of
-    /// instant-acme's own.
-    #[tokio::test]
-    async fn every_acme_request_names_the_product() {
-        lorica_tls::http_client::set_user_agent("Lorica/0.0.0-acme-test");
-        let expected = lorica_tls::http_client::user_agent().expect("installed above");
-        let ca = mock_ca(&["example.com"]).await;
-        let http: HyperClient<HttpConnector, BodyWrapper<Bytes>> =
-            HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new());
-        let (account, _) = Account::builder_with_http(Box::new(
-            product_named(http).expect("a valid header value"),
-        ))
-        .create(
-            &NewAccount {
-                contact: &[],
-                terms_of_service_agreed: true,
-                only_return_existing: false,
-            },
-            format!("{}/directory", ca.uri()),
-            None,
-        )
-        .await
-        .expect("account");
-        account
-            .new_order(&NewOrder::new(&[Identifier::Dns("example.com".into())]))
-            .await
-            .expect("order");
-
+    /// The `User-Agent` values of every request `ca` received, with the
+    /// paths asked, checking the walk reached the order.
+    async fn user_agents_sent(ca: &MockServer) -> Vec<(String, Vec<Vec<u8>>)> {
         let requests = ca.received_requests().await.expect("recording is on");
         let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
         for wanted in ["/directory", "/nonce", "/account", "/order"] {
             assert!(paths.contains(&wanted), "{wanted} never asked: {paths:?}");
         }
-        for request in &requests {
-            let sent: Vec<&[u8]> = request
-                .headers
-                .get_all(USER_AGENT)
-                .iter()
-                .map(|value| value.as_bytes())
-                .collect();
-            assert_eq!(
-                sent,
-                [expected.as_bytes()],
-                "{} {}",
-                request.method,
-                request.url
-            );
+        requests
+            .iter()
+            .map(|request| {
+                let sent = request
+                    .headers
+                    .get_all(USER_AGENT)
+                    .iter()
+                    .map(|value| value.as_bytes().to_vec())
+                    .collect();
+                (format!("{} {}", request.method, request.url), sent)
+            })
+            .collect()
+    }
+
+    /// Opens an account and an order on a fresh mock CA through `http`,
+    /// the way the issuance paths do.
+    async fn walk_to_an_order<C: HttpClient>(http: C) -> MockServer {
+        let ca = mock_ca(&["example.com"]).await;
+        let (account, _) = Account::builder_with_http(Box::new(http))
+            .create(
+                &NewAccount {
+                    contact: &[],
+                    terms_of_service_agreed: true,
+                    only_return_existing: false,
+                },
+                format!("{}/directory", ca.uri()),
+                None,
+            )
+            .await
+            .expect("account");
+        account
+            .new_order(&NewOrder::new(&[Identifier::Dns("example.com".into())]))
+            .await
+            .expect("order");
+        ca
+    }
+
+    fn plain_http() -> HyperClient<HttpConnector, BodyWrapper<Bytes>> {
+        HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new())
+    }
+
+    /// Every request the ACME client sends, from the directory read to the
+    /// order, carries one `User-Agent`: the product's, then the product
+    /// token instant-acme itself sends (RFC 8555 section 6.1).
+    #[tokio::test]
+    async fn every_acme_request_names_the_product_then_the_library() {
+        let library_ca = walk_to_an_order(plain_http()).await;
+        let library = user_agents_sent(&library_ca)
+            .await
+            .into_iter()
+            .next()
+            .and_then(|(_, sent)| sent.into_iter().next())
+            .map(|value| String::from_utf8(value).expect("ASCII"))
+            .expect("instant-acme names itself");
+        assert!(library.starts_with("instant-acme/"), "{library}");
+
+        lorica_tls::http_client::set_user_agent("Lorica/0.0.0-acme-test");
+        let product = lorica_tls::http_client::user_agent().expect("installed above");
+        let ca = walk_to_an_order(product_named(plain_http()).expect("a valid header value")).await;
+        let expected = format!("{product} {library}");
+        for (request, sent) in user_agents_sent(&ca).await {
+            assert_eq!(sent, [expected.as_bytes()], "{request}");
         }
     }
 

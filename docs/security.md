@@ -847,10 +847,12 @@ the same value to the automation listener.
 
 The ACME library (instant-acme) takes a hyper client rather than a
 `reqwest` one and writes its own `User-Agent` on every request it
-builds; the client Lorica hands it replaces that value with the same
-`Lorica/<version>` on the way out (`lorica-acme`, `driver.rs`), which
-also meets RFC 8555 section 6.1's requirement that an ACME client name
-itself.
+builds. The client Lorica hands it puts `Lorica/<version>` in front of
+that value on the way out (`lorica-acme`, `driver.rs`), so an ACME
+request reads `Lorica/<version> instant-acme/<version>`: a rule matching
+`Lorica/` matches it, and RFC 8555 section 6.1, which asks an ACME
+client to name its software and the HTTP client under it, is met. The
+instant-acme version is the one the library itself sends.
 
 Two kinds of request keep another value:
 
