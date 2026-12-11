@@ -8,7 +8,9 @@
  * range error appears on save, not on keystroke.
  */
 
-import { GROUP_PLACEHOLDER, LOAD_BALANCING_LABELS, groupHint } from './proxy-wording';
+import type { DrawerChip } from './drawer';
+import { GROUP_PLACEHOLDER, LOAD_BALANCING_LABELS, geoipChipLabel, groupHint } from './proxy-wording';
+import { streamEndpoint } from './streams';
 import type {
   CreateStreamRequest,
   GeoIpMode,
@@ -775,4 +777,61 @@ export function buildBody(draft: StreamDraft, mode: 'create' | 'edit'): UpdateSt
 /** The body of a create: the four fields the server requires are the draft's own. */
 export function buildCreateBody(draft: StreamDraft): CreateStreamRequest {
   return buildBody(draft, 'create') as CreateStreamRequest;
+}
+
+// --- What the drawer says about the draft ---
+
+function numberOf(value: DraftValue): number | null {
+  if (value === null || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Where the draft listens, as the save would leave it: an emptied
+ * address or first port keeps `saved`'s on an edit, an empty last port
+ * is a single port. `null` before a create has a port.
+ */
+function draftEndpoint(draft: StreamDraft, saved: StreamResponse | null): string | null {
+  const first = numberOf(draft.scalars.port_first) ?? saved?.port_first ?? null;
+  if (first === null) return null;
+  const typed = String(draft.scalars.listen_address ?? '').trim();
+  const address = typed !== '' ? typed : (saved?.listen_address ?? '0.0.0.0');
+  return streamEndpoint(address, first, numberOf(draft.scalars.port_last) ?? first);
+}
+
+/** The header's one line, from the draft as it stands: `pg on 0.0.0.0:5432`, or what is set of it. */
+export function draftPreview(draft: StreamDraft, saved: StreamResponse | null): string {
+  const name = String(draft.scalars.name ?? '').trim();
+  const endpoint = draftEndpoint(draft, saved);
+  if (name && endpoint) return `${name} on ${endpoint}`;
+  return name || endpoint || '';
+}
+
+/** The header chips: what the draft arms, among the fields its shape takes. */
+export function draftChips(draft: StreamDraft): DrawerChip[] {
+  const { protocol, tlsMode } = shapeOf(draft);
+  const fields = fieldsFor(protocol, tlsMode);
+  const { scalars } = draft;
+  const chips: DrawerChip[] = [{ label: PROTOCOLS[protocol], tone: 'blue' }];
+  if (tlsMode !== 'none') chips.push({ label: `TLS ${tlsMode}`, tone: 'green' });
+  const first = numberOf(scalars.port_first);
+  const last = numberOf(scalars.port_last);
+  if (first !== null && last !== null && last > first) chips.push({ label: `${last - first + 1} ports`, tone: 'slate' });
+  const send = scalars.proxy_protocol_send;
+  if (fields.has('proxy_protocol_send') && (send === 'v1' || send === 'v2')) chips.push({ label: `PROXY ${send} out`, tone: 'purple' });
+  if (fields.has('proxy_protocol_accept') && scalars.proxy_protocol_accept === true) chips.push({ label: 'PROXY in', tone: 'purple' });
+  const countries = draft.geoipCountries.split(',').map((c) => c.trim()).filter((c) => c !== '');
+  if (draft.geoipMode !== '' && countries.length > 0) chips.push({ label: geoipChipLabel(draft.geoipMode, countries), tone: 'orange' });
+  const rates: [ScalarField, (n: number) => string][] = [
+    ['open_rate', (n) => `Open ${n}/s`],
+    ['source_open_rate', (n) => `Open ${n}/s per source`],
+    ['upload_rate_bps', (n) => `Up ${n} B/s`],
+    ['download_rate_bps', (n) => `Down ${n} B/s`],
+  ];
+  for (const [field, label] of rates) {
+    const n = numberOf(scalars[field]);
+    if (fields.has(field) && n !== null) chips.push({ label: label(n), tone: 'teal' });
+  }
+  return chips;
 }

@@ -13,7 +13,9 @@
     STREAM_TABS,
     buildBody,
     buildCreateBody,
+    draftChips,
     draftOf,
+    draftPreview,
     editDraftError,
     fieldTab,
     fieldsFor,
@@ -24,7 +26,7 @@
     type StreamDraft,
     type StreamTab,
   } from '../lib/stream-form';
-  import { streamBadges, streamEndpoint } from '../lib/streams';
+  import { streamBadges } from '../lib/streams';
   import { showToast } from '../lib/toast';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Drawer from './Drawer.svelte';
@@ -137,7 +139,8 @@
 {#if open}
   <Drawer
     title={locked ? 'Stream' : creating ? 'New Stream' : 'Edit Stream'}
-    preview={editing ? `${editing.name} on ${streamEndpoint(editing.listen_address, editing.port_first, editing.port_last)}` : ''}
+    preview={draftPreview(draft, editing)}
+    chips={draftChips(draft)}
     badges={badges.length > 0 ? streamBadgeList : undefined}
     {lockedHint}
     error={refusal?.message ?? ''}

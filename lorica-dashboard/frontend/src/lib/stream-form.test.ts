@@ -12,7 +12,9 @@ import {
   UDP_SPECS,
   buildBody,
   buildCreateBody,
+  draftChips,
   draftOf,
+  draftPreview,
   editDraftError,
   fieldTab,
   fieldsFor,
@@ -198,6 +200,45 @@ describe('scalarRows', () => {
       const rows = scalarRows(FIELD_TAB[field], SCALAR_SPECS[field].section, every, false);
       expect(rows.flat().filter((f) => f === field), field).toHaveLength(1);
     }
+  });
+});
+
+describe('the drawer header', () => {
+  it('previews the draft as it stands, also on a create', () => {
+    const draft = newDraft();
+    expect(draftPreview(draft, null)).toBe('');
+    draft.scalars.name = 'db';
+    expect(draftPreview(draft, null)).toBe('db');
+    draft.scalars.port_first = 5432;
+    expect(draftPreview(draft, null)).toBe('db on 0.0.0.0:5432');
+    draft.scalars.port_last = 5439;
+    expect(draftPreview(draft, null)).toBe('db on 0.0.0.0:5432-5439');
+  });
+
+  it('previews an emptied port of an edit as the stored one, which the save keeps', () => {
+    const saved = stream({ listen_address: '::', port_first: 7000, port_last: 7000 });
+    const draft = draftOf(saved);
+    draft.scalars.port_first = null;
+    expect(draftPreview(draft, saved)).toBe('pg on [::]:7000');
+  });
+
+  it('chips what the draft arms among the fields its shape takes', () => {
+    const draft = draftOf(stream({ port_first: 6000, port_last: 6009, proxy_protocol_send: 'v2', proxy_protocol_accept: true, open_rate: 50 }));
+    draft.geoipMode = 'denylist';
+    draft.geoipCountries = 'FR,DE,IT';
+    expect(draftChips(draft).map((c) => c.label)).toEqual([
+      'TCP',
+      '10 ports',
+      'PROXY v2 out',
+      'PROXY in',
+      'GeoIP deny FR,DE+1',
+      'Open 50/s',
+    ]);
+    draft.scalars.protocol = 'udp';
+    expect(draftChips(draft).map((c) => c.label)).not.toContain('PROXY in');
+    draft.scalars.protocol = 'tcp';
+    draft.scalars.tls_mode = 'terminate';
+    expect(draftChips(draft).map((c) => c.label)).toContain('TLS terminate');
   });
 });
 

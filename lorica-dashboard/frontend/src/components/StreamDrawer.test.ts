@@ -282,6 +282,15 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(screen.getByRole('heading', { name: 'Timeouts' })).toBeInTheDocument();
   });
 
+  it('previews a new stream from its draft and chips what it arms', async () => {
+    render(StreamDrawer, { props: props() });
+    await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'db' } });
+    await fireEvent.input(screen.getByLabelText('Port (first)'), { target: { value: '5432' } });
+    expect(screen.getByText('db on 0.0.0.0:5432')).toBeInTheDocument();
+    const chips = screen.getByRole('group', { name: 'Effective configuration summary' });
+    expect(within(chips).getByText('TCP')).toBeInTheDocument();
+  });
+
   it('leaves Enabled to the server on a create and offers it on an edit', () => {
     const { unmount } = render(StreamDrawer, { props: props() });
     expect(screen.queryByLabelText('Enabled')).toBeNull();
