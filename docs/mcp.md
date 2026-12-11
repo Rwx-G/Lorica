@@ -1009,6 +1009,11 @@ the story that built the tier names every field:
 - **`audit_log_retention_days`**, although it reads as retention:
   shortening it destroys the trail that tells a model's actions from a
   person's.
+- **The IP blocklist family** (`ip_blocklist_*`, since 1.11.2): its
+  source is a URL every process of every node fetches, which a model
+  reading attacker-authored text must not be able to point anywhere,
+  and its interval is how often that fetch runs. Held out by prefix, so
+  a later blocklist setting stays out under any name.
 - **`max_active_probes` and the load-test ceilings, the flood strict
   rate and the header timeout.** They were left out because the
   dashboard's form could not write them, so a value set here could not

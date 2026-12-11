@@ -365,8 +365,9 @@ Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 
 ### IP Blocklist
 
-- Enable the IPv4 blocklist (~80k known malicious IPs from Data-Shield)
-- The list auto-refreshes every 6 hours
+- Enable the IPv4 blocklist (known malicious IPs, from the Data-Shield feed by default)
+- The list refreshes on its own, every six hours by default (`ip_blocklist_refresh_interval_s`)
+- To serve it from a mirror of your own, set `ip_blocklist_source_url` on the Security page; every node fetches it, so every node must reach it (see `docs/security.md`, "IP blocklist source")
 - Manual reload available via dashboard or API
 
 ### Custom Rules

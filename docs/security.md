@@ -736,6 +736,58 @@ untouched. The JSON and form endpoints on the same host keep full
 WAF coverage, because those bodies are inspectable and under the scan
 window.
 
+### IP blocklist source (v1.11.2)
+
+The IP blocklist is a plain-text list of addresses, one per line,
+that every process enforcing it fetches for itself: the API process,
+each worker under `--workers`, and every node of a fleet. Up to 1.11.1
+its URL was a constant; since 1.11.2 two settings decide it (issue #74):
+
+| Setting | Meaning | Bounds |
+|---|---|---|
+| `ip_blocklist_source_url` | The URL fetched. Empty is the built-in Data-Shield feed (`GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL`) | `http` or `https`, a host, no `user:password@`, at most `IP_BLOCKLIST_SOURCE_URL_MAX_LEN` characters |
+| `ip_blocklist_refresh_interval_s` | Seconds between two fetches by one process | `IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN` to `IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX` |
+
+The bounds are the constants in `lorica_config::validation::settings`,
+which `GET /api/v1/settings/schema` publishes and the dashboard, the
+settings write, the configuration import and a follower's check of a
+replicated blob all enforce. A super admin edits both on the Security
+page; a change reaches every process on the reload it signals, without
+a restart: a new interval reschedules the refresh, a new URL is fetched
+at once when the blocklist is on.
+
+**Both settings are fleet policy.** They replicate with the enable
+flag, so the nodes behind one load balancer refuse the same addresses.
+Every node fetches the URL from its own network, so it must be one
+every node reaches; a site whose egress differs serves the list from a
+mirror. A follower holds a replicated URL to the same rule as the API
+before applying the blob, and refuses the round otherwise.
+
+**The fetch is blind.** Whoever can set the URL can make every node
+send a GET to an address of their choosing, so what comes back is
+fenced so that the request can only ever download a list:
+
+- no redirect is followed (a 3xx is a failure), so a source cannot
+  bounce the fetch to an internal address;
+- the body is read in chunks and the fetch fails past
+  `BLOCKLIST_MAX_BYTES` (`lorica-api/src/waf.rs`, sized at about ten
+  times the default feed), whatever length it declares, within a
+  timeout of `BLOCKLIST_FETCH_TIMEOUT`;
+- a body that holds no address loads nothing;
+- on any failure the list in place stays, and what is reported is a
+  class from a closed vocabulary (`BlocklistFetchError::CLASSES`) and a
+  sentence of the node's own: `last_error` on
+  `GET /api/v1/waf/blocklist`, `load_error` on the toggle and
+  `error.step` on the reload's 502. Nothing the source answered is
+  echoed, logged or stored, so the URL cannot be used to read a page
+  the node can reach and the operator cannot.
+
+**Not writable by automation.** Neither key is on the admin tier's
+settings allowlist: an automation token or an MCP tool that names one
+is refused (403 on the plane, an invalid-params error from the tool)
+before anything is written. The family is held out by prefix, so a
+later blocklist setting stays out too (`docs/mcp.md`).
+
 ### Database
 - SQLite with WAL mode for crash safety
 - `PRAGMA busy_timeout=5000` for concurrent worker access

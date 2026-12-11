@@ -730,7 +730,10 @@ After the commit, the worker runs the per-process reload bundle
 includes the WAF engine's state: the disabled built-in rules, the
 custom rules and the IP blocklist's enable flag, re-read from the
 store, with a fetch of the list itself when the flag has just turned
-on. Before v1.11.0 only the legacy fallback re-read the WAF state, so a
+on. Since v1.11.2 it also publishes the blocklist's source and refresh
+interval to the process's refresh task (`reload::follow_blocklist_source`),
+which reschedules at once, and fetches the list when the source URL
+moved while the blocklist is on. Before v1.11.0 only the legacy fallback re-read the WAF state, so a
 reload the workers committed left their engines as they were at start.
 
 Since v1.11.0 that bundle also includes the route SLA configs a worker judges requests
@@ -747,7 +750,8 @@ hands them to the supervisor as `lorica_api::workers::WorkerDirective`s
 on a broadcast every per-worker command task subscribes to, which sends
 `UnbanIp` or `BlocklistRefresh` on the worker's legacy command channel,
 beside `BanIp`. The worker answers at once; the blocklist fetch runs in
-the background and swaps the list in when it lands. The unban also
+the background, from the source the store holds, and swaps the list in
+when it lands. The unban also
 drops the address from the aggregated ban listing, so the dashboard
 does not show it until the workers' next metrics report.
 
