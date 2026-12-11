@@ -912,6 +912,66 @@ fn is_bound_false_for_empty_set() {
     assert!(!is_bound("cert-a", &bound));
 }
 
+// --- retried_by_the_loop ---
+
+use super::renewal::retried_by_the_loop;
+
+#[test]
+fn only_a_bound_auto_renewed_issued_certificate_is_retried() {
+    let cert = certificate_expiring_in("cert-a", chrono::Duration::days(10));
+    let bound: HashSet<String> = [cert.id.clone()].into_iter().collect();
+    assert!(retried_by_the_loop(&cert, &bound));
+    assert!(!retried_by_the_loop(&cert, &HashSet::new()), "unbound");
+    let off = lorica_config::models::Certificate {
+        acme_auto_renew: false,
+        ..cert.clone()
+    };
+    assert!(!retried_by_the_loop(&off, &bound), "auto-renew off");
+    let by_hand = lorica_config::models::Certificate {
+        acme_method: Some("dns01-manual".into()),
+        ..cert.clone()
+    };
+    assert!(!retried_by_the_loop(&by_hand, &bound), "manual DNS-01");
+    let manual = lorica_config::models::Certificate {
+        is_acme: false,
+        ..cert
+    };
+    assert!(
+        !retried_by_the_loop(&manual, &bound),
+        "a manual certificate"
+    );
+}
+
+/// A renewal tick forgets the failed attempt of a certificate nothing
+/// retries, here one no route or stream uses, which kept its red
+/// "Renewal failed" line for good.
+#[tokio::test]
+async fn a_tick_forgets_the_failure_of_a_certificate_nothing_retries() {
+    use lorica_config::models::{CertificateRenewal, RenewalOutcome};
+    let (state, _, _) = crate::tests::test_state().await;
+    let cert = certificate_expiring_in("unbound", chrono::Duration::days(365));
+    {
+        let store = state.store.lock().await;
+        store.create_certificate(&cert).expect("test setup: stored");
+        store
+            .record_certificate_renewal(&CertificateRenewal {
+                certificate_id: cert.id.clone(),
+                attempted_at: chrono::Utc::now(),
+                outcome: RenewalOutcome::Failed,
+                error_class: Some("order".into()),
+            })
+            .expect("test setup: recorded");
+    }
+    super::renewal_tick(&state, 30).await;
+    let kept = state
+        .store
+        .lock()
+        .await
+        .get_certificate_renewal(&cert.id)
+        .expect("read");
+    assert_eq!(kept, None);
+}
+
 // --- cooldown_from_error (AC3) ---
 //
 // Classifies a Let's Encrypt rate-limit error and extracts the

@@ -34,6 +34,31 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Forget the last renewal attempt of certificate `id`: its PEM was
+    /// replaced, so the attempt describes a certificate no longer served.
+    pub fn forget_certificate_renewal(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM certificate_renewals WHERE certificate_id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the last renewal attempt of each certificate of `ids` whose
+    /// attempt failed, leaving any other outcome: nothing will retry
+    /// them, so the failure would stay on the certificate views for good.
+    /// Returns how many records went.
+    pub fn forget_failed_certificate_renewals(&self, ids: &[&str]) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "DELETE FROM certificate_renewals WHERE certificate_id = ?1 AND outcome = ?2",
+        )?;
+        let mut forgotten = 0;
+        for id in ids {
+            forgotten += stmt.execute(params![id, RenewalOutcome::Failed.as_str()])?;
+        }
+        Ok(forgotten)
+    }
+
     /// The last renewal attempt of every certificate that has one, by
     /// certificate id.
     pub fn list_certificate_renewals(&self) -> Result<HashMap<String, CertificateRenewal>> {
@@ -157,6 +182,40 @@ mod tests {
             .record_certificate_renewal(&failed)
             .expect("an attempt on a deleted certificate is no error");
         assert_eq!(store.get_certificate_renewal("cert-1").expect("read"), None);
+    }
+
+    #[test]
+    fn a_forgotten_attempt_reads_as_none_and_only_failures_go_in_bulk() {
+        let store = ConfigStore::open_in_memory().expect("store");
+        for id in ["cert-1", "cert-2", "cert-3"] {
+            stored_certificate(&store, id);
+        }
+        store
+            .record_certificate_renewal(&attempt("cert-1", RenewalOutcome::Renewed, None))
+            .expect("recorded");
+        store
+            .forget_certificate_renewal("cert-1")
+            .expect("forgotten");
+        assert_eq!(store.get_certificate_renewal("cert-1").expect("read"), None);
+
+        store
+            .record_certificate_renewal(&attempt("cert-2", RenewalOutcome::Failed, Some("order")))
+            .expect("recorded");
+        store
+            .record_certificate_renewal(&attempt("cert-3", RenewalOutcome::Pending, None))
+            .expect("recorded");
+        let forgotten = store
+            .forget_failed_certificate_renewals(&["cert-2", "cert-3"])
+            .expect("forgotten");
+        assert_eq!(forgotten, 1);
+        assert_eq!(store.get_certificate_renewal("cert-2").expect("read"), None);
+        assert_eq!(
+            store
+                .get_certificate_renewal("cert-3")
+                .expect("read")
+                .map(|r| r.outcome),
+            Some(RenewalOutcome::Pending)
+        );
     }
 
     #[test]

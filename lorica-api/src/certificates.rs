@@ -92,6 +92,26 @@ impl From<lorica_config::models::CertificateRenewal> for LastRenewal {
     }
 }
 
+impl LastRenewal {
+    /// The last renewal attempt the views show for `cert`: `renewal`,
+    /// except a failure older than the certificate's current leaf
+    /// (`not_before`), which a certificate issued or uploaded since has
+    /// superseded. The record is dropped when a write replaces the PEM;
+    /// this covers a leaf that arrived another way, a renewal under a
+    /// release that kept no record, for one.
+    pub fn shown_for(
+        cert: &lorica_config::models::Certificate,
+        renewal: Option<lorica_config::models::CertificateRenewal>,
+    ) -> Option<LastRenewal> {
+        renewal
+            .filter(|renewal| {
+                renewal.outcome != lorica_config::models::RenewalOutcome::Failed
+                    || renewal.attempted_at >= cert.not_before
+            })
+            .map(LastRenewal::from)
+    }
+}
+
 /// The `adcs_*` columns of a certificate as every certificate view
 /// returns them: always present, `null` when unset.
 #[derive(Serialize)]
@@ -620,7 +640,7 @@ pub async fn list_certificates(
         let responses: Vec<CertificateResponse> = certs
             .iter()
             .map(|cert| CertificateResponse {
-                last_renewal: renewals.remove(&cert.id).map(LastRenewal::from),
+                last_renewal: LastRenewal::shown_for(cert, renewals.remove(&cert.id)),
                 ..cert_to_response(cert)
             })
             .collect();
@@ -764,7 +784,7 @@ pub async fn get_certificate(
         subject: leaf.subject,
         source: cert.source(),
         adcs: AdcsCertificateFields::of(&cert),
-        last_renewal: last_renewal.map(LastRenewal::from),
+        last_renewal: LastRenewal::shown_for(&cert, last_renewal),
     };
 
     Ok(json_data(response))
@@ -874,6 +894,13 @@ pub async fn update_certificate(
         }
 
         store.update_certificate(&cert)?;
+        // The last attempt described the leaf just replaced; a failure
+        // on a certificate no longer auto-renewed is retried by nothing.
+        if replaces_pair {
+            store.forget_certificate_renewal(&cert.id)?;
+        } else if before_cert.acme_auto_renew && !cert.acme_auto_renew {
+            store.forget_failed_certificate_renewals(&[cert.id.as_str()])?;
+        }
         let export_snapshot = if replaces_pair {
             crate::cert_export::snapshot_export_inputs(&*store)
         } else {

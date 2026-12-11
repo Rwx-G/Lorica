@@ -308,6 +308,21 @@ pub(super) fn is_bound(cert_id: &str, bound_ids: &HashSet<String>) -> bool {
     bound_ids.contains(cert_id)
 }
 
+/// Pure predicate : will the loop attempt `cert` again when it is due?
+/// Only a certificate bound to a route or a stream ([`is_bound`]),
+/// issued by ACME or AD CS, opted in with `acme_auto_renew`, and not
+/// renewed by hand (`dns01-manual`). A failed attempt on any other
+/// stays the last attempt for good, since nothing retries it.
+pub(super) fn retried_by_the_loop(
+    cert: &lorica_config::models::Certificate,
+    bound_ids: &HashSet<String>,
+) -> bool {
+    is_bound(&cert.id, bound_ids)
+        && cert.acme_auto_renew
+        && cert.source() != CertificateSource::Manual
+        && cert.acme_method.as_deref() != Some("dns01-manual")
+}
+
 /// Pure classifier : when `msg` is a Let's Encrypt rate-limit error,
 /// return the cooldown instant before which the loop must not re-
 /// attempt this certificate ; otherwise return `None`.
@@ -474,6 +489,23 @@ pub(crate) async fn renewal_tick(state: &AppState, renewal_threshold_days: i64) 
                 return;
             }
         };
+
+    // A failed attempt nothing will retry (the certificate unbound, its
+    // auto-renew off, reverted to manual) would keep the certificate
+    // views and the Overview red for good.
+    let not_retried: Vec<String> = certs
+        .iter()
+        .filter(|cert| !retried_by_the_loop(cert, &bound_ids))
+        .map(|cert| cert.id.clone())
+        .collect();
+    if let Err(e) = db_blocking(&state.store, move |store| {
+        let ids: Vec<&str> = not_retried.iter().map(String::as_str).collect();
+        store.forget_failed_certificate_renewals(&ids)
+    })
+    .await
+    {
+        warn!(error = %e, "certificate renewal: failed to forget the failures nothing retries");
+    }
 
     let now = chrono::Utc::now();
     // Drop expired cooldown entries so the map stays bounded by

@@ -373,7 +373,11 @@ its certificate with `ON DELETE CASCADE`, and 1.11.1 turns foreign keys
 on for every connection, so a certificate deleted under 1.11.1, by hand
 or by an import, takes its row with it: nothing blocks a delete and
 nothing is left to clean up. Back on 1.11.2, a certificate shows no
-last renewal until its next attempt.
+last renewal until its next attempt. A PEM replaced, or auto-renew
+turned off, under 1.11.1 leaves the certificate's last attempt in
+place, where 1.11.2 drops it; back on 1.11.2 a failed attempt older
+than the certificate's current leaf is not shown, and the next renewal
+pass drops the failure of a certificate it no longer renews.
 
 Every statement 1.11.1 runs on `certificates` names its columns, so it
 ignores the contact column:

@@ -2852,6 +2852,129 @@ created_at = "2025-01-01T00:00:00Z"
 
 // ---- Self-signed certificate generation test ----
 
+/// A failed renewal stops showing once it no longer describes the
+/// certificate: older than the leaf now stored, after the PEM is
+/// replaced, after auto-renew is turned off.
+#[tokio::test]
+async fn a_failed_renewal_stops_showing_once_superseded() {
+    use lorica_config::models::{CertificateRenewal, RenewalOutcome};
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "POST",
+        "/api/v1/certificates/self-signed",
+        &admin,
+        Some(serde_json::json!({ "domain": "renewal.example.com" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = body_json(response).await["data"]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let (cert_pem, not_before) = {
+        let store = state.store.lock().await;
+        let mut cert = store.get_certificate(&id).expect("reads").expect("stored");
+        cert.acme_auto_renew = true;
+        store.update_certificate(&cert).expect("test setup");
+        (cert.cert_pem, cert.not_before)
+    };
+    let fail_at = |attempted_at: chrono::DateTime<chrono::Utc>| {
+        let state = state.clone();
+        let id = id.clone();
+        async move {
+            state
+                .store
+                .lock()
+                .await
+                .record_certificate_renewal(&CertificateRenewal {
+                    certificate_id: id,
+                    attempted_at,
+                    outcome: RenewalOutcome::Failed,
+                    error_class: Some("order".into()),
+                })
+                .expect("test setup: recorded");
+        }
+    };
+    let shown = |state: AppState, admin: String, id: String| {
+        let (sessions, limiter) = (sessions.clone(), limiter.clone());
+        async move {
+            let response = send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/certificates",
+                &admin,
+                None,
+            )
+            .await;
+            let body = body_json(response).await;
+            body["data"]["certificates"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .find(|cert| cert["id"] == id.as_str())
+                .expect("listed")["last_renewal"]
+                .clone()
+        }
+    };
+
+    fail_at(not_before - chrono::TimeDelta::hours(1)).await;
+    assert!(
+        shown(state.clone(), admin.clone(), id.clone())
+            .await
+            .is_null(),
+        "a failure older than the leaf"
+    );
+    fail_at(chrono::Utc::now()).await;
+    assert_eq!(
+        shown(state.clone(), admin.clone(), id.clone()).await["outcome"],
+        "failed"
+    );
+
+    let uri = format!("/api/v1/certificates/{id}");
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "PUT",
+        &uri,
+        &admin,
+        Some(serde_json::json!({ "acme_auto_renew": false })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        shown(state.clone(), admin.clone(), id.clone())
+            .await
+            .is_null(),
+        "auto-renew turned off"
+    );
+
+    fail_at(chrono::Utc::now()).await;
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "PUT",
+        &uri,
+        &admin,
+        Some(serde_json::json!({ "cert_pem": cert_pem })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        shown(state.clone(), admin.clone(), id.clone())
+            .await
+            .is_null(),
+        "the PEM replaced"
+    );
+}
+
 /// A domain outside the hostname charset is refused by every write that
 /// sets one (it names the certificate's export directory, whose ACL is
 /// matched on it), while a row stored before the rule keeps its domain
