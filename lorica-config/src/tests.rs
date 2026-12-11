@@ -786,6 +786,117 @@ mod tests {
         }
     }
 
+    /// A health check path and custom preset names stored before their
+    /// rules (1.11.2): the node reopens over them, an edit that leaves
+    /// the path as it is goes through, a write that sets one is held to
+    /// the rule, and an import of the node's own export is refused naming
+    /// the row and saying what to change in the file, as a certificate
+    /// domain from before its rule is.
+    #[test]
+    fn values_stored_before_their_write_rules_load_and_an_import_of_them_is_refused() {
+        let file = NamedTempFile::new().expect("test setup: database file");
+        let mut backend = make_backend();
+        backend.set_health_check(HealthCheck::Http {
+            path: "/healthz".into(),
+        });
+        {
+            let store = ConfigStore::open(file.path(), None).expect("test setup: opens");
+            store.create_backend(&backend).expect("test setup: backend");
+            store
+                .conn
+                .execute(
+                    "UPDATE backends SET health_check_path = '/a b', \
+                     health_check_json = '{\"kind\":\"http\",\"path\":\"/a b\"}' WHERE id = ?1",
+                    rusqlite::params![backend.id],
+                )
+                .expect("test setup: a path from before the rule");
+            let mut settings = store.get_global_settings().expect("test setup: settings");
+            settings.custom_security_presets = ["my preset", "dup", "dup"]
+                .iter()
+                .map(|name| SecurityHeaderPreset {
+                    name: (*name).to_string(),
+                    headers: std::collections::HashMap::new(),
+                })
+                .collect();
+            store
+                .update_global_settings(&settings)
+                .expect("the store holds no name rule");
+        }
+
+        let store = ConfigStore::open(file.path(), None).expect("the node reopens over them");
+        assert_eq!(
+            store
+                .get_global_settings()
+                .expect("the settings load")
+                .custom_security_presets
+                .len(),
+            3
+        );
+        let mut stored = store
+            .list_backends()
+            .expect("the backends load")
+            .pop()
+            .expect("stored");
+        assert_eq!(stored.health_check_path.as_deref(), Some("/a b"));
+
+        stored.weight = 50;
+        stored.lifecycle_state = LifecycleState::Closing;
+        store
+            .update_backend(&stored)
+            .expect("an edit leaving the path as it is");
+        let mut moved = stored.clone();
+        moved.set_health_check(HealthCheck::Http {
+            path: "/a c".into(),
+        });
+        let refused = store
+            .update_backend(&moved)
+            .expect_err("a path a write sets");
+        assert!(
+            refused.to_string().contains("health_check.path"),
+            "{refused}"
+        );
+        let mut fresh = make_backend();
+        fresh.set_health_check(HealthCheck::Http {
+            path: "/a b".into(),
+        });
+        assert!(
+            store.create_backend(&fresh).is_err(),
+            "a create sets its path"
+        );
+
+        let exported = export_to_toml(&store).expect("the node exports");
+        let refused = parse_toml(&exported).expect_err("an import sets every value");
+        let message = refused.to_string();
+        assert!(
+            message.contains("custom_security_presets[my preset]") && message.contains("1.11.2"),
+            "{message}"
+        );
+        let mut settings = store.get_global_settings().expect("settings");
+        settings.custom_security_presets.remove(0);
+        store
+            .update_global_settings(&settings)
+            .expect("the twins left");
+        let refused = parse_toml(&export_to_toml(&store).expect("exports"))
+            .expect_err("the twins are still there");
+        assert!(
+            refused.to_string().contains("custom_security_presets[dup]"),
+            "{refused}"
+        );
+        settings.custom_security_presets.clear();
+        store
+            .update_global_settings(&settings)
+            .expect("presets cleared");
+        let refused = parse_toml(&export_to_toml(&store).expect("exports"))
+            .expect_err("the path is still there");
+        let message = refused.to_string();
+        assert!(
+            message.contains(&format!("backend '{}'", stored.id))
+                && message.contains("health_check.path")
+                && message.contains("1.11.2"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn an_import_with_an_oversized_payload_is_refused_naming_the_backend() {
         const MARKER: &str = "send-expect-marker";

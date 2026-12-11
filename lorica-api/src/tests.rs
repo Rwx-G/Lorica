@@ -6169,6 +6169,64 @@ async fn a_preset_list_saved_before_the_name_rules_keeps_taking_edits() {
     }
 }
 
+/// A webhook's auth header saved before its rule (1.11.2) is not
+/// refused for itself: an update sending it back masked, as the
+/// dashboard does, or as stored goes through; one setting another
+/// header the rule refuses is a 400.
+#[tokio::test]
+async fn a_webhook_auth_header_saved_before_its_rule_takes_other_edits() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let url = "https://hooks.example.com/alerts";
+    let stored_header = "Bearer a\rb";
+    let id = lorica_config::store::new_id();
+    {
+        let store = state.store.lock().await;
+        store
+            .create_notification_config(&lorica_config::models::NotificationConfig {
+                id: id.clone(),
+                channel: lorica_config::models::NotificationChannel::Webhook,
+                enabled: true,
+                config: serde_json::json!({ "url": url, "auth_header": stored_header }).to_string(),
+                alert_types: vec!["backend_down".to_string()],
+            })
+            .expect("test setup: a channel from before the rule");
+    }
+    let masked = lorica_config::models::NotificationConfig::MASKED_SECRET;
+    for (auth_header, expected) in [
+        (masked, StatusCode::OK),
+        (stored_header, StatusCode::OK),
+        ("Bearer c\rd", StatusCode::BAD_REQUEST),
+    ] {
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &format!("/api/v1/notifications/{id}"),
+            &admin,
+            Some(serde_json::json!({
+                "channel": "webhook",
+                "enabled": false,
+                "config": serde_json::json!({ "url": url, "auth_header": auth_header })
+                    .to_string(),
+                "alert_types": ["backend_down"],
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), expected, "{auth_header:?}");
+    }
+    let stored = state
+        .store
+        .lock()
+        .await
+        .get_notification_config(&id)
+        .expect("reads")
+        .expect("stored");
+    assert!(!stored.enabled, "the edit landed");
+    assert!(stored.config.contains("Bearer a\\rb"), "the header kept");
+}
+
 // ---- Settings Validation Error Tests ----
 
 #[tokio::test]

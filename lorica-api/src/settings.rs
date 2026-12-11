@@ -1932,7 +1932,7 @@ pub async fn create_notification(
         .parse()
         .map_err(|e: strum::ParseError| ApiError::BadRequest(e.to_string()))?;
 
-    validate_notification_config(&channel, &body.config, &body.alert_types)?;
+    validate_notification_config(&channel, &body.config, &body.alert_types, None)?;
 
     let nc = lorica_config::models::NotificationConfig {
         id: lorica_config::store::new_id(),
@@ -2136,10 +2136,17 @@ fn mask_sensitive_config(
 /// `"*"` wildcard. Run on the merged config of an update, so a masked
 /// secret the update restores is checked as it will be stored, and on
 /// every channel of an import.
+///
+/// `kept_auth_header` is the header the updated row already stores: an
+/// `auth_header` equal to it is not held to the header rule, so a
+/// channel saved before that rule (1.11.2) keeps taking every other
+/// edit, the dashboard sending the masked header back. A create and an
+/// import pass `None`.
 pub(crate) fn validate_notification_config(
     channel: &lorica_config::models::NotificationChannel,
     config: &str,
     alert_types: &[String],
+    kept_auth_header: Option<&str>,
 ) -> Result<(), ApiError> {
     use lorica_config::models::NotificationChannel;
     use lorica_notify::channels::{EmailConfig, WebhookConfig};
@@ -2165,7 +2172,11 @@ pub(crate) fn validate_notification_config(
             let webhook: WebhookConfig =
                 serde_json::from_str(config).map_err(|e| refused(e.to_string()))?;
             blank("url", &webhook.url)?;
-            if let Some(auth_header) = &webhook.auth_header {
+            if let Some(auth_header) = webhook
+                .auth_header
+                .as_deref()
+                .filter(|header| Some(*header) != kept_auth_header)
+            {
                 crate::routes::crud::validate_http_header_value(
                     auth_header,
                     &format!("{name} config: auth_header"),
@@ -2207,6 +2218,12 @@ pub async fn update_notification(
         return Err(ApiError::BadRequest("config must not be empty".into()));
     }
 
+    let lookup_id = id.clone();
+    let existing = db_blocking(&state.store, move |store| {
+        store.get_notification_config(&lookup_id)
+    })
+    .await?;
+
     // If the submitted config carries the masking sentinel for any of
     // the channel's secret fields, restore the previously stored value
     // for that field. Any failure in the restore path must surface as
@@ -2221,45 +2238,47 @@ pub async fn update_notification(
                 .iter()
                 .any(|f| new_val.get(*f).is_some_and(|v| v.as_str() == Some(masked)));
             if needs_restore {
-                let lookup_id = id.clone();
-                config = db_blocking(&state.store, move |store| {
-                    let existing = store.get_notification_config(&lookup_id)?.ok_or_else(|| {
-                        ApiError::BadRequest(
-                            "cannot restore masked secret: no existing config for this channel"
-                                .into(),
-                        )
+                let existing = existing.as_ref().ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "cannot restore masked secret: no existing config for this channel".into(),
+                    )
+                })?;
+                let existing_val: serde_json::Value = serde_json::from_str(&existing.config)
+                    .map_err(|e| {
+                        ApiError::BadRequest(format!(
+                            "existing notification config is corrupt; cannot restore secrets: {e}"
+                        ))
                     })?;
-                    let existing_val: serde_json::Value = serde_json::from_str(&existing.config)
-                        .map_err(|e| {
+                for field in restore_fields {
+                    if new_val
+                        .get(*field)
+                        .is_some_and(|v| v.as_str() == Some(masked))
+                    {
+                        let v = existing_val.get(*field).ok_or_else(|| {
                             ApiError::BadRequest(format!(
-                                "existing notification config is corrupt; cannot restore secrets: {e}"
+                                "existing config has no `{field}` to restore"
                             ))
                         })?;
-                    for field in restore_fields {
-                        if new_val
-                            .get(*field)
-                            .is_some_and(|v| v.as_str() == Some(masked))
-                        {
-                            let v = existing_val.get(*field).ok_or_else(|| {
-                                ApiError::BadRequest(format!(
-                                    "existing config has no `{field}` to restore"
-                                ))
-                            })?;
-                            new_val[*field] = v.clone();
-                        }
+                        new_val[*field] = v.clone();
                     }
-                    serde_json::to_string(&new_val).map_err(|e| {
-                        ApiError::BadRequest(format!(
-                            "failed to re-serialize notification config: {e}"
-                        ))
-                    })
-                })
-                .await?;
+                }
+                config = serde_json::to_string(&new_val).map_err(|e| {
+                    ApiError::BadRequest(format!("failed to re-serialize notification config: {e}"))
+                })?;
             }
         }
     }
 
-    validate_notification_config(&channel, &config, &body.alert_types)?;
+    let kept_auth_header: Option<String> = existing
+        .as_ref()
+        .and_then(|existing| serde_json::from_str::<serde_json::Value>(&existing.config).ok())
+        .and_then(|stored| stored.get("auth_header")?.as_str().map(str::to_string));
+    validate_notification_config(
+        &channel,
+        &config,
+        &body.alert_types,
+        kept_auth_header.as_deref(),
+    )?;
 
     let nc = lorica_config::models::NotificationConfig {
         id,

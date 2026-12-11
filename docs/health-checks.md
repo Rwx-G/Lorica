@@ -48,6 +48,20 @@ accepted and still answered beside `health_check`. On a `tcp_template`
 or `tcp_send_expect` check it is `null`, and sending it empty leaves
 such a check as it is: the field only ever speaks of an HTTP path.
 
+An `http` check's path is the target of the probe's request line, so
+since 1.11.2 a write that sets one holds it to what that line can
+carry: it starts with `/`, holds no whitespace or control character,
+and fits in `HEALTH_CHECK_PATH_MAX_BYTES` bytes
+(`lorica_config::validation::backend`, the bound the OpenAPI
+description states). A create, an update that changes the path and an
+import refuse anything else with `422` naming `health_check.path`.
+A path stored before 1.11.2 is not refused for itself: the node loads
+it and probes with it, an update leaving it as it is (a weight change,
+a drain) goes through, and a follower applies it from a control plane
+that stored it, logging the backend at WARN. An import refuses it,
+naming the backend, as it refuses a certificate domain from before its
+rule: set a path the probe can send in the file.
+
 ### Templates
 
 A template is referenced by name, not copied into the backend: the

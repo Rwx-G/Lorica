@@ -10655,7 +10655,10 @@ components:
             it starts with `/`, holds no whitespace or control character,
             and is at most `maxLength` bytes of UTF-8. A path breaking
             one of these is refused (422) naming `health_check.path`,
-            the deprecated `health_check_path` alike.
+            the deprecated `health_check_path` alike, when a write sets
+            it: a create, an update changing it, an import. A path the
+            backend already stores (saved before 1.11.2) is not refused
+            on an update that leaves it as it is.
 
     TcpConnectHealthCheck:
       type: object
@@ -13832,7 +13835,9 @@ components:
             `Authorization` header and is refused (400) when it holds
             a byte an HTTP header value cannot carry (CR, LF, NUL and
             the other controls but tab) or is longer than a route's
-            header value may be, 4096 bytes. Channel secrets
+            header value may be, 4096 bytes. An update that keeps the
+            stored header (sent back masked or as stored) is not refused
+            for one saved before 1.11.2. Channel secrets
             (`smtp_password`, `url`, `auth_header`) are scrubbed
             to `**REDACTED**` when this struct surfaces through
             `GET /api/v1/config/export`, and to `********` on JSON

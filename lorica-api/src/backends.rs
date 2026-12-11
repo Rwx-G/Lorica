@@ -1309,6 +1309,49 @@ mod tests {
         );
     }
 
+    /// A path stored before the rule (1.11.2), here applied from an older
+    /// control plane as a follower takes it, is not refused for itself:
+    /// an update leaving it as it is, or sending it back as stored, goes
+    /// through, and one setting another path is held to the rule.
+    #[tokio::test]
+    async fn a_path_stored_before_the_rule_takes_every_edit_but_a_new_path() {
+        use lorica_config::canonical::{canonical_config, encode_canonical, sha256_hex};
+        let node = Node::new().await;
+        let (status, created) = node
+            .create(json!({ "address": "192.0.2.50:8080", "health_check": http("/ready") }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["data"]["id"].as_str().expect("an id").to_string();
+        {
+            let store = node.state.store.lock().await;
+            let mut config = canonical_config(&store).expect("test setup: snapshot");
+            config.backends[0].set_health_check(lorica_config::models::HealthCheck::Http {
+                path: "/a b".into(),
+            });
+            let blob = encode_canonical(&config).expect("test setup: encode");
+            let hash = sha256_hex(&blob);
+            let config = lorica_config::ConfigStore::prepare_replica(&blob, &hash)
+                .expect("a follower accepts it");
+            store
+                .apply_replica(&config, "edge-1", 1, &hash)
+                .expect("test setup: applied");
+        }
+
+        let (status, answer) = node.update(&id, json!({ "weight": 50 })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (status, answer) = node
+            .update(&id, json!({ "health_check": http("/a b"), "weight": 60 }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (status, answer) = node
+            .update(&id, json!({ "health_check": http("/a c") }))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        let stored = node.stored(&id).await;
+        assert_eq!(stored.health_check_path.as_deref(), Some("/a b"));
+        assert_eq!(stored.weight, 60);
+    }
+
     #[tokio::test]
     async fn an_update_moves_from_the_legacy_path_to_the_typed_check_and_back() {
         let node = Node::new().await;

@@ -2119,6 +2119,22 @@ mod tests {
         assert_eq!(dispatcher.channel_count(), 1);
     }
 
+    /// A webhook whose auth header was saved before the header value
+    /// rule (1.11.2) is still registered at boot: the rule holds a
+    /// write, never a load, and the channel's sends report the header
+    /// the way they always did.
+    #[test]
+    fn a_channel_whose_auth_header_predates_its_rule_is_registered() {
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: config store");
+        let mut legacy = webhook_config("nc-legacy", true);
+        legacy.config =
+            r#"{"url":"https://hooks.example.com/alerts","auth_header":"Bearer a\rb"}"#.to_string();
+        store
+            .create_notification_config(&legacy)
+            .expect("test setup: a channel from before the rule");
+        assert_eq!(super::build_notify_dispatcher(&store).channel_count(), 1);
+    }
+
     fn date(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
         chrono::NaiveDate::from_ymd_opt(y, m, d).expect("a calendar date")
     }

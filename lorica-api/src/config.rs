@@ -182,6 +182,7 @@ fn check_imported_rows(import: &ImportData) -> Result<(), ApiError> {
             &channel.channel,
             &channel.config,
             &channel.alert_types,
+            None,
         )
         .map_err(|e| match e {
             ApiError::BadRequest(reason) => {

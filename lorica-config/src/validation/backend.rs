@@ -1,11 +1,18 @@
-//! The rule a backend's HTTP health check path is held to, run by
-//! every writer through `HealthCheck::validate`: the management API,
-//! the automation plane, the TOML import and the replica apply.
+//! The rule a backend's HTTP health check path is held to where a write
+//! sets one (`Backend::validate_http_check_path`): the store's backend
+//! create and update, which the management API and the automation plane
+//! go through, and the TOML import, which refuses a file holding such a
+//! path.
 //!
 //! The probe sends the path as the target of its request line, so a
 //! path the request cannot carry (no leading `/`, a space, a control
 //! character) was stored and then failed every probe, marking the
 //! backend down for a reason no form had named.
+//!
+//! A path stored before the rule (1.11.2) is not refused for itself:
+//! an update leaving it as it is goes through, the node loads it, and a
+//! follower applies it from a control plane that stored it, logging the
+//! backend it accepted it for (`ConfigStore::prepare_replica`).
 
 /// Longest `health_check.path` of an `http` check, in bytes.
 pub const HEALTH_CHECK_PATH_MAX_BYTES: usize = 1024;

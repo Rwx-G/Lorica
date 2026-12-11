@@ -271,7 +271,23 @@ fn validate_unique_hostnames(data: &ImportData) -> Result<()> {
 
 /// The settings document held to the rules `PUT /api/v1/settings`
 /// applies ([`crate::validation::settings::validate_settings`]).
+///
+/// Every custom preset name is held to the name rules, those already
+/// on this node included, as a certificate's domain is: an import sets
+/// the names, and nothing stored stands behind a file. The message says
+/// what to change in the file, since a node's own export can carry a
+/// name saved before the rules.
 fn validate_settings(data: &ImportData) -> Result<()> {
+    crate::validation::settings::validate_security_preset_names(
+        &data.global_settings.custom_security_presets,
+        &[],
+    )
+    .map_err(|reason| {
+        ConfigError::Validation(format!(
+            "global_settings: {reason}; a preset saved before 1.11.2 can carry such a name: \
+             rename it in the file, with the routes naming it, or remove it"
+        ))
+    })?;
     crate::validation::settings::validate_settings(&data.global_settings)
         .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))
 }
@@ -312,10 +328,22 @@ fn validate_routes(data: &ImportData) -> Result<()> {
 /// Every backend's health check as the store writers check it (Story
 /// 12.7, D-6), so a refusal names the backend and comes before the
 /// import writes anything.
+///
+/// The `http` path is held to the path rule whatever this node stores,
+/// as a certificate's domain is: an import sets it. The message says
+/// what to change in the file, since a node's own export can carry a
+/// path stored before the rule.
 fn validate_backend_health_checks(data: &ImportData) -> Result<()> {
     for backend in &data.backends {
         backend.validate_health_check().map_err(|reason| {
             ConfigError::Validation(format!("backend '{}': {reason}", backend.id))
+        })?;
+        backend.validate_http_check_path(None).map_err(|reason| {
+            ConfigError::Validation(format!(
+                "backend '{}': {reason}; a backend stored before 1.11.2 can carry such a \
+                 path: set one the probe can send in the file, or another check kind",
+                backend.id
+            ))
         })?;
     }
     Ok(())

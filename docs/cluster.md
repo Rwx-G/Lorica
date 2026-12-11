@@ -448,7 +448,16 @@ node that refuses the blob **semantically** (an unknown field, a
 version or hash mismatch, a malformed CIDR in a replicated setting, an
 invalid `node_selector`, a stream that breaks its own rules or a backend
 shared in a way the stream attachment rule forbids) aborts the round fleet-wide and raises an
-alert on the follower that refused it. A node that fails Prepare on
+alert on the follower that refused it. A value a write on the follower
+would refuse but a control plane may have stored before the rule
+existed is not such a refusal: since 1.11.2 a backend's `http` health
+check path and the custom security preset names (a bad shape, a name
+two presets share) are applied as sent, and the follower logs each row
+at WARN, naming the backend or the preset, once per round. Refusing
+them would stop every change from reaching the fleet over a value the
+node can serve as it is; a write that changes it is held to the rule. A notification channel's auth header never reaches a
+follower at all: channels ride the blob as digests and are not
+applied. A node that fails Prepare on
 **transport** is evicted from the commit set and the commit proceeds
 without it: a wedged or hostile follower cannot veto every
 configuration change in the fleet. Three consecutive evictions
