@@ -18,7 +18,8 @@
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
-  import { nextSort, sortedByKey, type SortKey } from '../lib/sort';
+  import { UNGROUPED, groupNames, listView } from '../lib/list-view';
+  import { nextSort, type SortKey } from '../lib/sort';
 
   let routes: RouteResponse[] = $state([]);
   let backends: BackendResponse[] = $state([]);
@@ -197,45 +198,18 @@
     return 'unknown';
   }
 
-  // Live list of unique group names for the filter dropdown. `_none`
-  // is the sentinel for "ungrouped" routes (matches empty string).
-  // Uses a plain `Record` for the dedup-set shape so the lint rule
-  // `svelte/prefer-svelte-reactivity` (which flags every `new Set()`
-  // inside reactive scopes, not just reactive state) leaves us alone ;
-  // the value is a one-shot local, not reactive state, so `SvelteSet`
-  // would be overkill here.
-  let availableGroups: string[] = $derived.by(() => {
-    const seen: Record<string, true> = {};
-    for (const r of routes) {
-      const g = r.group_name ?? '';
-      if (g !== '') seen[g] = true;
-    }
-    return Object.keys(seen).sort();
-  });
+  let availableGroups: string[] = $derived(groupNames(routes));
 
-  let filteredRoutes: RouteResponse[] = $derived.by(() => {
-    let result = routes;
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      result = result.filter((r) =>
-        r.hostname.toLowerCase().includes(q) ||
-        r.path_prefix.toLowerCase().includes(q) ||
-        (r.group_name ?? '').toLowerCase().includes(q) ||
-        r.id.toLowerCase().includes(q) ||
-        r.hostname_aliases.some((a) => a.toLowerCase().includes(q))
-      );
-    }
-    if (groupFilter !== '') {
-      if (groupFilter === '_none') {
-        result = result.filter((r) => !r.group_name || r.group_name === '');
-      } else {
-        result = result.filter((r) => r.group_name === groupFilter);
-      }
-    }
-    const keyOf = ROUTE_SORT_KEYS[sortColumn];
-    if (keyOf) result = sortedByKey(result, keyOf, sortDirection);
-    return result;
-  });
+  let filteredRoutes: RouteResponse[] = $derived(
+    listView(routes, {
+      search: searchQuery,
+      searchedBy: (r) => [r.hostname, r.path_prefix, r.group_name ?? '', r.id, ...r.hostname_aliases],
+      group: groupFilter,
+      sortKeys: ROUTE_SORT_KEYS,
+      sortColumn,
+      sortDirection,
+    }),
+  );
 </script>
 
 <div class="routes-page">
@@ -271,7 +245,7 @@
       {#if availableGroups.length > 0}
         <select class="group-filter" bind:value={groupFilter} aria-label="Filter by group">
           <option value="">All groups</option>
-          <option value="_none">Ungrouped</option>
+          <option value={UNGROUPED}>Ungrouped</option>
           {#each availableGroups as g (g)}
             <option value={g}>{g}</option>
           {/each}

@@ -33,7 +33,8 @@
   import RefreshControl from '../components/RefreshControl.svelte';
   import { visibleInterval } from '../lib/visible-interval';
   import GroupPill from '../components/GroupPill.svelte';
-  import { nextSort, sortedByKey, type SortKey } from '../lib/sort';
+  import { UNGROUPED, groupNames, listView } from '../lib/list-view';
+  import { nextSort, type SortKey } from '../lib/sort';
 
   /** As on the System page: the live counters move every 5 s. */
   const REFRESH_MS = 5000;
@@ -227,30 +228,18 @@
     ({ column: sortColumn, direction: sortDirection } = nextSort(sortColumn, sortDirection, col));
   }
 
-  const availableGroups: string[] = $derived.by(() => {
-    const seen: Record<string, true> = {};
-    for (const s of streams) if (s.group_name) seen[s.group_name] = true;
-    return Object.keys(seen).sort();
-  });
+  const availableGroups: string[] = $derived(groupNames(streams));
 
-  const visible: StreamReadResponse[] = $derived.by(() => {
-    let result = streams;
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      result = result.filter(
-        (s) =>
-          s.name.toLowerCase().includes(q) ||
-          s.group_name.toLowerCase().includes(q) ||
-          endpointOf(s).toLowerCase().includes(q) ||
-          s.id.toLowerCase().includes(q),
-      );
-    }
-    if (groupFilter === '_none') result = result.filter((s) => !s.group_name);
-    else if (groupFilter) result = result.filter((s) => s.group_name === groupFilter);
-    const keyOf = SORT_KEYS[sortColumn];
-    if (keyOf) result = sortedByKey(result, keyOf, sortDirection);
-    return result;
-  });
+  const visible: StreamReadResponse[] = $derived(
+    listView(streams, {
+      search: searchQuery,
+      searchedBy: (s) => [s.name, s.group_name, endpointOf(s), s.id],
+      group: groupFilter,
+      sortKeys: SORT_KEYS,
+      sortColumn,
+      sortDirection,
+    }),
+  );
 
   const COLUMNS: { key: string; label: string }[] = [
     { key: 'name', label: 'Stream' },
@@ -315,7 +304,7 @@
       {#if availableGroups.length > 0}
         <select class="group-filter" bind:value={groupFilter} aria-label="Filter by group">
           <option value="">All groups</option>
-          <option value="_none">Ungrouped</option>
+          <option value={UNGROUPED}>Ungrouped</option>
           {#each availableGroups as g (g)}
             <option value={g}>{g}</option>
           {/each}
