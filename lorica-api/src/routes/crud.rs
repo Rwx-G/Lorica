@@ -2931,6 +2931,43 @@ pub(crate) fn validate_route_headers(
     Ok(())
 }
 
+/// Refuse a route built outside the write handlers (the TOML import)
+/// that breaks a rule this crate holds because it needs a parser
+/// `lorica-config` does not carry: the header names and values
+/// ([`validate_route_headers`]), the forward-auth address and limits
+/// ([`build_forward_auth`]) and the mTLS CA bundle
+/// ([`build_mtls_config`]). The same functions the create and update
+/// handlers run; `lorica_config::validation::route::validate_route`
+/// covers the rest. The error names the field after `label_prefix`.
+pub(crate) fn validate_route_with_api_parsers(
+    route: &lorica_config::models::Route,
+    label_prefix: &str,
+) -> Result<(), ApiError> {
+    validate_route_headers(route, label_prefix)?;
+    let prefixed = |error: ApiError| match error {
+        ApiError::BadRequest(reason) => ApiError::BadRequest(format!("{label_prefix}{reason}")),
+        other => other,
+    };
+    if let Some(forward_auth) = &route.forward_auth {
+        build_forward_auth(&ForwardAuthConfigRequest {
+            address: forward_auth.address.clone(),
+            timeout_ms: forward_auth.timeout_ms,
+            response_headers: forward_auth.response_headers.clone(),
+            verdict_cache_ttl_ms: forward_auth.verdict_cache_ttl_ms,
+        })
+        .map_err(prefixed)?;
+    }
+    if let Some(mtls) = &route.mtls {
+        build_mtls_config(&MtlsConfigRequest {
+            ca_cert_pem: mtls.ca_cert_pem.clone(),
+            required: mtls.required,
+            allowed_organizations: mtls.allowed_organizations.clone(),
+        })
+        .map_err(prefixed)?;
+    }
+    Ok(())
+}
+
 /// Refuse a route whose Basic auth names a user but holds no password
 /// hash. The proxy enforces Basic auth only with both, so such a row
 /// would show as protected while it lets every request through.

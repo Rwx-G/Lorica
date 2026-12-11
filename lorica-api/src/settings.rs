@@ -1251,16 +1251,10 @@ pub(crate) async fn update_settings_as(
                 )));
             }
         }
-        // Story 9.8 QA: validate syslog TLS material by building the
-        // exact connector the sink will use, so a bad pasted PEM is a
-        // 400 here instead of a permanently dead sink discovered one
-        // warn-line later.
+        // Only on a write that touches the sink, so a stored sink that
+        // stopped loading does not block an unrelated setting.
         if touches_syslog {
-            let sinks = crate::log_sinks::LogSinksConfig::from_settings(&settings, false);
-            if let Some(syslog_cfg) = &sinks.syslog {
-                crate::log_sinks::syslog::validate_tls_config(syslog_cfg)
-                    .map_err(ApiError::BadRequest)?;
-            }
+            validate_syslog_tls(&settings)?;
         }
         let changed = changed_keys(&before, &settings);
         if !mode.previews() && !changed.is_empty() {
@@ -1540,18 +1534,55 @@ fn apply_syslog_endpoint(
         *target = None;
         return Ok(());
     }
-    if crate::log_sinks::syslog::split_host_port(trimmed).is_none() {
-        return Err(ApiError::BadRequest(format!(
-            "syslog_endpoint must be host:port (got {trimmed:?})"
-        )));
-    }
-    if trimmed.len() > 512 {
-        return Err(ApiError::BadRequest(
-            "syslog_endpoint too long (max 512 chars)".to_string(),
-        ));
-    }
+    validate_syslog_endpoint(trimmed)?;
     *target = Some(trimmed.to_string());
     Ok(())
+}
+
+/// Longest `syslog_endpoint`.
+pub(crate) const SYSLOG_ENDPOINT_MAX_LEN: usize = 512;
+
+/// Refuse a syslog endpoint the sink cannot dial: not `host:port`
+/// (bracketed IPv6 accepted), by the sink's own parser, or longer than
+/// [`SYSLOG_ENDPOINT_MAX_LEN`].
+fn validate_syslog_endpoint(endpoint: &str) -> Result<(), ApiError> {
+    if crate::log_sinks::syslog::split_host_port(endpoint).is_none() {
+        return Err(ApiError::BadRequest(format!(
+            "syslog_endpoint must be host:port (got {endpoint:?})"
+        )));
+    }
+    if endpoint.len() > SYSLOG_ENDPOINT_MAX_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "syslog_endpoint too long (max {SYSLOG_ENDPOINT_MAX_LEN} chars)"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse syslog TLS material the sink could not load, by building the
+/// exact connector the sink will use, so a bad pasted PEM is a 400
+/// instead of a permanently dead sink discovered one warn-line later
+/// (Story 9.8 QA). A settings document whose sink is off, or not on
+/// TLS, passes.
+fn validate_syslog_tls(settings: &lorica_config::models::GlobalSettings) -> Result<(), ApiError> {
+    let sinks = crate::log_sinks::LogSinksConfig::from_settings(settings, false);
+    if let Some(syslog) = &sinks.syslog {
+        crate::log_sinks::syslog::validate_tls_config(syslog).map_err(ApiError::BadRequest)?;
+    }
+    Ok(())
+}
+
+/// Refuse a whole settings document whose syslog sink breaks a rule
+/// `PUT /api/v1/settings` applies with the sink's own parsers, which
+/// `lorica_config::validation::settings::validate_settings` cannot run:
+/// the endpoint shape and the TLS material. The TOML import's check.
+pub(crate) fn validate_syslog_sink(
+    settings: &lorica_config::models::GlobalSettings,
+) -> Result<(), ApiError> {
+    if let Some(endpoint) = &settings.syslog_endpoint {
+        validate_syslog_endpoint(endpoint)?;
+    }
+    validate_syslog_tls(settings)
 }
 
 /// Assign an optional PEM field (Story 9.8 syslog TLS material).

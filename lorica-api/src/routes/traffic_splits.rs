@@ -17,56 +17,29 @@ pub struct TrafficSplitRequest {
     pub backend_ids: Vec<String>,
 }
 
-/// Validate a traffic split request and convert it to the stored model.
-/// Rejects the two operator mistakes that would silently break the feature:
-/// weights outside 0..=100 (serde already caps at u8 max, but 101-255 still
-/// slips through), and non-zero weight with an empty backend list (would
-/// consume its weight band without diverting any traffic).
+/// Convert a traffic split request to the stored model, its name
+/// trimmed, held to
+/// [`validate_traffic_split`](lorica_config::validation::route::validate_traffic_split),
+/// the rule the TOML import applies too.
 pub(super) fn build_traffic_split(
     body: &TrafficSplitRequest,
 ) -> Result<lorica_config::models::TrafficSplit, ApiError> {
-    if body.weight_percent > 100 {
-        return Err(ApiError::BadRequest(format!(
-            "traffic_splits: weight_percent must be 0..=100, got {}",
-            body.weight_percent
-        )));
-    }
-    if body.weight_percent > 0 && body.backend_ids.is_empty() {
-        return Err(ApiError::BadRequest(
-            "traffic_splits: a split with weight > 0 must list at least one backend".into(),
-        ));
-    }
-    let name = body.name.trim();
-    if name.len() > 128 {
-        return Err(ApiError::BadRequest(
-            "traffic_splits: name must be <= 128 characters".into(),
-        ));
-    }
-    if name.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
-        return Err(ApiError::BadRequest(
-            "traffic_splits: name contains a control character".into(),
-        ));
-    }
-    Ok(lorica_config::models::TrafficSplit {
-        name: name.to_string(),
+    let split = lorica_config::models::TrafficSplit {
+        name: body.name.trim().to_string(),
         weight_percent: body.weight_percent,
         backend_ids: body.backend_ids.clone(),
-    })
+    };
+    lorica_config::validation::route::validate_traffic_split(&split)
+        .map_err(ApiError::BadRequest)?;
+    Ok(split)
 }
 
-/// Per-route global check: cumulative weights must not exceed 100%. The
-/// engine clamps silently but the operator experience is better if the
-/// API rejects the typo before it hits the DB.
+/// Per-route check: each split and their cumulative weight, by
+/// [`validate_traffic_splits`](lorica_config::validation::route::validate_traffic_splits).
 pub(super) fn validate_traffic_splits(
     splits: &[lorica_config::models::TrafficSplit],
 ) -> Result<(), ApiError> {
-    let total: u32 = splits.iter().map(|s| s.weight_percent as u32).sum();
-    if total > 100 {
-        return Err(ApiError::BadRequest(format!(
-            "traffic_splits: cumulative weight_percent must be <= 100, got {total}"
-        )));
-    }
-    Ok(())
+    lorica_config::validation::route::validate_traffic_splits(splits).map_err(ApiError::BadRequest)
 }
 
 #[cfg(test)]

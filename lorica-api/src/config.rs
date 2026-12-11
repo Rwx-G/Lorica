@@ -151,21 +151,28 @@ fn check_imported_streams(
     Ok(warnings)
 }
 
-/// Refuse an import holding a route or custom security preset header the
-/// proxy could not send, or a notification channel the dispatcher could
-/// not use, with the checks the route, settings and notification
-/// handlers apply: the import writes rows past those handlers, and such
-/// a row would be saved, then skipped at runtime. One function for the
-/// import and its preview, so a preview that comes back clean is an
-/// import that will not be refused for either.
-fn check_imported_headers(import: &ImportData) -> Result<(), ApiError> {
+/// Refuse an import holding a row the write handlers would refuse with
+/// a rule that needs a parser `lorica-config` does not carry (whose
+/// own rules `parse_toml` has already applied): a route's headers,
+/// forward-auth address or mTLS bundle, a custom security preset
+/// header, the syslog sink's endpoint or TLS material, or a
+/// notification channel the dispatcher could not use. The import writes
+/// rows past those handlers, and such a row would be saved, then
+/// skipped at runtime. One function for the import and its preview, so
+/// a preview that comes back clean is an import that will not be
+/// refused for any of them.
+fn check_imported_rows(import: &ImportData) -> Result<(), ApiError> {
     for route in &import.routes {
-        crate::routes::crud::validate_route_headers(
+        crate::routes::crud::validate_route_with_api_parsers(
             route,
             &format!("route {} ({}) ", route.hostname, route.id),
         )?;
     }
     crate::settings::validate_security_presets(&import.global_settings.custom_security_presets)?;
+    crate::settings::validate_syslog_sink(&import.global_settings).map_err(|e| match e {
+        ApiError::BadRequest(reason) => ApiError::BadRequest(format!("global_settings: {reason}")),
+        other => other,
+    })?;
     for channel in &import.notification_configs {
         crate::settings::validate_notification_config(
             &channel.channel,
@@ -292,7 +299,7 @@ pub async fn import_config(
 
     let import_data = lorica_config::import::parse_toml(&body.toml_content)
         .map_err(|e| ApiError::BadRequest(format!("invalid TOML: {e}")))?;
-    check_imported_headers(&import_data)?;
+    check_imported_rows(&import_data)?;
 
     // Validate every cert+key bundle with the worker's loader before
     // touching the store so a single bad row in a bulk import cannot
@@ -390,7 +397,7 @@ pub async fn import_preview(
 
     let import_data = lorica_config::import::parse_toml_for_preview(&body.toml_content)
         .map_err(|e| ApiError::BadRequest(format!("invalid TOML: {e}")))?;
-    check_imported_headers(&import_data)?;
+    check_imported_rows(&import_data)?;
 
     let role = crate::streams::LocalRole::of(&state);
     let budget = crate::streams::BudgetInputs::of(&state);
@@ -425,7 +432,7 @@ mod tests {
     use lorica_config::models::{Role, User};
 
     use crate::middleware::rate_limit::RateLimiter;
-    use crate::tests::{send, setup_admin_and_login, test_state};
+    use crate::tests::{parse_data, send, setup_admin_and_login, test_state};
 
     /// A user of `role` with a password hash of its own.
     fn user(id: &str, role: Role) -> User {
@@ -601,8 +608,52 @@ mod tests {
 
     /// Each route the write handlers refuse, as a patch on a valid route,
     /// in the shape both the request body and the stored row spell it.
-    fn refused_route_patches() -> Vec<serde_json::Value> {
+    ///
+    /// `backend` is a backend both the node and the file hold, so a
+    /// sub-resource naming it is refused for the rule under test, not
+    /// for a dangling reference. Bounds come from the constants the
+    /// rules read, one past each.
+    fn refused_route_patches(backend: &str) -> Vec<serde_json::Value> {
+        use lorica_config::validation::route::{
+            MIRROR_MAX_BODY_BYTES_MAX, MIRROR_TIMEOUT_MS_MAX, TRAFFIC_SPLIT_NAME_MAX,
+        };
+        let split = |name: String, weight: u8, backends: &[&str]| serde_json::json!({ "name": name, "weight_percent": weight, "backend_ids": backends });
+        let mirror = |sample: u8, timeout_ms: u32, max_body_bytes: u32| {
+            serde_json::json!({ "mirror": {
+                "backend_ids": [backend], "sample_percent": sample,
+                "timeout_ms": timeout_ms, "max_body_bytes": max_body_bytes,
+            } })
+        };
+        let forward_auth = |address: &str, timeout_ms: u32| {
+            serde_json::json!({ "forward_auth": {
+                "address": address, "timeout_ms": timeout_ms,
+                "response_headers": [], "verdict_cache_ttl_ms": 0,
+            } })
+        };
+        let not_a_certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
         vec![
+            serde_json::json!({ "traffic_splits": [split("a".into(), 1, &[])] }),
+            serde_json::json!({ "traffic_splits": [split("a".into(), 101, &[backend])] }),
+            serde_json::json!({ "traffic_splits": [
+                split("a".repeat(TRAFFIC_SPLIT_NAME_MAX + 1), 1, &[backend]),
+            ] }),
+            serde_json::json!({ "traffic_splits": [
+                split("a".into(), 51, &[backend]),
+                split("b".into(), 50, &[backend]),
+            ] }),
+            mirror(101, 1_000, 0),
+            mirror(50, MIRROR_TIMEOUT_MS_MAX + 1, 0),
+            mirror(50, 0, 0),
+            mirror(50, 1_000, MIRROR_MAX_BODY_BYTES_MAX + 1),
+            forward_auth("ftp://auth.example.com/check", 1_000),
+            forward_auth(
+                "https://auth.example.com/check",
+                crate::routes::forward_auth::FORWARD_AUTH_TIMEOUT_CEILING_MS + 1,
+            ),
+            serde_json::json!({ "mtls": {
+                "ca_cert_pem": not_a_certificate, "required": true, "allowed_organizations": [],
+            } }),
+            serde_json::json!({ "proxy_headers": { "X-Tenant": "a\u{1}b" } }),
             serde_json::json!({ "cache_ttl_s": -1 }),
             serde_json::json!({ "connect_timeout_s": 0 }),
             serde_json::json!({ "waf_body_scan_max_bytes": 1 }),
@@ -630,6 +681,25 @@ mod tests {
     async fn the_import_refuses_every_route_the_write_handlers_refuse() {
         let (state, sessions, limiter) = test_state().await;
         let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let backend = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/backends",
+            &admin,
+            Some(serde_json::json!({ "address": "192.0.2.10:8080" })),
+        )
+        .await;
+        assert_eq!(
+            backend.status(),
+            StatusCode::CREATED,
+            "test setup: a backend"
+        );
+        let backend = parse_data(backend).await["id"]
+            .as_str()
+            .expect("a backend id")
+            .to_string();
         let base = serde_json::json!({ "hostname": "parity.example.com" });
         let answer = send(
             &state,
@@ -678,7 +748,7 @@ mod tests {
             "the route as stored imports"
         );
 
-        for patch in refused_route_patches() {
+        for patch in refused_route_patches(&backend) {
             let mut body = base.clone();
             let mut row = stored.clone();
             for (key, value) in patch.as_object().expect("an object") {
@@ -772,6 +842,110 @@ mod tests {
                 .await;
                 assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{uri}: {config}");
             }
+        }
+    }
+
+    /// `exported` with each `(key, value)` written in its
+    /// `[global_settings]` table, and without the `[[users]]` tables.
+    fn with_settings(exported: &str, settings: &serde_json::Value) -> String {
+        let settings = settings.as_object().expect("an object");
+        let mut file = String::new();
+        let mut section = String::new();
+        for line in without_tables(exported, &["users"]).lines() {
+            if line.starts_with('[') {
+                section = line.trim_matches(|c| c == '[' || c == ']').to_string();
+            }
+            let replaced = section == "global_settings"
+                && settings
+                    .keys()
+                    .any(|key| line.starts_with(&format!("{key} = ")));
+            if !replaced {
+                file.push_str(line);
+                file.push('\n');
+            }
+            if line == "[global_settings]" {
+                for (key, value) in settings {
+                    file.push_str(&format!("{key} = {}\n", toml_inline(value)));
+                }
+            }
+        }
+        file
+    }
+
+    #[tokio::test]
+    async fn the_import_refuses_every_syslog_sink_the_settings_handler_refuses() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let exported = {
+            let store = state.store.lock().await;
+            lorica_config::export::export_to_toml(&store).expect("export")
+        };
+        let not_a_certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let too_long = format!(
+            "{}:514",
+            "a".repeat(crate::settings::SYSLOG_ENDPOINT_MAX_LEN)
+        );
+        let refused = [
+            serde_json::json!({ "syslog_endpoint": "collector.example.com" }),
+            serde_json::json!({ "syslog_endpoint": too_long }),
+            serde_json::json!({
+                "syslog_endpoint": "collector.example.com:6514",
+                "syslog_transport": "tcp-tls",
+                "syslog_tls_ca_pem": not_a_certificate,
+            }),
+            serde_json::json!({
+                "syslog_endpoint": "collector.example.com:6514",
+                "syslog_transport": "tcp-tls",
+                "syslog_tls_client_cert_pem": not_a_certificate,
+            }),
+        ];
+        let accepted = serde_json::json!({
+            "syslog_endpoint": "collector.example.com:514",
+            "syslog_transport": "udp",
+        });
+        let import = |settings: &serde_json::Value| {
+            let (state, sessions, admin) = (&state, &sessions, &admin);
+            let content = with_settings(&exported, settings);
+            async move {
+                let mut statuses = Vec::new();
+                for uri in ["/api/v1/config/import/preview", "/api/v1/config/import"] {
+                    let answer = send(
+                        state,
+                        sessions,
+                        &RateLimiter::new(),
+                        "POST",
+                        uri,
+                        admin,
+                        Some(serde_json::json!({ "toml_content": content })),
+                    )
+                    .await;
+                    statuses.push(answer.status());
+                }
+                statuses
+            }
+        };
+        assert_eq!(
+            import(&accepted).await,
+            [StatusCode::OK, StatusCode::OK],
+            "a sink the handler accepts imports"
+        );
+        for settings in refused {
+            let written = send(
+                &state,
+                &sessions,
+                &RateLimiter::new(),
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(settings.clone()),
+            )
+            .await;
+            assert_eq!(written.status(), StatusCode::BAD_REQUEST, "PUT {settings}");
+            assert_eq!(
+                import(&settings).await,
+                [StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST],
+                "import {settings}"
+            );
         }
     }
 }

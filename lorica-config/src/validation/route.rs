@@ -7,8 +7,8 @@
 
 use crate::models::{
     builtin_security_presets, validate_node_selector_names, BotBypassRules, BotProtectionConfig,
-    HeaderMatchType, HeaderRule, PathRule, RateLimit, ResponseRewriteConfig, Route,
-    SecurityHeaderPreset,
+    HeaderMatchType, HeaderRule, MirrorConfig, PathRule, RateLimit, ResponseRewriteConfig, Route,
+    SecurityHeaderPreset, TrafficSplit,
 };
 
 /// Upper bound of a rate limit's `capacity` and `refill_per_sec`: large
@@ -919,13 +919,116 @@ pub fn validate_response_rewrite(config: &ResponseRewriteConfig) -> Result<(), S
     Ok(())
 }
 
+/// Longest traffic split `name`, after trimming.
+pub const TRAFFIC_SPLIT_NAME_MAX: usize = 128;
+
+/// Refuse a traffic split that would silently break the feature: a
+/// weight outside 0..=100 (the `u8` lets 101..=255 through), a non-zero
+/// weight with no backend (it would take its band of traffic and divert
+/// none of it), or a name too long or holding a control character.
+///
+/// # Errors
+///
+/// The first rule broken, naming the field.
+pub fn validate_traffic_split(split: &TrafficSplit) -> Result<(), String> {
+    if split.weight_percent > 100 {
+        return Err(format!(
+            "traffic_splits: weight_percent must be 0..=100, got {}",
+            split.weight_percent
+        ));
+    }
+    if split.weight_percent > 0 && split.backend_ids.is_empty() {
+        return Err(
+            "traffic_splits: a split with weight > 0 must list at least one backend".into(),
+        );
+    }
+    let name = split.name.trim();
+    if name.len() > TRAFFIC_SPLIT_NAME_MAX {
+        return Err(format!(
+            "traffic_splits: name must be <= {TRAFFIC_SPLIT_NAME_MAX} characters"
+        ));
+    }
+    if name.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+        return Err("traffic_splits: name contains a control character".into());
+    }
+    Ok(())
+}
+
+/// Refuse a route's traffic splits when one breaks
+/// [`validate_traffic_split`] or their weights add up past 100%. The
+/// engine would clamp the total silently; refusing names the typo.
+///
+/// # Errors
+///
+/// The first rule broken, naming the field.
+pub fn validate_traffic_splits(splits: &[TrafficSplit]) -> Result<(), String> {
+    for split in splits {
+        validate_traffic_split(split)?;
+    }
+    let total: u32 = splits.iter().map(|s| u32::from(s.weight_percent)).sum();
+    if total > 100 {
+        return Err(format!(
+            "traffic_splits: cumulative weight_percent must be <= 100, got {total}"
+        ));
+    }
+    Ok(())
+}
+
+/// Longest `mirror.timeout_ms` (60 s).
+pub const MIRROR_TIMEOUT_MS_MAX: u32 = 60_000;
+
+/// Largest `mirror.max_body_bytes` (128 MiB): beyond it, the concurrent
+/// mirrors' buffered bodies amplify memory without the operator
+/// noticing. `0` mirrors headers only.
+pub const MIRROR_MAX_BODY_BYTES_MAX: u32 = 128 * 1_048_576;
+
+/// Refuse a mirror configuration that would be silently broken: no
+/// shadow backend, a blank backend id, a sample outside 0..=100, a zero
+/// or overlong timeout, or a body cap past [`MIRROR_MAX_BODY_BYTES_MAX`].
+///
+/// # Errors
+///
+/// The first rule broken, naming the field.
+pub fn validate_mirror(mirror: &MirrorConfig) -> Result<(), String> {
+    if mirror.backend_ids.is_empty() {
+        return Err("mirror.backend_ids must not be empty (use null/missing to disable)".into());
+    }
+    if mirror.backend_ids.iter().any(|id| id.trim().is_empty()) {
+        return Err("mirror.backend_ids entries must be non-empty".into());
+    }
+    if mirror.sample_percent > 100 {
+        return Err(format!(
+            "mirror.sample_percent must be 0..=100, got {}",
+            mirror.sample_percent
+        ));
+    }
+    if mirror.timeout_ms == 0 {
+        return Err("mirror.timeout_ms must be > 0".into());
+    }
+    if mirror.timeout_ms > MIRROR_TIMEOUT_MS_MAX {
+        return Err(format!(
+            "mirror.timeout_ms must be <= {MIRROR_TIMEOUT_MS_MAX} ({} seconds)",
+            MIRROR_TIMEOUT_MS_MAX / 1_000
+        ));
+    }
+    if mirror.max_body_bytes > MIRROR_MAX_BODY_BYTES_MAX {
+        return Err(format!(
+            "mirror.max_body_bytes must be <= {MIRROR_MAX_BODY_BYTES_MAX} ({} MiB); larger \
+             bodies should be mirrored via a dedicated replay tool",
+            MIRROR_MAX_BODY_BYTES_MAX / 1_048_576
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a whole route that breaks a rule the route write handlers
 /// apply field by field, `custom_presets` being the custom security
 /// header presets the route may name. What it does not cover: the
 /// hostname shapes and the compression settings (checked beside it by
-/// the import), the header names and values (checked where the `http`
-/// crate is, by the API), and the traffic splits, mirror and mTLS
-/// sub-resources, whose validators the API holds.
+/// the import), and the rules that need a parser this crate does not
+/// carry, which the API runs on an imported route with the functions
+/// its handlers use: header names and values (`http`), the forward-auth
+/// address (`http`) and the mTLS CA bundle (`x509-parser`).
 ///
 /// # Errors
 ///
@@ -989,6 +1092,10 @@ pub fn validate_route(
     }
     if let Some(rewrite) = &route.response_rewrite {
         validate_response_rewrite(rewrite)?;
+    }
+    validate_traffic_splits(&route.traffic_splits)?;
+    if let Some(mirror) = &route.mirror {
+        validate_mirror(mirror)?;
     }
     Ok(())
 }
