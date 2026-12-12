@@ -33,6 +33,8 @@ export interface CheckTemplate<Name extends string = TcpCheckTemplateName | UdpC
   readonly summary: string;
   readonly send: TemplateBytes | null;
   readonly expect: readonly TemplateExpectation[];
+  /** The port the dashboard suggests the template for, `null` for none. */
+  readonly wellKnownPort: number | null;
 }
 
 /** Every `tcp_template` template, in `TCP_CHECK_TEMPLATES` order. */
@@ -45,6 +47,7 @@ export const TCP_CHECK_TEMPLATES: readonly CheckTemplate<TcpCheckTemplateName>[]
       { match: 'prefix', bytes: { hex: '2b504f4e47', shown: '+PONG' } },
       { match: 'prefix', bytes: { hex: '2d4e4f41555448', shown: '-NOAUTH' } },
     ],
+    wellKnownPort: null,
   },
   {
     name: 'smtp_banner',
@@ -53,6 +56,7 @@ export const TCP_CHECK_TEMPLATES: readonly CheckTemplate<TcpCheckTemplateName>[]
     expect: [
       { match: 'prefix', bytes: { hex: '323230', shown: '220' } },
     ],
+    wellKnownPort: null,
   },
   {
     name: 'postgresql_ssl_request',
@@ -62,6 +66,7 @@ export const TCP_CHECK_TEMPLATES: readonly CheckTemplate<TcpCheckTemplateName>[]
       { match: 'prefix', bytes: { hex: '53', shown: 'S' } },
       { match: 'prefix', bytes: { hex: '4e', shown: 'N' } },
     ],
+    wellKnownPort: null,
   },
 ];
 
@@ -81,6 +86,7 @@ export const UDP_CHECK_TEMPLATES: readonly CheckTemplate<UdpCheckTemplateName>[]
       { match: 'prefix', bytes: { hex: '4c6f86', shown: 'Lo\\x86' } },
       { match: 'prefix', bytes: { hex: '4c6f87', shown: 'Lo\\x87' } },
     ],
+    wellKnownPort: 53,
   },
 ];
 
@@ -91,7 +97,7 @@ export const SEND_MAX_BYTES = 1024;
 export const EXPECT_MAX_ALTERNATIVES = 8;
 /** The most bytes one expected alternative carries, decoded. */
 export const EXPECT_MAX_BYTES = 256;
-/** The most bytes one probe reads, whatever the check says. */
+/** The most bytes one TCP probe reads, whatever the check says (a UDP probe matches each datagram whole). */
 export const PROBE_READ_MAX_BYTES = 4096;
 /** The shortest `timeout_ms` a check may set. */
 export const PROBE_TIMEOUT_MS_MIN = 100;

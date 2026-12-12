@@ -83,7 +83,8 @@ fn limits() -> Vec<(&'static str, &'static str, String)> {
         ),
         (
             "PROBE_READ_MAX_BYTES",
-            "most bytes one probe reads, whatever the check says",
+            "most bytes one TCP probe reads, whatever the check says (a UDP probe matches each \
+             datagram whole)",
             PROBE_READ_MAX_BYTES.to_string(),
         ),
         (
@@ -253,7 +254,9 @@ fn rendered_module() -> String {
         "/** A check the release ships, referenced by name (`CheckTemplate`). */\n\
          export interface CheckTemplate<Name extends string = {}> {{\n  readonly name: Name;\n  \
          readonly summary: string;\n  readonly send: TemplateBytes | null;\n  \
-         readonly expect: readonly TemplateExpectation[];\n}}\n\n",
+         readonly expect: readonly TemplateExpectation[];\n  \
+         /** The port the dashboard suggests the template for, `null` for none. */\n  \
+         readonly wellKnownPort: number | null;\n}}\n\n",
         catalogues
             .iter()
             .map(|catalogue| catalogue.name_type)
@@ -285,7 +288,12 @@ fn rendered_module() -> String {
                     ts_bytes(expectation.bytes)
                 ));
             }
-            out.push_str("    ],\n  },\n");
+            out.push_str(&format!(
+                "    ],\n    wellKnownPort: {},\n  }},\n",
+                template
+                    .well_known_port
+                    .map_or_else(|| "null".to_string(), |port| port.to_string())
+            ));
         }
         out.push_str("];\n\n");
     }
@@ -323,8 +331,8 @@ fn rendered_section() -> String {
     let mut out = String::new();
     for catalogue in catalogues() {
         out.push_str(&format!(
-            "\n`{}` (`{}`):\n\n| Template | Sends | Expects, any of | What it proves |\n\
-             |---|---|---|---|\n",
+            "\n`{}` (`{}`):\n\n| Template | Sends | Expects, any of | What it proves | \
+             Suggested for port |\n|---|---|---|---|---|\n",
             catalogue.kind, catalogue.constant
         ));
         for template in catalogue.templates {
@@ -332,8 +340,11 @@ fn rendered_section() -> String {
                 || "nothing".to_string(),
                 |bytes| format!("`{}` (hex `{}`)", shown(bytes), hex(bytes)),
             );
+            let suggested = template
+                .well_known_port
+                .map_or_else(|| "none".to_string(), |port| port.to_string());
             out.push_str(&format!(
-                "| `{}` | {sends} | {} | {} |\n",
+                "| `{}` | {sends} | {} | {} | {suggested} |\n",
                 template.name,
                 expected_answers(template),
                 template.summary
@@ -438,6 +449,10 @@ fn both_renderings_name_every_template_every_answer_and_every_limit() {
         for expectation in template.expect {
             assert!(module.contains(&format!("hex: '{}'", hex(expectation.bytes))));
             assert!(section.contains(&format!("`{}`", shown(expectation.bytes))));
+        }
+        if let Some(port) = template.well_known_port {
+            assert!(module.contains(&format!("wellKnownPort: {port},")));
+            assert!(section.contains(&format!("| {port} |")));
         }
     }
     for (name, _, value) in limits() {

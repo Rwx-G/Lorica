@@ -1,4 +1,4 @@
-// Rendered from the Rust enums of the stream plane by
+// Rendered from the Rust enums and field rules of the stream plane by
 // lorica-api/tests/stream_vocabulary_fixture.rs, which prints the whole file as
 // it must read when the committed one differs. Replace the file with that
 // output; never edit it by hand.
@@ -20,3 +20,9 @@ export const STREAM_PROXY_PROTOCOLS = ['off', 'v1', 'v2'] as const;
 
 /** How a TCP stream treats TLS, in the order of lorica-config's `StreamTlsMode::VARIANTS`. */
 export const STREAM_TLS_MODES = ['none', 'passthrough', 'terminate'] as const;
+
+/** The TCP engine settings a UDP stream gives a meaning to, in the order of lorica-config's `TCP_ENGINE_FIELDS` marked `OnUdp::Applies`. */
+export const STREAM_FIELDS_APPLYING_ON_UDP = ['load_balancing', 'idle_timeout_s', 'total_timeout_s', 'close_on_backend_down', 'proxy_protocol_send', 'source_addresses', 'allow_local_backend'] as const;
+
+/** The TCP engine settings a UDP stream keeps at their default, in the order of lorica-config's `TCP_ENGINE_FIELDS` marked `OnUdp::KeepsDefault`. */
+export const STREAM_FIELDS_DEFAULT_ON_UDP = ['connect_timeout_ms', 'max_connect_attempts', 'backend_keepalive', 'backend_keepalive_idle_s', 'proxy_protocol_accept', 'proxy_protocol_trusted_cidrs', 'transparent', 'upload_rate_bps', 'download_rate_bps', 'max_connections', 'source_max_connections', 'max_pending_connections'] as const;

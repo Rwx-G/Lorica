@@ -531,7 +531,11 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
 });
 
 describe('Backends page: UDP checks and the check port (Story 12.14)', () => {
-  const dnsStream = stream({ id: 's-dns', name: 'dns', protocol: 'udp', udp: udpSettings(), port_first: 53, port_last: 53, backend_ids: ['backend-1'] });
+  /** The port the catalogue suggests `template` for; every UDP template names one. */
+  function wellKnownPortOf(template: (typeof UDP_CHECK_TEMPLATES)[number]): number {
+    if (template.wellKnownPort === null) throw new Error(`${template.name} names no well-known port`);
+    return template.wellKnownPort;
+  }
   const syslog = stream({ id: 's-log', name: 'syslog', protocol: 'udp', udp: udpSettings(), port_first: 514, port_last: 514, backend_ids: ['backend-1'] });
 
   function serving(streams: ReturnType<typeof stream>[], routes: RouteResponse[] = []) {
@@ -627,31 +631,38 @@ describe('Backends page: UDP checks and the check port (Story 12.14)', () => {
     expect(update).not.toHaveBeenCalled();
   });
 
-  it('suggests the dns template for a UDP stream on port 53, and applies it only when asked', async () => {
-    serving([dnsStream]);
-    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
-    await editWeb01();
-    expect(screen.getByLabelText('Health Check Type')).toHaveValue('tcp_connect');
-    const use = screen.getByRole('button', { name: 'Use dns' });
-    expect(use.closest('[role="note"]')).toHaveTextContent('UDP stream dns listens on port 53');
-    await fireEvent.click(use);
-    expect(screen.getByLabelText('Health Check Type')).toHaveValue('udp_template');
-    expect(screen.getByLabelText('Template')).toHaveValue('dns');
-    expect(screen.queryByRole('button', { name: 'Use dns' })).toBeNull();
-    // A backend with a port keeps probing its traffic port.
-    expect(screen.getByLabelText('Health Check Port')).toHaveValue(null);
-    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
-    expect(update.mock.calls[0][1].health_check).toEqual({ kind: 'udp_template', template: 'dns' });
-  });
+  it.each(UDP_CHECK_TEMPLATES.map((template) => [template.name, template] as const))(
+    'suggests %s for a UDP stream on its well-known port, and applies it only when asked',
+    async (name, template) => {
+      const port = wellKnownPortOf(template);
+      serving([stream({ id: 's-udp', name: 'svc', protocol: 'udp', udp: udpSettings(), port_first: port, port_last: port, backend_ids: ['backend-1'] })]);
+      const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
+      await editWeb01();
+      expect(screen.getByLabelText('Health Check Type')).toHaveValue('tcp_connect');
+      const use = screen.getByRole('button', { name: `Use ${name}` });
+      expect(use.closest('[role="note"]')).toHaveTextContent(`UDP stream svc listens on port ${port}`);
+      await fireEvent.click(use);
+      expect(screen.getByLabelText('Health Check Type')).toHaveValue('udp_template');
+      expect(screen.getByLabelText('Template')).toHaveValue(name);
+      expect(screen.queryByRole('button', { name: `Use ${name}` })).toBeNull();
+      // A backend with a port keeps probing its traffic port.
+      expect(screen.getByLabelText('Health Check Port')).toHaveValue(null);
+      await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+      expect(update.mock.calls[0][1].health_check).toEqual({ kind: 'udp_template', template: name });
+    },
+  );
 
   it('suggests nothing for a UDP stream on a port the catalogue does not know', async () => {
+    expect(UDP_CHECK_TEMPLATES.map((template) => template.wellKnownPort)).not.toContain(syslog.port_first);
     serving([syslog]);
     await editWeb01();
     expect(screen.queryByRole('button', { name: /^Use / })).toBeNull();
   });
 
-  it('gives a portless range backend the port 53 the template speaks to', async () => {
-    const range = stream({ id: 's-r', name: 'dns-range', protocol: 'udp', udp: udpSettings(), port_first: 50, port_last: 60, backend_ids: ['backend-1'] });
+  it('gives a portless range backend the well-known port the template speaks to', async () => {
+    const [template] = UDP_CHECK_TEMPLATES;
+    const port = wellKnownPortOf(template);
+    const range = stream({ id: 's-r', name: 'udp-range', protocol: 'udp', udp: udpSettings(), port_first: port - 3, port_last: port + 7, backend_ids: ['backend-1'] });
     serving([range]);
     vi.mocked(api.listBackends).mockResolvedValue({
       data: { backends: [backend({ address: '192.0.2.53', health_check_enabled: false })] },
@@ -659,14 +670,14 @@ describe('Backends page: UDP checks and the check port (Story 12.14)', () => {
     const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
     await editWeb01();
     expect(screen.getByLabelText('Health check enabled')).toBeDisabled();
-    await fireEvent.click(screen.getByRole('button', { name: 'Use dns' }));
-    expect(screen.getByLabelText('Health Check Port')).toHaveValue(53);
+    await fireEvent.click(screen.getByRole('button', { name: `Use ${template.name}` }));
+    expect(screen.getByLabelText('Health Check Port')).toHaveValue(port);
     await fireEvent.click(screen.getByLabelText('Health check enabled'));
     await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
     expect(update.mock.calls[0][1]).toMatchObject({
       health_check_enabled: true,
-      health_check_port: 53,
-      health_check: { kind: 'udp_template', template: 'dns' },
+      health_check_port: port,
+      health_check: { kind: 'udp_template', template: template.name },
     });
   });
 

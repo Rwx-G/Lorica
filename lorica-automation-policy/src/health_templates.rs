@@ -67,6 +67,12 @@ pub struct CheckTemplate {
     pub send: Option<&'static [u8]>,
     /// The answers that make the probe healthy, any one of them.
     pub expect: &'static [TemplateExpectation],
+    /// The port its protocol is served on by convention. The dashboard
+    /// suggests a UDP template for a backend of a UDP stream listening
+    /// on it; every UDP template carries one, unique in its catalogue
+    /// (a test holds both). `None` on the TCP templates, which nothing
+    /// suggests.
+    pub well_known_port: Option<u16>,
 }
 
 /// Every template a `tcp_template` check may name.
@@ -86,6 +92,7 @@ pub const TCP_CHECK_TEMPLATES: &[CheckTemplate] = &[
                 bytes: b"-NOAUTH",
             },
         ],
+        well_known_port: None,
     },
     CheckTemplate {
         name: "smtp_banner",
@@ -95,6 +102,7 @@ pub const TCP_CHECK_TEMPLATES: &[CheckTemplate] = &[
             anchor: MatchAnchor::Prefix,
             bytes: b"220",
         }],
+        well_known_port: None,
     },
     CheckTemplate {
         name: "postgresql_ssl_request",
@@ -110,6 +118,7 @@ pub const TCP_CHECK_TEMPLATES: &[CheckTemplate] = &[
                 bytes: b"N",
             },
         ],
+        well_known_port: None,
     },
 ];
 
@@ -202,6 +211,7 @@ pub const UDP_CHECK_TEMPLATES: &[CheckTemplate] = &[CheckTemplate {
               or not a name resolves)",
     send: Some(&DNS_ROOT_NS_QUERY),
     expect: DNS_RESPONSE_PREFIXES,
+    well_known_port: Some(53),
 }];
 
 /// The template named `name` of `UDP_CHECK_TEMPLATES`, if the release
@@ -280,6 +290,23 @@ mod tests {
                 "{}",
                 template.name
             );
+        }
+    }
+
+    /// The dashboard suggests a UDP template by the port a stream listens
+    /// on, so each one names a port, and no port names two templates.
+    #[test]
+    fn every_udp_template_names_its_own_well_known_port_and_no_tcp_one_does() {
+        let mut seen = std::collections::HashSet::new();
+        for template in UDP_CHECK_TEMPLATES {
+            let port = template
+                .well_known_port
+                .unwrap_or_else(|| panic!("{} names no well-known port", template.name));
+            assert_ne!(port, 0, "{}", template.name);
+            assert!(seen.insert(port), "port {port} names two UDP templates");
+        }
+        for template in TCP_CHECK_TEMPLATES {
+            assert_eq!(template.well_known_port, None, "{}", template.name);
         }
     }
 

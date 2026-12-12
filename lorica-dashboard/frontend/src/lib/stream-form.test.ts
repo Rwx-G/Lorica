@@ -31,6 +31,7 @@ import {
   type StreamField,
 } from './stream-form';
 import iv1Create from './stream-iv1-create.json';
+import { STREAM_FIELDS_APPLYING_ON_UDP, STREAM_FIELDS_DEFAULT_ON_UDP } from './stream-vocabulary.generated';
 import { stream, udpSettings } from '../test-stream-fixtures';
 
 /** A stream of each (protocol, TLS mode) pair, every field it takes set, a port range so `port_last` is sent. */
@@ -56,9 +57,9 @@ const PAIRS: [StreamProtocol, StreamTlsMode][] = [
 
 /**
  * Fields the server refuses for each pair, as `openapi.yaml` words its
- * rules: the TCP-only settings and every TLS field on UDP, the
- * stream-level links and `upstream_tls` in passthrough, the rule fields
- * on a stream that does not route on TLS.
+ * rules: the TCP-only settings (rendered from the Rust `OnUdp` rule)
+ * and every TLS field on UDP, the stream-level links and `upstream_tls`
+ * in passthrough, the rule fields on a stream that does not route on TLS.
  */
 const REFUSED: Record<string, StreamField[]> = {
   'tcp/none': ['udp', 'match_rules', 'clienthello_timeout_ms', 'tls_terminate', 'no_sni_acknowledged'],
@@ -71,18 +72,7 @@ const REFUSED: Record<string, StreamField[]> = {
     'upstream_tls',
     'clienthello_timeout_ms',
     'no_sni_acknowledged',
-    'proxy_protocol_accept',
-    'proxy_protocol_trusted_cidrs',
-    'transparent',
-    'max_connections',
-    'connect_timeout_ms',
-    'max_connect_attempts',
-    'backend_keepalive',
-    'backend_keepalive_idle_s',
-    'upload_rate_bps',
-    'download_rate_bps',
-    'source_max_connections',
-    'max_pending_connections',
+    ...STREAM_FIELDS_DEFAULT_ON_UDP,
   ],
 };
 
@@ -109,8 +99,9 @@ describe('fieldsFor and the body an edit sends', () => {
     expect(tabsFor('tcp', 'passthrough')).toContain('backends');
   });
 
-  it('offers close_on_backend_down on a UDP stream, now its backends have active checks', () => {
-    expect(fieldsFor('udp', 'none').has('close_on_backend_down')).toBe(true);
+  it('shows on a UDP stream every setting the Rust rule gives a UDP meaning', () => {
+    const shown = fieldsFor('udp', 'none');
+    for (const field of STREAM_FIELDS_APPLYING_ON_UDP) expect(shown.has(field), field).toBe(true);
   });
 });
 

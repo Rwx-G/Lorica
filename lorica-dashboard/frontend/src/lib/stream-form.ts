@@ -11,6 +11,7 @@
 import type { DrawerChip } from './drawer';
 import { GROUP_PLACEHOLDER, LOAD_BALANCING_LABELS, geoipChipLabel, groupHint } from './proxy-wording';
 import { streamEndpoint } from './streams';
+import { STREAM_FIELDS_APPLYING_ON_UDP } from './stream-vocabulary.generated';
 import type {
   CreateStreamRequest,
   GeoIpMode,
@@ -106,18 +107,10 @@ const ALWAYS: readonly StreamField[] = [
 ];
 
 /**
- * The settings of Story 12.3 a UDP stream gives a meaning to (Story 12.5 D-l); the others must hold their default there.
- * `close_on_backend_down` joined them with UDP active checks (Story 12.14): a down backend's sessions end.
+ * The settings of Story 12.3 a UDP stream gives a meaning to (Story 12.5 D-l), rendered from the Rust rule
+ * (`TCP_ENGINE_FIELDS`, `OnUdp::Applies`); the others must hold their default there.
  */
-const LIFTED_ON_UDP: readonly StreamField[] = [
-  'load_balancing',
-  'idle_timeout_s',
-  'total_timeout_s',
-  'allow_local_backend',
-  'proxy_protocol_send',
-  'source_addresses',
-  'close_on_backend_down',
-];
+const LIFTED_ON_UDP: readonly StreamField[] = STREAM_FIELDS_APPLYING_ON_UDP;
 
 /** Every Connection field, TCP's whole set. */
 const CONNECTION: readonly StreamField[] = (Object.keys(FIELD_TAB) as StreamField[]).filter(

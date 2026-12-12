@@ -111,10 +111,6 @@
     return kind === 'tcp_send_expect' || kind === 'udp_send_expect';
   }
 
-  // The template the form offers for a UDP stream listening on a port
-  // whose protocol the catalogue knows. Offered, never applied: the
-  // operator picks it with one click.
-  const UDP_TEMPLATE_BY_PORT: Partial<Record<number, UdpCheckTemplateName>> = { 53: 'dns' };
   let formTlsUpstream = $state(false);
   let formTlsSkipVerify = $state(false);
   let formTlsSni = $state('');
@@ -227,16 +223,16 @@
 
   /**
    * The UDP template the catalogue offers for a UDP stream the edited
-   * backend serves, when one of them listens on a port the catalogue
-   * knows and the form does not carry that template already.
+   * backend serves, when one of them listens on a template's well-known
+   * port and the form does not carry that template already. Offered,
+   * never applied: the operator picks it with one click.
    */
   const suggestedUdpTemplate: { template: UdpCheckTemplateName; stream: string; port: number } | null = $derived.by(() => {
     for (const stream of udpUsers) {
-      for (const [port, template] of Object.entries(UDP_TEMPLATE_BY_PORT)) {
-        const listen = Number(port);
-        if (template === undefined || listen < stream.port_first || listen > stream.port_last) continue;
-        if (formHealthCheckKind === 'udp_template' && formUdpTemplate === template) return null;
-        return { template, stream: stream.name, port: listen };
+      for (const { name, wellKnownPort: port } of UDP_CHECK_TEMPLATES) {
+        if (port === null || port < stream.port_first || port > stream.port_last) continue;
+        if (formHealthCheckKind === 'udp_template' && formUdpTemplate === name) return null;
+        return { template: name, stream: stream.name, port };
       }
     }
     return null;

@@ -14,13 +14,19 @@
 
 //! The guard on the stream words the dashboard types and keys its
 //! presentation by: `stream-vocabulary.generated.ts`, rendered here from
-//! the Rust enums each word belongs to (`VOCABULARIES`) and compared with
+//! the Rust enums each word belongs to (`vocabularies`) and compared with
 //! the committed file byte for byte. A variant added in Rust turns this
 //! red until the file says the same, and the dashboard's maps keyed by
 //! every word then refuse to compile until they say what the new one
 //! means. Nothing is auto-written.
+//!
+//! It also carries the UDP rule of `TCP_ENGINE_FIELDS` (`OnUdp`), split
+//! into the settings a UDP stream gives a meaning to and the ones it
+//! keeps at their default, which the stream form shows or hides by.
 
-use lorica_config::models::{StreamProtocol, StreamProxyProtocol, StreamTlsMode};
+use lorica_config::models::{
+    OnUdp, StreamProtocol, StreamProxyProtocol, StreamTlsMode, TCP_ENGINE_FIELDS,
+};
 use lorica_stream::{BindFailureKind, BindStateKind, CeilingBound};
 use serde::Serialize;
 use strum::VariantArray as _;
@@ -96,6 +102,26 @@ fn vocabularies() -> Vec<Vocabulary> {
             source: "lorica-config's `StreamTlsMode::VARIANTS`",
             words: StreamTlsMode::VARIANTS.iter().map(spelled).collect(),
         },
+        Vocabulary {
+            name: "STREAM_FIELDS_APPLYING_ON_UDP",
+            doc: "The TCP engine settings a UDP stream gives a meaning to",
+            source: "lorica-config's `TCP_ENGINE_FIELDS` marked `OnUdp::Applies`",
+            words: TCP_ENGINE_FIELDS
+                .iter()
+                .filter(|field| field.on_udp == OnUdp::Applies)
+                .map(|field| field.name.to_string())
+                .collect(),
+        },
+        Vocabulary {
+            name: "STREAM_FIELDS_DEFAULT_ON_UDP",
+            doc: "The TCP engine settings a UDP stream keeps at their default",
+            source: "lorica-config's `TCP_ENGINE_FIELDS` marked `OnUdp::KeepsDefault`",
+            words: TCP_ENGINE_FIELDS
+                .iter()
+                .filter(|field| matches!(field.on_udp, OnUdp::KeepsDefault(_)))
+                .map(|field| field.name.to_string())
+                .collect(),
+        },
     ]
 }
 
@@ -105,7 +131,7 @@ fn vocabularies() -> Vec<Vocabulary> {
 fn rendered_module() -> String {
     let mut out = String::new();
     out.push_str(
-        "// Rendered from the Rust enums of the stream plane by\n\
+        "// Rendered from the Rust enums and field rules of the stream plane by\n\
          // lorica-api/tests/stream_vocabulary_fixture.rs, which prints the whole file as\n\
          // it must read when the committed one differs. Replace the file with that\n\
          // output; never edit it by hand.\n",
