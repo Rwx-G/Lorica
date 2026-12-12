@@ -825,18 +825,20 @@ fn streams_as_seen_by(principal: &AutomationPrincipal, streams: &[Stream]) -> St
 /// changes a health check carrying bytes an operator chose
 /// ([`HealthCheck::carries_raw_payload`], the one predicate every
 /// enforcement point calls), and may leave a stored one exactly as it
-/// is, on the address it was written for.
+/// is, on the address and the `health_check_port` it was written for.
 ///
 /// Weighed on the row after the patch, never on the body: a patch of
 /// the weight alone carries the stored payload in `after`, and refusing
 /// "a payload in `after`" would lock every token edit of such a
-/// backend. The address is part of what is kept (audit finding C18):
-/// the operator chose those bytes for that destination, and a token
-/// moving the backend would send them to a host of its own choosing
+/// backend. The destination is part of what is kept (audit finding C18,
+/// extended to the check port by Story 12.14): the operator chose those
+/// bytes for that address and that check port, and a token moving
+/// either would send them to a host or a port of its own choosing
 /// inside its grant. Moving away from a custom check (to a template, a
-/// connect, or checks off), in the same write as an address change
-/// included, is allowed: a health check is not an access control. The
-/// refusal names the field and the rule, never the payload.
+/// connect, or checks off), in the same write as an address or check
+/// port change included, is allowed: a health check is not an access
+/// control. The refusal names the field and the rule, never the
+/// payload.
 ///
 /// [`HealthCheck::carries_raw_payload`]: lorica_config::models::HealthCheck::carries_raw_payload
 fn ensure_no_new_raw_payload(before: Option<&Backend>, after: &Backend) -> Result<(), ApiError> {
@@ -844,10 +846,15 @@ fn ensure_no_new_raw_payload(before: Option<&Backend>, after: &Backend) -> Resul
         return Ok(());
     }
     let resolution = match before.filter(|before| before.health_check == after.health_check) {
-        Some(stored) if stored.address == after.address => return Ok(()),
+        Some(stored)
+            if stored.address == after.address
+                && stored.health_check_port == after.health_check_port =>
+        {
+            return Ok(())
+        }
         Some(_) => {
-            "a backend carrying one moves to another address in the dashboard, or with the \
-             check moved to a template in the same write"
+            "a backend carrying one moves to another address or check port in the dashboard, \
+             or with the check moved to a template in the same write"
         }
         None => "a custom send/expect check is set in the dashboard",
     };

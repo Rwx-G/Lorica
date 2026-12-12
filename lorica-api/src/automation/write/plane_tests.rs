@@ -4065,6 +4065,115 @@ async fn a_token_never_moves_a_custom_payload_to_another_address() {
 }
 
 #[tokio::test]
+async fn a_token_never_moves_a_custom_payload_to_another_check_port() {
+    // Audit finding C18 extended by Story 12.14 (review triage row 2): a
+    // stored payload is kept only on the check port it was written for
+    // too. Every probe aims at `health_check_port` when it is set, so a
+    // token moving that port alone would send the operator's bytes to a
+    // port it picks: a 403, preview included, that moves nothing, for
+    // the TCP and the UDP payload alike. The same move with the check
+    // turned into a template is the token's to make.
+    let datagram = serde_json::json!({
+        "kind": "udp_send_expect",
+        "send": { "text": "AUTH s3cr3t" },
+        "expect": [],
+        "timeout_ms": 2000,
+    });
+    let tcp_template = serde_json::json!({ "kind": "tcp_template", "template": "redis_ping",
+                                           "timeout_ms": 2000 });
+    let udp_template = serde_json::json!({ "kind": "udp_template", "template": "dns",
+                                           "timeout_ms": 2000 });
+    for (kind, custom, template) in [
+        (
+            "tcp_send_expect",
+            a_custom_check("AUTH s3cr3t\r\nPING\r\n"),
+            tcp_template,
+        ),
+        ("udp_send_expect", datagram, udp_template),
+    ] {
+        let f = a_node_with_something_to_write().await;
+        let backend_path = format!("/automation/v1/backends/{}", f.backend_id);
+        let response = send(
+            &f.state,
+            &f.session_store,
+            &f.rate_limiter,
+            "PUT",
+            &format!("/api/v1/backends/{}", f.backend_id),
+            &f.admin,
+            Some(serde_json::json!({ "health_check": custom, "health_check_port": 9000 })),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{kind}: the dashboard sets one"
+        );
+        let stored = stored_check(&f.state, &f.backend_id).await;
+        let stored_port = || async {
+            f.state
+                .store
+                .lock()
+                .await
+                .get_backend(&f.backend_id)
+                .expect("store")
+                .expect("the backend")
+                .health_check_port
+        };
+
+        for suffix in ["?dry_run=true", ""] {
+            let response = automation_call(
+                &f.state,
+                "PUT",
+                &format!("{backend_path}{suffix}"),
+                &f.bearer,
+                Some(serde_json::json!({ "health_check_port": 9001 })),
+            )
+            .await;
+            assert_payload_refused(response, "s3cr3t", &format!("{kind}: moved{suffix}")).await;
+        }
+        assert_eq!(stored_port().await, Some(9000), "{kind}: nothing moved");
+        assert_eq!(
+            stored_check(&f.state, &f.backend_id).await,
+            stored,
+            "{kind}"
+        );
+
+        // The stored check port sent back is no move.
+        let response = automation_call(
+            &f.state,
+            "PUT",
+            &backend_path,
+            &f.bearer,
+            Some(serde_json::json!({ "health_check_port": 9000, "weight": 30 })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{kind}");
+        assert_eq!(
+            stored_check(&f.state, &f.backend_id).await,
+            stored,
+            "{kind}"
+        );
+
+        // Away from the payload in the same write, the move is the token's.
+        let response = automation_call(
+            &f.state,
+            "PUT",
+            &backend_path,
+            &f.bearer,
+            Some(serde_json::json!({ "health_check_port": 9001, "health_check": template })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{kind}");
+        assert_eq!(stored_port().await, Some(9001), "{kind}");
+        assert_eq!(
+            stored_check(&f.state, &f.backend_id).await,
+            template,
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_token_sets_a_udp_template_and_a_check_port_and_never_a_custom_datagram() {
     // Story 12.14, D9 on the UDP kinds: `udp_send_expect` carries bytes
     // an operator chose and is refused like `tcp_send_expect`, preview

@@ -1265,9 +1265,10 @@ A token may set `tcp_connect`, `http`, `tcp_template` or `udp_template`
 freely, which also moves a backend away from a custom check, and the
 `health_check_port`, a port rather than a payload; a stored custom check survives a
 token's patch of other fields, or the check sent back as read (above),
-on the address it was written for: a patch that moves the backend to
-another address while the custom check stays is a 403 too, since it
-would send the operator's bytes to a host the token chose. The same
+on the address and the `health_check_port` it was written for: a patch
+that moves the backend to another address, or the check to another
+check port, while the custom check stays is a 403 too, since it would
+send the operator's bytes to a host or a port the token chose. The same
 move with the check turned into a template in the same write is the
 token's to make.
 The guard compares the check after the patch with the stored one and
