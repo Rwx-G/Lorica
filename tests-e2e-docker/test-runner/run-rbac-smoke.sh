@@ -118,26 +118,6 @@ CREATE_VIEW=$(api_post "/api/v1/users" "{\"username\":\"view1\",\"password\":\"$
 assert_json "$CREATE_VIEW" '.data.role' "viewer" "viewer account created"
 VIEW_ID=$(echo "$CREATE_VIEW" | jq -r '.data.id')
 
-# An account an administrator creates without saying otherwise must
-# change its password at its first sign-in, and is held to that change
-# before it reaches anything else (the matrix accounts above opt out, as
-# automation that sets a final password does).
-FRESH_PW="FreshAccount!424242"
-CREATE_FRESH=$(api_post "/api/v1/users" "{\"username\":\"fresh1\",\"password\":\"$FRESH_PW\",\"role\":\"viewer\"}")
-assert_json "$CREATE_FRESH" '.data.must_change_password' "true" "a created account must change its password by default"
-ADMIN_SESSION="$SESSION"
-SESSION=$(login_as fresh1 "$FRESH_PW")
-[ -n "$SESSION" ] || { fail "fresh account login failed"; exit 1; }
-assert_status GET "$API/api/v1/routes" 403 "a created account is held to its password change"
-FRESH_NEW_PW="FreshAccountRotated!42"
-assert_status PUT "$API/api/v1/auth/password" 200 "a created account changes its password" \
-    -H "Content-Type: application/json" \
-    -d "{\"current_password\":\"$FRESH_PW\",\"new_password\":\"$FRESH_NEW_PW\"}"
-SESSION=$(login_as fresh1 "$FRESH_NEW_PW")
-[ -n "$SESSION" ] || { fail "fresh account re-login failed"; exit 1; }
-assert_status GET "$API/api/v1/routes" 200 "a created account reaches its role after the change"
-SESSION="$ADMIN_SESSION"
-
 assert_status POST "$API/api/v1/users" 409 "duplicate username rejected (409)" \
     -H "Content-Type: application/json" -d "{\"username\":\"op1\",\"password\":\"$OP_PW\",\"role\":\"viewer\"}"
 
@@ -259,5 +239,30 @@ assert_status DELETE "$API/api/v1/users/$ADMIN_ID" 400 "cannot delete own accoun
 
 assert_status DELETE "$API/api/v1/users/$OP_ID" 200 "admin deletes op1"
 assert_status GET "$API/api/v1/users/$OP_ID" 404 "deleted account is gone"
+
+# --- 7. First sign-in password change -------------------------------------
+# An account an administrator creates without saying otherwise must
+# change its password at its first sign-in, and is held to that change
+# before it reaches anything else (the matrix accounts above opt out, as
+# automation that sets a final password does). Its two logins come after
+# the login limiter's window rolls over (LOGIN_MAX logins per
+# LOGIN_WINDOW_SECONDS per client in lorica-api's rate_limit.rs), so they
+# cannot exhaust the matrix's logins above.
+log "=== rbac smoke: first sign-in password change ==="
+sleep 61
+FRESH_PW="FreshAccount!424242"
+CREATE_FRESH=$(api_post "/api/v1/users" "{\"username\":\"fresh1\",\"password\":\"$FRESH_PW\",\"role\":\"viewer\"}")
+assert_json "$CREATE_FRESH" '.data.must_change_password' "true" "a created account must change its password by default"
+SESSION=$(login_as fresh1 "$FRESH_PW")
+[ -n "$SESSION" ] || { fail "fresh account login failed"; exit 1; }
+assert_status GET "$API/api/v1/routes" 403 "a created account is held to its password change"
+FRESH_NEW_PW="FreshAccountRotated!42"
+assert_status PUT "$API/api/v1/auth/password" 200 "a created account changes its password" \
+    -H "Content-Type: application/json" \
+    -d "{\"current_password\":\"$FRESH_PW\",\"new_password\":\"$FRESH_NEW_PW\"}"
+SESSION=$(login_as fresh1 "$FRESH_NEW_PW")
+[ -n "$SESSION" ] || { fail "fresh account re-login failed"; exit 1; }
+assert_status GET "$API/api/v1/routes" 200 "a created account reaches its role after the change"
+SESSION="$ADMIN_SESSION"
 
 print_results
