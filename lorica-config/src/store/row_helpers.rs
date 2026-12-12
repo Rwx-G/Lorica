@@ -115,6 +115,70 @@ pub(super) fn json_column<T: serde::de::DeserializeOwned>(
         .map_err(|e| ConfigError::Corrupt(format!("invalid {entity} {field} JSON: {e}")))
 }
 
+/// The `load_balancing` and `load_balancing_ext` columns `algorithm` is
+/// written to, on routes and on streams alike (Story 12.13).
+///
+/// A 1.11.x binary reads `load_balancing` with `LoadBalancing::from_str`
+/// and takes a value it does not know as [`ConfigError::Corrupt`], which
+/// fails `list_routes` and `list_streams` whole: one such row would keep
+/// a rolled-back node from starting, or unbind every stream on it. So
+/// `load_balancing` only ever holds an algorithm 1.11.x knows, and one it
+/// does not goes to `load_balancing_ext`, beside the 1.11.x algorithm a
+/// rolled-back node serves in its place. No wildcard arm: a new variant
+/// decides here which column a 1.11.x binary would read it from.
+pub(super) fn load_balancing_to_columns(
+    algorithm: &LoadBalancing,
+) -> (&'static str, Option<&'static str>) {
+    match algorithm {
+        LoadBalancing::RoundRobin
+        | LoadBalancing::ConsistentHash
+        | LoadBalancing::Random
+        | LoadBalancing::PeakEwma
+        | LoadBalancing::LeastConn => (algorithm.as_str(), None),
+        LoadBalancing::P2c => (LoadBalancing::LeastConn.as_str(), Some(algorithm.as_str())),
+    }
+}
+
+/// The algorithm a row stores, read back from the two columns
+/// [`load_balancing_to_columns`] writes. `what` names the column in an
+/// error ("load_balancing", "stream load_balancing"), `id` the row in a
+/// warning.
+///
+/// `load_balancing_ext` is honoured only when it names an algorithm this
+/// binary knows and `load_balancing` still holds the value the writer
+/// pairs it with. A 1.11.x binary edits `load_balancing` and never names
+/// `load_balancing_ext`, so a row it changed after a rollback carries a
+/// stale `ext` beside a different `load_balancing`: that edit is what
+/// the row now means, and it survives the roll-forward. A value a newer
+/// release wrote is read as the `load_balancing` beside it, as a 1.11.x
+/// binary reads this release's.
+pub(super) fn load_balancing_from_columns(
+    stored: &str,
+    ext: Option<&str>,
+    what: &str,
+    id: &str,
+) -> Result<LoadBalancing> {
+    let base = LoadBalancing::from_str(stored)
+        .map_err(|e| ConfigError::Corrupt(format!("stored {what} is invalid: {e}")))?;
+    let Some(raw) = ext else {
+        return Ok(base);
+    };
+    match LoadBalancing::from_str(raw) {
+        Ok(extended) if load_balancing_to_columns(&extended).0 == stored => Ok(extended),
+        Ok(_) => Ok(base),
+        Err(_) => {
+            tracing::warn!(
+                id,
+                stored,
+                ext = raw,
+                "stored {what}_ext is not an algorithm this version knows; \
+                 serving the row by its {what}"
+            );
+            Ok(base)
+        }
+    }
+}
+
 pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
     let hostname_aliases_json: String = row.get(11)?;
     let hostname_aliases: Vec<String> = serde_json::from_str(&hostname_aliases_json)
@@ -158,14 +222,21 @@ pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
     let path_rules: Vec<PathRule> = serde_json::from_str(&path_rules_json)
         .map_err(|e| ConfigError::Corrupt(format!("invalid path_rules JSON: {e}")))?;
     let return_status: Option<u16> = row.get::<_, Option<i32>>(46)?.map(|v| v as u16);
+    let id: String = row.get(0)?;
+    // Column index 77 (Story 12.13 migration V85), read with column 4.
+    let load_balancing = load_balancing_from_columns(
+        &row.get::<_, String>(4)?,
+        row.get::<_, Option<String>>(77)?.as_deref(),
+        "load_balancing",
+        &id,
+    )?;
 
     Ok(Route {
-        id: row.get(0)?,
+        id,
         hostname: row.get(1)?,
         path_prefix: row.get(2)?,
         certificate_id: row.get(3)?,
-        load_balancing: LoadBalancing::from_str(&row.get::<_, String>(4)?)
-            .map_err(|e| ConfigError::Corrupt(format!("stored load_balancing is invalid: {e}")))?,
+        load_balancing,
         waf_enabled: row.get(5)?,
         waf_mode: WafMode::from_str(&row.get::<_, String>(6)?)
             .map_err(|e| ConfigError::Corrupt(format!("stored waf_mode is invalid: {e}")))?,

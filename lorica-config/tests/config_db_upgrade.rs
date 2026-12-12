@@ -1264,3 +1264,287 @@ fn a_1_10_6_binary_keeps_its_route_sla_on_a_database_holding_stream_sla() {
     assert_eq!(streams.len(), 1);
     assert_eq!(streams[0].judged_count, 3);
 }
+
+// ---- P2C and transparent across a 1.11.2 rollback (Story 12.13) ----
+//
+// Frozen released artefacts, copied from `git show v1.11.2:...`. Never
+// edit them to follow the current code: they are what a 1.11.2 binary
+// rolled back onto a database this release migrated runs against it.
+
+/// Every value 1.11.2's `LoadBalancing::from_str` accepts
+/// (`lorica-config/src/models/enums.rs`). Anything else in the column is
+/// `ConfigError::Corrupt` there, and `list_routes` and `list_streams`
+/// fail whole on one such row.
+const V1_11_2_LOAD_BALANCING: [&str; 5] = [
+    "round_robin",
+    "consistent_hash",
+    "random",
+    "peak_ewma",
+    "least_conn",
+];
+
+/// 1.11.2's `STREAM_COLUMNS` (`lorica-config/src/store/streams.rs`), what
+/// its every stream read binds.
+const V1_11_2_STREAM_COLUMNS: &str = "id, name, group_name, protocol, enabled, listen_address, \
+     port_first, port_last, node_selector, created_at, updated_at, \
+     load_balancing, connect_timeout_ms, idle_timeout_s, total_timeout_s, \
+     max_connect_attempts, backend_keepalive, backend_keepalive_idle_s, \
+     close_on_backend_down, proxy_protocol_send, proxy_protocol_accept, \
+     proxy_protocol_trusted_cidrs, source_addresses, allow_local_backend, \
+     upload_rate_bps, download_rate_bps, max_connections, \
+     udp_max_sessions, udp_source_session_cap, udp_requests_per_session, \
+     udp_responses_per_request, udp_response_bytes_ratio, udp_unbounded_responses, \
+     udp_source_datagram_rate, udp_source_byte_rate, udp_max_datagram_bytes, \
+     tls_mode, match_rules, no_sni_acknowledged, clienthello_timeout_ms, tls_terminate, \
+     upstream_tls, source_max_connections, max_pending_connections, source_allow_cidrs, \
+     source_deny_cidrs, geoip, source_open_rate, open_rate";
+
+const P2C_STREAM_ID: &str = "5a5a5a5a-0000-4000-8000-000000001213";
+
+/// A database at head holding `route-1` and a TCP stream, both on
+/// `algorithm`, written by this release.
+fn store_on(path: &Path, algorithm: &lorica_config::models::LoadBalancing) -> ConfigStore {
+    use lorica_config::models::{Stream, StreamProtocol};
+
+    let store = ConfigStore::open(path, None).expect("test setup: a database at head");
+    let raw = Connection::open(path).expect("test setup: raw open");
+    raw.execute_batch(
+        "INSERT INTO routes (id, hostname, created_at, updated_at)
+         VALUES ('route-1', 'app.example.com', '2026-12-01T00:00:00+00:00',
+             '2026-12-01T00:00:00+00:00');",
+    )
+    .expect("test setup: route");
+    let mut route = store
+        .get_route("route-1")
+        .expect("test setup: route reads")
+        .expect("test setup: route kept");
+    route.load_balancing = algorithm.clone();
+    store
+        .update_route(&route)
+        .expect("test setup: route update");
+    let mut stream = Stream::new(
+        P2C_STREAM_ID.to_string(),
+        "postgres".to_string(),
+        StreamProtocol::Tcp,
+        "0.0.0.0".parse().expect("test setup: address"),
+        5432,
+        5432,
+        Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+    );
+    stream.load_balancing = algorithm.clone();
+    store.create_stream(&stream).expect("test setup: stream");
+    store
+}
+
+/// The `load_balancing` column of `route-1` and of the stream, as a
+/// 1.11.2 binary reads it.
+fn stored_algorithms(raw: &Connection) -> (String, String) {
+    let route: String = raw
+        .query_row(
+            "SELECT load_balancing FROM routes WHERE id = 'route-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the route column reads");
+    let stream: String = raw
+        .query_row(
+            &format!("SELECT {V1_11_2_STREAM_COLUMNS} FROM streams WHERE id = ?1"),
+            rusqlite::params![P2C_STREAM_ID],
+            |row| row.get(11),
+        )
+        .expect("the 1.11.2 stream select runs on a 1.12.0 database");
+    (route, stream)
+}
+
+/// Every algorithm this release knows is stored in a `load_balancing`
+/// column 1.11.2 parses, on a create and on an update, and reads back
+/// as itself here: a rolled-back node starts and serves each row.
+#[test]
+fn every_algorithm_is_stored_where_a_1_11_2_binary_parses_it() {
+    use lorica_config::models::LoadBalancing;
+    use strum::VariantArray;
+
+    for algorithm in LoadBalancing::VARIANTS {
+        let dir = tempfile::tempdir().expect("test setup: tempdir");
+        let path = dir.path().join("lorica.db");
+        let store = store_on(&path, algorithm);
+        let raw = Connection::open(&path).expect("test setup: raw open");
+        let (route, stream) = stored_algorithms(&raw);
+        for (row, stored) in [("route", &route), ("stream", &stream)] {
+            assert!(
+                V1_11_2_LOAD_BALANCING.contains(&stored.as_str()),
+                "{algorithm:?}: the {row} stores {stored}, which 1.11.2 refuses as corrupt"
+            );
+        }
+        let read = store
+            .get_route("route-1")
+            .expect("reads")
+            .expect("kept")
+            .load_balancing;
+        assert_eq!(&read, algorithm);
+        let read = store
+            .get_stream(P2C_STREAM_ID)
+            .expect("reads")
+            .expect("kept")
+            .load_balancing;
+        assert_eq!(&read, algorithm);
+        assert_eq!(store.list_routes().expect("list").len(), 1);
+        assert_eq!(store.list_streams().expect("list").len(), 1);
+    }
+}
+
+/// A `p2c` route and stream are served as `least_conn` by a rolled-back
+/// 1.11.2 node. An algorithm that node then sets wins on the
+/// roll-forward, since it never names `load_balancing_ext`; a write of
+/// `least_conn` there (an edit of another field of the row) leaves `p2c`
+/// standing. The next write here clears the stale column.
+#[test]
+fn a_p2c_row_reads_as_least_conn_on_1_11_2_and_its_edits_there_survive() {
+    use lorica_config::models::LoadBalancing;
+
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    drop(store_on(&path, &LoadBalancing::P2c));
+
+    // The rollback: what 1.11.2 reads, then its `update_route` and
+    // `update_stream` writing one row each, projected on the column at
+    // stake.
+    let raw = Connection::open(&path).expect("raw open");
+    assert_eq!(
+        stored_algorithms(&raw),
+        ("least_conn".to_string(), "least_conn".to_string())
+    );
+    raw.execute(
+        "UPDATE routes SET load_balancing = 'random' WHERE id = 'route-1'",
+        [],
+    )
+    .expect("the 1.11.2 route update runs");
+    raw.execute(
+        "UPDATE streams SET load_balancing = 'least_conn' WHERE id = ?1",
+        rusqlite::params![P2C_STREAM_ID],
+    )
+    .expect("the 1.11.2 stream update runs");
+    drop(raw);
+
+    // The roll-forward.
+    let store = ConfigStore::open(&path, None).expect("the re-upgrade opens");
+    let mut route = store.get_route("route-1").expect("reads").expect("kept");
+    assert_eq!(route.load_balancing, LoadBalancing::Random);
+    let stream = store
+        .get_stream(P2C_STREAM_ID)
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(stream.load_balancing, LoadBalancing::P2c);
+
+    let ext = |raw: &Connection, table: &str, id: &str| -> Option<String> {
+        raw.query_row(
+            &format!("SELECT load_balancing_ext FROM {table} WHERE id = ?1"),
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .expect("the ext column reads")
+    };
+    let raw = Connection::open(&path).expect("raw open");
+    assert_eq!(ext(&raw, "routes", "route-1"), Some("p2c".to_string()));
+    route.group_name = "edge".to_string();
+    store.update_route(&route).expect("a 1.12.0 write");
+    assert_eq!(ext(&raw, "routes", "route-1"), None);
+    assert_eq!(
+        store
+            .get_route("route-1")
+            .expect("reads")
+            .expect("kept")
+            .load_balancing,
+        LoadBalancing::Random
+    );
+}
+
+/// A `load_balancing_ext` this binary does not know (a newer release
+/// rolled back to this one) reads as the `load_balancing` beside it,
+/// rather than failing the whole load; an unknown `load_balancing` stays
+/// corrupt, as it always was.
+#[test]
+fn an_unknown_ext_reads_as_its_load_balancing_and_an_unknown_base_stays_corrupt() {
+    use lorica_config::models::LoadBalancing;
+
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    let store = store_on(&path, &LoadBalancing::LeastConn);
+    let raw = Connection::open(&path).expect("raw open");
+    raw.execute_batch(&format!(
+        "UPDATE routes SET load_balancing_ext = 'from_a_later_release' WHERE id = 'route-1';
+         UPDATE streams SET load_balancing_ext = 'from_a_later_release'
+             WHERE id = '{P2C_STREAM_ID}';"
+    ))
+    .expect("test setup: a later release wrote the rows");
+    assert_eq!(
+        store.list_routes().expect("the load holds")[0].load_balancing,
+        LoadBalancing::LeastConn
+    );
+    assert_eq!(
+        store.list_streams().expect("the load holds")[0].load_balancing,
+        LoadBalancing::LeastConn
+    );
+
+    raw.execute(
+        "UPDATE routes SET load_balancing = 'nonsense' WHERE id = 'route-1'",
+        [],
+    )
+    .expect("test setup: a damaged row");
+    assert!(matches!(
+        store.list_routes(),
+        Err(lorica_config::ConfigError::Corrupt(_))
+    ));
+}
+
+/// A transparent stream is invisible as such to a rolled-back 1.11.2
+/// node, whose reads never name the column and whose writes leave it as
+/// it was, so the roll-forward finds it transparent again; a stream that
+/// node creates is not.
+#[test]
+fn a_transparent_stream_keeps_its_flag_across_a_1_11_2_rollback() {
+    use lorica_config::models::LoadBalancing;
+
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    let store = store_on(&path, &LoadBalancing::RoundRobin);
+    let mut stream = store
+        .get_stream(P2C_STREAM_ID)
+        .expect("reads")
+        .expect("kept");
+    stream.transparent = true;
+    store.update_stream(&stream).expect("transparent on");
+    drop(store);
+
+    let raw = Connection::open(&path).expect("raw open");
+    assert_eq!(stored_algorithms(&raw).1, "round_robin");
+    raw.execute(
+        "UPDATE streams SET idle_timeout_s = 30 WHERE id = ?1",
+        rusqlite::params![P2C_STREAM_ID],
+    )
+    .expect("the 1.11.2 stream update runs");
+    let created_by_1_11_2 = "5a5a5a5a-0000-4000-8000-000000000112";
+    raw.execute(
+        "INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+             port_first, port_last, node_selector, created_at, updated_at)
+         VALUES (?1, 'smtp', '', 'tcp', 1, '0.0.0.0', 25, 25, '[]',
+             '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00')",
+        rusqlite::params![created_by_1_11_2],
+    )
+    .expect("a 1.11.2 insert, which never names the column, runs");
+    drop(raw);
+
+    let store = ConfigStore::open(&path, None).expect("the re-upgrade opens");
+    let kept = store
+        .get_stream(P2C_STREAM_ID)
+        .expect("reads")
+        .expect("kept");
+    assert!(kept.transparent);
+    assert_eq!(kept.idle_timeout_s, 30);
+    let new = store
+        .get_stream(created_by_1_11_2)
+        .expect("reads")
+        .expect("kept");
+    assert!(!new.transparent);
+    assert_eq!(new.load_balancing, LoadBalancing::RoundRobin);
+}

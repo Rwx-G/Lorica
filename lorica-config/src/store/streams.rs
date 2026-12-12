@@ -15,7 +15,7 @@ use std::str::FromStr;
 
 use rusqlite::{params, OptionalExtension};
 
-use super::row_helpers::parse_datetime;
+use super::row_helpers::{load_balancing_from_columns, load_balancing_to_columns, parse_datetime};
 use super::{serialize_field, serialize_optional_field, ConfigStore};
 use crate::error::{ConfigError, Result};
 use crate::models::*;
@@ -35,7 +35,7 @@ const STREAM_COLUMNS: &str = "id, name, group_name, protocol, enabled, listen_ad
      udp_source_datagram_rate, udp_source_byte_rate, udp_max_datagram_bytes, \
      tls_mode, match_rules, no_sni_acknowledged, clienthello_timeout_ms, tls_terminate, \
      upstream_tls, source_max_connections, max_pending_connections, source_allow_cidrs, \
-     source_deny_cidrs, geoip, source_open_rate, open_rate";
+     source_deny_cidrs, geoip, source_open_rate, open_rate, load_balancing_ext, transparent";
 
 /// The `udp_*` columns of one row (Story 12.5 D-l), in `STREAM_COLUMNS`
 /// order, every one NULL on a TCP row.
@@ -210,10 +210,16 @@ fn rate_to_column(rate: Option<u64>, column: &str) -> Result<Option<i64>> {
 }
 
 fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
+    let id: String = row.get(0)?;
     let protocol: String = row.get(3)?;
     let listen_address: String = row.get(5)?;
     let selector: String = row.get(8)?;
-    let load_balancing: String = row.get(11)?;
+    let load_balancing = load_balancing_from_columns(
+        &row.get::<_, String>(11)?,
+        row.get::<_, Option<String>>(49)?.as_deref(),
+        "stream load_balancing",
+        &id,
+    )?;
     let proxy_protocol_send: String = row.get(19)?;
     let protocol = StreamProtocol::from_str(&protocol)
         .map_err(|e| ConfigError::Corrupt(format!("stored stream protocol is invalid: {e}")))?;
@@ -233,7 +239,7 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
     )?;
     let tls_mode: String = row.get(36)?;
     Ok(Stream {
-        id: row.get(0)?,
+        id,
         name: row.get(1)?,
         group_name: row.get(2)?,
         protocol,
@@ -244,9 +250,7 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
         port_first: row.get(6)?,
         port_last: row.get(7)?,
         node_selector: json_list(&selector, "node_selector")?,
-        load_balancing: LoadBalancing::from_str(&load_balancing).map_err(|e| {
-            ConfigError::Corrupt(format!("stored stream load_balancing is invalid: {e}"))
-        })?,
+        load_balancing,
         connect_timeout_ms: row.get(12)?,
         idle_timeout_s: row.get(13)?,
         total_timeout_s: row.get(14)?,
@@ -263,6 +267,7 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
             "proxy_protocol_trusted_cidrs",
         )?,
         source_addresses: json_list(&row.get::<_, String>(22)?, "source_addresses")?,
+        transparent: row.get(50)?,
         allow_local_backend: row.get(23)?,
         upload_rate_bps: rate_from_column(row.get(24)?, "upload_rate_bps")?,
         download_rate_bps: rate_from_column(row.get(25)?, "download_rate_bps")?,
@@ -330,6 +335,8 @@ impl ConfigStore {
         let udp = udp_to_columns(stream.udp.as_ref());
         let tls = tls_to_columns(stream)?;
         let protection = protection_to_columns(stream)?;
+        let (load_balancing, load_balancing_ext) =
+            load_balancing_to_columns(&stream.load_balancing);
         self.conn
             .execute(
                 &format!(
@@ -337,7 +344,7 @@ impl ConfigStore {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
                      ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, \
                      ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, \
-                     ?43, ?44, ?45, ?46, ?47, ?48, ?49)"
+                     ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51)"
                 ),
                 params![
                     stream.id,
@@ -351,7 +358,7 @@ impl ConfigStore {
                     selector,
                     stream.created_at.to_rfc3339(),
                     stream.updated_at.to_rfc3339(),
-                    stream.load_balancing.as_str(),
+                    load_balancing,
                     stream.connect_timeout_ms,
                     stream.idle_timeout_s,
                     stream.total_timeout_s,
@@ -389,6 +396,8 @@ impl ConfigStore {
                     protection.geoip,
                     protection.source_open_rate,
                     protection.open_rate,
+                    load_balancing_ext,
+                    stream.transparent,
                 ],
             )
             .map_err(|e| name_taken(e, &stream.name))?;
@@ -447,6 +456,8 @@ impl ConfigStore {
         let udp = udp_to_columns(stream.udp.as_ref());
         let tls = tls_to_columns(stream)?;
         let protection = protection_to_columns(stream)?;
+        let (load_balancing, load_balancing_ext) =
+            load_balancing_to_columns(&stream.load_balancing);
         let changed = self
             .conn
             .execute(
@@ -467,7 +478,7 @@ impl ConfigStore {
                  tls_terminate = ?40, upstream_tls = ?41, source_max_connections = ?42, \
                  max_pending_connections = ?43, source_allow_cidrs = ?44, \
                  source_deny_cidrs = ?45, geoip = ?46, source_open_rate = ?47, \
-                 open_rate = ?48 WHERE id = ?1",
+                 open_rate = ?48, load_balancing_ext = ?49, transparent = ?50 WHERE id = ?1",
                 params![
                     stream.id,
                     stream.name,
@@ -479,7 +490,7 @@ impl ConfigStore {
                     stream.port_last,
                     selector,
                     stream.updated_at.to_rfc3339(),
-                    stream.load_balancing.as_str(),
+                    load_balancing,
                     stream.connect_timeout_ms,
                     stream.idle_timeout_s,
                     stream.total_timeout_s,
@@ -517,6 +528,8 @@ impl ConfigStore {
                     protection.geoip,
                     protection.source_open_rate,
                     protection.open_rate,
+                    load_balancing_ext,
+                    stream.transparent,
                 ],
             )
             .map_err(|e| name_taken(e, &stream.name))?;

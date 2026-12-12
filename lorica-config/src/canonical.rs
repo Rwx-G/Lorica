@@ -2656,14 +2656,16 @@ mod tests {
     /// why the Phase 2 fields cannot ride 3): `LoadBalancing` gained
     /// `p2c`, which a 1.11.x decoder refuses as an unknown variant.
     /// Stories 12.13 to 12.15 add their fields inside version 4 and
-    /// update this digest. Every 1.11.x blob is stamped 3 and refused by
+    /// update this digest: Story 12.13's `Stream.transparent` first, a
+    /// field a 1.11.x control plane's blob would leave at off on every
+    /// follower, which is why it rides 4 and not 3. Every 1.11.x blob is stamped 3 and refused by
     /// version before any field is read, so the serde-default tests
     /// named after a 1.11.1 blob or a blob shaped before a 1.11.0 story
     /// now pin only those defaults. Pinned by
     /// `a_blob_stamped_version_three_is_refused_by_version` and
     /// `every_1_12_0_shape_rides_format_version_four`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "e015d4af1d77ec5c1ba4440e0ab9eb6d9b7b00c612e230df81a0f8bad430eba6";
+        "1f2bd63fc370db223411d5fb45d83df3a335a6f7bb301f3da14f60d6b3355101";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3082,7 +3084,12 @@ mod tests {
         }
         for stream in &mut cfg.streams {
             stream.load_balancing = LoadBalancing::P2c;
+            stream.transparent = stream.protocol == crate::models::StreamProtocol::Tcp;
         }
+        assert!(
+            cfg.streams.iter().any(|s| s.transparent),
+            "the fixture carries a TCP stream"
+        );
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
@@ -3093,6 +3100,17 @@ mod tests {
         assert_eq!(peek["backends"][0]["health_check"]["kind"], "http");
         assert_eq!(peek["routes"][0]["load_balancing"], "p2c");
         assert_eq!(peek["streams"][0]["load_balancing"], "p2c");
+        let on_the_wire = peek["streams"]
+            .as_array()
+            .expect("test setup: streams is a list")
+            .iter()
+            .filter(|s| s["transparent"] == true)
+            .count();
+        assert_eq!(
+            on_the_wire,
+            cfg.streams.iter().filter(|s| s.transparent).count(),
+            "transparent is on the wire"
+        );
         let decoded = decode_canonical(&bytes).expect("a version-4 decoder accepts it");
         assert_eq!(decoded.streams, cfg.streams);
         assert!(decoded

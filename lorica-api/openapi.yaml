@@ -11334,6 +11334,7 @@ components:
         - proxy_protocol_accept
         - proxy_protocol_trusted_cidrs
         - source_addresses
+        - transparent
         - allow_local_backend
         - upload_rate_bps
         - download_rate_bps
@@ -11492,6 +11493,17 @@ components:
             `proxy_bind`, as a list); empty lets the kernel choose.
             Distinct unicast literals, neither unspecified nor
             IPv4-mapped.
+        transparent:
+          type: boolean
+          default: false
+          description: >-
+            Whether backend connections leave from the client's own
+            address (Story 12.13, nginx's `proxy_bind $remote_addr
+            transparent`): the address a PROXY header carried when
+            `proxy_protocol_accept` supplied one, else the peer's. TCP
+            only, and exclusive with `source_addresses`. A node whose
+            workers lack `CAP_NET_RAW` holds the stream failed with the
+            bind failure kind `transparent_capability`.
         allow_local_backend:
           type: boolean
           default: false

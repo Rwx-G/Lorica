@@ -2,7 +2,7 @@
 
 use rusqlite::{params, OptionalExtension};
 
-use super::row_helpers::row_to_route;
+use super::row_helpers::{load_balancing_to_columns, row_to_route};
 use super::{serialize_field, serialize_optional_field, ConfigStore};
 use crate::error::{ConfigError, Result};
 use crate::models::*;
@@ -233,6 +233,7 @@ impl ConfigStore {
         let managed_by_json = serialize_optional_field("managed_by", route.managed_by.as_ref())?;
         let compression_encodings_json =
             serialize_field("compression_encodings", &route.compression_encodings)?;
+        let (load_balancing, load_balancing_ext) = load_balancing_to_columns(&route.load_balancing);
 
         self.conn.execute(
             "INSERT INTO routes (id, hostname, path_prefix, certificate_id, load_balancing,
@@ -273,19 +274,20 @@ impl ConfigStore {
              node_selector, managed_by, waf_body_scan_max_bytes,
              case_insensitive_paths,
              compression_encodings, compression_gzip_level,
-             compression_brotli_level, compression_zstd_level)
+             compression_brotli_level, compression_zstd_level,
+             load_balancing_ext)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                      ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
                      ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
                      ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45,
                      ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62, ?63, ?64, ?65, ?66,
-                     ?67, ?68, ?69, ?70, ?71, ?72, ?73, ?74, ?75, ?76, ?77)",
+                     ?67, ?68, ?69, ?70, ?71, ?72, ?73, ?74, ?75, ?76, ?77, ?78)",
             params![
                 route.id,
                 route.hostname,
                 route.path_prefix,
                 route.certificate_id,
-                route.load_balancing.as_str(),
+                load_balancing,
                 route.waf_enabled,
                 route.waf_mode.as_str(),
                 route.enabled,
@@ -358,6 +360,7 @@ impl ConfigStore {
                 route.compression_gzip_level,
                 route.compression_brotli_level,
                 route.compression_zstd_level,
+                load_balancing_ext,
             ],
         )?;
         Ok(())
@@ -405,7 +408,8 @@ impl ConfigStore {
                  node_selector, managed_by, waf_body_scan_max_bytes,
                  case_insensitive_paths,
                  compression_encodings, compression_gzip_level,
-                 compression_brotli_level, compression_zstd_level
+                 compression_brotli_level, compression_zstd_level,
+                 load_balancing_ext
                  FROM routes WHERE id = ?1",
                 params![id],
                 |row| Ok(row_to_route(row)),
@@ -455,7 +459,8 @@ impl ConfigStore {
              node_selector, managed_by, waf_body_scan_max_bytes,
              case_insensitive_paths,
              compression_encodings, compression_gzip_level,
-             compression_brotli_level, compression_zstd_level
+             compression_brotli_level, compression_zstd_level,
+             load_balancing_ext
              FROM routes ORDER BY hostname, path_prefix",
         )?;
         let rows = stmt.query_map([], |row| Ok(row_to_route(row)))?;
@@ -526,6 +531,7 @@ impl ConfigStore {
         let managed_by_json = serialize_optional_field("managed_by", route.managed_by.as_ref())?;
         let compression_encodings_json =
             serialize_field("compression_encodings", &route.compression_encodings)?;
+        let (load_balancing, load_balancing_ext) = load_balancing_to_columns(&route.load_balancing);
 
         let changed = self.conn.execute(
             "UPDATE routes SET hostname=?2, path_prefix=?3, certificate_id=?4,
@@ -566,14 +572,15 @@ impl ConfigStore {
              waf_body_scan_max_bytes=?71,
              case_insensitive_paths=?72,
              compression_encodings=?73, compression_gzip_level=?74,
-             compression_brotli_level=?75, compression_zstd_level=?76
+             compression_brotli_level=?75, compression_zstd_level=?76,
+             load_balancing_ext=?77
              WHERE id=?1",
             params![
                 route.id,
                 route.hostname,
                 route.path_prefix,
                 route.certificate_id,
-                route.load_balancing.as_str(),
+                load_balancing,
                 route.waf_enabled,
                 route.waf_mode.as_str(),
                 route.enabled,
@@ -645,6 +652,7 @@ impl ConfigStore {
                 route.compression_gzip_level,
                 route.compression_brotli_level,
                 route.compression_zstd_level,
+                load_balancing_ext,
             ],
         )?;
         if changed == 0 {

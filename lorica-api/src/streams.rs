@@ -153,6 +153,8 @@ pub struct StreamResponse {
     /// Mirror of `Stream.source_addresses`, each in its canonical text
     /// form.
     pub source_addresses: Vec<IpAddr>,
+    /// Mirror of `Stream.transparent` (Story 12.13).
+    pub transparent: bool,
     /// Mirror of `Stream.allow_local_backend`.
     pub allow_local_backend: bool,
     /// Mirror of `Stream.upload_rate_bps`; `null` for no limit.
@@ -565,6 +567,7 @@ pub(crate) fn stream_to_response(stream: &Stream, links: StreamLinks) -> StreamR
         proxy_protocol_accept: stream.proxy_protocol_accept,
         proxy_protocol_trusted_cidrs: stream.proxy_protocol_trusted_cidrs.clone(),
         source_addresses: stream.source_addresses.clone(),
+        transparent: stream.transparent,
         allow_local_backend: stream.allow_local_backend,
         upload_rate_bps: stream.upload_rate_bps,
         download_rate_bps: stream.download_rate_bps,

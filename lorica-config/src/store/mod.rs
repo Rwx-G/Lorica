@@ -216,6 +216,8 @@ const MIGRATIONS: &[Migration] = &[
     (82, migrate_certificate_acme_contact),
     (83, migrate_certificate_renewals),
     (84, migrate_certificate_renewal_leaf),
+    (85, migrate_load_balancing_ext),
+    (86, migrate_stream_transparent),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -2016,6 +2018,29 @@ fn migrate_certificate_renewal_leaf(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// `load_balancing_ext` on `routes` and `streams` (Story 12.13): where
+/// an algorithm 1.11.x does not know is stored, so `load_balancing`
+/// holds only values a rolled-back 1.11.x parses
+/// (`row_helpers::load_balancing_to_columns`). Nullable, no default:
+/// NULL on every row written before it and on every row whose algorithm
+/// 1.11.x knows. A 1.11.x binary writes both tables with explicit column
+/// lists and never names it.
+fn migrate_load_balancing_ext(conn: &Connection) -> rusqlite::Result<()> {
+    for table in ["routes", "streams"] {
+        add_column_if_absent(conn, table, "load_balancing_ext", "TEXT")?;
+    }
+    Ok(())
+}
+
+/// `streams.transparent` (Story 12.13): whether backend connections leave
+/// from the client's address. Off on every existing row, which is what
+/// each of them did. A 1.11.x binary rolled back onto this database never
+/// names the column, so its own inserts take the default and a transparent
+/// stream serves from the node's own address there.
+fn migrate_stream_transparent(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(conn, "streams", "transparent", "INTEGER NOT NULL DEFAULT 0")
+}
+
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
 /// which the matchers no longer let cover one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3163,6 +3188,54 @@ mod migration_tests {
         );
     }
 
+    /// A route and a stream stored by 1.11.2, before migrations 85 and
+    /// 86, read back once they have run (twice) with the algorithm they
+    /// stored and the stream not transparent.
+    #[test]
+    fn rows_stored_before_migrations_85_and_86_keep_their_algorithm_and_are_not_transparent() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for (table, column) in [
+            ("routes", "load_balancing_ext"),
+            ("streams", "load_balancing_ext"),
+            ("streams", "transparent"),
+        ] {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 1.11.2 shape");
+        }
+        let id = crate::models::sample_stream_id("s-1");
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO routes (id, hostname, load_balancing, created_at, updated_at)
+                 VALUES ('r-1', 'app.example.com', 'least_conn', '2026-12-01T00:00:00Z',
+                     '2026-12-01T00:00:00Z');
+                 INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at,
+                     load_balancing)
+                 VALUES ('{id}', 'pg', '', 'tcp', 1, '0.0.0.0', 5432, 5432, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00', 'least_conn');"
+            ))
+            .expect("test setup: 1.11.2 rows");
+        for _ in 0..2 {
+            migrate_load_balancing_ext(&store.conn).expect("migration 85 runs");
+            migrate_stream_transparent(&store.conn).expect("migration 86 runs");
+        }
+        let route = store.get_route("r-1").expect("reads").expect("kept");
+        assert_eq!(
+            route.load_balancing,
+            crate::models::LoadBalancing::LeastConn
+        );
+        let mut expected =
+            crate::models::sample_stream("s-1", "pg", crate::models::StreamProtocol::Tcp, 5432);
+        expected.load_balancing = crate::models::LoadBalancing::LeastConn;
+        assert_eq!(
+            store.get_stream(&id).expect("reads").expect("kept"),
+            expected
+        );
+    }
+
     /// A stream and a link written with the 12.1 columns only read back,
     /// once migration 75 has run (twice), as `Stream::new` builds them:
     /// the column defaults are the model's.
@@ -3437,13 +3510,21 @@ mod migration_tests {
         out
     }
 
-    #[test]
-    fn migrations_after_1_10_6_are_additive() {
+    /// Migrate a fresh database to `last_released` (the last migration of
+    /// `release`), then to head, and hold that every later migration is
+    /// additive for a `release` binary rolled back onto the result: no
+    /// column it knows changed, no column added to one of its tables that
+    /// its inserts would fail on, no `UNIQUE` index or trigger its writes
+    /// could trip on. Returns every column at head.
+    fn assert_additive_after(
+        last_released: i64,
+        release: &str,
+    ) -> std::collections::BTreeMap<(String, String), ColumnShape> {
         let conn = Connection::open_in_memory().expect("raw connection");
         conn.execute_batch("PRAGMA foreign_keys=ON;")
             .expect("foreign keys");
         for &(version, migrate) in MIGRATIONS {
-            if version <= LAST_1_10_6_MIGRATION {
+            if version <= last_released {
                 migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
             }
         }
@@ -3453,7 +3534,7 @@ mod migration_tests {
         let old_constraints = unique_indexes_and_triggers(&conn);
 
         for &(version, migrate) in MIGRATIONS {
-            if version > LAST_1_10_6_MIGRATION {
+            if version > last_released {
                 migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
             }
         }
@@ -3463,7 +3544,7 @@ mod migration_tests {
             assert_eq!(
                 new_columns.get(key),
                 Some(shape),
-                "1.10.6 column {}.{} changed or disappeared",
+                "{release} column {}.{} changed or disappeared",
                 key.0,
                 key.1
             );
@@ -3472,25 +3553,52 @@ mod migration_tests {
             if old_tables.contains(table) && !old_columns.contains_key(key) {
                 assert!(
                     *notnull == 0 || default.is_some(),
-                    "{table}.{column} was added to a 1.10.6 table as NOT NULL without a \
-                     default; a 1.10.6 insert would fail on it"
+                    "{table}.{column} was added to a {release} table as NOT NULL without a \
+                     default; a {release} insert would fail on it"
                 );
             }
         }
         for added in unique_indexes_and_triggers(&conn).difference(&old_constraints) {
             assert!(
                 !old_tables.contains(&added.0),
-                "{} on 1.10.6 table {} is a UNIQUE index or a trigger a 1.10.6 write could \
-                 trip on",
+                "{} on {release} table {} is a UNIQUE index or a trigger a {release} write \
+                 could trip on",
                 added.1,
                 added.0
             );
         }
+        new_columns
+    }
+
+    #[test]
+    fn migrations_after_1_10_6_are_additive() {
+        let new_columns = assert_additive_after(LAST_1_10_6_MIGRATION, "1.10.6");
         // The guard saw the 1.11.0 additions, so it is not vacuous.
         assert!(
             new_columns.contains_key(&("backends".to_string(), "health_check_json".to_string()))
         );
         assert!(new_columns.contains_key(&("streams".to_string(), "port_first".to_string())));
+    }
+
+    /// The last migration 1.11.2 shipped, the release a 1.12.0 rollback
+    /// returns to.
+    const LAST_1_11_2_MIGRATION: i64 = 84;
+
+    #[test]
+    fn migrations_after_1_11_2_are_additive() {
+        let new_columns = assert_additive_after(LAST_1_11_2_MIGRATION, "1.11.2");
+        // The guard saw the 1.12.0 additions to 1.11.2's own tables, so
+        // it is not vacuous.
+        for (table, column) in [
+            ("routes", "load_balancing_ext"),
+            ("streams", "load_balancing_ext"),
+            ("streams", "transparent"),
+        ] {
+            assert!(
+                new_columns.contains_key(&(table.to_string(), column.to_string())),
+                "{table}.{column}"
+            );
+        }
     }
 
     // ---- Migration 53: unique cluster node names ----

@@ -195,6 +195,16 @@ pub struct Stream {
     /// literals. Both protocols.
     #[serde(default)]
     pub source_addresses: Vec<IpAddr>,
+    /// Whether backend connections leave from the client's own address
+    /// (`IP_TRANSPARENT`, nginx's `proxy_bind $remote_addr transparent`,
+    /// Story 12.13): the address a PROXY header carried when PROXY accept
+    /// supplied one, else the peer's. A PROXY `LOCAL` or `UNKNOWN` header
+    /// carries no client address, and that connection leaves from the
+    /// node's own. Excludes `source_addresses`. Needs `CAP_NET_RAW` in the
+    /// workers and policy routing configured outside Lorica: a node
+    /// without the capability holds the stream failed. TCP only.
+    #[serde(default)]
+    pub transparent: bool,
     /// Whether a backend on a local address (loopback, link-local,
     /// unspecified, `localhost`, or an address of the node) may be
     /// reached. Never settable from the automation or MCP surfaces. Both
@@ -1027,10 +1037,10 @@ pub struct TcpEngineField {
     pub on_udp: OnUdp,
 }
 
-/// Every TCP engine setting, Story 12.3's and the two caps Story 12.6
-/// added beside `max_connections`, in declaration order, with what a
-/// UDP stream may do with it (Story 12.3 D-q, Story 12.5 D-l, Story 12.6
-/// D-f). A setting gains or loses a UDP meaning by changing its
+/// Every TCP engine setting, Story 12.3's, the two caps Story 12.6
+/// added beside `max_connections` and Story 12.13's `transparent`, in
+/// declaration order, with what a UDP stream may do with it (Story 12.3
+/// D-q, Story 12.5 D-l, Story 12.6 D-f). A setting gains or loses a UDP meaning by changing its
 /// [`OnUdp`] here, not by adding a second rule somewhere else.
 pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
     TcpEngineField {
@@ -1114,6 +1124,14 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
         at_default: |s| s.source_addresses.is_empty(),
         reset: |s| s.source_addresses.clear(),
         on_udp: OnUdp::Applies,
+    },
+    TcpEngineField {
+        name: "transparent",
+        at_default: |s| !s.transparent,
+        reset: |s| s.transparent = false,
+        on_udp: OnUdp::KeepsDefault(
+            "a per-client source address breaks the source-port budget UDP sessions are sized on",
+        ),
     },
     TcpEngineField {
         name: "allow_local_backend",
@@ -1309,6 +1327,7 @@ impl Stream {
             proxy_protocol_accept: false,
             proxy_protocol_trusted_cidrs: Vec::new(),
             source_addresses: Vec::new(),
+            transparent: false,
             allow_local_backend: false,
             upload_rate_bps: None,
             download_rate_bps: None,
@@ -2243,9 +2262,17 @@ impl Stream {
 
     /// At most [`Stream::SOURCE_ADDRESSES_MAX`] distinct unicast
     /// literals, none unspecified (the kernel's choice is the empty
-    /// list) and none IPv4-mapped (give the IPv4 address itself).
+    /// list) and none IPv4-mapped (give the IPv4 address itself), and
+    /// none on a `transparent` stream, whose source is the client's.
     fn validate_source_addresses(&self) -> Result<(), String> {
         let name = self.name.as_str();
+        if self.transparent && !self.source_addresses.is_empty() {
+            return Err(format!(
+                "stream `{name}`: transparent and source_addresses are exclusive: a transparent \
+                 connection leaves from the client's address; empty source_addresses or turn \
+                 transparent off"
+            ));
+        }
         if self.source_addresses.len() > Self::SOURCE_ADDRESSES_MAX {
             return Err(format!(
                 "stream `{name}`: source_addresses holds at most {} addresses (got {})",
@@ -4118,20 +4145,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn transparent_is_tcp_only_and_excludes_source_addresses() {
+        let mut tcp = stream("t", "pg", StreamProtocol::Tcp, 5432);
+        tcp.transparent = true;
+        tcp.validate().expect("a transparent TCP stream");
+        // Behind a trusted load balancer the source is the PROXY-carried
+        // address, so the two settings go together.
+        tcp.proxy_protocol_accept = true;
+        tcp.proxy_protocol_trusted_cidrs = vec!["192.0.2.0/24".to_string()];
+        tcp.validate().expect("transparent behind PROXY accept");
+
+        tcp.source_addresses = vec!["192.0.2.50".parse().expect("test setup: address")];
+        let err = tcp
+            .validate()
+            .expect_err("transparent with source_addresses");
+        assert!(
+            err.contains("transparent") && err.contains("source_addresses"),
+            "{err}"
+        );
+        tcp.transparent = false;
+        tcp.validate().expect("source_addresses alone");
+
+        let mut udp = stream("u", "dns", StreamProtocol::Udp, 53);
+        udp.transparent = true;
+        let err = udp.validate().expect_err("transparent on UDP");
+        assert!(err.contains("transparent"), "{err}");
+
+        // An edit to UDP takes it off rather than being refused for it.
+        let mut switched = stream("t", "pg", StreamProtocol::Tcp, 5432);
+        switched.transparent = true;
+        switched.protocol = StreamProtocol::Udp;
+        switched.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::None);
+        assert!(!switched.transparent);
+    }
+
+    #[test]
     fn a_udp_stream_keeps_the_settings_without_a_udp_meaning_at_their_default() {
         let tcp = every_engine_setting_off_default(stream("s", "edge", StreamProtocol::Tcp, 5000));
         assert!(tcp.validate().is_ok(), "{:?}", tcp.validate());
-        // The fixture moves every entry of the table, so the loop below
-        // reaches each one.
+        // `transparent` excludes `source_addresses`, so the valid fixture
+        // leaves it off; the loop below moves one setting at a time and
+        // takes its moved value from here.
+        let mut every_moved = tcp.clone();
+        every_moved.transparent = true;
         for field in TCP_ENGINE_FIELDS {
             assert!(
-                !(field.at_default)(&tcp),
+                !(field.at_default)(&every_moved),
                 "{} is at its default",
                 field.name
             );
         }
 
-        let off_default = serde_json::to_value(&tcp).expect("serialize");
+        let off_default = serde_json::to_value(&every_moved).expect("serialize");
         let udp_default =
             serde_json::to_value(stream("s", "edge", StreamProtocol::Udp, 5000)).expect("ser");
         for field in TCP_ENGINE_FIELDS {
@@ -4259,6 +4324,7 @@ pub(crate) mod tests {
     fn every_engine_field_reset_puts_it_back_at_its_default() {
         for protocol in [StreamProtocol::Tcp, StreamProtocol::Udp] {
             let mut s = every_engine_setting_off_default(stream("s", "edge", protocol, 5000));
+            s.transparent = true;
             for field in TCP_ENGINE_FIELDS {
                 (field.reset)(&mut s);
                 assert!((field.at_default)(&s), "{protocol:?}: {}", field.name);
