@@ -126,18 +126,6 @@ l4u_wait_active() {
     echo "$n"
 }
 
-# The count under one end or refusal reason, polled for up to 15 s until
-# it reaches <at least>; prints the last count read.
-l4u_wait_reason() {
-    local i n=0
-    for i in $(seq 1 75); do
-        n=$(l4s_reason_count "$1" "$2")
-        [ "${n:-0}" -ge "$3" ] && break
-        sleep 0.2
-    done
-    echo "${n:-0}"
-}
-
 # `<status> <body on one line>` of one API call that may be refused.
 l4u_try() {
     l4s_client_script 'api_try "$@" | tr "\n" " "' "$@" | tr -d '\r'
@@ -229,7 +217,7 @@ scenario_12_14_iv2_range_check_port_closes_sessions() {
         || fail "the backend was not marked down within ${L4U_FLIP_LIMIT_S} s of its check port closing: ${down}"
     refused=$(l4s_probe_failures "$backend" connect_failed)
     [ "$refused" -ge "$L4U_FLIP_THRESHOLD" ] || fail "${refused} connect_failed probe failures for a check port answering ICMP"
-    closed=$(l4u_wait_reason "$id" backend_down 4)
+    closed=$(l4s_wait_reason "$id" backend_down 4)
     [ "$closed" -ge 4 ] || fail "${closed} session(s) ended backend_down, not the 4 held"
     left=$(l4u_wait_active "$id" 0)
     [ "$left" = 0 ] || fail "${left} session(s) still live after the backend went down"

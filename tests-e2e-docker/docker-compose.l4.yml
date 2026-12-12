@@ -302,6 +302,40 @@ services:
     networks:
       - l4
 
+  # ---- Story 12.15 backends ------------------------------------------
+
+  # The SSH server of the detection scenarios: the hot-upgrade profile's
+  # image (ssh-backend/), which generates its keys at start and leaves the
+  # client's private key in its own /shared, where the scenario reads it.
+  # No volume: that key never reaches the node's /shared.
+  ssh-backend:
+    build:
+      context: ./ssh-backend
+    image: lorica-e2e-l4/ssh-backend:${L4_IMAGE_TAG:-local}
+    profiles: ["streams"]
+    networks:
+      - l4
+
+  # A PostgreSQL 17 server with SSL on, so a client can open with an
+  # SSLRequest (12.15 IV3) or with PostgreSQL 17's direct SSL (IV4). The
+  # certificate is self-signed and generated when the container starts,
+  # never at build time; nothing verifies it (sslmode=require).
+  pg-ssl:
+    <<: *postgres
+    entrypoint:
+      - "sh"
+      - "-c"
+      - >-
+        mkdir -p /var/lib/postgresql/tls &&
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30
+        -subj /CN=pg.l4v.test -keyout /var/lib/postgresql/tls/server.key
+        -out /var/lib/postgresql/tls/server.crt 2>/dev/null &&
+        chown -R postgres:postgres /var/lib/postgresql/tls &&
+        chmod 0600 /var/lib/postgresql/tls/server.key &&
+        exec docker-entrypoint.sh postgres -c ssl=on
+        -c ssl_cert_file=/var/lib/postgresql/tls/server.crt
+        -c ssl_key_file=/var/lib/postgresql/tls/server.key
+
   # ---- Story 12.9 (Story 12.12 Lot I) --------------------------------
 
   # The log-sinks profiles' socat syslog collector on the runner image:

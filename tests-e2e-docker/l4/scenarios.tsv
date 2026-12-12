@@ -25,7 +25,7 @@ name	source	story	profiles	level	lot	state	matrix
 12.12-x-harness-self-test	12.12 Lot A	12.12	streams,streams-single	full	A	live	-
 12.1-iv1-targeted-stream-binds-on-one-node	12.1 IV1	12.1	cluster	full	L	live	Dynamic reconfiguration
 12.1-iv2-follower-https-port-refused	12.1 IV2	12.1	cluster	full	L	live	-
-12.1-ac3-rollback-cold-1.11.2	12.1 AC #3, 12.13 AC #4 and 12.14 AC #4	12.1	streams-single	full	L	live	-
+12.1-ac3-rollback-cold-1.11.2	12.1 AC #3, 12.13 AC #4, 12.14 AC #4 and 12.15 AC #5	12.1	streams-single	full	L	live	-
 12.1-ac3-rollback-hot-1.11.2	12.1 AC #3 and 12.13 AC #4	12.1	hot-upgrade	full	L	live	-
 12.2-iv1-bind-and-release-within-5s	12.2 IV1	12.2	streams,streams-single	full	B	live	TCP proxying;Dynamic reconfiguration
 12.2-iv2-port-in-use-fails-cleanly	12.2 IV2	12.2	streams,streams-single	full	B	live	-
@@ -89,3 +89,13 @@ name	source	story	profiles	level	lot	state	matrix
 12.14-iv2-range-check-port-closes-sessions	12.14 IV2	12.14	streams	full	12.14	live	-
 12.14-x-check-port-on-tcp-backend	12.14 AC #3 and I/O matrix (check port rows)	12.14	streams	full	12.14	live	-
 12.14-x-kind-and-portless-link-rules	12.14 I/O matrix (refusal rows)	12.14	streams,streams-single	full	12.14	live	-
+12.15-iv1-ssh-tls-pg-one-port	12.15 IV1 and AC #1	12.15	streams	full	12.15	live	-
+12.15-iv2-https-hairpin-and-ssh-on-443	12.15 IV2, AC #2 and AC #3 (the SSH backend behind a PROXY-reading relay: the stream's PROXY v2 reaches every backend)	12.15	streams	full	12.15	live	-
+12.15-iv3-pg-sslrequest-and-startup	12.15 IV3	12.15	streams	full	12.15	live	-
+12.15-iv4-pg17-direct-ssl-by-sni-alpn	12.15 IV4 (by host name: the tls matcher on its SNI and ALPN postgresql, not no_sni)	12.15	streams	full	12.15	live	-
+12.15-ac4-silent-client-to-smtp-banner	12.15 AC #4 and I/O matrix (silent client row)	12.15	streams	full	12.15	live	-
+12.15-x-detection-timeouts	12.15 I/O matrix (slow client, silent without a rule)	12.15	streams	full	12.15	live	-
+12.15-x-http-rdp-openvpn-as-bytes	12.15 I/O matrix (HTTP/1.x, HTTP/2, RDP, OpenVPN rows)	12.15	streams	full	12.15	live	-
+12.15-x-validation-refusals	12.15 I/O matrix (refusal rows, hairpin without v2, hairpin untrusted at bind)	12.15	streams,streams-single	full	12.15	live	-
+12.15-x-undecided-at-bound	not e2e: lorica-stream detect.rs bytes_still_undecided_at_the_bound_are_no_match (a hello the parser accepts always fits the bound, so no wire client reaches it)	12.15	-	not-e2e	-	-	-
+12.15-x-pending-cap-silent-clients	not e2e: lorica-stream tests/tcp_engine.rs silent_clients_of_a_detect_stream_never_pass_the_pending_cap (the 10,000-client cap path is 12.6 IV3)	12.15	-	not-e2e	-	-	-

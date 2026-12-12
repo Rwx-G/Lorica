@@ -3,7 +3,8 @@
 # rollback of AC #3 (D-h), in the `streams-single` profile, against the
 # released 1.11.2 since Story 12.13, whose rollback cases it carries (a
 # `p2c` route and stream, a transparent stream), as it carries Story
-# 12.14's (a UDP-checked and a port-checked backend). IV1 and IV2 run in the
+# 12.14's (a UDP-checked and a port-checked backend) and Story 12.15's (a
+# detect stream). IV1 and IV2 run in the
 # `cluster` profile's smoke, the hot rollback in the `hot-upgrade`
 # profile's. Sourced by l4/run-l4.sh; the shared `l4s_*` helpers are
 # l4/lib.sh's.
@@ -29,6 +30,9 @@ L4L_RANGE_FIRST=7903
 L4L_RANGE_LAST=7904
 L4L_UDP_PORT=7905
 L4L_CHECK_INTERVAL_S=5
+# Story 12.15: a detect stream whose `ssh` rule forwards to the client's
+# TCP echo.
+L4L_DETECT_PORT=7906
 
 l4l_baseline() {
     l4_compose --profile "$L4L_BASELINE_PROFILE" "$@"
@@ -94,6 +98,31 @@ l4l_udp_echo() {
     l4_client python3 -c "$L4L_UDP_ECHO" "$L4L_UDP_PORT" | tr -d '\r'
 }
 
+# An SSH version line through the detect stream's port: prints the echo
+# (the line itself), or `closed` / `no answer`.
+L4L_SSH_LINE='import socket, sys
+try:
+    s = socket.create_connection(("l4-node", int(sys.argv[1])), timeout=3)
+    s.sendall(b"SSH-2.0-l4l-rollback\r\n")
+    data = s.recv(64)
+    print(data.decode().strip() or "closed")
+except ConnectionResetError:
+    print("closed")
+except OSError as e:
+    print(f"no answer ({e.__class__.__name__})")
+'
+
+l4l_detect_echo() {
+    l4_client python3 -c "$L4L_SSH_LINE" "$L4L_DETECT_PORT" | tr -d '\r'
+}
+
+# `<tls_mode>|<match_rules>|<no_sni_acknowledged>|<clienthello_timeout_ms>|<tls_mode_ext>`
+# of a stream row: the 1.11 columns, then the one 1.11.x never reads.
+l4l_stored_detect() {
+    l4_compose exec -T -u lorica "$1" sqlite3 /var/lib/lorica/lorica.db \
+        "SELECT tls_mode || '|' || match_rules || '|' || no_sni_acknowledged || '|' || IFNULL(clienthello_timeout_ms, '') || '|' || IFNULL(tls_mode_ext, '') FROM streams WHERE id = '$2'" | tr -d '\r'
+}
+
 # Every stream port of Story 12.14's cases, echoed: `<range first>
 # <range last> <udp>` echoes, `rollback` each when all three serve.
 l4l_checked_echoes() {
@@ -118,9 +147,9 @@ l4l_stored_check() {
 }
 
 # Delete the backends of Story 12.14's cases by name, so their checks do
-# not run on under the profile's later scenarios.
+# not run on under the profile's later scenarios, and Story 12.15's.
 L4L_DELETE_CHECKED_SCRIPT='
-api GET /api/v1/backends | jq -r ".data.backends[] | select(.name == \"l4l-udp-check\" or .name == \"l4l-port-check\") | .id" |
+api GET /api/v1/backends | jq -r ".data.backends[] | select(.name == \"l4l-udp-check\" or .name == \"l4l-port-check\" or .name == \"l4l-detect-echo\") | .id" |
 while read -r b; do
     api DELETE "/api/v1/backends/$b" >/dev/null || true
 done
@@ -200,13 +229,27 @@ l4l_wait_api() {
 # probe for either over the threshold's intervals, and serves both
 # streams through them; back on this tree both checks read as before,
 # on, and both backends are healthy and serve again.
+#
+# Story 12.15's case rides it too: a detect stream with an `ssh` rule to
+# the client's echo, through a backend of its own (a backend linked to
+# it cannot be saved under 1.11.2, nor can a stream sharing it, see
+# below), stored with its 1.11 columns at 1.11-legal values
+# (`none`, `[]`, 0, no timeout) and `detect` in `tls_mode_ext`. 1.11.2
+# lists every stream, reads it as mode `none`, binds it and ends its
+# connections `no_healthy_backend` (its links ask for a rule the stream
+# no longer has), and refuses 422 a save of it and an edit of its backend
+# (its links name a rule a mode-none stream may not carry,
+# RuleOnNonTlsStream); back on this tree it reads as before, binds and
+# routes the SSH line to the echo again.
 scenario_12_1_ac3_rollback_cold_1_11_2() {
     local client_ip http echo stream p2c transparent hc_http hc_se schema_new version schema_old \
         status_old route_lb_old p2c_lb_old echo_old echo_p2c_old echo_tr_old listed path_old \
         schema_back hc_http_back hc_se_back route_lb_back bound echo_back echo_p2c_back failed_back \
         stream_before p2c_before tr_before stream_after p2c_after tr_after route id \
         udp_checked port_checked range udp_stream udp_check port_check stored_udp stored_port stored_se \
-        echoes checks_old health_old failures_old echoes_old checks_back health_back echoes_back port
+        echoes checks_old health_old failures_old echoes_old checks_back health_back echoes_back port \
+        detect stored_detect detect_line detect_before streams_old detect_mode_old detect_line_old \
+        detect_nhb_old detect_save_old detect_after detect_line_back detect_echo detect_backend_old
     trap l4l_restore EXIT
     l4s_cleanup_streams l4l-
     l4s_client_script "$L4L_DELETE_CHECKED_SCRIPT" >/dev/null 2>&1 || true
@@ -240,6 +283,17 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
     # per-source cap the listen-address rule asks of a wildcard.
     udp_stream=$(l4s_create_stream "{\"name\":\"l4l-udp-stream\",\"protocol\":\"udp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4L_UDP_PORT},\"backend_ids\":[\"${udp_checked}\"],\"udp\":{\"source_session_cap\":16}}") \
         || fail "UDP stream create refused: ${udp_stream}"
+    detect_echo=$(l4s_create_backend "{\"name\":\"l4l-detect-echo\",\"address\":\"${client_ip}:${L4S_TCP_ECHO_PORT}\",\"health_check_enabled\":false}") \
+        || fail "the detect stream's backend was refused: ${detect_echo}"
+    detect=$(l4s_create_stream "{\"name\":\"l4l-detect-stream\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4L_DETECT_PORT},\"tls_mode\":\"detect\",\"match_rules\":[{\"name\":\"ssh\",\"matcher\":{\"kind\":\"ssh\"},\"backend_ids\":[\"${detect_echo}\"]}]}") \
+        || fail "detect stream create refused: ${detect}"
+    l4s_wait_bind "$detect" bound 5 >/dev/null || fail "the detect stream did not bind under this tree"
+    detect_line=$(l4l_detect_echo)
+    [ "$detect_line" = SSH-2.0-l4l-rollback ] || fail "the detect stream did not route the SSH line to the echo under this tree: ${detect_line}"
+    stored_detect=$(l4l_stored_detect "$L4_NODE" "$detect")
+    [ "$stored_detect" = "none|[]|0||detect" ] \
+        || fail "the detect stream is stored as ${stored_detect} (tls_mode|match_rules|no_sni_acknowledged|clienthello_timeout_ms|tls_mode_ext), not none|[]|0||detect"
+    detect_before=$(l4l_stream "$detect")
     l4s_wait_bind "$range" bound 5 >/dev/null || fail "the range stream did not bind under this tree"
     l4s_wait_bind "$udp_stream" bound 5 >/dev/null || fail "the UDP stream did not bind under this tree"
     l4s_wait_health "$udp_checked" healthy 30 >/dev/null || fail "the UDP-checked backend never read healthy under this tree"
@@ -299,9 +353,19 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
     path_old=$(l4_api GET "/api/v1/backends/${echo}" | l4_client jq -c .data.health_check_path | tr -d '\r')
     checks_old="$(l4_api GET "/api/v1/backends/${udp_checked}" | l4_client jq -c .data.health_check_enabled | tr -d '\r') $(l4_api GET "/api/v1/backends/${port_checked}" | l4_client jq -c .data.health_check_enabled | tr -d '\r')"
     [ "$checks_old" = "false false" ] || fail "${version} reads the UDP-checked and port-checked backends' checks as ${checks_old}, not both off"
-    for id in "$range" "$udp_stream"; do
+    for id in "$range" "$udp_stream" "$detect"; do
         bound=$(l4s_wait_bind "$id" bound 10) || fail "${version} did not bind stream ${id}: ${bound}"
     done
+    streams_old=$(l4_api GET /api/v1/streams | l4_client jq -r \
+        --arg a "$stream" --arg b "$p2c" --arg c "$transparent" --arg d "$range" --arg e "$udp_stream" --arg f "$detect" \
+        '[.data.streams[] | select(.id == $a or .id == $b or .id == $c or .id == $d or .id == $e or .id == $f)] | length' | tr -d '\r')
+    [ "$streams_old" = 6 ] || fail "${version} lists ${streams_old} of the six streams"
+    detect_mode_old=$(l4l_stream_field "$detect" tls_mode)
+    [ "$detect_mode_old" = '"none"' ] || fail "${version} reads the detect stream's tls_mode as ${detect_mode_old}, not none"
+    detect_line_old=$(l4l_detect_echo)
+    case "$detect_line_old" in SSH-*) fail "${version} forwarded the detect stream's SSH line: ${detect_line_old}" ;; esac
+    detect_nhb_old=$(l4s_wait_reason "$detect" no_healthy_backend 1)
+    [ "$detect_nhb_old" -ge 1 ] || fail "${version} ended no detect-stream connection no_healthy_backend (client read '${detect_line_old}')"
     # Past the threshold's probes at the checks' interval: a probe 1.11.2
     # ran would have failed (a UDP service, a portless address) and taken
     # the backend out of the pool by now.
@@ -319,6 +383,13 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
     route=$(l4l_route_id)
     l4_api PUT "/api/v1/routes/${route}" '{"load_balancing":"round_robin"}' >/dev/null || fail "${version} refused the route edit"
     l4_api PUT "/api/v1/streams/${p2c}" '{"name":"l4l-p2c-stream"}' >/dev/null || fail "${version} refused saving the p2c stream"
+    # A save of the detect stream, and an edit of its backend: its links
+    # name a rule a mode-none stream may not carry (RuleOnNonTlsStream),
+    # so 1.11.2 refuses both, naming the stream.
+    detect_save_old=$(l4s_client_script 'api_try PUT "/api/v1/streams/$1" "{\"name\":\"l4l-detect-stream\"}" | tr "\n" " "' "$detect" | tr -d '\r')
+    case "$detect_save_old" in 422\ *l4l-detect-stream*) ;; *) fail "${version} did not refuse 422 a save of the detect stream: ${detect_save_old}" ;; esac
+    detect_backend_old=$(l4s_client_script 'api_try PUT "/api/v1/backends/$1" "{\"name\":\"l4l-detect-echo\"}" | tr "\n" " "' "$detect_echo" | tr -d '\r')
+    case "$detect_backend_old" in 422\ *l4l-detect-stream*) ;; *) fail "${version} did not refuse 422 an edit of the detect stream's backend: ${detect_backend_old}" ;; esac
 
     # This tree again.
     l4l_baseline stop "$L4L_BASELINE" >/dev/null 2>&1
@@ -349,6 +420,12 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
     done
     echoes_back=$(l4l_checked_echoes)
     [ "$echoes_back" = "rollback rollback rollback" ] || fail "the range and UDP streams did not echo again under this tree: ${echoes_back}"
+    detect_after=$(l4l_stream "$detect")
+    [ "$detect_after" = "$detect_before" ] || fail "the detect stream changed across the rollback: ${detect_before} then ${detect_after}"
+    [ "$(l4l_stored_detect "$L4_NODE" "$detect")" = "$stored_detect" ] || fail "the detect stream's stored columns moved across the rollback"
+    l4s_wait_bind "$detect" bound 10 >/dev/null || fail "the detect stream did not bind again under this tree"
+    detect_line_back=$(l4l_detect_echo)
+    [ "$detect_line_back" = SSH-2.0-l4l-rollback ] || fail "the detect stream did not route the SSH line again under this tree: ${detect_line_back}"
     [ "$(l4l_wait_route)" = 200 ] || fail "the route did not answer again under this tree"
 
     [ "$schema_back" = "$schema_new" ] || fail "schema_migrations moved across the round trip: ${schema_new} then ${schema_back}"
@@ -362,5 +439,5 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
     case "$failed_back" in *'"kind":"transparent_capability"'*) ;; *) fail "the transparent stream failed with another kind: ${failed_back}" ;; esac
     [ "$echo_back" = rollback ] && [ "$echo_p2c_back" = rollback ] \
         || fail "the streams bound again but did not echo: plain '${echo_back}', p2c '${echo_p2c_back}'"
-    pass "schema_migrations ${schema_new} (count, max) unchanged by ${version}, which served the p2c route (200) as ${route_lb_old}, bound and echoed the plain, p2c (read as ${p2c_lb_old}) and transparent streams, and listed both backends (send/expect one with health_check_path ${path_old}); path set to /x, route moved to round_robin and p2c stream saved there; back on this tree: http check ${hc_http_back}, send/expect check unchanged, route round_robin, the three streams unchanged, plain and p2c bound and echoing, transparent failed with transparent_capability again; 12.14: UDP-checked and port-checked backends stored ${stored_udp} and ${stored_port} (enabled|ext|port, send/expect ${stored_se}), read by ${version} with checks ${checks_old}, health ${health_old}, failed probes ${failures_old}, range and UDP streams echoing (${echoes_old}); back: checks ${checks_back}, health ${health_back}, streams echoing"
+    pass "schema_migrations ${schema_new} (count, max) unchanged by ${version}, which served the p2c route (200) as ${route_lb_old}, bound and echoed the plain, p2c (read as ${p2c_lb_old}) and transparent streams, and listed both backends (send/expect one with health_check_path ${path_old}); path set to /x, route moved to round_robin and p2c stream saved there; back on this tree: http check ${hc_http_back}, send/expect check unchanged, route round_robin, the three streams unchanged, plain and p2c bound and echoing, transparent failed with transparent_capability again; 12.14: UDP-checked and port-checked backends stored ${stored_udp} and ${stored_port} (enabled|ext|port, send/expect ${stored_se}), read by ${version} with checks ${checks_old}, health ${health_old}, failed probes ${failures_old}, range and UDP streams echoing (${echoes_old}); back: checks ${checks_back}, health ${health_back}, streams echoing; 12.15: detect stream stored ${stored_detect} (tls_mode|match_rules|no_sni_ack|timeout|tls_mode_ext), ${version} listed all ${streams_old} streams, read it as tls_mode ${detect_mode_old}, bound it, client read '${detect_line_old}' and ${detect_nhb_old} no_healthy_backend, refused its save (${detect_save_old:0:160}) and its backend's edit (${detect_backend_old:0:4}); back: unchanged, bound, SSH line routed (${detect_line_back})"
 }

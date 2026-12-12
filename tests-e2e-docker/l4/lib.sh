@@ -535,6 +535,18 @@ l4s_wait_reason_count() {
     echo "${count:-0}"
 }
 
+# The same, polled for up to 15 s: a worker's counters reach the API
+# with the supervisor's 5 s heartbeat.
+l4s_wait_reason() {
+    local i n=0
+    for i in $(seq 1 75); do
+        n=$(l4s_reason_count "$1" "$2")
+        [ "${n:-0}" -ge "$3" ] && break
+        sleep 0.2
+    done
+    echo "${n:-0}"
+}
+
 # Poll a backend's health_status until it reads <status>, within
 # <seconds>; prints the elapsed milliseconds.
 L4S_WAIT_HEALTH_SCRIPT='
