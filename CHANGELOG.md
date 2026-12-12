@@ -11,6 +11,18 @@ Author: Rwx-G
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+### Security
+
+## [1.11.2] - 2026-12-12
+
+### Added
+
 - **The IP blocklist survives a restart or a hot upgrade.** The node saves the list it enforces in its data directory (`ip-blocklist.saved`, mode 0600, holding a digest of the source rather than its URL) and enforces it again from the start, until the first fetch replaces it, where it enforced an empty list until then, a whole interval when the source was down. It is reused only for the same source and trusted networks, and the status shows its age.
 - **Outbound HTTP requests carry `User-Agent: Lorica/<major>.<minor>`** (for example `Lorica/1.11`; issue #74 follow-up), so a proxy can identify and audit them: the blocklist and GeoIP downloads, notifications, AD CS, OCSP, OIDC key sets, DNS-01 provider APIs, load tests, probes, OTLP over HTTP, backend HTTP health checks and ACME. The patch number is left out, per RFC 9110 §10.1.5: Lorica's security fixes ship in patch releases, so it would tell a third-party feed which advisories a node lacks. ACME requests send `Lorica/<major>.<minor> instant-acme/<version>`, naming the ACME library as RFC 8555 asks, so a rule matching `Lorica/` still matches; the MCP bridge sends `lorica-mcp/<major>.<minor>` to the automation listener. OTLP over gRPC keeps tonic's value; forward-auth and mirrored requests keep the client's own.
 - **The IP blocklist's source and refresh interval are settings** (issue #74). `ip_blocklist_source_url` (empty means the built-in Data-Shield feed) and `ip_blocklist_refresh_interval_s` (six hours by default, bounded) are edited by a super admin on the Security page, replicate with `ip_blocklist_enabled` so every node behind one load balancer blocks the same addresses, and apply on the next reload without a restart; a new source is fetched at once. The source must be `http` or `https`, name a host and carry no credentials. It is fetched without following redirects, within the existing 30 s timeout and a 16 MiB cap (the body was read whole before), and nothing it returns is ever shown: the status, the toggle and the reload's 502 report the configured source, the interval and the class of the last failed fetch. A failed fetch keeps the previous list. Neither setting is writable by an automation token or the MCP tools. The refresh task no longer fetches the list a second time at startup.
