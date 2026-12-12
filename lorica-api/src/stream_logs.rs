@@ -180,7 +180,7 @@ fn client_certificate_word(outcome: ClientCertificateOutcome) -> &'static str {
 fn alpn_of(tls: &TlsRecord) -> String {
     let protocol = match tls.mode {
         StreamTlsMode::Terminate => tls.negotiated_alpn.as_deref(),
-        StreamTlsMode::Passthrough | StreamTlsMode::None => {
+        StreamTlsMode::Passthrough | StreamTlsMode::Detect | StreamTlsMode::None => {
             tls.offered_alpn.first().map(Vec::as_slice)
         }
     };

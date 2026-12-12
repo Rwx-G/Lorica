@@ -219,6 +219,7 @@ const MIGRATIONS: &[Migration] = &[
     (85, migrate_load_balancing_ext),
     (86, migrate_stream_transparent),
     (87, migrate_backend_health_check_port),
+    (88, migrate_stream_detect),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -2056,6 +2057,33 @@ fn migrate_backend_health_check_port(conn: &Connection) -> rusqlite::Result<()> 
     add_column_if_absent(conn, "backends", "health_check_enabled_ext", "INTEGER")
 }
 
+/// The `streams` columns migration 88 adds, with their DDL. Frozen here
+/// on purpose, as migration 77's are.
+const STREAM_DETECT_COLUMNS: [(&str, &str); 5] = [
+    ("tls_mode_ext", "TEXT"),
+    ("match_rules_ext", "TEXT"),
+    ("no_sni_acknowledged_ext", "INTEGER"),
+    ("clienthello_timeout_ms_ext", "INTEGER"),
+    ("silent_client_acknowledged_ext", "INTEGER"),
+];
+
+/// Where a detect stream (Story 12.15) keeps its detection state, so its
+/// 1.11-read columns hold only values a rolled-back 1.11.x binary parses
+/// and accepts (`streams::tls_to_columns`). 1.11.x fails its whole
+/// stream list on a `tls_mode` or a matcher kind it does not know, so a
+/// detect stream stores `tls_mode 'none'`, `match_rules '[]'`, no
+/// acknowledgement and no read deadline there, and its mode, rules,
+/// acknowledgements and deadline here. All nullable, no default: NULL on
+/// every row written before them and on every stream that is not a
+/// detect one. A 1.11.x binary writes the table with explicit column
+/// lists and names none of them.
+fn migrate_stream_detect(conn: &Connection) -> rusqlite::Result<()> {
+    for (column, ddl) in STREAM_DETECT_COLUMNS {
+        add_column_if_absent(conn, "streams", column, ddl)?;
+    }
+    Ok(())
+}
+
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
 /// which the matchers no longer let cover one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3283,6 +3311,63 @@ mod migration_tests {
         }
     }
 
+    /// TLS streams stored by 1.11.2, before migration 88, read back once
+    /// it has run (twice) with the mode, rules and settings they stored.
+    #[test]
+    fn streams_stored_before_migration_88_keep_their_tls_mode() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for (column, _) in STREAM_DETECT_COLUMNS {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE streams DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 1.11.2 shape");
+        }
+        let tls = crate::models::sample_tls_stream("s-tls", "tls", 443);
+        let mut passthrough = tls.clone();
+        passthrough.id = crate::models::sample_stream_id("s-pass");
+        passthrough.name = "pass".to_string();
+        passthrough.port_first = 8443;
+        passthrough.port_last = 8443;
+        passthrough.tls_mode = crate::models::StreamTlsMode::Passthrough;
+        passthrough.tls_terminate = None;
+        passthrough.upstream_tls = None;
+        for s in [&tls, &passthrough] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO streams (id, name, group_name, protocol, enabled, \
+                     listen_address, port_first, port_last, node_selector, created_at, \
+                     updated_at, tls_mode, match_rules, no_sni_acknowledged, \
+                     clienthello_timeout_ms, tls_terminate, upstream_tls) \
+                     VALUES (?1, ?2, '', 'tcp', 1, '0.0.0.0', ?3, ?3, '[]', ?4, ?4, ?5, ?6, ?7, \
+                     ?8, ?9, ?10)",
+                    params![
+                        s.id,
+                        s.name,
+                        s.port_first,
+                        s.created_at.to_rfc3339(),
+                        s.tls_mode.as_str(),
+                        serde_json::to_string(&s.match_rules).expect("test setup: rules"),
+                        s.no_sni_acknowledged,
+                        s.clienthello_timeout_ms,
+                        s.tls_terminate
+                            .as_ref()
+                            .map(|t| serde_json::to_string(t).expect("test setup: terminate")),
+                        s.upstream_tls
+                            .as_ref()
+                            .map(|u| serde_json::to_string(u).expect("test setup: upstream")),
+                    ],
+                )
+                .expect("test setup: a 1.11.2 row");
+        }
+        for _ in 0..2 {
+            migrate_stream_detect(&store.conn).expect("migration 88 runs");
+        }
+        for s in [tls, passthrough] {
+            assert_eq!(store.get_stream(&s.id).expect("reads").expect("kept"), s);
+        }
+    }
+
     /// The two stored columns of `id`: `health_check_enabled` as a
     /// 1.11.x binary reads it, and `health_check_enabled_ext`.
     fn stored_check_flags(store: &ConfigStore, id: &str) -> (bool, Option<i64>) {
@@ -3817,7 +3902,10 @@ mod migration_tests {
             ("streams", "transparent"),
             ("backends", "health_check_port"),
             ("backends", "health_check_enabled_ext"),
-        ] {
+        ]
+        .into_iter()
+        .chain(STREAM_DETECT_COLUMNS.map(|(column, _)| ("streams", column)))
+        {
             assert!(
                 new_columns.contains_key(&(table.to_string(), column.to_string())),
                 "{table}.{column}"

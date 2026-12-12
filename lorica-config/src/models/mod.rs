@@ -134,8 +134,6 @@ pub use sla::{
     SlaBucket, SlaConfig, SlaSummary, StreamSlaBucket, StreamSlaConfig, StreamSlaSummary,
 };
 #[cfg(test)]
-pub(crate) use stream::sample_tls_stream;
-#[cfg(test)]
 pub(crate) use stream::tests::{
     backend as sample_stream_backend,
     every_engine_setting_off_default as sample_stream_off_default, stream as sample_stream,
@@ -146,8 +144,10 @@ pub use stream::{
     check_range_close_backends, is_canonical_stream_id, is_unexposed_udp_listen_address,
     udp_exposure_check, AttachmentConflict, AttachmentRule, AttachmentSnapshot, DatagramDropReason,
     NodeRole, OnUdp, Stream, StreamBackend, StreamEndKind, StreamEndReason, StreamMatchRule,
-    StreamMatcher, StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode,
-    StreamTlsTerminate, StreamUpstreamTls, TcpEngineField, UdpSettings, UpgradePolicy,
-    UpstreamServerName, STREAM_ID_LEN, STREAM_NAME_MAX_LEN, STREAM_PORT_RANGE_MAX,
+    StreamMatcher, StreamMatcherKind, StreamProtocol, StreamProxyProtocol, StreamRefusal,
+    StreamTlsMode, StreamTlsTerminate, StreamUpstreamTls, TcpEngineField, UdpSettings,
+    UpgradePolicy, UpstreamServerName, STREAM_ID_LEN, STREAM_NAME_MAX_LEN, STREAM_PORT_RANGE_MAX,
     TCP_ENGINE_FIELDS, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
 };
+#[cfg(test)]
+pub(crate) use stream::{sample_detect_rule, sample_detect_stream, sample_tls_stream};

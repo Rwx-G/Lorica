@@ -235,6 +235,7 @@ const AUTOMATION_READ_FIELD_NAMES: &[&str] = &[
     "server_names",
     "session_generation",
     "severity",
+    "silent_client_acknowledged",
     "skip_verify",
     "sla_pct",
     "slowloris_threshold_ms",

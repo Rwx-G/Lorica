@@ -35,7 +35,9 @@ const STREAM_COLUMNS: &str = "id, name, group_name, protocol, enabled, listen_ad
      udp_source_datagram_rate, udp_source_byte_rate, udp_max_datagram_bytes, \
      tls_mode, match_rules, no_sni_acknowledged, clienthello_timeout_ms, tls_terminate, \
      upstream_tls, source_max_connections, max_pending_connections, source_allow_cidrs, \
-     source_deny_cidrs, geoip, source_open_rate, open_rate, load_balancing_ext, transparent";
+     source_deny_cidrs, geoip, source_open_rate, open_rate, load_balancing_ext, transparent, \
+     tls_mode_ext, match_rules_ext, no_sni_acknowledged_ext, clienthello_timeout_ms_ext, \
+     silent_client_acknowledged_ext";
 
 /// The `udp_*` columns of one row (Story 12.5 D-l), in `STREAM_COLUMNS`
 /// order, every one NULL on a TCP row.
@@ -135,7 +137,7 @@ fn json_object<T: serde::de::DeserializeOwned>(
 }
 
 /// The TLS columns of a stream (Story 12.4, D-k), in `STREAM_COLUMNS`
-/// order.
+/// order, and the detection columns of Story 12.15 (migration 88).
 struct TlsColumns {
     tls_mode: &'static str,
     match_rules: String,
@@ -143,17 +145,139 @@ struct TlsColumns {
     clienthello_timeout_ms: Option<u32>,
     tls_terminate: Option<String>,
     upstream_tls: Option<String>,
+    detect: DetectColumns,
 }
 
+/// The migration-88 columns of a stream, every one NULL unless the
+/// stream is a detect one.
+#[derive(Debug, Default)]
+struct DetectColumns {
+    tls_mode_ext: Option<String>,
+    match_rules_ext: Option<String>,
+    no_sni_acknowledged_ext: Option<bool>,
+    clienthello_timeout_ms_ext: Option<u32>,
+    silent_client_acknowledged_ext: Option<bool>,
+}
+
+/// The TLS and detection columns `stream` is written to (Story 12.15).
+///
+/// A 1.11.x binary reads `tls_mode` with `StreamTlsMode::from_str` and
+/// `match_rules` as a list of the two matcher kinds it knows, and takes
+/// anything else as `ConfigError::Corrupt`, which fails its whole stream
+/// list: one detect row would keep a rolled-back node from binding any
+/// stream. So a detect stream stores, in the columns 1.11.x reads, the
+/// values of a stream that reads nothing (`none`, no rule, no
+/// acknowledgement, no deadline), which 1.11.x also accepts on a write,
+/// and its detection state in the migration-88 columns. Its links still
+/// name its rules, so on 1.11.x it binds, finds no link serving the rule
+/// it asks for, and ends each connection `no_healthy_backend`; a 1.11.x
+/// write touching it or its links is refused there as a rule link on a
+/// stream that reads no ClientHello (`RuleOnNonTlsStream`). Every
+/// other mode is stored exactly as 1.11.2 stores it. No wildcard arm: a
+/// new mode decides here what a 1.11.x binary reads of it.
 fn tls_to_columns(stream: &Stream) -> Result<TlsColumns> {
-    Ok(TlsColumns {
-        tls_mode: stream.tls_mode.as_str(),
-        match_rules: serialize_field("match_rules", &stream.match_rules)?,
-        no_sni_acknowledged: stream.no_sni_acknowledged,
-        clienthello_timeout_ms: stream.clienthello_timeout_ms,
-        tls_terminate: serialize_optional_field("tls_terminate", stream.tls_terminate.as_ref())?,
-        upstream_tls: serialize_optional_field("upstream_tls", stream.upstream_tls.as_ref())?,
+    let tls_terminate = serialize_optional_field("tls_terminate", stream.tls_terminate.as_ref())?;
+    let upstream_tls = serialize_optional_field("upstream_tls", stream.upstream_tls.as_ref())?;
+    let rules = serialize_field("match_rules", &stream.match_rules)?;
+    Ok(match stream.tls_mode {
+        StreamTlsMode::None | StreamTlsMode::Passthrough | StreamTlsMode::Terminate => TlsColumns {
+            tls_mode: stream.tls_mode.as_str(),
+            match_rules: rules,
+            no_sni_acknowledged: stream.no_sni_acknowledged,
+            clienthello_timeout_ms: stream.clienthello_timeout_ms,
+            tls_terminate,
+            upstream_tls,
+            detect: DetectColumns::default(),
+        },
+        StreamTlsMode::Detect => TlsColumns {
+            tls_mode: StreamTlsMode::None.as_str(),
+            match_rules: serialize_field("match_rules", &Vec::<StreamMatchRule>::new())?,
+            no_sni_acknowledged: false,
+            clienthello_timeout_ms: None,
+            tls_terminate,
+            upstream_tls,
+            detect: DetectColumns {
+                tls_mode_ext: Some(stream.tls_mode.as_str().to_string()),
+                match_rules_ext: Some(rules),
+                no_sni_acknowledged_ext: Some(stream.no_sni_acknowledged),
+                clienthello_timeout_ms_ext: stream.clienthello_timeout_ms,
+                silent_client_acknowledged_ext: Some(stream.silent_client_acknowledged),
+            },
+        },
     })
+}
+
+/// What a stream reads before choosing, as [`tls_from_columns`] reads it
+/// back.
+struct ReadMode {
+    tls_mode: StreamTlsMode,
+    match_rules: Vec<StreamMatchRule>,
+    no_sni_acknowledged: bool,
+    silent_client_acknowledged: bool,
+    clienthello_timeout_ms: Option<u32>,
+}
+
+/// The mode, rules, acknowledgements and read deadline a row stores,
+/// read back from the columns [`tls_to_columns`] writes.
+///
+/// The migration-88 columns are honoured only while `tls_mode` still
+/// holds `none`, the value the writer pairs them with, and only when
+/// they name a mode stored there whose rules this binary decodes. A
+/// 1.11.x binary rolled back onto this database edits the 1.11 columns
+/// and never names the new ones, so a stream it switched to `passthrough`
+/// or `terminate` carries stale detection columns beside a different
+/// mode: that edit is what the row now means, and it survives the
+/// roll-forward. One edit cannot be told apart, because it leaves the row
+/// as it found it: a 1.11.x switch to another mode and back to `none`
+/// reads back as the detect stream it was. A mode or a rule a newer
+/// release wrote there reads as the stream the 1.11 columns describe,
+/// as a 1.11.x binary reads this release's detect stream, rather than
+/// failing the whole list.
+fn tls_from_columns(legacy: ReadMode, detect: DetectColumns, id: &str) -> ReadMode {
+    if legacy.tls_mode != StreamTlsMode::None {
+        return legacy;
+    }
+    let Some(raw_mode) = detect.tls_mode_ext.as_deref() else {
+        return legacy;
+    };
+    let ext_mode = match StreamTlsMode::from_str(raw_mode) {
+        Ok(mode) => mode,
+        Err(_) => {
+            tracing::warn!(
+                id,
+                tls_mode_ext = raw_mode,
+                "stored stream tls_mode_ext is not a mode this version knows; serving the \
+                 stream by its tls_mode"
+            );
+            return legacy;
+        }
+    };
+    match ext_mode {
+        StreamTlsMode::None | StreamTlsMode::Passthrough | StreamTlsMode::Terminate => legacy,
+        StreamTlsMode::Detect => {
+            let raw_rules = detect.match_rules_ext.as_deref().unwrap_or("[]");
+            match serde_json::from_str::<Vec<StreamMatchRule>>(raw_rules) {
+                Ok(match_rules) => ReadMode {
+                    tls_mode: ext_mode,
+                    match_rules,
+                    no_sni_acknowledged: detect.no_sni_acknowledged_ext.unwrap_or(false),
+                    silent_client_acknowledged: detect
+                        .silent_client_acknowledged_ext
+                        .unwrap_or(false),
+                    clienthello_timeout_ms: detect.clienthello_timeout_ms_ext,
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        id,
+                        error = %e,
+                        "stored stream match_rules_ext holds a rule this version does not \
+                         know; serving the stream by its tls_mode"
+                    );
+                    legacy
+                }
+            }
+        }
+    }
 }
 
 /// The source-control columns of a stream (Story 12.6, D-m), in
@@ -258,6 +382,25 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
         ),
     )?;
     let tls_mode: String = row.get(36)?;
+    let read_mode = tls_from_columns(
+        ReadMode {
+            tls_mode: StreamTlsMode::from_str(&tls_mode).map_err(|e| {
+                ConfigError::Corrupt(format!("stored stream tls_mode is invalid: {e}"))
+            })?,
+            match_rules: json_list(&row.get::<_, String>(37)?, "match_rules")?,
+            no_sni_acknowledged: row.get(38)?,
+            silent_client_acknowledged: false,
+            clienthello_timeout_ms: row.get(39)?,
+        },
+        DetectColumns {
+            tls_mode_ext: row.get(51)?,
+            match_rules_ext: row.get(52)?,
+            no_sni_acknowledged_ext: row.get(53)?,
+            clienthello_timeout_ms_ext: row.get(54)?,
+            silent_client_acknowledged_ext: row.get(55)?,
+        },
+        &id,
+    );
     let source_addresses: Vec<IpAddr> = json_list(&row.get::<_, String>(22)?, "source_addresses")?;
     let transparent = transparent_from_column(row.get(50)?, protocol, &source_addresses);
     Ok(Stream {
@@ -295,11 +438,11 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
         download_rate_bps: rate_from_column(row.get(25)?, "download_rate_bps")?,
         max_connections: row.get(26)?,
         udp,
-        tls_mode: StreamTlsMode::from_str(&tls_mode)
-            .map_err(|e| ConfigError::Corrupt(format!("stored stream tls_mode is invalid: {e}")))?,
-        match_rules: json_list(&row.get::<_, String>(37)?, "match_rules")?,
-        no_sni_acknowledged: row.get(38)?,
-        clienthello_timeout_ms: row.get(39)?,
+        tls_mode: read_mode.tls_mode,
+        match_rules: read_mode.match_rules,
+        no_sni_acknowledged: read_mode.no_sni_acknowledged,
+        silent_client_acknowledged: read_mode.silent_client_acknowledged,
+        clienthello_timeout_ms: read_mode.clienthello_timeout_ms,
         tls_terminate: json_object(row.get(40)?, "tls_terminate")?,
         upstream_tls: json_object(row.get(41)?, "upstream_tls")?,
         source_max_connections: row.get(42)?,
@@ -366,7 +509,7 @@ impl ConfigStore {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
                      ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, \
                      ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, \
-                     ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51)"
+                     ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56)"
                 ),
                 params![
                     stream.id,
@@ -420,6 +563,11 @@ impl ConfigStore {
                     protection.open_rate,
                     load_balancing_ext,
                     stream.transparent,
+                    tls.detect.tls_mode_ext,
+                    tls.detect.match_rules_ext,
+                    tls.detect.no_sni_acknowledged_ext,
+                    tls.detect.clienthello_timeout_ms_ext,
+                    tls.detect.silent_client_acknowledged_ext,
                 ],
             )
             .map_err(|e| name_taken(e, &stream.name))?;
@@ -500,7 +648,10 @@ impl ConfigStore {
                  tls_terminate = ?40, upstream_tls = ?41, source_max_connections = ?42, \
                  max_pending_connections = ?43, source_allow_cidrs = ?44, \
                  source_deny_cidrs = ?45, geoip = ?46, source_open_rate = ?47, \
-                 open_rate = ?48, load_balancing_ext = ?49, transparent = ?50 WHERE id = ?1",
+                 open_rate = ?48, load_balancing_ext = ?49, transparent = ?50, \
+                 tls_mode_ext = ?51, match_rules_ext = ?52, no_sni_acknowledged_ext = ?53, \
+                 clienthello_timeout_ms_ext = ?54, silent_client_acknowledged_ext = ?55 \
+                 WHERE id = ?1",
                 params![
                     stream.id,
                     stream.name,
@@ -552,6 +703,11 @@ impl ConfigStore {
                     protection.open_rate,
                     load_balancing_ext,
                     stream.transparent,
+                    tls.detect.tls_mode_ext,
+                    tls.detect.match_rules_ext,
+                    tls.detect.no_sni_acknowledged_ext,
+                    tls.detect.clienthello_timeout_ms_ext,
+                    tls.detect.silent_client_acknowledged_ext,
                 ],
             )
             .map_err(|e| name_taken(e, &stream.name))?;
@@ -1116,6 +1272,222 @@ mod tests {
             Err(ConfigError::Validation(_))
         ));
         assert_eq!(store.list_stream_backends().expect("links"), links);
+    }
+
+    /// The 1.11 TLS columns and the migration-88 columns of `id`, as
+    /// stored: `(tls_mode, match_rules, no_sni_acknowledged,
+    /// clienthello_timeout_ms)` and `(tls_mode_ext, match_rules_ext,
+    /// no_sni_acknowledged_ext, clienthello_timeout_ms_ext,
+    /// silent_client_acknowledged_ext)`.
+    #[allow(clippy::type_complexity)] // the two column tuples are the point of the helper
+    fn stored_read_columns(
+        store: &ConfigStore,
+        id: &str,
+    ) -> (
+        (String, String, bool, Option<u32>),
+        (
+            Option<String>,
+            Option<String>,
+            Option<bool>,
+            Option<u32>,
+            Option<bool>,
+        ),
+    ) {
+        store
+            .conn
+            .query_row(
+                "SELECT tls_mode, match_rules, no_sni_acknowledged, clienthello_timeout_ms, \
+                 tls_mode_ext, match_rules_ext, no_sni_acknowledged_ext, \
+                 clienthello_timeout_ms_ext, silent_client_acknowledged_ext \
+                 FROM streams WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
+                        (
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                        ),
+                    ))
+                },
+            )
+            .expect("test setup: the row is there")
+    }
+
+    /// Story 12.15: a detect stream stores, in the columns 1.11.x reads,
+    /// a stream that reads nothing, and its detection state in the
+    /// migration-88 columns, on a create and on an update; it reads back
+    /// as it was written, every kind and both acknowledgements included.
+    /// A stream of any other mode stores nothing there.
+    #[test]
+    fn a_detect_stream_stores_1_11_legal_columns_and_reads_back_whole() {
+        let store = store_with_backends(&[("b-ssh", "192.0.2.10:22"), ("b-web", "192.0.2.11:443")]);
+        for silent in [false, true] {
+            let label = if silent { "s-silent" } else { "s-wait" };
+            let s = crate::models::sample_detect_stream(label, label, 443, silent);
+            store.create_stream(&s).expect("create");
+            let (legacy, ext) = stored_read_columns(&store, &sid(label));
+            assert_eq!(
+                legacy,
+                ("none".to_string(), "[]".to_string(), false, None),
+                "1.11.x reads a stream that reads nothing"
+            );
+            assert_eq!(ext.0.as_deref(), Some("detect"));
+            assert_eq!(
+                serde_json::from_str::<Vec<StreamMatchRule>>(ext.1.as_deref().expect("rules"))
+                    .expect("the rules decode"),
+                s.match_rules
+            );
+            assert_eq!(ext.2, Some(s.no_sni_acknowledged));
+            assert_eq!(ext.3, s.clienthello_timeout_ms);
+            assert_eq!(ext.4, Some(s.silent_client_acknowledged));
+            assert_eq!(store.get_stream(&sid(label)).expect("get"), Some(s.clone()));
+            store.delete_stream(&sid(label)).expect("delete");
+        }
+
+        let mut s = crate::models::sample_detect_stream("s-1", "shared", 443, false);
+        s.clienthello_timeout_ms = None;
+        store.create_stream(&s).expect("create");
+        let links = vec![
+            StreamBackend {
+                rule: Some("ssh".to_string()),
+                ..StreamBackend::primary(&sid("s-1"), "b-ssh")
+            },
+            StreamBackend {
+                rule: Some("tls".to_string()),
+                ..StreamBackend::primary(&sid("s-1"), "b-web")
+            },
+        ];
+        store
+            .set_stream_links(&sid("s-1"), &links)
+            .expect("rule links on a detect stream");
+        assert_eq!(store.list_stream_backends().expect("links"), links);
+        assert_eq!(store.get_stream(&sid("s-1")).expect("get"), Some(s.clone()));
+        let err = store
+            .set_stream_links(&sid("s-1"), &[StreamBackend::primary(&sid("s-1"), "b-ssh")])
+            .expect_err("a detect stream's link names a rule");
+        assert!(
+            matches!(&err, ConfigError::Validation(m) if m.contains("`shared`")),
+            "{err}"
+        );
+
+        // An update to passthrough clears the migration-88 columns and
+        // stores the mode where 1.11.x reads it.
+        let mut passthrough = s.clone();
+        passthrough.tls_mode = StreamTlsMode::Passthrough;
+        passthrough
+            .match_rules
+            .retain(|rule| rule.matcher.kind().reads_tls());
+        store
+            .set_stream_links(&sid("s-1"), &links[1..])
+            .expect("the ssh link goes first");
+        store.update_stream(&passthrough).expect("to passthrough");
+        let (legacy, ext) = stored_read_columns(&store, &sid("s-1"));
+        assert_eq!(legacy.0, "passthrough");
+        assert_eq!(ext, (None, None, None, None, None));
+        assert_eq!(
+            store.get_stream(&sid("s-1")).expect("get"),
+            Some(passthrough)
+        );
+
+        // And back to detect.
+        store.update_stream(&s).expect("back to detect");
+        let (legacy, ext) = stored_read_columns(&store, &sid("s-1"));
+        assert_eq!(legacy.0, "none");
+        assert_eq!(ext.0.as_deref(), Some("detect"));
+        assert_eq!(store.get_stream(&sid("s-1")).expect("get"), Some(s));
+    }
+
+    /// What a node rolled back to 1.11.x can leave in a detect row, and
+    /// what this release reads after the roll-forward. 1.11.x writes the
+    /// 1.11 columns and never the migration-88 ones; its API refuses a
+    /// write while the links name rules, so the edits here are the row
+    /// shapes it can still produce (a switch to passthrough replaces the
+    /// links in the same write).
+    #[test]
+    fn an_edit_made_while_rolled_back_decides_the_read_mode() {
+        let store = store_with_backends(&[]);
+        let s = crate::models::sample_detect_stream("s-1", "shared", 443, true);
+        store.create_stream(&s).expect("create");
+        let rolled_back_edit = |sql: &str| {
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE streams SET {sql} WHERE id = ?1"),
+                    params![sid("s-1")],
+                )
+                .expect("test setup: a 1.11.x edit");
+            store.get_stream(&sid("s-1")).expect("reads").expect("kept")
+        };
+
+        // An edit of another field leaves the stream a detect one.
+        let read = rolled_back_edit("idle_timeout_s = 30");
+        assert_eq!(read.tls_mode, StreamTlsMode::Detect);
+        assert_eq!(read.match_rules, s.match_rules);
+        assert!(read.silent_client_acknowledged);
+        assert_eq!(read.idle_timeout_s, 30);
+
+        // A switch to passthrough with a rule of its own is what the row
+        // means: the stale detection columns are not read.
+        let tls_rule = serde_json::to_string(&vec![crate::models::sample_detect_rule(
+            crate::models::StreamMatcherKind::Tls,
+        )])
+        .expect("test setup: a 1.11 rule");
+        let read = rolled_back_edit(&format!(
+            "tls_mode = 'passthrough', match_rules = '{tls_rule}', clienthello_timeout_ms = 3000"
+        ));
+        assert_eq!(read.tls_mode, StreamTlsMode::Passthrough);
+        assert_eq!(read.match_rules.len(), 1);
+        assert_eq!(read.clienthello_timeout_ms, Some(3_000));
+        assert!(!read.silent_client_acknowledged && !read.no_sni_acknowledged);
+        read.validate().expect("a valid passthrough stream");
+        // The next write here clears them.
+        store.update_stream(&read).expect("a 1.12.0 write");
+        assert_eq!(
+            stored_read_columns(&store, &sid("s-1")).1,
+            (None, None, None, None, None)
+        );
+    }
+
+    /// A detection row a later release wrote, whose mode or rules this
+    /// binary does not know, reads as the stream its 1.11 columns
+    /// describe rather than failing the whole list; a `tls_mode` no
+    /// release writes stays corrupt.
+    #[test]
+    fn unknown_detection_columns_read_as_the_1_11_columns() {
+        let store = store_with_backends(&[]);
+        store
+            .create_stream(&crate::models::sample_detect_stream(
+                "s-1", "shared", 443, false,
+            ))
+            .expect("create");
+        for sql in [
+            "tls_mode_ext = 'from_a_later_release'",
+            "tls_mode_ext = 'detect', \
+             match_rules_ext = '[{\"name\":\"x\",\"matcher\":{\"kind\":\"from_a_later_release\"}}]'",
+        ] {
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE streams SET {sql} WHERE id = ?1"),
+                    params![sid("s-1")],
+                )
+                .expect("test setup: a later release wrote the row");
+            let listed = store.list_streams().expect("the list holds");
+            assert_eq!(listed[0].tls_mode, StreamTlsMode::None, "{sql}");
+            assert!(listed[0].match_rules.is_empty(), "{sql}");
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE streams SET tls_mode = 'nonsense' WHERE id = ?1",
+                params![sid("s-1")],
+            )
+            .expect("test setup: a damaged row");
+        assert!(matches!(store.list_streams(), Err(ConfigError::Corrupt(_))));
     }
 
     #[test]

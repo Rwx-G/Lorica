@@ -94,7 +94,7 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Lot 1 (cargo, first): model (`Detect`, matcher kinds, silent fields, validation, attachment rules on "reads before choosing"), store (migration 88, rollback-safe writer and reader, tests on stored rows including a 1.11.x edit), hairpin carve-out in `local_backend_conflicts`, canonical digest and guard, import/export/diff tests, and every compile fix the new variants force (API structs included so `lorica-api` stays green).
+- [x] Lot 1 (cargo, first): model (`Detect`, matcher kinds, silent fields, validation, attachment rules on "reads before choosing"), store (migration 88, rollback-safe writer and reader, tests on stored rows including a 1.11.x edit), hairpin carve-out in `local_backend_conflicts`, canonical digest and guard, import/export/diff tests, and every compile fix the new variants force (API structs included so `lorica-api` stays green).
 - [ ] Lot 2 (cargo, after 1): the engine: detection reader and signature module with byte-vector unit tests per matcher and per matrix row, silent client, `detected_protocol`, counters through to the metric, hairpin in `LocalCheck` with the trust flag, `BindFailureKind::HairpinUntrusted` and its bind check.
 - [ ] Lot 3 (cargo + frontend, after 1, parallel with 2): API, both OpenAPI documents, contract and automation pins, vocabulary fixture, MCP, dashboard (mode, kinds, silent fields, badge, tests).
 - [ ] Lot 4 (docs, after 2 and 3).
@@ -109,6 +109,16 @@ context:
 - Given every gate (`cargo test --workspace`, clippy with `CARGO_BUILD_WARNINGS=deny`, `cargo audit`, frontend gates, L4 `streams` profile), then all are green at the story's end.
 
 ## Implementation Notes
+
+Lot 1 (Romain G.):
+
+- Model: `StreamTlsMode::Detect`, `StreamMatcherKind` (the closed kind set, `VARIANTS` the source of every derived list, `reads_tls()` and `clients_may_wait()` as exhaustive matches), the six protocol matchers and `silent_client { after_ms }` on `StreamMatcher`, `Stream.silent_client_acknowledged`. `reads_client_hello()` is gone: `reads_before_choosing()` is the one predicate for pending-from-accept, rule links and the read deadline, and `accepts_matcher(kind)` says which kinds a mode takes. A silent rule with no link is accepted, as any rule with no link is.
+- Store: migration 88 adds five nullable `*_ext` columns to `streams`. Only a detect stream fills them; its 1.11 columns read `none`, `[]`, `0`, `NULL`; its links keep their rules, so 1.11.2 binds it and ends its connections `no_healthy_backend`. The reader honours the ext columns only while `tls_mode` is `none`; an ext mode or rule this binary does not know reads the 1.11 columns with a warning (the `load_balancing_ext` precedent). Known limit: a 1.11.x switch to another mode and back to `none` leaves the row as it found it, so it reads back as the detect stream it was.
+- Rollback cost beyond the stream itself: on a rolled-back 1.11.2 control plane, the detect stream's rule links make `prepare_replica` refuse the blob on followers (`RuleOnNonTlsStream`), so replication stops until the roll-forward. It fails loudly, never misroutes.
+- Hairpin: `listen_ports::is_https_hairpin` (TCP, PROXY v2, loopback IP literal, the node's HTTPS port) lifts the HTTPS listener only in `local_backend_conflicts`. `localhost` is no hairpin: what it resolves to is the node's business. A check port on the HTTPS listener stays refused, since probes carry no PROXY header. Lot 2 can reuse the helper in `LocalCheck`.
+- Engine, before Lot 2: a detect stream is pending from accept, reads a trusted PROXY header under its read deadline (`detection_timeout` when missed), then refuses every connection `refused(no_match)` without opening a backend. This is fail-closed behaviour, not a stub. Lot 2 replaces the refusal with the reader.
+- Pulled forward from Lot 3 so `lorica-api` stays green: `detect` in the OpenAPI `StreamTlsMode` enum; `StreamProtocolMatcher` and `StreamSilentClientMatcher` in the `StreamMatcher` oneOf and discriminator, pinned to `StreamMatcherKind::VARIANTS` by `the_published_tls_words_and_limits_are_the_models`; `detect` in `stream-vocabulary.generated.ts`. The dashboard maps keyed by `StreamTlsMode` (`stream-form.ts` `TLS_MODES`, `Streams.svelte` `TLS_MODE_HELP`) have no `detect` entry yet, and `pnpm check` will fail until Lot 3 adds one. `silent_client_acknowledged` is on `StreamResponse`, both write requests and their OpenAPI schemas, and in `AUTOMATION_READ_FIELD_NAMES`, because the view-equals-model test requires it. The MCP tool, the dashboard and the 422 wording through the API are still Lot 3 work.
+- Canonical: the format stays 4. `CANONICAL_SHAPE_DIGEST` moved; `every_1_12_0_shape_rides_format_version_four` carries two detect streams covering every kind.
 
 ## Spec Change Log
 

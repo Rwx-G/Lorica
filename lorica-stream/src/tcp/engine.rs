@@ -26,9 +26,11 @@
 //!    chosen, bounded in bytes and time, keeping what they read past
 //!    their need as the preamble. Here, a trusted peer's PROXY header,
 //!    then on a TLS stream the ClientHello, the rule it matches and, on
-//!    a terminating stream, the handshake (Story 12.4); Story 12.15 adds
-//!    detection. The whole phase holds one pending slot, given back when
-//!    phase 3 starts or the connection ends.
+//!    a terminating stream, the handshake (Story 12.4). A detect stream
+//!    (Story 12.15) reads its PROXY header under the same read deadline,
+//!    then ends `refused(no_match)`: this build has no detection reader
+//!    and fails closed. The whole phase holds one pending slot, given back
+//!    when phase 3 starts or the connection ends.
 //! 3. **Connect** ([`super::connect`]) over the matched rule's links,
 //!    then the PROXY header to the backend in plaintext, before anything
 //!    else on the socket; with upstream TLS the header and the handshake
@@ -361,7 +363,7 @@ impl Inner {
         let peer = canonical(conn.peer);
         let local = conn.stream.local_addr().map(canonical).unwrap_or(peer);
         let trusted = snapshot.proxy_protocol_accept && self.trusts(&snapshot, peer.ip());
-        let pending = trusted || snapshot.tls_mode.reads_client_hello();
+        let pending = trusted || snapshot.tls_mode.reads_before_choosing();
         let admitted = match self.admission.admit_connection(
             &conn.caps,
             &snapshot,
@@ -461,7 +463,7 @@ impl Inner {
     async fn pipeline(&self, live: &mut Live, trusted: bool) -> StreamEndReason {
         let snapshot = Arc::clone(live.conn.tracked.snapshot());
         let stats = self.shared.counters.stream(&snapshot.id);
-        let hello_deadline = snapshot.tls_mode.reads_client_hello().then(|| {
+        let read_deadline = snapshot.tls_mode.reads_before_choosing().then(|| {
             live.conn.accepted_at
                 + Duration::from_millis(u64::from(snapshot.effective_clienthello_timeout_ms()))
         });
@@ -470,7 +472,7 @@ impl Inner {
         // ClientHello and the rule it matches.
         let (destination, preamble) = if trusted {
             match self
-                .read_proxy_header(live, &snapshot, &stats, hello_deadline)
+                .read_proxy_header(live, &snapshot, &stats, read_deadline)
                 .await
             {
                 Ok(read) => read,
@@ -479,6 +481,16 @@ impl Inner {
         } else {
             (live.conn.record.local, Vec::new())
         };
+        // This build has no detection reader (Story 12.15): a detect
+        // stream accepts and admits as one that reads before choosing,
+        // then refuses every connection as no matcher matching, before
+        // any byte is forwarded. Failing closed keeps a detect stream
+        // from ever reaching a backend unclassified.
+        if snapshot.tls_mode == StreamTlsMode::Detect {
+            stats.refused(StreamRefusal::NoMatch);
+            return StreamEndReason::Refused(StreamRefusal::NoMatch);
+        }
+        let hello_deadline = read_deadline;
         let classify = snapshot.proxy_protocol_accept && !trusted;
         let (hello, preamble) = match hello_deadline {
             None => (None, preamble),
@@ -560,9 +572,11 @@ impl Inner {
     }
 
     /// Phase 2's PROXY read: the header a trusted peer must send, within
-    /// [`HEADER_READ_TIMEOUT`] of accept and, on a TLS stream, by the
-    /// ClientHello deadline too, since phase 2 as a whole ends by that
-    /// instant. Returns the destination the header sent to the backend
+    /// [`HEADER_READ_TIMEOUT`] of accept and, on a stream that reads
+    /// before choosing, by its read deadline too, since phase 2 as a whole
+    /// ends by that instant: missed there, the connection ends
+    /// `clienthello_timeout` on a TLS stream and `detection_timeout` on a
+    /// detect one. Returns the destination the header sent to the backend
     /// names and the client bytes read past the header. A header that
     /// carries a client makes it the record's client, admitted by the
     /// source checks the peer skipped (D-b) before any byte moves.
@@ -586,8 +600,12 @@ impl Inner {
             Ok(HeaderRead::Refused(ProxyHeaderOutcome::RefusedTimeout))
                 if hello_deadline.is_some_and(|d| d <= header_deadline) =>
             {
-                stats.clienthello(ClientHelloOutcome::Timeout);
-                Err(StreamEndReason::ClienthelloTimeout)
+                if snapshot.tls_mode == StreamTlsMode::Detect {
+                    Err(StreamEndReason::DetectionTimeout)
+                } else {
+                    stats.clienthello(ClientHelloOutcome::Timeout);
+                    Err(StreamEndReason::ClienthelloTimeout)
+                }
             }
             Ok(HeaderRead::Refused(outcome)) => {
                 stats.proxy_header(outcome);

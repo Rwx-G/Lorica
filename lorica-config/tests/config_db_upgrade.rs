@@ -1644,3 +1644,214 @@ fn a_1_11_2_edit_to_udp_or_a_source_list_clears_transparent_on_the_roll_forward(
         );
     }
 }
+
+// ---- Protocol detection across a 1.11.2 rollback (Story 12.15) ----
+//
+// Frozen released artefacts, as above: what a 1.11.2 binary accepts in
+// the columns it reads. Never edit them to follow the current code.
+
+/// Every value 1.11.2's `StreamTlsMode::from_str` accepts
+/// (`lorica-config/src/models/stream.rs`). Anything else in `tls_mode` is
+/// `ConfigError::Corrupt` there, and `list_streams` fails whole on it.
+const V1_11_2_TLS_MODES: [&str; 3] = ["none", "passthrough", "terminate"];
+
+/// Every `kind` 1.11.2's `StreamMatcher` decodes. A `match_rules` entry
+/// of any other kind is `ConfigError::Corrupt` there.
+const V1_11_2_MATCHER_KINDS: [&str; 2] = ["tls", "no_sni"];
+
+const DETECT_STREAM_ID: &str = "5a5a5a5a-0000-4000-8000-000000001215";
+
+/// A detect stream with a rule of every kind that may share a stream
+/// with the others, the silent client excluded (an SSH rule is there),
+/// its `no_sni` rule acknowledged, and a read deadline.
+fn detect_stream() -> lorica_config::models::Stream {
+    use lorica_config::models::{
+        Stream, StreamMatchRule, StreamMatcher, StreamMatcherKind, StreamProtocol, StreamTlsMode,
+    };
+    use strum::VariantArray;
+
+    let mut stream = Stream::new(
+        DETECT_STREAM_ID.to_string(),
+        "shared".to_string(),
+        StreamProtocol::Tcp,
+        "0.0.0.0".parse().expect("test setup: address"),
+        443,
+        443,
+        Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+    );
+    stream.tls_mode = StreamTlsMode::Detect;
+    stream.match_rules = StreamMatcherKind::VARIANTS
+        .iter()
+        .filter(|kind| **kind != StreamMatcherKind::SilentClient)
+        .map(|&kind| StreamMatchRule {
+            name: kind.as_str().to_string(),
+            matcher: match kind {
+                StreamMatcherKind::Tls => StreamMatcher::Tls {
+                    server_names: vec!["app.example.com".to_string()],
+                    alpn: Vec::new(),
+                },
+                other => StreamMatcher::of_kind(other),
+            },
+        })
+        .collect();
+    stream.no_sni_acknowledged = true;
+    stream.clienthello_timeout_ms = Some(4_000);
+    stream
+}
+
+/// The 1.11 TLS columns of `id` as a 1.11.2 binary reads them: its own
+/// stream select, `tls_mode` (36), `match_rules` (37),
+/// `no_sni_acknowledged` (38) and `clienthello_timeout_ms` (39).
+fn read_by_1_11_2(raw: &Connection, id: &str) -> (String, String, bool, Option<u32>) {
+    raw.query_row(
+        &format!("SELECT {V1_11_2_STREAM_COLUMNS} FROM streams WHERE id = ?1"),
+        rusqlite::params![id],
+        |row| Ok((row.get(36)?, row.get(37)?, row.get(38)?, row.get(39)?)),
+    )
+    .expect("the 1.11.2 stream select runs on a 1.12.0 database")
+}
+
+/// Story 12.15, rollback safety: a detect stream stores, where 1.11.2
+/// reads, a stream that reads nothing and has no rule, which 1.11.2
+/// parses and its own validation accepts; its links keep naming its
+/// rules, so 1.11.2 binds it and ends its connections
+/// `no_healthy_backend`. A passthrough stream beside it is stored as
+/// 1.11.2 stores it. This binary reads both back whole.
+#[test]
+fn a_detect_stream_is_stored_where_a_1_11_2_binary_reads_a_stream_without_rules() {
+    use lorica_config::models::{StreamBackend, StreamTlsMode};
+
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    let store = ConfigStore::open(&path, None).expect("test setup: a database at head");
+    let raw = Connection::open(&path).expect("test setup: raw open");
+    raw.execute_batch(
+        "INSERT INTO backends (id, address, created_at, updated_at)
+         VALUES ('b-ssh', '192.0.2.10:22', '2026-12-01T00:00:00+00:00',
+             '2026-12-01T00:00:00+00:00'),
+             ('b-web', '192.0.2.11:443', '2026-12-01T00:00:00+00:00',
+             '2026-12-01T00:00:00+00:00');",
+    )
+    .expect("test setup: backends");
+    let detect = detect_stream();
+    store.create_stream(&detect).expect("a detect stream");
+    let links = [
+        StreamBackend {
+            rule: Some("ssh".to_string()),
+            ..StreamBackend::primary(DETECT_STREAM_ID, "b-ssh")
+        },
+        StreamBackend {
+            rule: Some("tls".to_string()),
+            ..StreamBackend::primary(DETECT_STREAM_ID, "b-web")
+        },
+    ];
+    store
+        .set_stream_links(DETECT_STREAM_ID, &links)
+        .expect("its links");
+    let mut passthrough = detect_stream();
+    passthrough.id = P2C_STREAM_ID.to_string();
+    passthrough.name = "tls".to_string();
+    passthrough.port_first = 8443;
+    passthrough.port_last = 8443;
+    passthrough.tls_mode = StreamTlsMode::Passthrough;
+    passthrough
+        .match_rules
+        .retain(|rule| rule.matcher.kind().reads_tls());
+    store
+        .create_stream(&passthrough)
+        .expect("a passthrough stream");
+
+    let (mode, rules, acknowledged, deadline) = read_by_1_11_2(&raw, DETECT_STREAM_ID);
+    assert!(V1_11_2_TLS_MODES.contains(&mode.as_str()), "{mode}");
+    assert_eq!(
+        (mode.as_str(), rules.as_str(), acknowledged, deadline),
+        ("none", "[]", false, None),
+        "1.11.2 refuses rules, an acknowledgement or a deadline on a stream of mode none"
+    );
+    let (mode, rules, acknowledged, deadline) = read_by_1_11_2(&raw, P2C_STREAM_ID);
+    assert_eq!(mode, "passthrough");
+    assert!(acknowledged);
+    assert_eq!(deadline, Some(4_000));
+    let rules: Vec<serde_json::Value> =
+        serde_json::from_str(&rules).expect("the passthrough rules are JSON");
+    assert_eq!(rules.len(), passthrough.match_rules.len());
+    for rule in &rules {
+        let kind = rule["matcher"]["kind"].as_str().expect("a kind");
+        assert!(V1_11_2_MATCHER_KINDS.contains(&kind), "{kind}");
+    }
+    let linked: Vec<Option<String>> = raw
+        .prepare("SELECT rule FROM stream_backends WHERE stream_id = ?1 ORDER BY backend_id")
+        .expect("the link select prepares")
+        .query_map(rusqlite::params![DETECT_STREAM_ID], |row| row.get(0))
+        .expect("the link select runs")
+        .collect::<Result<_, _>>()
+        .expect("the links read");
+    assert_eq!(
+        linked,
+        vec![Some("ssh".to_string()), Some("tls".to_string())],
+        "the links name rules 1.11.2 finds on no stream of mode none"
+    );
+
+    assert_eq!(
+        store.get_stream(DETECT_STREAM_ID).expect("reads"),
+        Some(detect)
+    );
+    assert_eq!(
+        store.get_stream(P2C_STREAM_ID).expect("reads"),
+        Some(passthrough)
+    );
+    assert_eq!(store.list_streams().expect("the list holds").len(), 2);
+}
+
+/// A detect stream edited by a rolled-back 1.11.2 node, on a column of
+/// its own, is still a detect stream once this release reopens the
+/// database; one that node switched to passthrough is a passthrough
+/// stream.
+#[test]
+fn a_detect_stream_survives_a_1_11_2_edit_and_yields_to_its_mode_switch() {
+    use lorica_config::models::StreamTlsMode;
+
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    let path = dir.path().join("lorica.db");
+    let store = ConfigStore::open(&path, None).expect("test setup: a database at head");
+    store
+        .create_stream(&detect_stream())
+        .expect("a detect stream");
+    drop(store);
+
+    let raw = Connection::open(&path).expect("raw open");
+    raw.execute(
+        "UPDATE streams SET idle_timeout_s = 30 WHERE id = ?1",
+        rusqlite::params![DETECT_STREAM_ID],
+    )
+    .expect("the 1.11.2 stream update runs");
+    drop(raw);
+    let store = ConfigStore::open(&path, None).expect("the re-upgrade opens");
+    let read = store
+        .get_stream(DETECT_STREAM_ID)
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(read.tls_mode, StreamTlsMode::Detect);
+    assert_eq!(read.idle_timeout_s, 30);
+    assert_eq!(read.match_rules, detect_stream().match_rules);
+    drop(store);
+
+    let raw = Connection::open(&path).expect("raw open");
+    raw.execute(
+        "UPDATE streams SET tls_mode = 'passthrough',
+             match_rules = '[{\"name\":\"tls\",\"matcher\":{\"kind\":\"tls\",
+                 \"server_names\":[\"app.example.com\"],\"alpn\":[]}}]'
+         WHERE id = ?1",
+        rusqlite::params![DETECT_STREAM_ID],
+    )
+    .expect("the 1.11.2 switch to passthrough runs");
+    drop(raw);
+    let store = ConfigStore::open(&path, None).expect("the re-upgrade opens");
+    let read = store
+        .get_stream(DETECT_STREAM_ID)
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(read.tls_mode, StreamTlsMode::Passthrough);
+    assert_eq!(read.match_rules.len(), 1);
+    read.validate().expect("the 1.11.2 edit is a valid stream");
+}

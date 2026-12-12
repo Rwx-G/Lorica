@@ -3962,7 +3962,8 @@ async fn an_import_and_its_preview_run_the_tls_checks() {
 
 #[test]
 fn the_published_tls_words_and_limits_are_the_models() {
-    use lorica_config::models::{Stream, StreamMatcher, StreamTlsMode, UpstreamServerName};
+    use lorica_config::models::{Stream, StreamMatcherKind, StreamTlsMode, UpstreamServerName};
+    use std::collections::BTreeMap;
     use strum::VariantArray as _;
 
     let modes: Vec<String> = StreamTlsMode::VARIANTS
@@ -3971,27 +3972,47 @@ fn the_published_tls_words_and_limits_are_the_models() {
         .collect();
     assert_eq!(enum_words(&schema_block("StreamTlsMode")), modes);
 
-    // `StreamMatcher` and `UpstreamServerName` carry data, so they list
-    // no variants; these matches fail to compile when one is added,
-    // which is when the lists must grow with it.
-    let every_matcher = |matcher: &StreamMatcher| match matcher {
-        StreamMatcher::Tls { .. } | StreamMatcher::NoSni { .. } => matcher.kind(),
-    };
-    let matchers = [
-        StreamMatcher::Tls {
-            server_names: Vec::new(),
-            alpn: Vec::new(),
-        },
-        StreamMatcher::NoSni { alpn: Vec::new() },
-    ];
-    assert_eq!(
-        enum_words(&property_block("StreamTlsMatcher", "kind")),
-        vec![every_matcher(&matchers[0]).to_string()]
-    );
-    assert_eq!(
-        enum_words(&property_block("StreamNoSniMatcher", "kind")),
-        vec![every_matcher(&matchers[1]).to_string()]
-    );
+    // Every matcher kind is a discriminator value, mapped to a schema
+    // whose `kind` enum names it; every schema of the mapping names only
+    // kinds of the model.
+    let matcher = schema_block("StreamMatcher");
+    let mut mapped: BTreeMap<String, String> = BTreeMap::new();
+    for line in matcher
+        .iter()
+        .skip_while(|l| l.trim() != "mapping:")
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+    {
+        let (kind, target) = line.trim().split_once(": ").expect("a mapping line");
+        let schema = target
+            .trim_matches('"')
+            .strip_prefix("#/components/schemas/")
+            .expect("a component schema");
+        mapped.insert(kind.to_string(), schema.to_string());
+    }
+    let kinds: BTreeSet<String> = StreamMatcherKind::VARIANTS
+        .iter()
+        .map(|kind| kind.as_str().to_string())
+        .collect();
+    assert_eq!(mapped.keys().cloned().collect::<BTreeSet<_>>(), kinds);
+    let schemas: BTreeSet<&String> = mapped.values().collect();
+    for schema in schemas {
+        let named: BTreeSet<String> = enum_words(&property_block(schema, "kind"))
+            .into_iter()
+            .collect();
+        let routed: BTreeSet<String> = mapped
+            .iter()
+            .filter(|(_, target)| *target == schema)
+            .map(|(kind, _)| kind.clone())
+            .collect();
+        assert_eq!(named, routed, "{schema}");
+        assert!(
+            matcher
+                .iter()
+                .any(|line| line.trim() == format!("- $ref: \"#/components/schemas/{schema}\"")),
+            "{schema} is one of the oneOf"
+        );
+    }
     let every_name = |name: &UpstreamServerName| match name {
         UpstreamServerName::BackendAddress {}
         | UpstreamServerName::Client {}

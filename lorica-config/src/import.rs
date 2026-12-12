@@ -1086,6 +1086,67 @@ mod tests {
         assert!(imported.expect("kept").transparent);
     }
 
+    /// Story 12.15: detect streams export their mode, every matcher kind
+    /// and both acknowledgements, not the 1.11 columns the store keeps
+    /// for a rolled-back node, and import as they were, with the links
+    /// naming their rules.
+    #[test]
+    fn detect_streams_round_trip_through_export_and_import() {
+        let source = store_with_streams();
+        source
+            .create_backend(&sample_stream_backend("b-ssh", "192.0.2.22:22"))
+            .expect("test setup: backend");
+        for (label, port, silent) in [("s-wait", 4431, false), ("s-silent", 4432, true)] {
+            source
+                .create_stream(&crate::models::sample_detect_stream(
+                    label, label, port, silent,
+                ))
+                .expect("test setup: a detect stream");
+        }
+        let link = StreamBackend {
+            rule: Some("ssh".to_string()),
+            ..StreamBackend::primary(&sid("s-wait"), "b-ssh")
+        };
+        source
+            .set_stream_links(&sid("s-wait"), std::slice::from_ref(&link))
+            .expect("test setup: a rule link");
+
+        let toml_text = export_to_toml(&source).expect("export");
+        let value: toml::Value = toml::from_str(&toml_text).expect("the export is TOML");
+        let exported: Vec<&toml::Value> = value["streams"]
+            .as_array()
+            .expect("streams")
+            .iter()
+            .filter(|s| s["tls_mode"].as_str() == Some("detect"))
+            .collect();
+        assert_eq!(exported.len(), 2, "{toml_text}");
+        let kinds: std::collections::BTreeSet<&str> = exported
+            .iter()
+            .flat_map(|s| s["match_rules"].as_array().expect("rules"))
+            .filter_map(|rule| rule["matcher"]["kind"].as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            <StreamMatcherKind as strum::VariantArray>::VARIANTS
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect(),
+            "every matcher kind is exported"
+        );
+
+        let target = ConfigStore::open_in_memory().expect("target");
+        let data = parse_toml(&toml_text).expect("the export parses");
+        import_to_store(&target, &data).expect("the export imports");
+        assert_eq!(
+            target.list_streams().expect("streams"),
+            source.list_streams().expect("streams")
+        );
+        assert!(target
+            .list_stream_backends()
+            .expect("links")
+            .contains(&link));
+    }
+
     /// Story 12.14: a UDP-checked backend and a port-checked one export
     /// their check, their port and their one logical enabled flag, not
     /// the pair the store keeps for a rolled-back node, and import as

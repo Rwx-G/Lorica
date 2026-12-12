@@ -686,6 +686,55 @@ mod tests {
         assert_eq!(diff.streams.modified, vec![format!("pg ({})", sid("s-1"))]);
     }
 
+    /// Story 12.15: a detect stream read back through the store's
+    /// columns is unchanged against its own export, and the preview
+    /// reports a changed mode, matcher and silent acknowledgement.
+    #[test]
+    fn compute_diff_reports_a_changed_detect_stream() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        store
+            .create_stream(&crate::models::sample_detect_stream(
+                "s-1", "edge", 443, true,
+            ))
+            .expect("test setup: stream");
+        let exported = export_to_toml(&store).expect("export");
+        let unchanged = parse_toml_for_preview(&exported).expect("the export parses");
+        assert!(compute_diff(&store, &unchanged).expect("diff").is_empty());
+
+        let modified = vec![format!("edge ({})", sid("s-1"))];
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.streams[0].silent_client_acknowledged = false;
+        assert_eq!(
+            compute_diff(&store, &incoming)
+                .expect("diff")
+                .streams
+                .modified,
+            modified
+        );
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        for rule in &mut incoming.streams[0].match_rules {
+            if let StreamMatcher::SilentClient { after_ms } = &mut rule.matcher {
+                *after_ms += 1;
+            }
+        }
+        assert_eq!(
+            compute_diff(&store, &incoming)
+                .expect("diff")
+                .streams
+                .modified,
+            modified
+        );
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.streams[0].tls_mode = StreamTlsMode::None;
+        assert_eq!(
+            compute_diff(&store, &incoming)
+                .expect("diff")
+                .streams
+                .modified,
+            modified
+        );
+    }
+
     /// Story 12.14: the preview reports a changed check port and a
     /// changed UDP check, and a UDP-checked backend read back through the
     /// stored pair (`health_check_enabled = 0`, `ext = 1`) is unchanged.

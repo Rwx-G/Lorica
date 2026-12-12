@@ -2662,14 +2662,17 @@ mod tests {
     /// `udp_template` and `udp_send_expect` kinds, the UDP template
     /// catalogue and `Backend.health_check_port`, inside 4 too: the blob
     /// carries the one logical `health_check_enabled`, never the stored
-    /// pair a 1.11.x rollback reads. Every 1.11.x blob is stamped 3 and refused by
+    /// pair a 1.11.x rollback reads. Story 12.15 added the `detect` read
+    /// mode, the protocol matcher kinds and `Stream.silent_client_acknowledged`,
+    /// inside 4 as well: the blob carries the logical mode and rules, never
+    /// the stored columns a 1.11.x rollback reads. Every 1.11.x blob is stamped 3 and refused by
     /// version before any field is read, so the serde-default tests
     /// named after a 1.11.1 blob or a blob shaped before a 1.11.0 story
     /// now pin only those defaults. Pinned by
     /// `a_blob_stamped_version_three_is_refused_by_version` and
     /// `every_1_12_0_shape_rides_format_version_four`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "8dbee177ee75206593e533ef01c3e53b085bcceb9ed4c9b1c3ecc368d8dbe207";
+        "3a162b29bc71576c7b4e64a6b748ffe4c7047bc7f524b8481eb19804ba8daed5";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3132,6 +3135,13 @@ mod tests {
             cfg.streams.iter().any(|s| s.transparent),
             "the fixture carries a TCP stream"
         );
+        // Story 12.15: two detect streams carry every matcher kind
+        // between them, since the silent client never shares a stream
+        // with a kind whose clients may wait.
+        cfg.streams.extend([
+            crate::models::sample_detect_stream("s-detect-1", "detect-1", 4431, false),
+            crate::models::sample_detect_stream("s-detect-2", "detect-2", 4432, true),
+        ]);
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
@@ -3162,6 +3172,34 @@ mod tests {
             cfg.streams.iter().filter(|s| s.transparent).count(),
             "transparent is on the wire"
         );
+        let detect_on_the_wire: Vec<&serde_json::Value> = peek["streams"]
+            .as_array()
+            .expect("test setup: streams is a list")
+            .iter()
+            .filter(|s| s["tls_mode"] == "detect")
+            .collect();
+        assert_eq!(
+            detect_on_the_wire.len(),
+            2,
+            "the detect mode is on the wire"
+        );
+        assert!(
+            detect_on_the_wire
+                .iter()
+                .any(|s| s["silent_client_acknowledged"] == true),
+            "the silent acknowledgement is on the wire"
+        );
+        let kinds_on_the_wire: std::collections::BTreeSet<&str> = detect_on_the_wire
+            .iter()
+            .flat_map(|s| s["match_rules"].as_array().expect("a rule list"))
+            .filter_map(|rule| rule["matcher"]["kind"].as_str())
+            .collect();
+        let every_kind: std::collections::BTreeSet<&str> =
+            <crate::models::StreamMatcherKind as strum::VariantArray>::VARIANTS
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect();
+        assert_eq!(kinds_on_the_wire, every_kind, "every matcher kind rides 4");
         let decoded = decode_canonical(&bytes).expect("a version-4 decoder accepts it");
         assert_eq!(decoded.streams, cfg.streams);
         assert!(decoded

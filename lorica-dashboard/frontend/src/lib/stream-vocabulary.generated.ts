@@ -19,7 +19,7 @@ export const STREAM_CEILING_BOUNDS = ['fd_budget', 'source_ports'] as const;
 export const STREAM_PROXY_PROTOCOLS = ['off', 'v1', 'v2'] as const;
 
 /** How a TCP stream treats TLS, in the order of lorica-config's `StreamTlsMode::VARIANTS`. */
-export const STREAM_TLS_MODES = ['none', 'passthrough', 'terminate'] as const;
+export const STREAM_TLS_MODES = ['none', 'passthrough', 'terminate', 'detect'] as const;
 
 /** The TCP engine settings a UDP stream gives a meaning to, in the order of lorica-config's `TCP_ENGINE_FIELDS` marked `OnUdp::Applies`. */
 export const STREAM_FIELDS_APPLYING_ON_UDP = ['load_balancing', 'idle_timeout_s', 'total_timeout_s', 'close_on_backend_down', 'proxy_protocol_send', 'source_addresses', 'allow_local_backend'] as const;

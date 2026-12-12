@@ -190,6 +190,8 @@ pub struct StreamResponse {
     pub match_rules: Vec<StreamMatchRuleResponse>,
     /// Mirror of `Stream.no_sni_acknowledged`.
     pub no_sni_acknowledged: bool,
+    /// Mirror of `Stream.silent_client_acknowledged`.
+    pub silent_client_acknowledged: bool,
     /// Mirror of `Stream.clienthello_timeout_ms`; `null` for the
     /// default.
     pub clienthello_timeout_ms: Option<u32>,
@@ -583,6 +585,7 @@ pub(crate) fn stream_to_response(stream: &Stream, links: StreamLinks) -> StreamR
         tls_mode: stream.tls_mode,
         match_rules,
         no_sni_acknowledged: stream.no_sni_acknowledged,
+        silent_client_acknowledged: stream.silent_client_acknowledged,
         clienthello_timeout_ms: stream.clienthello_timeout_ms,
         tls_terminate: stream
             .tls_terminate
@@ -701,6 +704,8 @@ pub struct CreateStreamRequest {
     pub match_rules: Option<Vec<StreamMatchRuleRequest>>,
     /// `Stream.no_sni_acknowledged`.
     pub no_sni_acknowledged: Option<bool>,
+    /// `Stream.silent_client_acknowledged`.
+    pub silent_client_acknowledged: Option<bool>,
     /// `Stream.clienthello_timeout_ms`; absent or `null` for the
     /// default.
     #[serde(default, deserialize_with = "nullable")]
@@ -847,6 +852,8 @@ pub struct UpdateStreamRequest {
     pub match_rules: Option<Vec<StreamMatchRuleRequest>>,
     /// New `Stream.no_sni_acknowledged`.
     pub no_sni_acknowledged: Option<bool>,
+    /// New `Stream.silent_client_acknowledged`.
+    pub silent_client_acknowledged: Option<bool>,
     /// New `Stream.clienthello_timeout_ms`; `null` restores the default.
     #[serde(default, deserialize_with = "nullable")]
     pub clienthello_timeout_ms: Option<Option<u32>>,
@@ -1068,6 +1075,7 @@ struct TlsSettings {
     tls_mode: Option<StreamTlsMode>,
     match_rules: Option<Vec<StreamMatchRuleRequest>>,
     no_sni_acknowledged: Option<bool>,
+    silent_client_acknowledged: Option<bool>,
     clienthello_timeout_ms: Option<Option<u32>>,
     tls_terminate: Option<Option<StreamTlsTerminate>>,
     upstream_tls: Option<Option<StreamUpstreamTls>>,
@@ -1083,6 +1091,9 @@ impl TlsSettings {
         }
         if let Some(v) = self.no_sni_acknowledged {
             stream.no_sni_acknowledged = v;
+        }
+        if let Some(v) = self.silent_client_acknowledged {
+            stream.silent_client_acknowledged = v;
         }
         if let Some(v) = self.clienthello_timeout_ms {
             stream.clienthello_timeout_ms = v;
@@ -1119,7 +1130,7 @@ impl TlsSettings {
 
 /// The links a write of `stream` sets, `None` when it keeps `stored`.
 ///
-/// On a stream that reads a ClientHello the links are the rules':
+/// On a stream that reads before choosing the links are the rules':
 /// `rules` when the body sent `match_rules`, and the stream-level lists
 /// and caps must be absent or empty. On any other stream they are the
 /// stream-level lists, a list left out keeping its `stored` half, and
@@ -1137,7 +1148,7 @@ fn written_links(
     rules: Option<BTreeMap<String, RuleLinks>>,
     stored: &StreamLinks,
 ) -> Result<Option<StreamLinks>, ApiError> {
-    if stream.tls_mode.reads_client_hello() {
+    if stream.tls_mode.reads_before_choosing() {
         for (field, given) in [
             (
                 "backend_ids",
@@ -1651,6 +1662,7 @@ pub(crate) async fn create_stream_as(
         tls_mode,
         match_rules,
         no_sni_acknowledged,
+        silent_client_acknowledged,
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
@@ -1713,6 +1725,7 @@ pub(crate) async fn create_stream_as(
         tls_mode,
         match_rules,
         no_sni_acknowledged,
+        silent_client_acknowledged,
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
@@ -1840,6 +1853,7 @@ pub(crate) async fn update_stream_as(
         tls_mode,
         match_rules,
         no_sni_acknowledged,
+        silent_client_acknowledged,
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
@@ -1888,6 +1902,7 @@ pub(crate) async fn update_stream_as(
         tls_mode,
         match_rules,
         no_sni_acknowledged,
+        silent_client_acknowledged,
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,

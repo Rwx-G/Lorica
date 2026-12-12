@@ -37,8 +37,8 @@ use chrono::Utc;
 use lorica_config::listen_ports::ReservedPorts;
 use lorica_config::models::{
     Backend, GeoIpConfig, GeoIpMode, HealthStatus, LifecycleState, Stream, StreamBackend,
-    StreamEndKind, StreamEndReason, StreamProtocol, StreamProxyProtocol, StreamRefusal,
-    StreamTlsMode,
+    StreamEndKind, StreamEndReason, StreamMatchRule, StreamMatcher, StreamMatcherKind,
+    StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode,
 };
 use lorica_core::protocols::proxy_protocol::{
     encode_v2, encode_v2_dgram, parse, Addresses, Parsed, V2_SIGNATURE,
@@ -1639,6 +1639,69 @@ async fn two_thousand_silent_connections_never_pass_the_pending_cap() {
     assert_eq!(h.stats().pending, cap);
     drop(silent);
     wait_until("every pending slot given back", || region_pending(&h) == 0).await;
+}
+
+/// Story 12.15, before its detection reader: a detect stream reads
+/// before choosing, so it is pending from accept, and it fails closed,
+/// refusing every connection `no_match` without opening a backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detect_stream_refuses_every_connection_no_match() {
+    let mut h = Harness::new().await;
+    let (addr, accepted) = echo().await;
+    let mut s = stream();
+    s.tls_mode = StreamTlsMode::Detect;
+    s.match_rules = vec![StreamMatchRule {
+        name: "ssh".to_string(),
+        matcher: StreamMatcher::of_kind(StreamMatcherKind::Ssh),
+    }];
+    h.set(s, vec![(backend("b1", addr), false)]);
+
+    let mut client = h.connect().await;
+    let from = client.local_addr().unwrap();
+    let _ = client.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await;
+    assert!(read_to_end(&mut client).await.is_empty());
+    let row = h.refusal().await;
+    assert_eq!((row.refusal, row.client), (StreamRefusal::NoMatch, from));
+    assert_eq!(h.refused(StreamRefusal::NoMatch), 1);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "no backend was opened");
+    wait_until("the pending slot given back", || {
+        region_pending(&h) == 0 && h.stats().pending == 0
+    })
+    .await;
+}
+
+/// A trusted peer's PROXY header on a detect stream is read under the
+/// stream's read deadline, and missing it ends `detection_timeout`, not
+/// `clienthello_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detect_stream_s_proxy_header_ends_detection_timeout_at_the_read_deadline() {
+    let mut h = Harness::new().await;
+    let (addr, accepted) = echo().await;
+    let mut s = accepting(&["127.0.0.0/8"], StreamProxyProtocol::Off);
+    s.tls_mode = StreamTlsMode::Detect;
+    s.match_rules = vec![StreamMatchRule {
+        name: "ssh".to_string(),
+        matcher: StreamMatcher::of_kind(StreamMatcherKind::Ssh),
+    }];
+    s.clienthello_timeout_ms = Some(1_000);
+    h.set(s, vec![(backend("b1", addr), false)]);
+
+    let started = Instant::now();
+    let mut client = h.connect().await;
+    client.write_all(b"PROXY TCP4 192.0.2.10").await.unwrap();
+    let record = h.record().await;
+    let took = started.elapsed();
+    assert_eq!(record.end_reason, StreamEndReason::DetectionTimeout);
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(3_000),
+        "{took:?}"
+    );
+    assert_eq!(
+        h.stats().clienthello.values().sum::<u64>(),
+        0,
+        "no ClientHello was read"
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -11577,6 +11577,7 @@ components:
         - tls_mode
         - match_rules
         - no_sni_acknowledged
+        - silent_client_acknowledged
         - clienthello_timeout_ms
         - tls_terminate
         - upstream_tls
@@ -11910,6 +11911,15 @@ components:
             clients naming no server. A stream with a `no_sni` rule and no
             source allowlist (`source_allow_cidrs`) needs it, and a stream
             without a `no_sni` rule refuses it (422).
+        silent_client_acknowledged:
+          type: boolean
+          default: false
+          description: >-
+            The operator's acknowledgement that a `silent_client` rule
+            admits clients that send nothing. A stream with a
+            `silent_client` rule and no source allowlist
+            (`source_allow_cidrs`) needs it, and a stream without a
+            `silent_client` rule refuses it (422).
         clienthello_timeout_ms:
           type: integer
           nullable: true
@@ -11992,7 +12002,7 @@ components:
 
     StreamTlsMode:
       type: string
-      enum: [none, passthrough, terminate]
+      enum: [none, passthrough, terminate, detect]
       description: >-
         How a TCP stream treats TLS (Story 12.4). `none` forwards bytes
         as they come. `passthrough` reads the ClientHello to choose a
@@ -12000,7 +12010,10 @@ components:
         backend that terminates. `terminate` reads it the same way,
         completes the handshake with a certificate of the node's
         resolver, and forwards plaintext, or re-encrypted with
-        `upstream_tls`.
+        `upstream_tls`. `detect` (Story 12.15) reads the client's first
+        bytes to tell its protocol, chooses the rule whose matcher
+        recognises it, and forwards what it read unchanged; it never
+        terminates TLS.
 
     StreamMatchRule:
       type: object
@@ -12065,16 +12078,28 @@ components:
 
     StreamMatcher:
       description: >-
-        What a ClientHello must carry to match a rule, tagged by `kind`.
-        A later release adds kinds as new `kind` values.
+        What a client must send to match a rule, tagged by `kind`. `tls`
+        and `no_sni` read a ClientHello and are accepted in
+        `passthrough`, `terminate` and `detect`; every other kind is
+        accepted in `detect` only (422 otherwise). A later release adds
+        kinds as new `kind` values.
       oneOf:
         - $ref: "#/components/schemas/StreamTlsMatcher"
         - $ref: "#/components/schemas/StreamNoSniMatcher"
+        - $ref: "#/components/schemas/StreamProtocolMatcher"
+        - $ref: "#/components/schemas/StreamSilentClientMatcher"
       discriminator:
         propertyName: kind
         mapping:
           tls: "#/components/schemas/StreamTlsMatcher"
           no_sni: "#/components/schemas/StreamNoSniMatcher"
+          http1: "#/components/schemas/StreamProtocolMatcher"
+          http2: "#/components/schemas/StreamProtocolMatcher"
+          ssh: "#/components/schemas/StreamProtocolMatcher"
+          postgresql: "#/components/schemas/StreamProtocolMatcher"
+          rdp: "#/components/schemas/StreamProtocolMatcher"
+          openvpn: "#/components/schemas/StreamProtocolMatcher"
+          silent_client: "#/components/schemas/StreamSilentClientMatcher"
 
     StreamTlsMatcher:
       type: object
@@ -12127,6 +12152,42 @@ components:
           enum: [no_sni]
         alpn:
           $ref: "#/components/schemas/StreamTlsMatcher/properties/alpn"
+
+    StreamProtocolMatcher:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: >-
+        A client whose first bytes carry the protocol `kind` names, on a
+        `detect` stream. Each of these kinds appears in one rule of a
+        stream at most (422 otherwise).
+      properties:
+        kind:
+          type: string
+          enum: [http1, http2, ssh, postgresql, rdp, openvpn]
+
+    StreamSilentClientMatcher:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: >-
+        A client that sends nothing for `after_ms`, on a `detect` stream,
+        served by exactly one backend, a primary. Refused (422) beside a
+        `ssh` or `openvpn` rule, whose clients may wait for the server,
+        and without a source allowlist (`source_allow_cidrs`) unless
+        `silent_client_acknowledged` is set.
+      properties:
+        kind:
+          type: string
+          enum: [silent_client]
+        after_ms:
+          type: integer
+          minimum: 100
+          default: 2000
+          description: >-
+            How long the client stays silent before the rule matches;
+            below the stream's read deadline (`clienthello_timeout_ms`,
+            5000 when `null`), 422 otherwise.
 
     StreamTlsTerminate:
       type: object
@@ -13081,6 +13142,8 @@ components:
           $ref: "#/components/schemas/StreamResponse/properties/match_rules"
         no_sni_acknowledged:
           $ref: "#/components/schemas/StreamResponse/properties/no_sni_acknowledged"
+        silent_client_acknowledged:
+          $ref: "#/components/schemas/StreamResponse/properties/silent_client_acknowledged"
         clienthello_timeout_ms:
           $ref: "#/components/schemas/StreamResponse/properties/clienthello_timeout_ms"
         tls_terminate:
@@ -13207,6 +13270,8 @@ components:
             Replaces the rules and every link of the stream with the
             backends the rules carry; absent keeps both.
         no_sni_acknowledged:
+          type: boolean
+        silent_client_acknowledged:
           type: boolean
         clienthello_timeout_ms:
           type: integer
