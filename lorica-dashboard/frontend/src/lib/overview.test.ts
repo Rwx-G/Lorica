@@ -44,6 +44,8 @@ import {
   type AttentionInputs,
   type AttentionKind,
 } from './overview';
+import { splitHash } from './router';
+import { settingsSectionHref, settingsSectionOf, type SettingsSection } from './settings-sections';
 import { streamSlaHref } from './stream-links';
 import { USAGE_CRITICAL_PERCENT } from './usage-tiers';
 
@@ -388,6 +390,30 @@ describe('needsAttention', () => {
       expect(lines[0].href).toMatch(/^#\//);
     });
   }
+
+  it('opens the Settings section a line is about, never the bare page', () => {
+    for (const kind of Object.keys(ATTENTION_KINDS) as AttentionKind[]) {
+      const [line] = needsAttention({ now: NOW, ...RAISES[kind] });
+      const { path, query } = splitHash(line.href.replace(/^#/, ''));
+      if (path === '/settings') expect(settingsSectionOf(query), kind).not.toBeNull();
+    }
+  });
+
+  it('sends each Settings line to the section that holds its cause', () => {
+    const sections: Partial<Record<AttentionKind, SettingsSection>> = {
+      problem_alerts: 'history',
+      no_alert_channel: 'notifications',
+      alert_delivery_failing: 'notifications',
+      alert_delivery_down: 'notifications',
+      tokens_expiring: 'automation_tokens',
+      flood_defence_active: 'global',
+      geo_database_stale: 'network',
+    };
+    for (const [kind, section] of Object.entries(sections) as [AttentionKind, SettingsSection][]) {
+      const [line] = needsAttention({ now: NOW, ...RAISES[kind] });
+      expect(line.href, kind).toBe(settingsSectionHref(section));
+    }
+  });
 
   it('lists every red line before any orange one', () => {
     const everything = Object.assign({ now: NOW }, ...Object.values(RAISES)) as AttentionInputs;

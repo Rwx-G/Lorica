@@ -34,6 +34,7 @@ import type {
 import { certificateHref } from './cert-links';
 import type { CertThresholds } from './cert-tiers';
 import { breakGlassActive, type ClusterStatus, type DriftReport, type ReplicationStatus } from './cluster';
+import { settingsSectionHref } from './settings-sections';
 import { streamSlaHref } from './stream-links';
 import { bindFailures, describeBindFailure, ratesBetween, type CounterSample } from './streams';
 import { USAGE_CRITICAL_PERCENT } from './usage-tiers';
@@ -530,7 +531,7 @@ function securityLines(inputs: AttentionInputs): Draft[] {
     drafts.push({
       kind: 'flood_defence_active',
       text: `Flood defence engaged: ${Math.round(flood.proxy_rps ?? 0)} requests/s against a threshold of ${flood.threshold_rps}, per-client rate limits tightened`,
-      href: '#/settings',
+      href: settingsSectionHref('global'),
     });
   }
   const databases: [string, GeoDatabaseFreshness | null | undefined][] = [
@@ -548,7 +549,7 @@ function securityLines(inputs: AttentionInputs): Draft[] {
         stale.length === 1
           ? `${stale[0].name} database built ${durationText(stale[0].age)} ago`
           : `GeoIP and ASN databases built over ${plural(GEO_DATABASE_STALE_DAYS, 'day')} ago`,
-      href: '#/settings',
+      href: settingsSectionHref('network'),
       detail: stale.map(({ name, age }) => `${name}: built ${durationText(age)} ago`).join('\n'),
     });
   }
@@ -577,13 +578,13 @@ function deliveryLines(inputs: AttentionInputs): Draft[] {
     .map((channel) => `${channel.channel}: ${plural(channel.failures_in_window, 'failed send')}, last ${channel.last_failure_class ?? 'failure'}`)
     .join('\n');
   if (everyChannelFailing(deliveries)) {
-    return [{ kind: 'alert_delivery_down', text: 'Every alert channel is failing to deliver: alerts reach no one', href: '#/settings', detail }];
+    return [{ kind: 'alert_delivery_down', text: 'Every alert channel is failing to deliver: alerts reach no one', href: settingsSectionHref('notifications'), detail }];
   }
   return [
     {
       kind: 'alert_delivery_failing',
       text: `${plural(failing.length, 'alert channel')} failed to deliver in the last ${window}`,
-      href: '#/settings',
+      href: settingsSectionHref('notifications'),
       detail,
     },
   ];
@@ -696,7 +697,7 @@ function operationLines(inputs: AttentionInputs): Draft[] {
     drafts.push({ kind: 'load_test_running', text: `Load test running: ${inputs.loadTest.config_name}`, href: '#/loadtest' });
   }
   if (inputs.deliveries && !inputs.deliveries.channels.some((channel) => channel.enabled)) {
-    drafts.push({ kind: 'no_alert_channel', text: 'No alert channel enabled: alerts reach no one', href: '#/settings' });
+    drafts.push({ kind: 'no_alert_channel', text: 'No alert channel enabled: alerts reach no one', href: settingsSectionHref('notifications') });
   }
   const expiring = liveTokens(inputs.tokens ?? [], now).filter(
     (token) => Date.parse(token.expires_at) - now <= TOKEN_EXPIRY_NOTICE_DAYS * DAY_MS,
@@ -705,7 +706,7 @@ function operationLines(inputs: AttentionInputs): Draft[] {
     drafts.push({
       kind: 'tokens_expiring',
       text: `${plural(expiring.length, 'automation token')} expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}`,
-      href: '#/settings',
+      href: settingsSectionHref('automation_tokens'),
       detail: expiring.map((token) => token.name).join(', '),
     });
   }
@@ -718,7 +719,7 @@ function operationLines(inputs: AttentionInputs): Draft[] {
     drafts.push({
       kind: 'problem_alerts',
       text: `${plural(problems.length, 'problem alert')} in the last ${PROBLEM_ALERT_WINDOW_HOURS} hours`,
-      href: '#/settings',
+      href: settingsSectionHref('history'),
       detail: [...byType].map(([type, count]) => `${alertLabelOf(type)}: ${count}`).join('\n'),
     });
   }

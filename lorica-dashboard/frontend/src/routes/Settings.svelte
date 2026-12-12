@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import {
     api,
     type GlobalSettingsResponse,
@@ -33,6 +33,14 @@
   import { canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import { clusterStatus, isClustered, isReadOnlyNode } from '../lib/cluster';
   import { nodeLocalSettings } from '../lib/settings-access';
+  import { currentQuery } from '../lib/router';
+  import {
+    rememberSectionState,
+    revealSettingsSection,
+    sectionStates,
+    settingsSectionOf,
+    type SettingsSection,
+  } from '../lib/settings-sections';
   import {
     applyTheme,
     currentTheme,
@@ -110,46 +118,36 @@
   // Theme, stored on the server as the `theme` preference.
   let theme = $state<Theme>(currentTheme());
 
-  // Collapsible sections
-  const SECTIONS_KEY = 'lorica_settings_sections';
-  const defaultSections: Record<string, boolean> = {
-    appearance: true,
-    global: true,
-    network: true,
-    observability: true,
-    log_export: true,
-    dns_providers: true,
-    adcs_authority: true,
-    notifications: true,
-    presets: true,
-    history: true,
-    preferences: true,
-    export: true,
-    ban_rules: true,
-    ai_crawlers: true,
-    cert_export: true,
-    binary_upgrade: true,
-    users_access: true,
-    automation_tokens: true,
-    route_protection_records: true,
-  };
-  let expandedSections = $state<Record<string, boolean>>((() => {
-    try {
-      const saved = localStorage.getItem(SECTIONS_KEY);
-      return saved ? { ...defaultSections, ...JSON.parse(saved) } : { ...defaultSections };
-    } catch {
-      return { ...defaultSections };
-    }
-  })());
+  // Collapsible sections: open as the operator last left them. Only a
+  // toggle is stored, one section at a time, so a section a link opened
+  // below is open for this visit and closed again on the next plain one.
+  let expandedSections = $state<Record<string, boolean>>(sectionStates(localStorage));
 
   function toggleSection(key: string) {
     expandedSections[key] = !expandedSections[key];
-    try {
-      localStorage.setItem(SECTIONS_KEY, JSON.stringify(expandedSections));
-    } catch {
-      // Storage refused: the sections stay as toggled for this visit.
-    }
+    rememberSectionState(localStorage, key, expandedSections[key]);
   }
+
+  // A link that names a section (`settingsSectionHref`) opens it, then,
+  // once the page has rendered it, brings it into view. A name the page
+  // does not have, or a section this role does not see, does nothing.
+  let page = $state<HTMLDivElement>();
+  let pendingReveal = $state<SettingsSection | null>(null);
+  $effect(() => {
+    const linked = settingsSectionOf($currentQuery);
+    if (linked === null) return;
+    expandedSections[linked] = true;
+    pendingReveal = linked;
+  });
+  $effect(() => {
+    if (loading || pendingReveal === null) return;
+    const section = pendingReveal;
+    pendingReveal = null;
+    void tick().then(() => {
+      const anchor = page?.querySelector<HTMLElement>(`[data-settings-section="${section}"]`);
+      if (anchor) revealSettingsSection(anchor, window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    });
+  });
 
   // Page-wide `loading` covers the first load only. A later reload is
   // scoped to what changed, so it neither unmounts the sections (their
@@ -293,7 +291,7 @@
   }
 </script>
 
-<div class="settings-page">
+<div class="settings-page" bind:this={page}>
   <div class="page-header">
     <h1>Settings</h1>
   </div>
@@ -332,139 +330,171 @@
   {#if loading}
     <p class="loading">Loading settings...</p>
   {:else}
-    <AppearanceTab
-      {theme}
-      expanded={expandedSections.appearance}
-      toggleSection={() => toggleSection('appearance')}
-      onToggleTheme={toggleTheme}
-    />
+    <div class="section-anchor" data-settings-section="appearance">
+      <AppearanceTab
+        {theme}
+        expanded={expandedSections.appearance}
+        toggleSection={() => toggleSection('appearance')}
+        onToggleTheme={toggleTheme}
+      />
+    </div>
 
     {#if settingsForm}
-      <GlobalConfigTab
-        bind:settingsForm
-        schema={settingsSchema}
-        expanded={expandedSections.global}
-        toggleSection={() => toggleSection('global')}
-        settingsSaving={sectionSave.global.saving}
-        settingsError={sectionSave.global.error}
-        dirty={dirty.global}
-        onSave={() => saveSection('global')}
-      />
+      <div class="section-anchor" data-settings-section="global">
+        <GlobalConfigTab
+          bind:settingsForm
+          schema={settingsSchema}
+          expanded={expandedSections.global}
+          toggleSection={() => toggleSection('global')}
+          settingsSaving={sectionSave.global.saving}
+          settingsError={sectionSave.global.error}
+          dirty={dirty.global}
+          onSave={() => saveSection('global')}
+        />
+      </div>
 
-      <NetworkTab
-        bind:settingsForm
-        schema={settingsSchema}
-        expanded={expandedSections.network}
-        toggleSection={() => toggleSection('network')}
-        settingsSaving={sectionSave.network.saving}
-        settingsError={sectionSave.network.error}
-        dirty={dirty.network}
-        onSave={() => saveSection('network')}
-      />
+      <div class="section-anchor" data-settings-section="network">
+        <NetworkTab
+          bind:settingsForm
+          schema={settingsSchema}
+          expanded={expandedSections.network}
+          toggleSection={() => toggleSection('network')}
+          settingsSaving={sectionSave.network.saving}
+          settingsError={sectionSave.network.error}
+          dirty={dirty.network}
+          onSave={() => saveSection('network')}
+        />
+      </div>
 
-      <ObservabilityTab
-        bind:settingsForm
-        schema={settingsSchema}
-        scrapeTokenStored={settings?.prometheus_scrape_token != null}
-        expanded={expandedSections.observability}
-        toggleSection={() => toggleSection('observability')}
-        settingsSaving={sectionSave.observability.saving}
-        settingsError={sectionSave.observability.error}
-        dirty={dirty.observability}
-        onSave={() => saveSection('observability')}
-      />
+      <div class="section-anchor" data-settings-section="observability">
+        <ObservabilityTab
+          bind:settingsForm
+          schema={settingsSchema}
+          scrapeTokenStored={settings?.prometheus_scrape_token != null}
+          expanded={expandedSections.observability}
+          toggleSection={() => toggleSection('observability')}
+          settingsSaving={sectionSave.observability.saving}
+          settingsError={sectionSave.observability.error}
+          dirty={dirty.observability}
+          onSave={() => saveSection('observability')}
+        />
+      </div>
 
-      <LogExportTab
-        bind:settingsForm
-        schema={settingsSchema}
-        expanded={expandedSections.log_export}
-        toggleSection={() => toggleSection('log_export')}
-        settingsSaving={sectionSave.log_export.saving}
-        settingsError={sectionSave.log_export.error}
-        dirty={dirty.log_export}
-        onSave={() => saveSection('log_export')}
-      />
+      <div class="section-anchor" data-settings-section="log_export">
+        <LogExportTab
+          bind:settingsForm
+          schema={settingsSchema}
+          expanded={expandedSections.log_export}
+          toggleSection={() => toggleSection('log_export')}
+          settingsSaving={sectionSave.log_export.saving}
+          settingsError={sectionSave.log_export.error}
+          dirty={dirty.log_export}
+          onSave={() => saveSection('log_export')}
+        />
+      </div>
 
-      <CertExportTab
-        bind:settingsForm
-        schema={settingsSchema}
-        expanded={expandedSections.cert_export}
-        toggleSection={() => toggleSection('cert_export')}
-        settingsSaving={sectionSave.cert_export.saving}
-        settingsError={sectionSave.cert_export.error}
-        dirty={dirty.cert_export}
-        onSave={() => saveSection('cert_export')}
-      />
+      <div class="section-anchor" data-settings-section="cert_export">
+        <CertExportTab
+          bind:settingsForm
+          schema={settingsSchema}
+          expanded={expandedSections.cert_export}
+          toggleSection={() => toggleSection('cert_export')}
+          settingsSaving={sectionSave.cert_export.saving}
+          settingsError={sectionSave.cert_export.error}
+          dirty={dirty.cert_export}
+          onSave={() => saveSection('cert_export')}
+        />
+      </div>
     {/if}
 
-    <SecurityPresetsTab
-      bind:customPresets
-      {builtinPresets}
-      expanded={expandedSections.presets}
-      toggleSection={() => toggleSection('presets')}
-      onSaved={(next) => adoptSettings(next)}
-    />
+    <div class="section-anchor" data-settings-section="presets">
+      <SecurityPresetsTab
+        bind:customPresets
+        {builtinPresets}
+        expanded={expandedSections.presets}
+        toggleSection={() => toggleSection('presets')}
+        onSaved={(next) => adoptSettings(next)}
+      />
+    </div>
 
-    <BanRulesTab
-      expanded={expandedSections.ban_rules}
-      toggleSection={() => toggleSection('ban_rules')}
-    />
+    <div class="section-anchor" data-settings-section="ban_rules">
+      <BanRulesTab
+        expanded={expandedSections.ban_rules}
+        toggleSection={() => toggleSection('ban_rules')}
+      />
+    </div>
 
-    <AiCrawlersTab
-      bind:settingsForm
-      schema={settingsSchema}
-      expanded={expandedSections.ai_crawlers}
-      toggleSection={() => toggleSection('ai_crawlers')}
-      settingsSaving={sectionSave.ai_crawlers.saving}
-      settingsError={sectionSave.ai_crawlers.error}
-      dirty={dirty.ai_crawlers}
-      onSave={() => saveSection('ai_crawlers')}
-    />
+    <div class="section-anchor" data-settings-section="ai_crawlers">
+      <AiCrawlersTab
+        bind:settingsForm
+        schema={settingsSchema}
+        expanded={expandedSections.ai_crawlers}
+        toggleSection={() => toggleSection('ai_crawlers')}
+        settingsSaving={sectionSave.ai_crawlers.saving}
+        settingsError={sectionSave.ai_crawlers.error}
+        dirty={dirty.ai_crawlers}
+        onSave={() => saveSection('ai_crawlers')}
+      />
+    </div>
 
-    <SettingsDnsProviders bind:dnsProviders loadError={dnsError} {expandedSections} {toggleSection} onReload={reloadDnsProviders} />
+    <div class="section-anchor" data-settings-section="dns_providers">
+      <SettingsDnsProviders bind:dnsProviders loadError={dnsError} {expandedSections} {toggleSection} onReload={reloadDnsProviders} />
+    </div>
 
     <!--
       Every role sees it: reads are Viewer server-side. The tab gates
       its own writes (SuperAdmin), its test (Operator) and its follower
       notice, since the authority never leaves the control plane.
     -->
-    <AdcsAuthorityTab
-      expanded={expandedSections.adcs_authority}
-      toggleSection={() => toggleSection('adcs_authority')}
-    />
+    <div class="section-anchor" data-settings-section="adcs_authority">
+      <AdcsAuthorityTab
+        expanded={expandedSections.adcs_authority}
+        toggleSection={() => toggleSection('adcs_authority')}
+      />
+    </div>
 
-    <SettingsNotifications bind:notifications loadError={notificationsError} {expandedSections} {toggleSection} onReload={reloadNotifications} />
+    <div class="section-anchor" data-settings-section="notifications">
+      <SettingsNotifications bind:notifications loadError={notificationsError} {expandedSections} {toggleSection} onReload={reloadNotifications} />
+    </div>
 
-    <NotificationHistoryTab
-      {notifHistory}
-      loadError={historyError}
-      expanded={expandedSections.history}
-      toggleSection={() => toggleSection('history')}
-    />
+    <div class="section-anchor" data-settings-section="history">
+      <NotificationHistoryTab
+        {notifHistory}
+        loadError={historyError}
+        expanded={expandedSections.history}
+        toggleSection={() => toggleSection('history')}
+      />
+    </div>
 
-    <PreferencesTab
-      {preferences}
-      loadError={preferencesError}
-      expanded={expandedSections.preferences}
-      toggleSection={() => toggleSection('preferences')}
-      onReload={reloadPreferences}
-    />
+    <div class="section-anchor" data-settings-section="preferences">
+      <PreferencesTab
+        {preferences}
+        loadError={preferencesError}
+        expanded={expandedSections.preferences}
+        toggleSection={() => toggleSection('preferences')}
+        onReload={reloadPreferences}
+      />
+    </div>
 
-    <ExportImportTab
-      expanded={expandedSections.export}
-      toggleSection={() => toggleSection('export')}
-      onReload={reloadAll}
-    />
+    <div class="section-anchor" data-settings-section="export">
+      <ExportImportTab
+        expanded={expandedSections.export}
+        toggleSection={() => toggleSection('export')}
+        onReload={reloadAll}
+      />
+    </div>
 
-    <BinaryUpgradeTab
-      bind:settingsForm
-      expanded={expandedSections.binary_upgrade}
-      toggleSection={() => toggleSection('binary_upgrade')}
-      settingsSaving={sectionSave.binary_upgrade.saving}
-      settingsError={sectionSave.binary_upgrade.error}
-      dirty={dirty.binary_upgrade}
-      onSave={() => saveSection('binary_upgrade')}
-    />
+    <div class="section-anchor" data-settings-section="binary_upgrade">
+      <BinaryUpgradeTab
+        bind:settingsForm
+        expanded={expandedSections.binary_upgrade}
+        toggleSection={() => toggleSection('binary_upgrade')}
+        settingsSaving={sectionSave.binary_upgrade.saving}
+        settingsError={sectionSave.binary_upgrade.error}
+        dirty={dirty.binary_upgrade}
+        onSave={() => saveSection('binary_upgrade')}
+      />
+    </div>
 
     <!--
       Automation tokens are credentials, so every verb on
@@ -478,10 +508,12 @@
       will reject is worse than not offering it.
     -->
     {#if $isSuperAdmin}
-      <AutomationTokensTab
-        expanded={expandedSections.automation_tokens}
-        toggleSection={() => toggleSection('automation_tokens')}
-      />
+      <div class="section-anchor" data-settings-section="automation_tokens">
+        <AutomationTokensTab
+          expanded={expandedSections.automation_tokens}
+          toggleSection={() => toggleSection('automation_tokens')}
+        />
+      </div>
     {/if}
 
     <!--
@@ -493,10 +525,12 @@
       `canWrite` itself.
     -->
     {#if $canWriteRole}
-      <RouteProtectionRecordsTab
-        expanded={expandedSections.route_protection_records}
-        toggleSection={() => toggleSection('route_protection_records')}
-      />
+      <div class="section-anchor" data-settings-section="route_protection_records">
+        <RouteProtectionRecordsTab
+          expanded={expandedSections.route_protection_records}
+          toggleSection={() => toggleSection('route_protection_records')}
+        />
+      </div>
     {/if}
 
     <!--
@@ -506,23 +540,28 @@
       able to rotate it without first opening a break-glass window.
     -->
     {#if $isSuperAdminRole}
-      <UsersAccessTab
-        bind:settingsForm
-        schema={settingsSchema}
-        passwordPolicy={settings
-          ? { minLength: settings.password_min_length, requireComplexity: settings.password_require_complexity }
-          : null}
-        expanded={expandedSections.users_access}
-        toggleSection={() => toggleSection('users_access')}
-        settingsSaving={sectionSave.users_access.saving}
-        settingsError={sectionSave.users_access.error}
-        dirty={dirty.users_access}
-        onSave={() => saveSection('users_access')}
-      />
+      <div class="section-anchor" data-settings-section="users_access">
+        <UsersAccessTab
+          bind:settingsForm
+          schema={settingsSchema}
+          passwordPolicy={settings
+            ? { minLength: settings.password_min_length, requireComplexity: settings.password_require_complexity }
+            : null}
+          expanded={expandedSections.users_access}
+          toggleSection={() => toggleSection('users_access')}
+          settingsSaving={sectionSave.users_access.saving}
+          settingsError={sectionSave.users_access.error}
+          dirty={dirty.users_access}
+          onSave={() => saveSection('users_access')}
+        />
+      </div>
     {/if}
   {/if}
 </div>
 
 <style>
   .settings-page { max-width: none; }
+  /* The section's own bottom margin collapses through this box, so the
+     anchor adds no space; it only gives a link something to land on. */
+  .section-anchor { scroll-margin-top: var(--space-4); }
 </style>

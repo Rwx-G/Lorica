@@ -15,6 +15,9 @@ Author: Rwx-G
 
 ### Fixed
 
+- **An Overview link to Settings lands on its section.** "Problem alerts" opens the notification history, the alert channel lines and tile the notification channels, expiring tokens the automation tokens, and the flood defence, GeoIP database and AI crawler links their own sections (`#/settings?section=<name>`). The section opens even when the operator collapsed it, scrolls into view and is briefly highlighted (a static outline under reduced motion), and the remembered collapsed state is left as it was: a click now saves only the section it toggles. Before, every link opened the Settings page with its sections as the operator left them, often all collapsed.
+- **The Overview cards of one row keep one height.** A title stays on one line, cut short with the full text on hover, and the GeoIP sub-text reads "database 11 days old".
+
 ### Removed
 
 ### Security

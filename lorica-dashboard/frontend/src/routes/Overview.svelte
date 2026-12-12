@@ -54,6 +54,7 @@
   } from '../lib/overview';
   import { bindSummary, type CounterSample } from '../lib/streams';
   import { usageTone } from '../lib/usage-tiers';
+  import { settingsSectionHref } from '../lib/settings-sections';
   import Card from '../components/Card.svelte';
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import { visibleInterval } from '../lib/visible-interval';
@@ -333,6 +334,12 @@
     return age === null ? `${name} database: build date unknown` : `${name} database built ${durationText(age)} ago`;
   }
 
+  /** `database 12 days old`: the short form, under a card whose title already names the database. */
+  function databaseAgeShort(database: NonNullable<SecuritySummary['geoip_database']>): string {
+    const age = databaseAgeMs(database, now);
+    return age === null ? 'database age unknown' : `database ${durationText(age)} old`;
+  }
+
   const bansByReason = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const ban of bans?.bans ?? []) counts[ban.reason] = (counts[ban.reason] ?? 0) + 1;
@@ -576,7 +583,7 @@
       {@render sectionHeader('traffic')}
       <div class="card-grid">
         <Card
-          title="HTTP Requests In Flight"
+          title="Requests In Flight"
           value={system ? system.proxy.active_connections : '-'}
           href="#/logs"
           tooltip="HTTP requests being forwarded to a backend right now, on this node"
@@ -721,9 +728,10 @@
         {/if}
         {#if security && security.last_24h.ai_crawlers_denied > 0}
           <Card
-            title="AI Crawlers Denied ({hourLabel})"
+            title="AI Crawlers ({hourLabel})"
             value={security.last_hour.ai_crawlers_denied}
-            href="#/settings"
+            detail="denied"
+            href={settingsSectionHref('ai_crawlers')}
             tooltip="AI crawler requests this node refused; {dayLabel}: {security.last_24h.ai_crawlers_denied}"
           />
         {/if}
@@ -731,7 +739,7 @@
           <Card
             title="GeoIP Blocks ({hourLabel})"
             value={geoBlocked(security.last_hour)}
-            detail={databaseAge('GeoIP', security.geoip_database) ?? undefined}
+            detail={databaseAgeShort(security.geoip_database)}
             href="#/routes"
             tooltip={[
               `Requests and stream connections this node refused by country; ${dayLabel}: ${geoBlocked(security.last_24h)}`,
@@ -818,7 +826,7 @@
             ? `enabled, of ${deliveries.channels.length}${channelsFailing > 0 ? `; ${channelsFailing} failing` : ''}`
             : undefined}
           color={deliveries && (channelsEnabled === 0 || channelsFailing > 0) ? 'orange' : 'default'}
-          href="#/settings"
+          href={settingsSectionHref('notifications')}
         />
         {#if capturesArmed > 0}
           <Card title="Captures Recording" value={capturesArmed} color="orange" href="#/capture" />
@@ -829,7 +837,7 @@
             value={tokensLive.length}
             detail={tokensExpiring > 0 ? `${tokensExpiring} expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}` : undefined}
             color={tokensExpiring > 0 ? 'orange' : 'default'}
-            href="#/settings"
+            href={settingsSectionHref('automation_tokens')}
           />
         {/if}
       </div>
@@ -939,9 +947,12 @@
     color: var(--color-green-text);
   }
 
+  /* Every row as tall as the tallest card, so a card with a second
+     detail line does not stand out from the others of its group. */
   .card-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    grid-auto-rows: 1fr;
     gap: var(--space-3);
   }
 

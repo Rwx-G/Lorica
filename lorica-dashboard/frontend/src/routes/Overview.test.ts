@@ -14,9 +14,11 @@ import {
   type StreamStatus,
   type WafStatsResponse,
 } from '../lib/api';
+import { ALERT_TYPES } from '../lib/adcs.generated';
 import { auth, type Role } from '../lib/auth';
 import { certificateHref } from '../lib/cert-links';
 import { clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { settingsSectionHref } from '../lib/settings-sections';
 import Overview, { NODE_SCOPE, REFRESH_MS } from './Overview.svelte';
 
 const DAY_MS = 86_400_000;
@@ -577,7 +579,9 @@ describe('Overview by role', () => {
     });
     render(Overview);
 
-    expect(await screen.findByText('1 automation token expiring within 7 days')).toBeInTheDocument();
+    const line = await screen.findByText('1 automation token expiring within 7 days');
+    expect(line.getAttribute('href')).toBe(settingsSectionHref('automation_tokens'));
+    expect(card('Automation Tokens')?.getAttribute('href')).toBe(settingsSectionHref('automation_tokens'));
   });
 
   it('hides the guide from a Viewer and on a follower', async () => {
@@ -759,8 +763,33 @@ describe('Overview with the API state of 1.11.2', () => {
     await waitFor(() => expect(cardValue('Bot Challenges (since start)')).toBe('12'));
     expect(cardDetail('Bot Challenges (since start)')).toBe('9 solved');
     expect(cardValue('GeoIP Blocks (since start)')).toBe('4');
-    expect(cardDetail('GeoIP Blocks (since start)')).toBe('GeoIP database built 10 days ago');
-    expect(screen.queryByText(/AI Crawlers Denied/)).toBeNull();
+    expect(cardDetail('GeoIP Blocks (since start)')).toBe('database 10 days old');
+    expect(screen.queryByText(/AI Crawlers/)).toBeNull();
+  });
+
+  it('links the problem alerts to the notification history', async () => {
+    const problem = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
+    vi.mocked(api.notificationHistory).mockResolvedValue({
+      data: { events: [{ alert_type: problem, summary: 's', timestamp: new Date().toISOString(), details: {} }], total: 1 },
+    });
+    render(Overview);
+
+    const line = await screen.findByText('1 problem alert in the last 24 hours');
+    expect(line.getAttribute('href')).toBe(settingsSectionHref('history'));
+  });
+
+  it('counts the AI crawlers denied and links them to their section', async () => {
+    vi.mocked(api.getSecuritySummary).mockResolvedValue({
+      data: securitySummary({
+        last_hour: windowCounts({ ai_crawlers_denied: 3 }),
+        last_24h: windowCounts({ covered_seconds: 86_400, ai_crawlers_denied: 7 }),
+      }),
+    });
+    render(Overview);
+
+    await waitFor(() => expect(cardValue('AI Crawlers (1h)')).toBe('3'));
+    expect(cardDetail('AI Crawlers (1h)')).toBe('denied');
+    expect(card('AI Crawlers (1h)')?.getAttribute('href')).toBe(settingsSectionHref('ai_crawlers'));
   });
 
   it('raises a red line while the flood defence is engaged', async () => {
@@ -811,5 +840,6 @@ describe('Overview features that are off', () => {
     expect(await screen.findByText('No alert channel enabled: alerts reach no one')).toBeInTheDocument();
     expect(cardValue('Alert Channels')).toBe('0');
     expect(cardDetail('Alert Channels')).toBe('enabled, of 1');
+    expect(card('Alert Channels')?.getAttribute('href')).toBe(settingsSectionHref('notifications'));
   });
 });
