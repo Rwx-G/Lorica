@@ -1191,11 +1191,16 @@ pub const READS: &[ToolSpec] = &[
                   withheld. These fields widen what a stream does and are flags to read as \
                   such: `udp.unbounded_responses` lifts the response bounds that keep a UDP \
                   stream from amplifying, a match rule of kind `no_sni` admits clients that \
-                  name no server, `allow_local_backend` lets the stream forward to this \
-                  node's own addresses, `transparent` connects a TCP stream to its backends \
+                  name no server, a match rule of kind `silent_client` admits clients that \
+                  send nothing (acknowledged by `silent_client_acknowledged` when no source \
+                  allowlist fences the stream), `allow_local_backend` lets the stream forward \
+                  to this node's own addresses (on a TCP stream sending PROXY `v2`, its HTTPS \
+                  listener included), `transparent` connects a TCP stream to its backends \
                   from the client's own address, and `drains_on_upgrade` says a hot upgrade \
-                  drains its connections. Streams are created and changed on the management API \
-                  only; no tool changes one.",
+                  drains its connections. A `tls_mode` of `detect` routes each client by the \
+                  protocol its first bytes open, and refuses the bytes no rule recognises. \
+                  Streams are created and changed on the management API only; no tool \
+                  changes one.",
         scope: AutomationScope::StreamsRead,
         path: "/automation/v1/streams",
         resource: None,
@@ -1226,7 +1231,8 @@ pub const READS: &[ToolSpec] = &[
         title: "Stream log",
         summary: "Read rows of the stream log, newest first: one row per TCP connection or \
                   UDP session that ended, with its stream, client, backend, byte counts, \
-                  duration, TLS details and end reason, and one per refused connection. The \
+                  duration, TLS details, the protocol a detecting stream recognised and end \
+                  reason, and one per refused connection. The \
                   token needs `logs:read` beside `streams:read`. To walk back in time, send \
                   the answer's `page.next_cursor` as `before_id` with the same filters.",
         scope: AutomationScope::StreamsRead,
@@ -2458,6 +2464,26 @@ mod tests {
             "{}",
             streams.summary
         );
+    }
+
+    #[test]
+    fn the_streams_tool_flags_a_silent_client_and_its_acknowledgement() {
+        // Story 12.15 D7: a silent-client rule admits a client that sends
+        // nothing, as a `no_sni` rule admits one naming no server; a
+        // model auditing the streams must read both, and the
+        // acknowledgement standing in for an allowlist, as flags.
+        let streams = spec("lorica_streams");
+        for flag in [
+            "`no_sni`",
+            "`silent_client`",
+            "`silent_client_acknowledged`",
+        ] {
+            assert!(
+                streams.summary.contains(flag),
+                "{flag}: {}",
+                streams.summary
+            );
+        }
     }
 
     #[test]

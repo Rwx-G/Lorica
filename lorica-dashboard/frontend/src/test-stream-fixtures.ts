@@ -61,6 +61,7 @@ export function stream(overrides: Partial<StreamReadResponse> = {}): StreamReadR
     tls_mode: 'none',
     match_rules: [],
     no_sni_acknowledged: false,
+    silent_client_acknowledged: false,
     clienthello_timeout_ms: null,
     tls_terminate: null,
     upstream_tls: null,

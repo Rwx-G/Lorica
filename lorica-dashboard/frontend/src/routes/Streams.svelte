@@ -24,6 +24,7 @@
     streamBackendCounts,
     streamBadges,
     streamEndpoint,
+    tlsModeBadge,
     type CounterSample,
     type StreamRates,
   } from '../lib/streams';
@@ -195,10 +196,11 @@
       : 'Enable';
   }
 
-  /** The tooltip of a TLS stream's badge in the Protocol column. */
+  /** The tooltip of the badge in the Protocol column of a stream that reads before choosing. */
   const TLS_MODE_HELP: Record<Exclude<StreamTlsMode, 'none'>, string> = {
     terminate: 'Lorica terminates TLS with a stored certificate',
     passthrough: 'TLS passes through untouched, routed on the SNI the client sends',
+    detect: "Each client is routed by the protocol its first bytes open, which pass through untouched; bytes no rule recognises are refused",
   };
 
   function endpointOf(s: StreamReadResponse): string {
@@ -343,7 +345,7 @@
               <td>
                 <span>{stream.protocol.toUpperCase()}</span>
                 {#if stream.tls_mode !== 'none'}
-                  <span class="badge badge-green" title={TLS_MODE_HELP[stream.tls_mode]}>TLS {stream.tls_mode}</span>
+                  <span class="badge badge-green" title={TLS_MODE_HELP[stream.tls_mode]}>{tlsModeBadge(stream.tls_mode)}</span>
                 {/if}
               </td>
               <td class="mono">{endpointOf(stream)}</td>

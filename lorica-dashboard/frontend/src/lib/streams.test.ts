@@ -13,6 +13,7 @@ import {
   streamBackendIds,
   streamBadges,
   streamEndpoint,
+  tlsModeBadge,
   unboundCounts,
   type StreamBadgeKind,
 } from './streams';
@@ -41,6 +42,15 @@ function carrying(kind: StreamBadgeKind): { stream: StreamResponse; status: Retu
           tls_mode: 'passthrough',
           backend_ids: [],
           match_rules: [{ name: 'bare', matcher: { kind: 'no_sni' }, backend_ids: ['b1'] }],
+        }),
+        status: status(),
+      };
+    case 'silent_client':
+      return {
+        stream: stream({
+          tls_mode: 'detect',
+          backend_ids: [],
+          match_rules: [{ name: 'banner', matcher: { kind: 'silent_client', after_ms: 1500 }, backend_ids: ['b1'] }],
         }),
         status: status(),
       };
@@ -108,6 +118,21 @@ describe('streamBadges', () => {
     expect(
       streamBadges({ ...base, no_sni_acknowledged: true, source_allow_cidrs: ['192.0.2.0/24'] }, null)[0].label,
     ).toBe('no SNI (allowlisted)');
+  });
+
+  it('suffixes a silent client with "allowlisted" or "acknowledged", the allowlist first', () => {
+    const base = carrying('silent_client').stream;
+    expect(streamBadges(base, null)[0].label).toBe('silent client');
+    expect(streamBadges({ ...base, silent_client_acknowledged: true }, null)[0].label).toBe('silent client (acknowledged)');
+    expect(
+      streamBadges({ ...base, silent_client_acknowledged: true, source_allow_cidrs: ['192.0.2.0/24'] }, null)[0].label,
+    ).toBe('silent client (allowlisted)');
+  });
+
+  it('names a mode that reads before choosing as the list shows it', () => {
+    expect(tlsModeBadge('passthrough')).toBe('TLS passthrough');
+    expect(tlsModeBadge('terminate')).toBe('TLS terminate');
+    expect(tlsModeBadge('detect')).toBe('Detect');
   });
 
   it('puts every failed node in the failed-bind tooltip: node, kind, port, OS error, since', () => {

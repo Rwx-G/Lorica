@@ -49,6 +49,7 @@ const AUTOMATION_READ_FIELD_NAMES: &[&str] = &[
     "active_connections",
     "add_path_prefix",
     "address",
+    "after_ms",
     "allow_local_backend",
     "allowed_organizations",
     "alpn",
@@ -336,8 +337,10 @@ fn model<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
 /// The stream shapes the read fixture's one plain TCP stream does not
 /// reach, and a log store holding a connection row and a refusal row, so the
 /// sweeps walk every key a stream answer can carry: a UDP stream with
-/// its settings and a GeoIP filter, and a terminating TLS stream with
-/// both rule kinds, client verification and an upstream TLS. Each is
+/// its settings and a GeoIP filter, a terminating TLS stream with
+/// both rule kinds, client verification and an upstream TLS, and a
+/// detecting stream (Story 12.15) with a protocol rule and an
+/// acknowledged silent client. Each is
 /// built by `Stream::new` and given the fields under test, never spelled
 /// out whole. The returned directory holds the log store.
 async fn with_every_stream_shape(state: &mut AppState) -> tempfile::TempDir {
@@ -365,6 +368,21 @@ async fn with_every_stream_shape(state: &mut AppState) -> tempfile::TempDir {
         15443,
         now,
     );
+    let mut detect = Stream::new(
+        uuid::Uuid::new_v4().to_string(),
+        "read-detect".to_string(),
+        StreamProtocol::Tcp,
+        "0.0.0.0".parse().expect("an address"),
+        15444,
+        15444,
+        now,
+    );
+    detect.tls_mode = StreamTlsMode::Detect;
+    detect.silent_client_acknowledged = true;
+    detect.match_rules = model(serde_json::json!([
+        { "name": "pg", "matcher": { "kind": "postgresql" } },
+        { "name": "banner", "matcher": { "kind": "silent_client", "after_ms": 1500 } },
+    ]));
     {
         let store = state.store.lock().await;
         let certificate_id = store.list_certificates().expect("the certificates")[0]
@@ -391,6 +409,9 @@ async fn with_every_stream_shape(state: &mut AppState) -> tempfile::TempDir {
         })));
         store.create_stream(&udp).expect("test setup: UDP stream");
         store.create_stream(&tls).expect("test setup: TLS stream");
+        store
+            .create_stream(&detect)
+            .expect("test setup: detecting stream");
     }
 
     use crate::stream_logs::test_support::{refusal, tcp_connection, tls as tls_record};
@@ -2015,7 +2036,11 @@ async fn a_streams_read_token_reads_every_stream_and_its_status_narrowed_by_the_
         assert_eq!(status, StatusCode::OK, "{path}: {page}");
         let mut names = item_names(&page);
         names.sort();
-        assert_eq!(names, ["read-stream", "read-tls", "read-udp"], "{path}");
+        assert_eq!(
+            names,
+            ["read-detect", "read-stream", "read-tls", "read-udp"],
+            "{path}"
+        );
 
         for (query, expected) in [
             ("?protocol=udp", vec!["read-udp"]),

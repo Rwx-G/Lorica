@@ -1,6 +1,15 @@
 <script lang="ts">
-  import type { CertificateResponse, StreamProtocol } from '../../lib/api';
-  import { emptyRule, scalarRows, type StreamDraft, type StreamField } from '../../lib/stream-form';
+  import type { CertificateResponse, StreamMatcherKind, StreamProtocol } from '../../lib/api';
+  import {
+    MATCHER_KIND_LABELS,
+    emptyRule,
+    matcherKindsOf,
+    scalarRows,
+    shapeOf,
+    silentClientConflict,
+    type StreamDraft,
+    type StreamField,
+  } from '../../lib/stream-form';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import ScalarSection from './ScalarSection.svelte';
 
@@ -13,6 +22,25 @@
   }
 
   let { draft = $bindable(), fields, protocol, creating, certificates }: Props = $props();
+
+  const tlsMode = $derived(shapeOf(draft).tlsMode);
+  const conflict = $derived(silentClientConflict(draft.rules));
+
+  /**
+   * The kinds a rule's select offers: the ones the mode takes, and the
+   * rule's own when the mode does not take it, so a rule kept across a
+   * mode switch still reads as what it is until the server refuses it.
+   */
+  function kindChoices(current: StreamMatcherKind): readonly StreamMatcherKind[] {
+    const kinds = matcherKindsOf(tlsMode);
+    return kinds.includes(current) ? kinds : [...kinds, current];
+  }
+
+  const RULES_DESCRIPTION = {
+    tls: 'A ClientHello is routed by the server name it carries and the protocols it offers; the backends of each rule are on the Backends tab. No rule matching closes the connection before any byte is forwarded.',
+    detect:
+      "The client's first bytes tell its protocol: a ClientHello is routed by its server name and the protocols it offers, any other protocol by the one rule of its kind, a client that sends nothing by the silent-client rule. Bytes no rule recognises close the connection, never reaching a default backend; the bytes read are forwarded unchanged. The backends of each rule are on the Backends tab.",
+  };
 
   function addRule() {
     draft.rules = [...draft.rules, emptyRule()];
@@ -32,7 +60,7 @@
 <div class="tab-content">
   <ScalarSection
     title="TLS mode"
-    description="Whether the stream forwards bytes as they come, routes on the ClientHello, or terminates TLS itself."
+    description="Whether the stream forwards bytes as they come, routes on the ClientHello, terminates TLS itself, or tells the protocol from the client's first bytes."
     accent="green"
     bind:draft
     rows={scalarRows('tls', 'tls_mode', fields, creating)}
@@ -43,7 +71,7 @@
   {#if fields.has('match_rules')}
     <ScalarSection
       title="Rules"
-      description="A ClientHello is routed by the server name it carries and the protocols it offers; the backends of each rule are on the Backends tab. No rule matching closes the connection before any byte is forwarded."
+      description={tlsMode === 'detect' ? RULES_DESCRIPTION.detect : RULES_DESCRIPTION.tls}
       accent="purple"
       bind:draft
       rows={scalarRows('tls', 'rules', fields, creating)}
@@ -60,8 +88,9 @@
             <div class="form-group">
               <label for="stream-rule-{i}-kind">Matches</label>
               <select id="stream-rule-{i}-kind" bind:value={draft.rules[i].kind}>
-                <option value="tls">Server names</option>
-                <option value="no_sni">Clients naming no server</option>
+                {#each kindChoices(rule.kind) as kind (kind)}
+                  <option value={kind}>{MATCHER_KIND_LABELS[kind]}</option>
+                {/each}
               </select>
             </div>
           </div>
@@ -72,13 +101,27 @@
               <span class="hint">One per line, exact or wildcard (*.example.com).</span>
             </div>
           {/if}
-          <div class="form-group">
-            <label for="stream-rule-{i}-alpn">ALPN</label>
-            <textarea id="stream-rule-{i}-alpn" rows="1" placeholder="any offer" bind:value={draft.rules[i].alpn}></textarea>
-          </div>
+          {#if rule.kind === 'tls' || rule.kind === 'no_sni'}
+            <div class="form-group">
+              <label for="stream-rule-{i}-alpn">ALPN</label>
+              <textarea id="stream-rule-{i}-alpn" rows="1" placeholder="any offer" bind:value={draft.rules[i].alpn}></textarea>
+            </div>
+          {/if}
+          {#if rule.kind === 'silent_client'}
+            <div class="form-group">
+              <label for="stream-rule-{i}-after">Silent for (ms)</label>
+              <input id="stream-rule-{i}-after" type="number" placeholder="server default" bind:value={draft.rules[i].after_ms} />
+              <span class="hint">
+                The rule matches a client that has sent no byte for this long, below the read deadline; it is served by exactly one backend, a primary.
+              </span>
+            </div>
+          {/if}
           <button type="button" class="btn btn-secondary btn-sm" onclick={() => removeRule(i)}>Remove rule</button>
         </section>
       {/each}
+      {#if conflict}
+        <p class="hint rule-conflict" role="note">{conflict}</p>
+      {/if}
       <div class="form-group">
         <button type="button" class="btn btn-secondary" onclick={addRule}>+ Add rule</button>
       </div>
@@ -193,6 +236,10 @@
 </div>
 
 <style>
+  .rule-conflict {
+    color: var(--color-orange-text);
+  }
+
   .rule {
     border: 1px solid var(--color-border);
     border-radius: var(--radius-md);

@@ -69,6 +69,7 @@ import type {
   STREAM_BIND_FAILURE_KINDS,
   STREAM_BIND_STATE_KINDS,
   STREAM_CEILING_BOUNDS,
+  STREAM_MATCHER_KINDS,
   STREAM_PROTOCOLS,
   STREAM_PROXY_PROTOCOLS,
   STREAM_TLS_MODES,
@@ -3640,8 +3641,11 @@ export type StreamProxyProtocol = (typeof STREAM_PROXY_PROTOCOLS)[number];
 /** A balancing algorithm, routes and streams alike, read from the list Rust renders. */
 export type StreamLoadBalancing = (typeof LOAD_BALANCING_VALUES)[number];
 
-/** How a TCP stream treats TLS (Story 12.4). */
+/** What a TCP stream reads before choosing a backend and how it treats TLS (Stories 12.4, 12.15). */
 export type StreamTlsMode = (typeof STREAM_TLS_MODES)[number];
+
+/** The kind of a rule's matcher, read from the list Rust renders. */
+export type StreamMatcherKind = (typeof STREAM_MATCHER_KINDS)[number];
 
 /** A country allow or deny list, as on a route. */
 export interface StreamGeoIp {
@@ -3662,9 +3666,24 @@ export interface StreamNoSniMatcher {
   alpn?: string[];
 }
 
-export type StreamMatcher = StreamTlsMatcher | StreamNoSniMatcher;
+/**
+ * A client whose first bytes open the protocol `kind` names, on a
+ * `detect` stream (Story 12.15): every kind that carries no field.
+ */
+export interface StreamProtocolMatcher {
+  kind: Exclude<StreamMatcherKind, 'tls' | 'no_sni' | 'silent_client'>;
+}
 
-/** One rule of a TLS stream and the backends serving it. */
+/** A client that sends nothing for `after_ms`, which `silent_client_acknowledged` or a source allowlist admits. */
+export interface StreamSilentClientMatcher {
+  kind: 'silent_client';
+  /** Absent on a write for the server default. */
+  after_ms?: number;
+}
+
+export type StreamMatcher = StreamTlsMatcher | StreamNoSniMatcher | StreamProtocolMatcher | StreamSilentClientMatcher;
+
+/** One rule of a stream that reads before choosing, and the backends serving it. */
 export interface StreamMatchRule {
   name: string;
   matcher: StreamMatcher;
@@ -3756,12 +3775,14 @@ export interface StreamResponse {
   tls_mode: StreamTlsMode;
   match_rules: StreamMatchRule[];
   no_sni_acknowledged: boolean;
+  /** A `silent_client` rule admits clients that send nothing; needed without a source allowlist. */
+  silent_client_acknowledged: boolean;
   clienthello_timeout_ms: number | null;
   tls_terminate: StreamTlsTerminate | null;
   upstream_tls: StreamUpstreamTls | null;
   /** Read-only: the stream terminates or originates TLS, so a hot upgrade drains it for good. */
   drains_on_upgrade: boolean;
-  /** Empty on a TLS stream, whose backends are listed per rule. */
+  /** Empty on a stream whose `tls_mode` is not `none`, whose backends are listed per rule. */
   backend_ids: string[];
   backup_backend_ids: string[];
   backend_max_active: Record<string, number>;

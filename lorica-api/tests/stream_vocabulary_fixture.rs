@@ -22,10 +22,14 @@
 //!
 //! It also carries the UDP rule of `TCP_ENGINE_FIELDS` (`OnUdp`), split
 //! into the settings a UDP stream gives a meaning to and the ones it
-//! keeps at their default, which the stream form shows or hides by.
+//! keeps at their default, which the stream form shows or hides by; and
+//! the matcher rules of Story 12.15 the stream form offers its kinds by:
+//! which kinds each TLS mode takes (`StreamTlsMode::accepts_matcher`) and
+//! which kinds a silent-client rule is refused beside
+//! (`StreamMatcherKind::clients_may_wait`).
 
 use lorica_config::models::{
-    OnUdp, StreamProtocol, StreamProxyProtocol, StreamTlsMode, TCP_ENGINE_FIELDS,
+    OnUdp, StreamMatcherKind, StreamProtocol, StreamProxyProtocol, StreamTlsMode, TCP_ENGINE_FIELDS,
 };
 use lorica_stream::{BindFailureKind, BindStateKind, CeilingBound};
 use serde::Serialize;
@@ -103,6 +107,24 @@ fn vocabularies() -> Vec<Vocabulary> {
             words: StreamTlsMode::VARIANTS.iter().map(spelled).collect(),
         },
         Vocabulary {
+            name: "STREAM_MATCHER_KINDS",
+            doc: "The kind of a stream rule's matcher",
+            source: "lorica-config's `StreamMatcherKind::VARIANTS`",
+            words: StreamMatcherKind::VARIANTS.iter().map(spelled).collect(),
+        },
+        Vocabulary {
+            name: "STREAM_MATCHER_KINDS_CLIENTS_MAY_WAIT",
+            doc: "The matcher kinds whose clients may wait for the server before sending, which a \
+                  silent_client rule is refused beside",
+            source:
+                "lorica-config's `StreamMatcherKind::VARIANTS` whose `clients_may_wait()` holds",
+            words: StreamMatcherKind::VARIANTS
+                .iter()
+                .filter(|kind| kind.clients_may_wait())
+                .map(spelled)
+                .collect(),
+        },
+        Vocabulary {
             name: "STREAM_FIELDS_APPLYING_ON_UDP",
             doc: "The TCP engine settings a UDP stream gives a meaning to",
             source: "lorica-config's `TCP_ENGINE_FIELDS` marked `OnUdp::Applies`",
@@ -125,6 +147,35 @@ fn vocabularies() -> Vec<Vocabulary> {
     ]
 }
 
+/// Each TLS mode with the matcher kinds a rule of a stream in that mode
+/// may carry, both in their `VARIANTS` order: the table
+/// `StreamTlsMode::accepts_matcher` answers, a mode taking none included.
+fn matcher_kinds_by_tls_mode() -> Vec<(String, Vec<String>)> {
+    StreamTlsMode::VARIANTS
+        .iter()
+        .map(|mode| {
+            let kinds = StreamMatcherKind::VARIANTS
+                .iter()
+                .filter(|kind| mode.accepts_matcher(**kind))
+                .map(spelled)
+                .collect();
+            (spelled(mode), kinds)
+        })
+        .collect()
+}
+
+/// A list of words as a TypeScript array literal.
+fn word_list(words: &[String]) -> String {
+    format!(
+        "[{}]",
+        words
+            .iter()
+            .map(|word| format!("'{word}'"))
+            .collect::<Vec<String>>()
+            .join(", ")
+    )
+}
+
 /// The whole TypeScript module as it must read. Every word is lowercase
 /// ASCII letters, digits and underscores, which a single-quoted
 /// TypeScript literal carries as it is; `every_word_is_plain` holds it.
@@ -144,14 +195,19 @@ fn rendered_module() -> String {
     } in vocabularies()
     {
         out.push_str(&format!(
-            "\n/** {doc}, in the order of {source}. */\nexport const {name} = [{}] as const;\n",
-            words
-                .iter()
-                .map(|word| format!("'{word}'"))
-                .collect::<Vec<String>>()
-                .join(", ")
+            "\n/** {doc}, in the order of {source}. */\nexport const {name} = {} as const;\n",
+            word_list(&words)
         ));
     }
+    out.push_str(
+        "\n/** The matcher kinds a rule may carry on a stream of each TLS mode, from lorica-config's \
+         `StreamTlsMode::accepts_matcher`, both in their `VARIANTS` order. */\n\
+         export const STREAM_MATCHER_KINDS_BY_TLS_MODE = {\n",
+    );
+    for (mode, kinds) in matcher_kinds_by_tls_mode() {
+        out.push_str(&format!("  {mode}: {},\n", word_list(&kinds)));
+    }
+    out.push_str("} as const;\n");
     out
 }
 
@@ -164,17 +220,28 @@ fn every_bind_failure_kind_reads_back_from_its_word() {
     }
 }
 
+fn is_plain(word: &str) -> bool {
+    word.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 #[test]
 fn every_word_is_plain() {
     for vocabulary in vocabularies() {
         assert!(!vocabulary.words.is_empty(), "{}", vocabulary.name);
         for word in &vocabulary.words {
             assert!(
-                word.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                is_plain(word),
                 "`{word}` of {} must stay a plain word to be rendered as it is",
                 vocabulary.name
             );
+        }
+    }
+    // A mode word is also an object key, which a plain word is as it is.
+    for (mode, kinds) in matcher_kinds_by_tls_mode() {
+        assert!(is_plain(&mode), "`{mode}`");
+        for kind in kinds {
+            assert!(is_plain(&kind), "`{kind}` of {mode}");
         }
     }
 }
@@ -235,5 +302,12 @@ fn the_module_names_every_word_of_every_vocabulary() {
         for word in &vocabulary.words {
             assert!(line.contains(&format!("'{word}'")), "{word}");
         }
+    }
+    for (mode, kinds) in matcher_kinds_by_tls_mode() {
+        let line = module
+            .lines()
+            .find(|line| line.starts_with(&format!("  {mode}: [")))
+            .unwrap_or_else(|| panic!("the kinds of {mode} are not rendered"));
+        assert_eq!(line, format!("  {mode}: {},", word_list(&kinds)));
     }
 }

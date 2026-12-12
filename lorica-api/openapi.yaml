@@ -1486,7 +1486,15 @@ paths:
         reach a reserved port of one of those nodes or a listen port of
         a stream it binds, this one included: `409` with `error.code`
         `stream_local_backend`. The same holds for another stream's
-        local backend that would reach a port this one takes. A TLS
+        local backend that would reach a port this one takes. The one
+        exception is the HTTPS hairpin (Story 12.15): a TCP stream
+        with `proxy_protocol_send` `v2` may reach a node's HTTPS listener
+        on a loopback IP address (not `localhost`), still under
+        `allow_local_backend`, so the HTTPS routes behind it see the
+        client's address; without `v2` it is refused like any other
+        reserved port. Whether that listener trusts PROXY headers from
+        loopback is node-local, so each node checks it itself, at bind
+        and at connect. A TLS
         stream's PEM bundles are parsed as a route's `mtls` bundle is,
         and the certificates it names must exist and, on a terminating
         stream, serve its rules' names (422 naming the rule, the name
@@ -1658,14 +1666,19 @@ paths:
         UDP's idle timeout where the stream held TCP's default or a value
         UDP refuses; a switch of `tls_mode` clears what the new mode
         refuses (`none`: the rules, `clienthello_timeout_ms`,
-        `tls_terminate` and `no_sni_acknowledged`; `passthrough`:
-        `tls_terminate` and `upstream_tls`; any mode but `terminate`: an
-        upstream `server_name` of `client`). A value the body sends is
-        kept over the reset and judged as sent. On a TLS stream
-        `match_rules` replaces the rules and every link with the backends
-        its rules carry, and left out keeps both; a stream leaving TLS
-        sends its new `backend_ids`, which replace the links its rules
-        carried. `null` on
+        `tls_terminate`, `no_sni_acknowledged` and
+        `silent_client_acknowledged`; `passthrough` and `detect`:
+        `tls_terminate` and `upstream_tls`; any mode but `detect`:
+        `silent_client_acknowledged`; any mode but `terminate`: an
+        upstream `server_name` of `client`). The rules are kept across a
+        switch between modes that read before choosing, and a rule whose
+        kind the new mode refuses is refused (422) unless the body
+        replaces it. A value the body sends is
+        kept over the reset and judged as sent. On a stream whose
+        `tls_mode` is not `none`, `match_rules` replaces the rules and
+        every link with the backends its rules carry, and left out keeps
+        both; a stream switching to `none` sends its new `backend_ids`,
+        which replace the links its rules carried. `null` on
         `clienthello_timeout_ms` restores the default, on
         `tls_terminate` or `upstream_tls` removes the object.
       security:
@@ -11536,9 +11549,11 @@ components:
         `upstream_tls`, apply to TCP streams only (no DTLS: each is
         refused on UDP), and a field the chosen `tls_mode` does not take
         is refused with a 422 naming the field and the mode, never
-        ignored. A TLS stream (`passthrough` or `terminate`) lists its
-        backends in each of its `match_rules`, and its stream-level
-        `backend_ids` and `backup_backend_ids` are empty.
+        ignored. A stream whose `tls_mode` is not `none` reads before
+        choosing a backend (a ClientHello, or in `detect` the client's
+        first bytes, Story 12.15), lists its backends in each of its
+        `match_rules`, and its stream-level `backend_ids` and
+        `backup_backend_ids` are empty.
       required:
         - id
         - name
@@ -11887,8 +11902,17 @@ components:
           items:
             $ref: "#/components/schemas/StreamMatchRule"
           description: >-
-            The rules a TLS stream routes by, at least one in
-            `passthrough` and `terminate`, none in `none`. For one
+            The rules a stream routes by, at least one in every
+            `tls_mode` but `none`, which takes none. A `detect` stream
+            first tells the client's protocol from its first bytes: a
+            ClientHello is routed by the `tls` and `no_sni` rules as
+            below, any other protocol by the one rule of its kind, and a
+            client that sends nothing by the `silent_client` rule once
+            its `after_ms` passes; bytes no matcher recognises, or still
+            undecided at the ClientHello byte bound, close the connection
+            `refused` `no_match`, and a decision not reached by
+            `clienthello_timeout_ms` ends it `detection_timeout`. The
+            bytes read are forwarded unchanged. For one
             ClientHello naming a server: the rules naming it exactly,
             then the wildcard rules covering it, most specific first, a
             level whose ALPN condition no rule meets falling through to
@@ -11927,12 +11951,13 @@ components:
           maximum: 60000
           default: null
           description: >-
-            The deadline, from accept, of a TLS stream's ClientHello (a
-            PROXY header read before it included), and on a terminating
-            stream of its handshake too: a ClientHello not complete by
-            then ends `clienthello_timeout`, a handshake not complete by
-            then `tls_handshake`. `null` is 5000. Refused (422) on a
-            stream whose `tls_mode` is `none`.
+            The one read deadline, from accept, of a stream that reads
+            before choosing (a PROXY header read before it included): a
+            ClientHello not complete by then ends `clienthello_timeout`,
+            a detection not decided by then ends `detection_timeout`, and
+            on a terminating stream a handshake not complete by then ends
+            `tls_handshake`. `null` is 5000. Refused (422) on a stream
+            whose `tls_mode` is `none`.
         tls_terminate:
           nullable: true
           allOf:
@@ -11947,8 +11972,8 @@ components:
           description: >-
             TLS from Lorica to the backends: origination on a stream
             whose `tls_mode` is `none`, re-encryption on a terminating
-            one, refused (422) in `passthrough`, where Lorica neither
-            terminates nor originates. The backend's own `tls_upstream`,
+            one, refused (422) in `passthrough` and `detect`, where
+            Lorica neither terminates nor originates. The backend's own `tls_upstream`,
             `tls_sni` and `tls_skip_verify` are HTTP routes only and never
             apply to a stream.
         drains_on_upgrade:
@@ -11967,15 +11992,17 @@ components:
           items:
             type: string
           description: >-
-            IDs of the linked primary backends, sorted; empty on a TLS
-            stream, whose backends are listed per rule.
+            IDs of the linked primary backends, sorted; empty on a
+            stream whose `tls_mode` is not `none`, whose backends are
+            listed per rule.
         backup_backend_ids:
           type: array
           items:
             type: string
           description: >-
             IDs of the linked backup backends, sorted: candidates only
-            when no primary is. Empty on a TLS stream.
+            when no primary is. Empty on a stream whose `tls_mode` is
+            not `none`.
         backend_max_active:
           type: object
           additionalProperties:
@@ -11992,7 +12019,8 @@ components:
             from the map is uncapped. In a write, every key is a backend
             the body links in `backend_ids` or `backup_backend_ids` (422
             otherwise), and a cap out of range is refused (422). Empty on
-            a TLS stream, whose caps are listed per rule.
+            a stream whose `tls_mode` is not `none`, whose caps are
+            listed per rule.
         created_at:
           type: string
           format: date-time
@@ -12020,9 +12048,11 @@ components:
       additionalProperties: false
       required: [name, matcher]
       description: >-
-        One rule of a TLS stream and the backends serving it. A backend
-        serves at most one rule of a stream; each rule with backends has
-        at least one primary (422 otherwise). In a create or an update a
+        One rule of a stream whose `tls_mode` is not `none`, and the
+        backends serving it. A backend serves at most one rule of a
+        stream; each rule with backends has at least one primary, and a
+        `silent_client` rule exactly one backend, a primary (422
+        otherwise). In a create or an update a
         list left out is empty; the view always carries both.
       properties:
         name:
@@ -12158,9 +12188,18 @@ components:
       additionalProperties: false
       required: [kind]
       description: >-
-        A client whose first bytes carry the protocol `kind` names, on a
-        `detect` stream. Each of these kinds appears in one rule of a
-        stream at most (422 otherwise).
+        A client whose first bytes open the protocol `kind` names, on a
+        `detect` stream: `http1` an HTTP/1.x request line opening with
+        an RFC 9110 method, `http2` the HTTP/2 client connection
+        preface, `ssh` the SSH version exchange, `postgresql` an
+        SSLRequest, GSSENCRequest, CancelRequest or protocol 3
+        StartupMessage, `rdp` a TPKT header carrying an X.224 Connection
+        Request, `openvpn` an OpenVPN client hard reset. The bytes are
+        forwarded unchanged, so an HTTP client reaches its backend as a
+        byte stream, never Lorica's HTTP routes. PostgreSQL 17's direct
+        SSL opens with a ClientHello: a `tls` or `no_sni` rule with ALPN
+        `postgresql` matches it. Each of these kinds appears in one rule
+        of a stream at most (422 otherwise).
       properties:
         kind:
           type: string
@@ -12536,7 +12575,8 @@ components:
             `failed` only: the OS error's text (`Address already in use
             (os error 98)`), or the node's own sentence for a refusal no
             system call made (`reserved_port`, `fd_budget`,
-            `source_ports`, `transparent_capability`).
+            `source_ports`, `transparent_capability`,
+            `hairpin_untrusted`).
         port:
           type: integer
           description: "`failed` only: the port that failed; for a range, the first that did."
@@ -12558,8 +12598,12 @@ components:
         whose process may not set `IP_TRANSPARENT`, which needs
         `CAP_NET_RAW` or `CAP_NET_ADMIN`; checked before the bind and
         again when a bound stream is edited to `transparent`, Story
-        12.13), `other`.
-      enum: [address_in_use, permission_denied, address_not_available, reserved_port, fd_budget, source_ports, transparent_capability, other]
+        12.13), `hairpin_untrusted` (a stream forwarding to the node's
+        HTTPS listener over loopback with PROXY `v2`, on a node whose
+        HTTPS listener does not trust PROXY headers from loopback, so
+        the header would not be read; checked before the bind, Story
+        12.15), `other`.
+      enum: [address_in_use, permission_denied, address_not_available, reserved_port, fd_budget, source_ports, transparent_capability, hairpin_untrusted, other]
 
     StreamBudgetView:
       type: object
@@ -14040,7 +14084,7 @@ components:
           description: Accepted to connected; null when nothing connected.
         tls_mode:
           type: string
-          description: "`none`, `passthrough` or `terminate`; empty on refusal and suppressed rows."
+          description: "The stream's `tls_mode` word (`StreamTlsMode`); empty on refusal and suppressed rows."
         sni:
           type: string
         alpn:
@@ -14053,7 +14097,11 @@ components:
         detected_protocol:
           type: string
           nullable: true
-          description: Null until protocol detection exists.
+          description: >-
+            On a `detect` stream, the `kind` of the matcher that chose
+            the connection's rule (`StreamMatcher`), Lorica's word and
+            never the client's; null on any other stream and on a
+            connection nothing was detected for.
         end_reason:
           type: string
         refusal_reason:
@@ -14880,7 +14928,9 @@ components:
         yet). `error.code` is `stream_local_backend` when a local backend
         (loopback, unspecified, link-local, `localhost`) would reach a
         reserved port or a stream listen port of such a node, whatever
-        `allow_local_backend` says: the message names the stream whose
+        `allow_local_backend` says, the HTTPS hairpin of a TCP stream
+        sending PROXY `v2` to a loopback address excepted: the message
+        names the stream whose
         backend it is, the node, the backend, the port and what holds
         it. On a follower outside a break-glass window every write
         answers 409 with `error.code` `conflict` instead.

@@ -343,9 +343,12 @@
               <td class="num">{entry.duration_ms} ms</td>
               <td class="num">{entry.connect_ms === null ? '-' : `${entry.connect_ms} ms`}</td>
               <td>
-                {#if entry.tls_mode && entry.tls_mode !== 'none'}
-                  {entry.tls_mode}{entry.sni ? ` ${entry.sni}` : ''}{entry.alpn ? ` (${entry.alpn})` : ''}
+                {#if (entry.tls_mode && entry.tls_mode !== 'none') || entry.detected_protocol}
+                  {#if entry.tls_mode && entry.tls_mode !== 'none'}
+                    {entry.tls_mode}{entry.sni ? ` ${entry.sni}` : ''}{entry.alpn ? ` (${entry.alpn})` : ''}
+                  {/if}
                   {#if entry.client_cert}<span class="text-muted"> client cert {entry.client_cert}</span>{/if}
+                  {#if entry.detected_protocol}<span class="text-muted"> detected {entry.detected_protocol}</span>{/if}
                 {:else}
                   <span class="text-muted">-</span>
                 {/if}

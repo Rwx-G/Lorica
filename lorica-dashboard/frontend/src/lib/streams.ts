@@ -14,6 +14,7 @@ import type {
   StreamReasonCount,
   StreamResponse,
   StreamStatus,
+  StreamTlsMode,
 } from './api';
 
 /** The shared badge class each bind state renders with. */
@@ -32,6 +33,11 @@ export function streamEndpoint(listenAddress: string, portFirst: number, portLas
   const host = listenAddress.includes(':') ? `[${listenAddress}]` : listenAddress;
   const ports = portFirst === portLast ? `${portFirst}` : `${portFirst}-${portLast}`;
   return `${host}:${ports}`;
+}
+
+/** How a list row and the drawer header name a mode that reads before choosing: `TLS passthrough`, `Detect`. */
+export function tlsModeBadge(tlsMode: Exclude<StreamTlsMode, 'none'>): string {
+  return tlsMode === 'detect' ? 'Detect' : `TLS ${tlsMode}`;
 }
 
 /** One stream of a node, with its bind state there. */
@@ -103,15 +109,15 @@ export function unboundCounts(
 
 /**
  * The badges a stream can carry, each derived from fields the API
- * returns (Story 12.10 D-c). Silent client (Story 12.15) is not here:
- * its field does not exist yet, so its badge could never render. That
- * story adds its kind to this union, which `STREAM_BADGES` and the
- * `switch` in `deriveBadge` then refuse to compile without.
+ * returns (Story 12.10 D-c). A kind added here is refused by
+ * `STREAM_BADGES` and the `switch` in `deriveBadge` until both say
+ * what it is.
  */
 export type StreamBadgeKind =
   | 'failed_bind'
   | 'unbounded_responses'
   | 'no_sni'
+  | 'silent_client'
   | 'local_backend'
   | 'transparent'
   | 'drains_on_upgrade'
@@ -135,6 +141,11 @@ export const STREAM_BADGES: Record<StreamBadgeKind, { label: string; tone: Strea
     label: 'no SNI',
     tone: 'orange',
     help: 'A rule admits clients that name no server.',
+  },
+  silent_client: {
+    label: 'silent client',
+    tone: 'orange',
+    help: 'A rule admits clients that send nothing, routed to its one backend once its delay passes.',
   },
   local_backend: {
     label: 'local backend',
@@ -209,6 +220,8 @@ export const BIND_FAILURE_REMEDY: Readonly<Record<StreamBindFailureKind, string 
   source_ports: null,
   transparent_capability:
     "the node's workers lack CAP_NET_RAW, which a transparent stream needs: grant it with the hardening guide's drop-in and restart Lorica (a hot upgrade keeps the old capabilities)",
+  hairpin_untrusted:
+    "this node's HTTPS listener does not read PROXY headers from loopback: turn PROXY protocol on for HTTPS and trust the loopback address in Settings, Network, or stop sending PROXY v2 to it",
   other: null,
 };
 
@@ -247,6 +260,9 @@ function deriveBadge(kind: StreamBadgeKind, stream: StreamResponse, status: Stre
     case 'no_sni':
       if (!stream.match_rules.some((rule) => rule.matcher.kind === 'no_sni')) return null;
       return badge(kind, allowlisted ? 'allowlisted' : stream.no_sni_acknowledged ? 'acknowledged' : null);
+    case 'silent_client':
+      if (!stream.match_rules.some((rule) => rule.matcher.kind === 'silent_client')) return null;
+      return badge(kind, allowlisted ? 'allowlisted' : stream.silent_client_acknowledged ? 'acknowledged' : null);
     case 'local_backend':
       return stream.allow_local_backend ? badge(kind, null) : null;
     case 'transparent':
@@ -269,7 +285,7 @@ export function streamBadges(stream: StreamResponse, status: StreamStatus | null
     .filter((b): b is StreamBadge => b !== null);
 }
 
-/** A stream's backends: primaries and backups, a TLS stream's summed over its rules. */
+/** A stream's backends: primaries and backups, a stream routing by rules summed over them. */
 export function streamBackendCounts(stream: StreamResponse): { primaries: number; backups: number } {
   if (stream.match_rules.length > 0) {
     return stream.match_rules.reduce(
@@ -283,7 +299,7 @@ export function streamBackendCounts(stream: StreamResponse): { primaries: number
   return { primaries: stream.backend_ids.length, backups: stream.backup_backend_ids.length };
 }
 
-/** Every backend id a stream links, a TLS stream's through its rules. */
+/** Every backend id a stream links, a stream routing by rules through them. */
 export function streamBackendIds(stream: StreamResponse): string[] {
   const ids = [...stream.backend_ids, ...stream.backup_backend_ids];
   for (const rule of stream.match_rules) {

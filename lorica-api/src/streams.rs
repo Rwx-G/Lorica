@@ -14,16 +14,21 @@
 //! is local without resolution (loopback, unspecified, link-local,
 //! `localhost`) may not reach a reserved port or a stream listen port of
 //! such a node, `allow_local_backend` or not: refused `409` too
-//! ([`STREAM_LOCAL_BACKEND_CODE`]). A create or an update is then
+//! ([`STREAM_LOCAL_BACKEND_CODE`]). The one exception is the HTTPS
+//! hairpin of Story 12.15: a TCP stream sending PROXY v2 may reach the
+//! node's HTTPS listener on a loopback address
+//! (`lorica_config::listen_ports::is_https_hairpin`), still under
+//! `allow_local_backend`. A create or an update is then
 //! checked against the fd budget of each node that would bind it
 //! (Story 12.2 D-e, [`crate::stream_budget`]), and the reads carry this
 //! node's bind state of each stream.
 //!
-//! A TLS stream (Story 12.4) routes by its `match_rules`, and its links
-//! travel inside each rule as `backend_ids` and `backup_backend_ids`;
-//! the stream-level lists are then empty, and the reverse on a stream
-//! that reads no ClientHello. Its PEM bundles and the certificates it
-//! names are checked by [`tls_checks`] on every write.
+//! A stream that reads before choosing (a TLS stream of Story 12.4, a
+//! detecting one of Story 12.15) routes by its `match_rules`, and its
+//! links travel inside each rule as `backend_ids` and
+//! `backup_backend_ids`; the stream-level lists are then empty, and the
+//! reverse on a stream that reads nothing first. Its PEM bundles and the
+//! certificates it names are checked by [`tls_checks`] on every write.
 //!
 //! The source controls of Story 12.6 (the CIDR lists, GeoIP, the
 //! per-source and pending caps, the open rates) are stream fields like
@@ -182,11 +187,11 @@ pub struct StreamResponse {
     /// Mirror of `Stream.udp`: the settings of a UDP stream, `null` on a
     /// TCP stream, which carries none (Story 12.5 D-l).
     pub udp: Option<StreamUdpResponse>,
-    /// Mirror of `Stream.tls_mode` (`none`, `passthrough` or
-    /// `terminate`).
+    /// Mirror of `Stream.tls_mode`.
     pub tls_mode: StreamTlsMode,
     /// Mirror of `Stream.match_rules`, each with the backends that
-    /// serve it.
+    /// serve it: TLS rules, and on a detecting stream the protocol and
+    /// silent-client rules of Story 12.15.
     pub match_rules: Vec<StreamMatchRuleResponse>,
     /// Mirror of `Stream.no_sni_acknowledged`.
     pub no_sni_acknowledged: bool,
@@ -205,7 +210,8 @@ pub struct StreamResponse {
     /// connections even once live transfer exists (D8). Read-only.
     pub drains_on_upgrade: bool,
     /// IDs of the primary backends linked through `stream_backends`,
-    /// sorted; empty on a TLS stream, whose links are per rule.
+    /// sorted; empty on a stream that routes by rules, whose links are
+    /// per rule.
     pub backend_ids: Vec<String>,
     /// IDs of the backup backends, sorted: candidates only when no
     /// primary is (Story 12.3 D-f); empty on a TLS stream.
@@ -220,8 +226,8 @@ pub struct StreamResponse {
     pub updated_at: String,
 }
 
-/// One rule of a TLS stream's view (Story 12.4 D-d): the model's rule
-/// and the backends linked to serve it.
+/// One rule of a stream's view (Story 12.4 D-d, Story 12.15): the
+/// model's rule and the backends linked to serve it.
 #[derive(Debug, Serialize)]
 pub struct StreamMatchRuleResponse {
     /// Mirror of `StreamMatchRule.name`.
@@ -1138,8 +1144,8 @@ impl TlsSettings {
 ///
 /// # Errors
 ///
-/// `422` naming the field and the mode when a TLS stream's body carries
-/// a stream-level backend or cap.
+/// `422` naming the field and the mode when the body of a stream that
+/// reads before choosing carries a stream-level backend or cap.
 fn written_links(
     stream: &Stream,
     backend_ids: Option<Vec<String>>,

@@ -1444,6 +1444,19 @@ paths:
         two PEM fields are public CA certificates.
 
 
+        Read the fields that widen what a stream admits as flags: a
+        `no_sni` rule admits clients naming no server and a
+        `silent_client` rule clients that send nothing (Story 12.15),
+        each behind a source allowlist or its acknowledgement
+        (`no_sni_acknowledged`, `silent_client_acknowledged`);
+        `allow_local_backend` lets a stream reach the node's own
+        addresses, its HTTPS listener included on a TCP stream sending
+        PROXY `v2` (the hairpin); `transparent` and
+        `udp.unbounded_responses` are the others. A `tls_mode` of
+        `detect` routes each client by the protocol its first bytes
+        open and refuses bytes no rule recognises.
+
+
         Read only. No verb but `GET` is declared on this path or under
         it, for any token: a stream is a listener, and there is no
         stream write scope.
@@ -1554,7 +1567,9 @@ paths:
 
         The rows carry text Lorica collected from whoever connected:
         client addresses, SNI and ALPN. Treat every one of those as
-        attacker-controlled data.
+        attacker-controlled data. `detected_protocol` is not among them:
+        it is the kind word of the matcher that chose the rule on a
+        `detect` stream, Lorica's own.
 
 
         Required scope: `streams:read`, with `logs:read` beside it.
