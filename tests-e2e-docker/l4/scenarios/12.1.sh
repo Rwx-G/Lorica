@@ -2,7 +2,8 @@
 # Story 12.1 scenarios in the L4 phase (Story 12.12 Lot L): the cold
 # rollback of AC #3 (D-h), in the `streams-single` profile, against the
 # released 1.11.2 since Story 12.13, whose rollback cases it carries (a
-# `p2c` route and stream, a transparent stream). IV1 and IV2 run in the
+# `p2c` route and stream, a transparent stream), as it carries Story
+# 12.14's (a UDP-checked and a port-checked backend). IV1 and IV2 run in the
 # `cluster` profile's smoke, the hot rollback in the `hot-upgrade`
 # profile's. Sourced by l4/run-l4.sh; the shared `l4s_*` helpers are
 # l4/lib.sh's.
@@ -21,6 +22,13 @@ L4L_HOST=l4l-rollback.test
 L4L_STREAM_PORT=7900
 L4L_P2C_PORT=7901
 L4L_TRANSPARENT_PORT=7902
+# Story 12.14: a TCP range stream over the port-checked portless backend,
+# forwarding each port to the same port of the client, and a UDP stream
+# over the UDP-checked backend.
+L4L_RANGE_FIRST=7903
+L4L_RANGE_LAST=7904
+L4L_UDP_PORT=7905
+L4L_CHECK_INTERVAL_S=5
 
 l4l_baseline() {
     l4_compose --profile "$L4L_BASELINE_PROFILE" "$@"
@@ -70,6 +78,54 @@ l4l_echo() {
     l4_client python3 -c "$L4L_ECHO" "${1:-$L4L_STREAM_PORT}" | tr -d '\r'
 }
 
+# One datagram echoed through a UDP stream port of l4-node: prints the
+# echo, or `no answer`.
+L4L_UDP_ECHO='import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(3)
+    try:
+        s.sendto(b"rollback", ("l4-node", int(sys.argv[1])))
+        print(s.recvfrom(64)[0].decode().strip() or "empty")
+    except OSError as e:
+        print(f"no answer ({e.__class__.__name__})")
+'
+
+l4l_udp_echo() {
+    l4_client python3 -c "$L4L_UDP_ECHO" "$L4L_UDP_PORT" | tr -d '\r'
+}
+
+# Every stream port of Story 12.14's cases, echoed: `<range first>
+# <range last> <udp>` echoes, `rollback` each when all three serve.
+l4l_checked_echoes() {
+    echo "$(l4l_echo "$L4L_RANGE_FIRST") $(l4l_echo "$L4L_RANGE_LAST") $(l4l_udp_echo)"
+}
+
+# A backend's check as the API reads it: `[health_check,
+# health_check_port, health_check_enabled]`.
+l4l_check() {
+    l4_api GET "/api/v1/backends/$1" | l4_client jq -c '[.data.health_check, .data.health_check_port, .data.health_check_enabled]' | tr -d '\r'
+}
+
+l4l_health() {
+    l4_api GET "/api/v1/backends/$1" | l4_client jq -r .data.health_status | tr -d '\r'
+}
+
+# `<health_check_enabled>|<health_check_enabled_ext>|<health_check_port>`
+# of a backend row, read in <service> as l4l_schema reads.
+l4l_stored_check() {
+    l4_compose exec -T -u lorica "$1" sqlite3 /var/lib/lorica/lorica.db \
+        "SELECT health_check_enabled || '|' || IFNULL(health_check_enabled_ext, '') || '|' || IFNULL(health_check_port, '') FROM backends WHERE id = '$2'" | tr -d '\r'
+}
+
+# Delete the backends of Story 12.14's cases by name, so their checks do
+# not run on under the profile's later scenarios.
+L4L_DELETE_CHECKED_SCRIPT='
+api GET /api/v1/backends | jq -r ".data.backends[] | select(.name == \"l4l-udp-check\" or .name == \"l4l-port-check\") | .id" |
+while read -r b; do
+    api DELETE "/api/v1/backends/$b" >/dev/null || true
+done
+'
+
 # A stream as the API reads it, keys sorted, without its bind state and
 # its `updated_at` (the save under the release moves it).
 l4l_stream() {
@@ -101,6 +157,7 @@ l4l_restore() {
     route=$(l4l_route_id 2>/dev/null) || route=""
     [ -z "$route" ] || l4_api DELETE "/api/v1/routes/${route}" >/dev/null 2>&1 || true
     l4s_cleanup_streams l4l-
+    l4s_client_script "$L4L_DELETE_CHECKED_SCRIPT" >/dev/null 2>&1 || true
 }
 # Wait until the API on l4-node answers, whichever binary serves it.
 l4l_wait_api() {
@@ -132,15 +189,31 @@ l4l_wait_api() {
 # as before the rollback (`p2c` and transparent included), the plain and
 # `p2c` streams bind and echo, and the transparent one is failed again
 # with `transparent_capability`.
+#
+# Story 12.14's cases ride the same round trip: a backend checked by
+# `udp_send_expect` behind a UDP stream, and a portless one checked by a
+# TCP connect on its health_check_port behind a TCP range stream, both
+# healthy and stored with the legacy `health_check_enabled` 0 and
+# `health_check_enabled_ext` 1, beside the send/expect backend stored as
+# 1.11.x stores it. 1.11.2 reads both checks as off, counts no failed
+# probe for either over the threshold's intervals, and serves both
+# streams through them; back on this tree both checks read as before,
+# on, and both backends are healthy and serve again.
 scenario_12_1_ac3_rollback_cold_1_11_2() {
     local client_ip http echo stream p2c transparent hc_http hc_se schema_new version schema_old \
         status_old route_lb_old p2c_lb_old echo_old echo_p2c_old echo_tr_old listed path_old \
         schema_back hc_http_back hc_se_back route_lb_back bound echo_back echo_p2c_back failed_back \
-        stream_before p2c_before tr_before stream_after p2c_after tr_after route id
+        stream_before p2c_before tr_before stream_after p2c_after tr_after route id \
+        udp_checked port_checked range udp_stream udp_check port_check stored_udp stored_port stored_se \
+        echoes checks_old health_old failures_old echoes_old checks_back health_back echoes_back port
     trap l4l_restore EXIT
     l4s_cleanup_streams l4l-
+    l4s_client_script "$L4L_DELETE_CHECKED_SCRIPT" >/dev/null 2>&1 || true
     l4s_echo_backends
     l4s_client_daemon tcp "$L4S_HTTP_PORT" python3 /tests/l4/http_loop.py serve --port "$L4S_HTTP_PORT"
+    for port in "$L4L_RANGE_FIRST" "$L4L_RANGE_LAST"; do
+        l4s_client_daemon tcp "$port" socat "TCP-LISTEN:${port},fork,reuseaddr" EXEC:cat
+    done
     client_ip=$(l4s_client_ip)
 
     http=$(l4s_create_backend "{\"name\":\"l4l-http-check\",\"address\":\"${client_ip}:${L4S_HTTP_PORT}\",\"health_check_enabled\":false,\"health_check\":{\"kind\":\"http\",\"path\":\"/h\"}}") \
@@ -156,6 +229,30 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
         || fail "p2c stream create refused: ${p2c}"
     transparent=$(l4s_create_stream "{\"name\":\"l4l-transparent-stream\",${base},\"port_first\":${L4L_TRANSPARENT_PORT},\"transparent\":true}") \
         || fail "transparent stream create refused: ${transparent}"
+    udp_checked=$(l4s_create_backend "{\"name\":\"l4l-udp-check\",\"address\":\"${client_ip}:${L4S_UDP_ECHO_PORT}\",\"health_check_enabled\":true,\"health_check_interval_s\":${L4L_CHECK_INTERVAL_S},\"health_check\":{\"kind\":\"udp_send_expect\",\"send\":{\"text\":\"l4l\"},\"expect\":[{\"match\":\"prefix\",\"bytes\":{\"text\":\"l4l\"}}],\"timeout_ms\":1000}}") \
+        || fail "backend with a UDP check refused: ${udp_checked}"
+    port_checked=$(l4s_create_backend "{\"name\":\"l4l-port-check\",\"address\":\"${client_ip}\",\"health_check_enabled\":true,\"health_check_interval_s\":${L4L_CHECK_INTERVAL_S},\"health_check_port\":${L4S_TCP_ECHO_PORT}}") \
+        || fail "portless backend with a check port refused: ${port_checked}"
+    range=$(l4s_create_stream "{\"name\":\"l4l-range-stream\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4L_RANGE_FIRST},\"port_last\":${L4L_RANGE_LAST},\"backend_ids\":[\"${port_checked}\"]}") \
+        || fail "range stream create refused: ${range}"
+    # On 0.0.0.0, which both binaries can bind, with the explicit
+    # per-source cap the listen-address rule asks of a wildcard.
+    udp_stream=$(l4s_create_stream "{\"name\":\"l4l-udp-stream\",\"protocol\":\"udp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4L_UDP_PORT},\"backend_ids\":[\"${udp_checked}\"],\"udp\":{\"source_session_cap\":16}}") \
+        || fail "UDP stream create refused: ${udp_stream}"
+    l4s_wait_bind "$range" bound 5 >/dev/null || fail "the range stream did not bind under this tree"
+    l4s_wait_bind "$udp_stream" bound 5 >/dev/null || fail "the UDP stream did not bind under this tree"
+    l4s_wait_health "$udp_checked" healthy 30 >/dev/null || fail "the UDP-checked backend never read healthy under this tree"
+    l4s_wait_health "$port_checked" healthy 30 >/dev/null || fail "the port-checked backend never read healthy under this tree"
+    echoes=$(l4l_checked_echoes)
+    [ "$echoes" = "rollback rollback rollback" ] || fail "the range and UDP streams did not echo under this tree: ${echoes}"
+    udp_check=$(l4l_check "$udp_checked")
+    port_check=$(l4l_check "$port_checked")
+    stored_udp=$(l4l_stored_check "$L4_NODE" "$udp_checked")
+    stored_port=$(l4l_stored_check "$L4_NODE" "$port_checked")
+    stored_se=$(l4l_stored_check "$L4_NODE" "$echo")
+    [ "$stored_udp" = "0|1|" ] || fail "the UDP-checked backend is stored as ${stored_udp} (enabled|ext|port), not 0|1|"
+    [ "$stored_port" = "0|1|${L4S_TCP_ECHO_PORT}" ] || fail "the port-checked backend is stored as ${stored_port}, not 0|1|${L4S_TCP_ECHO_PORT}"
+    [ "$stored_se" = "1||" ] || fail "the send/expect backend, a check 1.11.x runs, is stored as ${stored_se}, not 1||"
     l4s_wait_bind "$stream" bound 5 >/dev/null || fail "the plain stream did not bind under this tree"
     l4s_wait_bind "$p2c" bound 5 >/dev/null || fail "the p2c stream did not bind under this tree"
     l4s_wait_bind "$transparent" failed 10 >/dev/null || fail "the transparent stream is not failed on a node without CAP_NET_RAW"
@@ -199,6 +296,22 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
         '[.data.backends[] | select(.id == $a or .id == $b)] | length' | tr -d '\r')
     [ "$listed" = 2 ] || fail "${version} lists ${listed} of the two backends"
     path_old=$(l4_api GET "/api/v1/backends/${echo}" | l4_client jq -c .data.health_check_path | tr -d '\r')
+    checks_old="$(l4_api GET "/api/v1/backends/${udp_checked}" | l4_client jq -c .data.health_check_enabled | tr -d '\r') $(l4_api GET "/api/v1/backends/${port_checked}" | l4_client jq -c .data.health_check_enabled | tr -d '\r')"
+    [ "$checks_old" = "false false" ] || fail "${version} reads the UDP-checked and port-checked backends' checks as ${checks_old}, not both off"
+    for id in "$range" "$udp_stream"; do
+        bound=$(l4s_wait_bind "$id" bound 10) || fail "${version} did not bind stream ${id}: ${bound}"
+    done
+    # Past the threshold's probes at the checks' interval: a probe 1.11.2
+    # ran would have failed (a UDP service, a portless address) and taken
+    # the backend out of the pool by now.
+    sleep $(( 3 * L4L_CHECK_INTERVAL_S + 3 ))
+    health_old="$(l4l_health "$udp_checked") $(l4l_health "$port_checked")"
+    failures_old="$(l4s_probe_failures "$udp_checked") $(l4s_probe_failures "$port_checked")"
+    echoes_old=$(l4l_checked_echoes)
+    [ "$failures_old" = "0 0" ] || fail "${version} counted failed probes for the UDP-checked and port-checked backends: ${failures_old}"
+    case "$health_old" in *down*) fail "${version} holds a checked backend down (UDP, port): ${health_old}" ;; esac
+    [ "$echoes_old" = "rollback rollback rollback" ] \
+        || fail "${version} did not serve the range and UDP streams through their checked backends: ${echoes_old}"
     l4_api PUT "/api/v1/backends/${http}" '{"health_check_path":"/x"}' >/dev/null || fail "${version} refused the path edit"
     # An operator's edit of the route's balancing, and a save of the
     # stream that rewrites its row from what 1.11.2 read (least_conn).
@@ -222,6 +335,19 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
     failed_back=$(l4s_wait_bind "$transparent" failed 10) || fail "the transparent stream is not failed again under this tree: ${failed_back}"
     echo_back=$(l4l_echo)
     echo_p2c_back=$(l4l_echo "$L4L_P2C_PORT")
+    checks_back="$(l4l_check "$udp_checked") $(l4l_check "$port_checked")"
+    [ "$checks_back" = "${udp_check} ${port_check}" ] \
+        || fail "the UDP-checked and port-checked backends changed across the rollback: ${udp_check} ${port_check} then ${checks_back}"
+    [ "$(l4l_stored_check "$L4_NODE" "$udp_checked") $(l4l_stored_check "$L4_NODE" "$port_checked")" = "${stored_udp} ${stored_port}" ] \
+        || fail "the stored checks moved across the rollback"
+    l4s_wait_health "$udp_checked" healthy 30 >/dev/null || fail "the UDP-checked backend is not healthy again under this tree"
+    l4s_wait_health "$port_checked" healthy 30 >/dev/null || fail "the port-checked backend is not healthy again under this tree"
+    health_back="$(l4l_health "$udp_checked") $(l4l_health "$port_checked")"
+    for id in "$range" "$udp_stream"; do
+        l4s_wait_bind "$id" bound 10 >/dev/null || fail "stream ${id} did not bind again under this tree"
+    done
+    echoes_back=$(l4l_checked_echoes)
+    [ "$echoes_back" = "rollback rollback rollback" ] || fail "the range and UDP streams did not echo again under this tree: ${echoes_back}"
     [ "$(l4l_wait_route)" = 200 ] || fail "the route did not answer again under this tree"
 
     [ "$schema_back" = "$schema_new" ] || fail "schema_migrations moved across the round trip: ${schema_new} then ${schema_back}"
@@ -235,5 +361,5 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
     case "$failed_back" in *'"kind":"transparent_capability"'*) ;; *) fail "the transparent stream failed with another kind: ${failed_back}" ;; esac
     [ "$echo_back" = rollback ] && [ "$echo_p2c_back" = rollback ] \
         || fail "the streams bound again but did not echo: plain '${echo_back}', p2c '${echo_p2c_back}'"
-    pass "schema_migrations ${schema_new} (count, max) unchanged by ${version}, which served the p2c route (200) as ${route_lb_old}, bound and echoed the plain, p2c (read as ${p2c_lb_old}) and transparent streams, and listed both backends (send/expect one with health_check_path ${path_old}); path set to /x, route moved to round_robin and p2c stream saved there; back on this tree: http check ${hc_http_back}, send/expect check unchanged, route round_robin, the three streams unchanged, plain and p2c bound and echoing, transparent failed with transparent_capability again"
+    pass "schema_migrations ${schema_new} (count, max) unchanged by ${version}, which served the p2c route (200) as ${route_lb_old}, bound and echoed the plain, p2c (read as ${p2c_lb_old}) and transparent streams, and listed both backends (send/expect one with health_check_path ${path_old}); path set to /x, route moved to round_robin and p2c stream saved there; back on this tree: http check ${hc_http_back}, send/expect check unchanged, route round_robin, the three streams unchanged, plain and p2c bound and echoing, transparent failed with transparent_capability again; 12.14: UDP-checked and port-checked backends stored ${stored_udp} and ${stored_port} (enabled|ext|port, send/expect ${stored_se}), read by ${version} with checks ${checks_old}, health ${health_old}, failed probes ${failures_old}, range and UDP streams echoing (${echoes_old}); back: checks ${checks_back}, health ${health_back}, streams echoing"
 }

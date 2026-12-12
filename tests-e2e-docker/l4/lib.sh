@@ -449,6 +449,18 @@ l4s_cleanup_streams() {
     l4s_client_script "$L4S_CLEANUP_SCRIPT" "$1" >/dev/null 2>&1 || true
 }
 
+# Delete the route of a host name on l4-node, if there is one.
+L4S_DELETE_ROUTE_SCRIPT='
+api GET /api/v1/routes | jq -r --arg h "$1" ".data.routes[] | select(.hostname == \$h) | .id" |
+while read -r r; do
+    api DELETE "/api/v1/routes/$r" >/dev/null || true
+done
+'
+
+l4s_delete_route() {
+    l4s_client_script "$L4S_DELETE_ROUTE_SCRIPT" "$1" >/dev/null 2>&1 || true
+}
+
 # Poll a stream's bind state in the client until it is <state>, within
 # <seconds>: prints `<elapsed ms> <bind json>`; exit 1 on a timeout.
 L4S_WAIT_BIND_SCRIPT='
@@ -539,6 +551,24 @@ done
 
 l4s_wait_health() {
     l4s_client_script "$L4S_WAIT_HEALTH_SCRIPT" "$@" | tr -d '\r'
+}
+
+l4s_delete_backend() {
+    l4s_client_script 'api DELETE "/api/v1/backends/$1" >/dev/null' "$1" >/dev/null 2>&1 || true
+}
+
+# The sum of lorica_backend_health_probe_failures_total for one backend
+# and reason (every reason when none is given); 0 when no series exists.
+l4s_probe_failures() {
+    l4_api GET /metrics | tr -d '\r' | awk -v id="backend_id=\"$1\"" -v r="${2:-}" '
+        index($0, "lorica_backend_health_probe_failures_total{") == 1 && index($0, id) \
+            && (r == "" || index($0, "reason=\"" r "\"")) { s += $NF }
+        END { print s + 0 }'
+}
+
+# The lines a service logged since <RFC 3339 time>.
+l4s_logs_since() {
+    l4_compose logs --no-color --no-log-prefix --since "$2" "$1" 2>/dev/null | tr -d '\r'
 }
 
 # The node's interface on `l4` and its prefix length, read in the probe:

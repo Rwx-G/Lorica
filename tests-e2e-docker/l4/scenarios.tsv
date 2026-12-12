@@ -25,7 +25,7 @@ name	source	story	profiles	level	lot	state	matrix
 12.12-x-harness-self-test	12.12 Lot A	12.12	streams,streams-single	full	A	live	-
 12.1-iv1-targeted-stream-binds-on-one-node	12.1 IV1	12.1	cluster	full	L	live	Dynamic reconfiguration
 12.1-iv2-follower-https-port-refused	12.1 IV2	12.1	cluster	full	L	live	-
-12.1-ac3-rollback-cold-1.11.2	12.1 AC #3 and 12.13 AC #4	12.1	streams-single	full	L	live	-
+12.1-ac3-rollback-cold-1.11.2	12.1 AC #3, 12.13 AC #4 and 12.14 AC #4	12.1	streams-single	full	L	live	-
 12.1-ac3-rollback-hot-1.11.2	12.1 AC #3 and 12.13 AC #4	12.1	hot-upgrade	full	L	live	-
 12.2-iv1-bind-and-release-within-5s	12.2 IV1	12.2	streams,streams-single	full	B	live	TCP proxying;Dynamic reconfiguration
 12.2-iv2-port-in-use-fails-cleanly	12.2 IV2	12.2	streams,streams-single	full	B	live	-
@@ -85,3 +85,7 @@ name	source	story	profiles	level	lot	state	matrix
 12.13-ac3-no-capability-failed	12.13 AC #3	12.13	streams-single	full	12.13	live	-
 12.13-ac1-p2c-weighted-spread	12.13 AC #1	12.13	streams	full	12.13	live	Random / power of two
 12.13-x-worker-seccomp-filter	12.13 AC #6	12.13	streams	full	12.13	live	-
+12.14-iv1-dns-hung-marked-down	12.14 IV1	12.14	streams	full	12.14	live	-
+12.14-iv2-range-check-port-closes-sessions	12.14 IV2	12.14	streams	full	12.14	live	-
+12.14-x-check-port-on-tcp-backend	12.14 AC #3 and I/O matrix (check port rows)	12.14	streams	full	12.14	live	-
+12.14-x-kind-and-portless-link-rules	12.14 I/O matrix (refusal rows)	12.14	streams,streams-single	full	12.14	live	-

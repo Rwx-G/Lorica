@@ -218,18 +218,6 @@ l4t_failed_events() {
     l4s_client_script "$L4T_FAILED_EVENTS_SCRIPT" "$1" | tr -d '\r'
 }
 
-# Delete the route of a host name on l4-node, if there is one.
-L4T_DELETE_ROUTE_SCRIPT='
-api GET /api/v1/routes | jq -r --arg h "$1" ".data.routes[] | select(.hostname == \$h) | .id" |
-while read -r r; do
-    api DELETE "/api/v1/routes/$r" >/dev/null || true
-done
-'
-
-l4t_delete_route() {
-    l4s_client_script "$L4T_DELETE_ROUTE_SCRIPT" "$1" >/dev/null 2>&1 || true
-}
-
 # ---- IV1 -------------------------------------------------------------
 
 # IV1: with CAP_NET_RAW ambient on the node and the routing above, a
@@ -396,9 +384,9 @@ scenario_12_13_ac3_no_capability_failed() {
 # on `p2c` binds and echoes.
 scenario_12_13_ac1_p2c_weighted_spread() {
     local node_ip client heavy light id udp_backend udp_id seq over http heavy_n light_n udp lb route_lb
-    trap 'l4s_cleanup_streams l4t-p2c-; l4t_delete_route "$L4T_P2C_HOST"' EXIT
+    trap 'l4s_cleanup_streams l4t-p2c-; l4s_delete_route "$L4T_P2C_HOST"' EXIT
     l4s_cleanup_streams l4t-p2c-
-    l4t_delete_route "$L4T_P2C_HOST"
+    l4s_delete_route "$L4T_P2C_HOST"
     node_ip=$(l4s_ip l4-node)
     client=$(l4s_client_ip)
     l4s_echo_backends
