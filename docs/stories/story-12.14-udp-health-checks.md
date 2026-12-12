@@ -1,0 +1,121 @@
+---
+title: 'Story 12.14: Active health checks for UDP backends'
+type: 'feature'
+created: '2026-12-12'
+status: 'in-progress'
+baseline_commit: 'ca6b59b0c1ecf8aba57ca013c6c5f42c9eb5dac3'
+route: 'dispatch'
+review_loop_iteration: 0
+context:
+  - '{project-root}/docs/stories/epic-12-context.md'
+  - '{project-root}/docs/prd/epic-12-v1.11.0.md'
+  - '{project-root}/docs/stories/story-12.13-p2c-transparent.md'
+---
+
+# Story 12.14: Active Health Checks for UDP Backends
+
+**Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
+**Author:** Romain G.
+**Blocks:** Story 12.17 (nginx `max_fails` diagnostics point at these checks), Story 12.18 (IVs join the L4 phase).
+
+<frozen-after-approval reason="human-owned intent - do not modify unless human renegotiates">
+
+## Intent
+
+**Problem:** Since Story 12.5 D-i the circuit breaker counts only ICMP errors on UDP, so a UDP backend that stops answering without ICMP (a hung DNS resolver) stays in the pool; UDP backends cannot carry an active check at all, `close_on_backend_down` is refused on UDP, and a range stream's portless backend has no way to be probed.
+
+**Approach:** Add UDP check kinds (`udp_template` with a DNS template, `udp_send_expect`) run by the health loop, an optional `health_check_port` on every backend that any probe targets instead of the traffic port, replace the "no checks on UDP / on portless" link rules with rules on the check kind and the check port, and lift `close_on_backend_down` on UDP. Every new stored value stays harmless to a node rolled back to 1.11.x.
+
+## Boundaries & Constraints
+
+**Always:**
+- Kinds: `udp_template { template, timeout_ms }` and `udp_send_expect { send, expect, timeout_ms }` in `HealthCheck`. `send` is required on UDP (a datagram must go out); `expect` may be empty, meaning any response datagram passes. One connected `SOCK_DGRAM` socket per probe; one deadline (`timeout_ms`, clamped as TCP's) covers send and receive; an ICMP error reported on the connected socket (`ECONNREFUSED`) fails the probe at once; no answer before the deadline fails it. Payload and expectation limits, matching and the D9 payload rule are Story 12.7's: `udp_send_expect` carries a raw payload (`carries_raw_payload` true), `udp_template` does not.
+- UDP catalogue beside `TCP_CHECK_TEMPLATES`, rendered to the same consumers (Rust name enum, generated TypeScript fixture, `docs/health-checks.md` section, MCP schema). One template: `dns`, a fixed query; a response passes when it carries the query's transaction ID with the QR bit set, whatever its RCODE (the check proves the service answers, not that a name resolves). Templates are offered, never applied by default; the dashboard suggests `dns` when a linked UDP stream listens on port 53.
+- `health_check_port: Option<u16>` (1..=65535) on every backend. When set, every probe kind (HTTP, TCP connect, TCP template or send/expect, UDP) targets `host:health_check_port`; when unset, probes run exactly as in 1.11.2 (non-regression test per kind). The local-backend rules of Story 12.3 AC #11 apply to the check port as to a traffic port (`local_backend_conflicts` checks it). It is a port, not a payload: writable by `backends:write` and the MCP config tier.
+- Link rules: `AttachmentRule::UdpWithActiveChecks` is replaced by a kind rule: with checks enabled, a non-UDP kind on a backend linked to a UDP stream is refused, and a UDP kind on a backend linked to a route or a TCP stream is refused. `PortlessWithActiveChecks` narrows to a portless backend with checks enabled and no `health_check_port`. Same rules on every surface that runs `check_backend_attachments` today.
+- `close_on_backend_down` is accepted on UDP streams (the `OnUdp::KeepsDefault` entry goes, its test is inverted). On a range stream it is refused unless every backend it links carries an enabled check.
+- Probes run in the health loop (`probe_for` / `probe`), never in the stream engine: no `source_addresses`, no connect-time `LocalCheck`. Plain UDP sockets only: nothing the process-wide seccomp filter refuses, no raw ICMP.
+- Rollback safety, the Story 12.13 principle ("every new value survives or fails loudly on a rollback"): 1.11.2 tolerates an unknown `health_check_json` kind (warns, reads it as absent, reconciles to `tcp_connect`) and would then TCP-probe the traffic port of an enabled backend, taking a UDP or portless backend out of the pool. So a check 1.11.x cannot run correctly (a UDP kind, or any kind with a `health_check_port`) is stored with the legacy `health_check_enabled = 0` and the new `health_check_enabled_ext = 1`; any other check stores `health_check_enabled` as today and `ext` NULL. The reader honours `ext` only when the legacy column is 0 and the stored check still needs it (a UDP kind or a check port), so an edit a rolled-back node made survives. A rolled-back node serves those backends with passive detection only. Migration 87 adds both columns. Canonical blob and API carry the one logical `health_check_enabled`; the canonical format stays 4 (digest moves).
+- HTTP and TCP non-regression: a backend without `health_check_port` and with a 1.11.x kind is stored, probed and served exactly as before.
+
+**Never:**
+- No new dependency. No RADIUS template (refused in the PRD). No configurable flip thresholds (`HEALTH_FLIP_THRESHOLD` stays 3).
+- No "representative port" chosen by Lorica for a portless backend.
+- No raw ICMP or packet socket; no probe from a worker.
+- No canonical format bump.
+
+## I/O & Edge-Case Matrix
+
+| Scenario | Input / State | Expected Output / Behavior | Error Handling |
+|----------|--------------|---------------------------|----------------|
+| DNS answers | `udp_template dns`, resolver up | probe passes, backend Healthy | N/A |
+| DNS hung | resolver paused, no ICMP | 3 failed probes at `health_check_interval_s`, Down, leaves the stream | N/A |
+| Port closed | ICMP port unreachable | probe fails at once (`ECONNREFUSED`) | N/A |
+| Any answer | `udp_send_expect`, empty `expect`, any datagram back | passes | N/A |
+| Wrong answer | response not matching `expect` | fails | N/A |
+| Check port | TCP backend `:5432`, `health_check_port 9187` | probes `:9187`, traffic still `:5432` | N/A |
+| No check port | any 1.11.x kind, no port | probed exactly as 1.11.2 | N/A |
+| Range backend | portless, `udp_template dns`, port 53 | probed on 53; Down closes the range stream's sessions with `close_on_backend_down` | N/A |
+| Portless, no port | checks enabled, no `health_check_port` | refused (`PortlessWithActiveChecks`) | 422 naming the backend |
+| Kind mismatch | `tcp_*`/`http` on a backend linked to a UDP stream, or `udp_*` on one linked to a route or TCP stream | refused | 422 naming stream and backend |
+| Local check port | `health_check_port` on a reserved or stream port of a local backend | refused as a traffic port would be | 422 |
+| Token write | `udp_send_expect` via token or MCP | refused (raw payload); `udp_template` and `health_check_port` accepted | 403/422 per D9 |
+| Range + close | range stream, `close_on_backend_down`, a backend without check | refused | 422 |
+| Rollback to 1.11.2 | UDP-checked and port-checked backends stored | 1.11.2 starts, probes neither, keeps them in the pool (passive only) | N/A |
+
+</frozen-after-approval>
+
+## Code Map
+
+- `lorica-config/src/models/health_check.rs` -- `HealthCheck` (:75, `#[serde(tag="kind")]`), `HealthCheckWire` (:119, `deny_unknown_fields`, `timeout_ms` default 5000), `TcpCheckTemplateName` (:173), `Payload`/`Expectation`/`Exchange` (:236/:294/:309), limits (:34-58). Exhaustive matches to extend: `legacy_path` :322, `kind` :355, `template_name` :365, `carries_raw_payload` :378, `exchanges_plaintext_bytes` :387, `validate` :402, `exchange` :459; `set_health_check` :555, `reconcile` :342.
+- `lorica-automation-policy/src/health_templates.rs` -- `CheckTemplate`, `TemplateExpectation`, `TCP_CHECK_TEMPLATES` (:57-110), `tcp_check_template()` :113; add the UDP catalogue and lookup beside them.
+- `lorica-config/src/models/backend.rs:16-51` -- `Backend` (`deny_unknown_fields`): add `health_check_port`.
+- `lorica-config/src/store/{mod.rs,backends.rs,row_helpers.rs}` -- `MIGRATIONS` ends at 86 (:220): migration 87 (`add_column_if_absent`, pattern `migrate_backend_health_check` :1693) adds `backends.health_check_port INTEGER NULL` and `backends.health_check_enabled_ext INTEGER NULL`; `BACKEND_COLUMNS` (`backends.rs:16`), `health_check_columns` (:35), INSERT (:91-124), UPDATE (:168-203), `row_to_backend` (`row_helpers.rs:432`, already tolerant of an undecodable JSON); keep `migrations_after_1_11_2_are_additive` green; flips persist through `set_backend_health_status` (:229) only.
+- `lorica-config/src/models/stream.rs` -- `AttachmentRule` (:2445), `UdpWithActiveChecks` (:2461, raised :2712), `PortlessWithActiveChecks` (:2475, raised :2740), messages :2545/:2564, `check_backend_attachments` (:2638, doc :2608); tests :3473/:3504/:3543; `TcpEngineField` `close_on_backend_down` with `OnUdp::KeepsDefault` (:1090-1101); test `close_on_backend_down_is_refused_on_udp_until_udp_backends_have_checks` (:4249). Callers of the attachment check: `store/backends.rs:84,:162,:327` (`check_attachments_of` :406), `store/streams.rs:341,:463,:648` (`check_attachments_of_stream` :721), `store/replica.rs:278`, `import.rs:398`.
+- `lorica-config/src/listen_ports.rs:370` -- `local_backend_conflicts` (portless ranges :390-395, tests :739-839); API callers `lorica-api/src/streams.rs:1299,:1333,:1750,:1972,:1388`, `backends.rs:669`, `config.rs:112`.
+- `lorica-config/src/canonical.rs` -- `CANONICAL_SHAPE_DIGEST` (:2667), `health_check_shape_lines` (:2789), `every_1_12_0_shape_rides_format_version_four` (:3069); version stays 4.
+- `lorica-config/src/{import.rs,export.rs,diff.rs}` -- round-trip and preview tests for the new kinds and the port (12.13 added the same for `p2c`).
+- `lorica/src/health.rs` -- `HEALTH_FLIP_THRESHOLD` (:77), `run_health_cycle` (:307, filter :328), `ProbeTarget` (:611), `probe_for` (:698), `probe` (:722), `tcp_probe` (:736), `send_expect_probe` (:869, one deadline), `read_budget` (:949), `Matcher` (:987), `ProbeFailure` (:111). Add `ProbeTarget::UdpExchange`; the target address applies `health_check_port`. Supervisor and single mode only (`startup/mod.rs:951`, `single.rs:822`).
+- `lorica-stream/src/runtime.rs:551` `table_changed` already closes tracked UDP sessions on Down (`udp/engine.rs:394`): no runtime change.
+- API and surfaces: `lorica-api/src/backends.rs` (`CreateBackendRequest` :99, `UpdateBackendRequest` :139, `:233`, `:635`, portless test :1815), `lorica-api/src/automation/write.rs:842` (`ensure_no_new_raw_payload`), `lorica-api/src/automation/redact.rs:325,:346`, `lorica-api/tests/openapi_contract.rs` (`AUTOMATION_WRITE_FIELD_NAMES` :466, `every_health_check_kind` :1975, :2021, :2104, :2161), `automation/read/plane_tests.rs:139`, `lorica-api/openapi.yaml` (`HealthCheck` ~10739 with discriminator mapping, `Backend` 10905, create/update 10990/11048), `openapi-automation.yaml` (2230/2254/2272), `lorica-api/tests/health_check_template_fixture.rs` (renders `health-check-templates.generated.ts` and the `docs/health-checks.md` section), `lorica-mcp/src/tools.rs` (`BACKEND_FIELDS` :1661, `HEALTH_CHECK_FIELDS` :1679, payload fields :1684, `template_names()` :1691, descriptions :1134/:1839/:1871, tests :2154/:2226).
+- Dashboard: `lib/api.ts:900-941` (`HealthCheck` union, template names), create/update bodies (:4008/:4024), `routes/Backends.svelte` (`checksBlockedBy` :152-171 "not available until 1.12.0", health section ~:782-883, `lib/backend-usage.ts` `udpStreamsOf`), `routes/Backends.test.ts` (:107, :253, :413, :489, :498).
+- Docs: `docs/health-checks.md`, `docs/streams.md` (:364, :741-749 "accepted and never fires", :1211-1213, :1225-1226), `docs/hot-upgrade.md` ("From 1.12.0 back to 1.11.x"), `docs/architecture/data-models-and-schema-changes.md` (migration 87), `CHANGELOG.md`, `COMPARISON.md` (UDP active health row).
+- E2E: `tests-e2e-docker/l4/scenarios/12.7.sh` (pattern: `scenario_12_7_iv1_redis_paused_marked_down` :97, `l4_compose pause`), CoreDNS services `coredns`/`coredns-2` (`docker-compose.l4.yml:269,:351`, zones in `l4/coredns/Corefile`; a paused CoreDNS drops queries silently, the IV1 case), `l4s_backend` (`lib.sh:498`), `l4/scenarios.tsv`, rollback `scenario_12_1_ac3_rollback_cold_1_11_2` (`12.1.sh:135`).
+
+## Tasks & Acceptance
+
+**Execution:**
+- [ ] Lot 1 (cargo, first): model (kinds, UDP catalogue, `health_check_port`, validation, the kind and portless link rules, `close_on_backend_down` on UDP and on range streams), store (migration 87, the `ext` writer and reader rule, rollback tests on stored rows), `local_backend_conflicts` for the check port, canonical digest, import/export/diff tests, and every compile fix the new variants force (including the HTTP-visible API structs so `lorica-api` stays green).
+- [ ] Lot 2 (cargo, after 1): the health loop: `UdpExchange` probe, `health_check_port` targeting for every kind, unit tests against a local UDP socket (answer, silence, ICMP refusal, wrong answer, empty expect) and the per-kind non-regression without a port.
+- [ ] Lot 3 (cargo + frontend, after 1, parallel with 2): API (OpenAPI both documents, contract tests, automation write list, D9 predicate, redaction), the template fixture, MCP schema and descriptions, dashboard (types, kind and port fields, DNS suggestion on port 53, `checksBlockedBy` rewritten, tests).
+- [ ] Lot 4 (docs, after 2 and 3): every doc in the Code Map and the CHANGELOG.
+- [ ] Lot 5 (e2e, after 2 and 3): IV1 (CoreDNS paused, Down within three probes, leaves the stream, comes back), IV2 (range stream, portless backend with `health_check_port`, sessions closed by `close_on_backend_down`), the check port on a TCP backend, the kind-mismatch refusal, and the rollback scenario extended with a UDP-checked and a port-checked backend that 1.11.2 keeps in the pool; registry rows.
+
+**Acceptance Criteria:**
+- Given a UDP stream on a DNS backend with `udp_template dns` at `health_check_interval_s` 5, when the resolver stops answering, then the backend is Down within three failed probes and the stream stops sending it new sessions; when it answers again it comes back.
+- Given a range stream whose portless backend carries `health_check_port` and `close_on_backend_down` is on, when the checked port stops answering, then the backend is Down and its tracked sessions are closed.
+- Given a backend without `health_check_port`, when it is probed with any 1.11.x kind, then the probe targets the traffic port exactly as 1.11.2 did.
+- Given a 1.12.0 database with a UDP-checked and a port-checked backend, when 1.11.2 opens it, then it starts, probes neither and keeps both in the pool, proven by a unit test on the stored columns and by the e2e rollback scenario on the real 1.11.2 binary.
+- Given an automation token or the MCP config tier, when it writes `udp_send_expect`, then it is refused; `udp_template` and `health_check_port` are accepted.
+- Given every gate (`cargo test --workspace`, clippy with `CARGO_BUILD_WARNINGS=deny`, `cargo audit`, frontend gates, L4 `streams` profile), then all are green at the story's end.
+
+## Implementation Notes
+
+## Spec Change Log
+
+## Review Triage Log
+
+## Design Notes
+
+UDP probe: `UdpSocket::bind(unspecified of the target's family, 0)`, `connect(target)`, `send(payload)`, then `recv` in a loop under the one deadline until a datagram matches or the deadline passes; a connected UDP socket surfaces ICMP port unreachable as `ECONNREFUSED` on `recv`, which is the immediate failure. A datagram that does not match is not a failure by itself (a stray reply); only the deadline is.
+
+DNS template query: a fixed 17-byte query for the root name, type NS, class IN, RD clear, with a fixed transaction ID; expected prefixes are that ID followed by each flags byte with QR set (`0x80..=0x87` covers opcode 0 with AA, TC and RD variations), expressed as `CheckTemplate` prefix alternatives so the matcher needs no DNS parsing.
+
+## Verification
+
+**Commands:**
+- `cargo test --workspace` in the Docker gate with `CARGO_BUILD_WARNINGS=deny` -- expected: green.
+- `cargo clippy --workspace --all-targets --features lorica/otel -- -D warnings` -- expected: green.
+- `cargo audit` -- expected: clean against `.cargo/audit.toml`.
+- Frontend: `pnpm check`, `pnpm lint`, `pnpm test` in `lorica-dashboard/frontend` -- expected: green.
+- L4 profile `streams` with the 12.14 scenarios and the rollback scenario -- expected: pass.
