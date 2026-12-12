@@ -1,5 +1,5 @@
-// Rendered from lorica-config's `validation::route` bounds and route model
-// defaults and lorica-waf's `SEVERITY_SCALE` by
+// Rendered from lorica-config's `validation::route` bounds, route model
+// defaults and `LoadBalancing` variants and lorica-waf's `SEVERITY_SCALE` by
 // lorica-api/tests/route_bounds_fixture.rs, which prints the whole file as it
 // must read when the committed one differs. Replace the file with that output;
 // never edit it by hand.
@@ -254,6 +254,9 @@ export const WAF_MODE_DEFAULT = "detection";
 
 /** `RateLimitScope::default()` of lorica-config's route model, applied when the field is left unset. */
 export const RATE_LIMIT_SCOPE_DEFAULT = "per_ip";
+
+/** Every balancing algorithm, routes and streams alike, in the order of lorica-config's `LoadBalancing::VARIANTS`. */
+export const LOAD_BALANCING_VALUES = ['round_robin', 'consistent_hash', 'random', 'peak_ewma', 'least_conn', 'p2c'] as const;
 
 /** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */
 export const WAF_SEVERITY_MIN = 1;

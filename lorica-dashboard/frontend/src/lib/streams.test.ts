@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 
 import type { NodeStreamPlane, StreamLiveCounters, StreamPortsEntry, StreamResponse } from './api';
 import {
+  BIND_FAILURE_REMEDY,
   BIND_STATE_BADGE,
   STREAM_BADGES,
   bindSummary,
@@ -44,6 +45,8 @@ function carrying(kind: StreamBadgeKind): { stream: StreamResponse; status: Retu
       };
     case 'local_backend':
       return { stream: stream({ allow_local_backend: true }), status: status() };
+    case 'transparent':
+      return { stream: stream({ transparent: true }), status: status() };
     case 'drains_on_upgrade':
       return { stream: stream({ drains_on_upgrade: true }), status: status() };
     case 'unverified_upstream':
@@ -120,6 +123,13 @@ describe('streamBadges', () => {
       'host02, address_in_use, port 5432, Address already in use (os error 98), since 2026-11-18T10:00:00Z',
       'host03, source_ports',
     ]);
+  });
+
+  it('names the remedy of a transparent stream on a node without the capability', () => {
+    const st = status({ bind: { state: 'failed', kind: 'transparent_capability', port: 5432 } });
+    const [b] = streamBadges(stream({ transparent: true }), st).filter((badge) => badge.kind === 'failed_bind');
+    expect(b.help).toBe(`this node, transparent_capability, port 5432, ${BIND_FAILURE_REMEDY.transparent_capability}`);
+    expect(b.help).toContain('CAP_NET_RAW');
   });
 });
 

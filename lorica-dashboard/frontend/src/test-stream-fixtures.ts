@@ -45,6 +45,7 @@ export function stream(overrides: Partial<StreamReadResponse> = {}): StreamReadR
     proxy_protocol_accept: false,
     proxy_protocol_trusted_cidrs: [],
     source_addresses: [],
+    transparent: false,
     allow_local_backend: false,
     upload_rate_bps: null,
     download_rate_bps: null,

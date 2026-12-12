@@ -102,18 +102,18 @@ export function unboundCounts(
 }
 
 /**
- * The badges a stream can carry in 1.11.0, each derived from fields the
- * API returns (Story 12.10 D-c). Silent client (Story 12.15) and
- * transparent mode (Story 12.13) are not here: their fields do not
- * exist yet, so their badge could never render. Each of those stories
- * adds its kind to this union, which `STREAM_BADGES` and the `switch` in
- * `deriveBadge` then refuse to compile without.
+ * The badges a stream can carry, each derived from fields the API
+ * returns (Story 12.10 D-c). Silent client (Story 12.15) is not here:
+ * its field does not exist yet, so its badge could never render. That
+ * story adds its kind to this union, which `STREAM_BADGES` and the
+ * `switch` in `deriveBadge` then refuse to compile without.
  */
 export type StreamBadgeKind =
   | 'failed_bind'
   | 'unbounded_responses'
   | 'no_sni'
   | 'local_backend'
+  | 'transparent'
   | 'drains_on_upgrade'
   | 'unverified_upstream';
 
@@ -140,6 +140,11 @@ export const STREAM_BADGES: Record<StreamBadgeKind, { label: string; tone: Strea
     label: 'local backend',
     tone: 'orange',
     help: 'The stream may forward to a local address of the node (loopback, link-local, localhost or one of its own).',
+  },
+  transparent: {
+    label: 'transparent',
+    tone: 'orange',
+    help: "Backend connections leave from the client's own address, which needs CAP_NET_RAW in every worker of the nodes binding the stream and policy routing outside Lorica.",
   },
   drains_on_upgrade: {
     label: 'drains on upgrade',
@@ -189,12 +194,24 @@ export function bindFailures(status: StreamStatus | null): BindFailure[] {
   return failures;
 }
 
-/** One line per failure: node, kind, port, OS error, since. */
+/**
+ * What an operator does about a failure whose kind word and OS error do
+ * not say it: a kind Lorica reports before any socket call, so there is
+ * no OS error to read.
+ */
+export const BIND_FAILURE_REMEDY: Partial<Record<StreamBindFailureKind, string>> = {
+  transparent_capability:
+    "the node's workers lack CAP_NET_RAW, which a transparent stream needs: grant it with the hardening guide's drop-in and restart Lorica (a hot upgrade keeps the old capabilities)",
+};
+
+/** One line per failure: node, kind, port, OS error, since, and the remedy a kind names. */
 export function describeBindFailure(f: BindFailure): string {
   const parts = [f.node, f.kind ?? 'failed'];
   if (f.port !== undefined) parts.push(`port ${f.port}`);
   if (f.os_error) parts.push(f.os_error);
   if (f.since) parts.push(`since ${f.since}`);
+  const remedy = f.kind ? BIND_FAILURE_REMEDY[f.kind] : undefined;
+  if (remedy) parts.push(remedy);
   return parts.join(', ');
 }
 
@@ -224,6 +241,8 @@ function deriveBadge(kind: StreamBadgeKind, stream: StreamResponse, status: Stre
       return badge(kind, allowlisted ? 'allowlisted' : stream.no_sni_acknowledged ? 'acknowledged' : null);
     case 'local_backend':
       return stream.allow_local_backend ? badge(kind, null) : null;
+    case 'transparent':
+      return stream.transparent ? badge(kind, null) : null;
     case 'drains_on_upgrade':
       return stream.drains_on_upgrade ? badge(kind, null) : null;
     case 'unverified_upstream':

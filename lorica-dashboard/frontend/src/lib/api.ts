@@ -60,6 +60,7 @@ import type {
 } from './adcs.generated';
 import type { MatchAnchor, TcpCheckTemplateName } from './health-check-templates.generated';
 import type { CompressionEncoding } from './compression.generated';
+import type { LOAD_BALANCING_VALUES } from './route-bounds.generated';
 
 export type { AdcsKeyType, AdcsSubjectField, CertificateSource };
 export type { MatchAnchor, TcpCheckTemplateName };
@@ -3359,6 +3360,7 @@ export type StreamBindFailureKind =
   | 'reserved_port'
   | 'fd_budget'
   | 'source_ports'
+  | 'transparent_capability'
   | 'other';
 
 /** One stream's share of a node's fd budget. */
@@ -3585,7 +3587,8 @@ export interface UpdateStreamSlaConfigRequest {
 /** The PROXY protocol header a stream sends its backends after connect. */
 export type StreamProxyProtocol = 'off' | 'v1' | 'v2';
 
-export type StreamLoadBalancing = 'round_robin' | 'consistent_hash' | 'random' | 'peak_ewma' | 'least_conn';
+/** A balancing algorithm, routes and streams alike, read from the list Rust renders. */
+export type StreamLoadBalancing = (typeof LOAD_BALANCING_VALUES)[number];
 
 /** How a TCP stream treats TLS (Story 12.4). */
 export type StreamTlsMode = 'none' | 'passthrough' | 'terminate';
@@ -3685,6 +3688,8 @@ export interface StreamResponse {
   proxy_protocol_accept: boolean;
   proxy_protocol_trusted_cidrs: string[];
   source_addresses: string[];
+  /** Backend connections leave from the client's address (Story 12.13); TCP only, exclusive with `source_addresses`. */
+  transparent: boolean;
   allow_local_backend: boolean;
   upload_rate_bps: number | null;
   download_rate_bps: number | null;

@@ -659,6 +659,9 @@ pub struct CreateStreamRequest {
     pub proxy_protocol_trusted_cidrs: Option<Vec<String>>,
     /// `Stream.source_addresses`.
     pub source_addresses: Option<Vec<IpAddr>>,
+    /// `Stream.transparent` (Story 12.13): TCP only, exclusive with
+    /// `source_addresses`.
+    pub transparent: Option<bool>,
     /// `Stream.allow_local_backend`.
     pub allow_local_backend: Option<bool>,
     /// `Stream.upload_rate_bps`; absent or `null` for no limit.
@@ -803,6 +806,8 @@ pub struct UpdateStreamRequest {
     pub proxy_protocol_trusted_cidrs: Option<Vec<String>>,
     /// New `Stream.source_addresses`, replacing the list.
     pub source_addresses: Option<Vec<IpAddr>>,
+    /// New `Stream.transparent`.
+    pub transparent: Option<bool>,
     /// New `Stream.allow_local_backend`.
     pub allow_local_backend: Option<bool>,
     /// New `Stream.upload_rate_bps`; `null` removes the limit.
@@ -944,6 +949,7 @@ struct EngineSettings {
     proxy_protocol_accept: Option<bool>,
     proxy_protocol_trusted_cidrs: Option<Vec<String>>,
     source_addresses: Option<Vec<IpAddr>>,
+    transparent: Option<bool>,
     allow_local_backend: Option<bool>,
     upload_rate_bps: Option<Option<u64>>,
     download_rate_bps: Option<Option<u64>>,
@@ -990,6 +996,9 @@ impl EngineSettings {
         }
         if let Some(v) = self.source_addresses {
             stream.source_addresses = v;
+        }
+        if let Some(v) = self.transparent {
+            stream.transparent = v;
         }
         if let Some(v) = self.allow_local_backend {
             stream.allow_local_backend = v;
@@ -1626,6 +1635,7 @@ pub(crate) async fn create_stream_as(
         proxy_protocol_accept,
         proxy_protocol_trusted_cidrs,
         source_addresses,
+        transparent,
         allow_local_backend,
         upload_rate_bps,
         download_rate_bps,
@@ -1681,6 +1691,7 @@ pub(crate) async fn create_stream_as(
         proxy_protocol_accept,
         proxy_protocol_trusted_cidrs,
         source_addresses,
+        transparent,
         allow_local_backend,
         upload_rate_bps,
         download_rate_bps,
@@ -1813,6 +1824,7 @@ pub(crate) async fn update_stream_as(
         proxy_protocol_accept,
         proxy_protocol_trusted_cidrs,
         source_addresses,
+        transparent,
         allow_local_backend,
         upload_rate_bps,
         download_rate_bps,
@@ -1856,6 +1868,7 @@ pub(crate) async fn update_stream_as(
         proxy_protocol_accept,
         proxy_protocol_trusted_cidrs,
         source_addresses,
+        transparent,
         allow_local_backend,
         upload_rate_bps,
         download_rate_bps,

@@ -5279,6 +5279,43 @@ async fn test_create_route_invalid_load_balancing_returns_400() {
 }
 
 #[tokio::test]
+async fn every_balancing_algorithm_is_taken_on_a_route_and_answered_back() {
+    use lorica_config::models::LoadBalancing;
+    use strum::VariantArray as _;
+
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    for (n, algorithm) in LoadBalancing::VARIANTS.iter().enumerate() {
+        let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+        let body = serde_json::json!({
+            "hostname": format!("lb{n}.example.com"),
+            "load_balancing": algorithm.as_str(),
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/routes")
+            .header("Content-Type", "application/json")
+            .header("Cookie", &cookie)
+            .body(Body::from(
+                serde_json::to_string(&body).expect("test setup"),
+            ))
+            .expect("test setup");
+        let response = router.oneshot(req).await.expect("test setup");
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "{}",
+            algorithm.as_str()
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("test setup");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("test setup");
+        assert_eq!(json["data"]["load_balancing"], algorithm.as_str());
+    }
+}
+
+#[tokio::test]
 async fn test_update_route_nonexistent_returns_404() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;

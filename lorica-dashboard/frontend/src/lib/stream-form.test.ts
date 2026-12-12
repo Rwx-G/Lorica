@@ -73,6 +73,7 @@ const REFUSED: Record<string, StreamField[]> = {
     'no_sni_acknowledged',
     'proxy_protocol_accept',
     'proxy_protocol_trusted_cidrs',
+    'transparent',
     'max_connections',
     'connect_timeout_ms',
     'max_connect_attempts',
@@ -134,6 +135,16 @@ describe('the body a create sends', () => {
     const edit = draftOf(stream());
     edit.scalars.connect_timeout_ms = null;
     expect('connect_timeout_ms' in buildBody(edit, 'edit')).toBe(false);
+  });
+
+  it('sends transparent as stored on an edit, and only once set on a create', () => {
+    expect(buildBody(draftOf(stream({ transparent: true })), 'edit').transparent).toBe(true);
+    const create = newDraft();
+    create.scalars.name = 'pg';
+    create.scalars.port_first = 5432;
+    expect('transparent' in buildCreateBody(create)).toBe(false);
+    create.scalars.transparent = true;
+    expect(buildCreateBody(create).transparent).toBe(true);
   });
 
   it('sends a single port by leaving port_last out', () => {

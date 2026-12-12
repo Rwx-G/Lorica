@@ -53,8 +53,8 @@ context:
 | Transparent after PROXY | trusted LB sends PROXY v2 for 198.51.100.7 | backend sees 198.51.100.7 | N/A |
 | PROXY LOCAL on transparent | LB health check, `LOCAL` command | connects from node address | counted `transparent_fallback` |
 | No capability | create or edit a transparent stream | stream Failed, kind `transparent_capability`, audit row, alert | other streams and HTTP unaffected |
-| Transparent on UDP | API create | 400 naming the field | refused at validation |
-| Transparent + `source_addresses` | API create | 400 | refused at validation |
+| Transparent on UDP | API create | 422 naming the field | refused at validation |
+| Transparent + `source_addresses` | API create | 422 | refused at validation |
 | Rollback to 1.11.x | `p2c` route and stream stored | 1.11.2 starts and serves them as `least_conn` | N/A |
 | Raw socket in a worker | `socket(AF_INET, SOCK_RAW, IPPROTO_TCP)` | `EPERM`, with or without `CAP_NET_RAW` | N/A |
 
@@ -83,8 +83,8 @@ context:
 **Execution:**
 - [x] Lot 1 (cargo, first): `enums.rs`, `lb.rs`, `proxy_wiring/tests.rs`, `stream_engine_adapters.rs`, `models/tests.rs`, `stream.rs` validation -- P2C variant and selection, `VariantArray`, the rewritten least-conn tests, a seeded distribution test (seeds `0..N`, wide window), HTTP non-regression for every other algorithm.
 - [ ] Lot 2 (cargo, after 1): store and migrations 85+ (`load_balancing_ext` on routes and streams, `transparent`), the ext reader and writer rule, `transparent` model field and validation, canonical format 4 with its tests and digest, rollback tests on the stored values.
-- [ ] Lot 3 (cargo, after 2): `connect.rs`, `selection.rs`, `stream_sockets.rs`, `stream_plane/bind.rs` and reconcile re-check, capability probe, `transparent_fallback` counter, the worker seccomp filter (`lorica-worker`, with tests that a raw socket is refused and a TCP, UDP and Unix socket is not).
-- [ ] Lot 4 (cargo + frontend, after 2, parallel with 3): API structs, OpenAPI, rendered `LOAD_BALANCING_VALUES` fixture and its assertions, automation read field list, dashboard types, labels, help modal, stream form, badge, tests.
+- [x] Lot 3 (cargo, after 2): `connect.rs`, `selection.rs`, `stream_sockets.rs`, `stream_plane/bind.rs` and reconcile re-check, capability probe, `transparent_fallback` counter, the worker seccomp filter (`lorica-worker`, with tests that a raw socket is refused and a TCP, UDP and Unix socket is not).
+- [x] Lot 4 (cargo + frontend, after 2, parallel with 3): API structs, OpenAPI, rendered `LOAD_BALANCING_VALUES` fixture and its assertions, automation read field list, dashboard types, labels, help modal, stream form, badge, tests.
 - [ ] Lot 5 (docs, last): every doc in the Code Map, CHANGELOG under Added and Security, PRD wording fixes (`row_to_route`, the capability's real cost).
 - [ ] Lot 6 (e2e, after 3): compose capability switch, policy routing in `streams-probe`, `12.13.sh` with IV1, the no-capability failed state, P2C spread, the rollback scenario moved to the 1.11.2 binary with a `p2c` route and stream (`docker-compose.l4.yml`, `docker-compose.yml`, `l4/build-images.sh`, `l4/scenarios/12.1.sh`), registry rows.
 
@@ -100,6 +100,10 @@ context:
 ## Implementation Notes
 
 ## Spec Change Log
+
+- 2026-12-12, owner decision during Lot 4: the two validation rows of the matrix say 422, not 400. The API answers 422 to any model-rule break (as it does for `peak_ewma` on UDP) and 400 only to a malformed request; the 400 was a spec error.
+
+- 2026-12-12, orchestrator, Lot 3 (security tightening of the frozen seccomp line, reported to the owner): netlink sockets stay allowed (`getifaddrs` in the workers opens one; it is not a raw IP socket); the filter is installed with `seccomp(SECCOMP_FILTER_FLAG_TSYNC)` so threads started earlier are covered; a foreign-architecture syscall gets EPERM; a failed install exits the process. `io_uring_setup` also fails with EPERM, since `IORING_OP_SOCKET` would otherwise open a raw socket around the filter. The filter covers every Lorica process (supervisor at start, single-process mode, workers), because the capability is process-wide and the management API runs in the supervisor.
 
 - 2026-12-12, owner decision during Lot 6: the `load_balancing_ext` reader honours `ext` only when `load_balancing` is `least_conn`. Found by the e2e agent: a 1.11.x node edits `load_balancing` and never touches `ext`, so "ext wins" would silently revert a rollback-time edit on roll-forward. Frozen Boundaries line amended with the owner's approval.
 - 2026-12-12, orchestrator: the canonical format move to 4 rode Lot 1, since adding the `p2c` variant changes the shape digest and every lot's commit must be green.

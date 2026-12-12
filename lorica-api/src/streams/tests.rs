@@ -1880,6 +1880,99 @@ async fn every_engine_and_link_refusal_answers_422_and_stores_nothing() {
     assert_eq!(status, StatusCode::OK, "{answer}");
 }
 
+// ---- Weighted P2C and transparent mode (Story 12.13) ----
+
+#[tokio::test]
+async fn every_balancing_algorithm_but_peak_ewma_is_taken_on_both_protocols() {
+    use lorica_config::models::LoadBalancing;
+    use strum::VariantArray as _;
+
+    let node = Node::standalone().await;
+    for (n, algorithm) in LoadBalancing::VARIANTS.iter().enumerate() {
+        let word = algorithm.as_str();
+        let offset = u16::try_from(n).expect("a handful of algorithms");
+        let tcp_stream = node
+            .created(merged(
+                tcp(&format!("tcp-{n}"), 6000 + offset),
+                &json!({ "load_balancing": word }),
+            ))
+            .await;
+        assert_eq!(tcp_stream["load_balancing"], word);
+        let mut small_udp = exposed_udp();
+        small_udp["max_sessions"] = json!(64);
+        let (status, answer) = node
+            .create(merged(
+                udp(&format!("udp-{n}"), 7000 + offset),
+                &json!({ "load_balancing": word, "udp": small_udp }),
+            ))
+            .await;
+        if *algorithm == LoadBalancing::PeakEwma {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        } else {
+            assert_eq!(status, StatusCode::CREATED, "{word} on UDP: {answer}");
+            assert_eq!(answer["data"]["load_balancing"], word);
+        }
+    }
+}
+
+#[tokio::test]
+async fn transparent_round_trips_on_tcp_and_is_refused_on_udp_and_beside_source_addresses() {
+    let node = Node::standalone().await;
+    let created = node
+        .created(merged(tcp("pg", 5432), &json!({ "transparent": true })))
+        .await;
+    assert_eq!(created["transparent"], true);
+    let id = created["id"].as_str().expect("an id");
+    assert!(stored_stream(&node, id).await.transparent);
+
+    for (what, patch, field) in [
+        (
+            "source addresses beside transparent",
+            json!({ "source_addresses": ["192.0.2.50"] }),
+            "source_addresses",
+        ),
+        (
+            "transparent on UDP",
+            json!({ "protocol": "udp", "udp": exposed_udp(), "transparent": true }),
+            "transparent",
+        ),
+    ] {
+        let (status, answer) = node.update(id, patch).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {answer}");
+        let message = answer["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(field), "{what}: {message}");
+        assert!(stored_stream(&node, id).await.transparent, "{what}");
+    }
+    let (status, answer) = node
+        .create(merged(
+            tcp("smtp", 2525),
+            &json!({ "transparent": true, "source_addresses": ["192.0.2.50"] }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let (status, answer) = node
+        .create(merged(udp("dns", 53), &json!({ "transparent": true })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+
+    // A switch to UDP that does not send the flag resets it, as every
+    // TCP setting UDP keeps at its default.
+    let (status, answer) = node
+        .update(id, json!({ "protocol": "udp", "udp": exposed_udp() }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["transparent"], false);
+
+    let (status, answer) = node
+        .update(id, json!({ "protocol": "tcp", "transparent": true }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = node.update(id, json!({ "transparent": false })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["transparent"], false);
+    assert!(!stored_stream(&node, id).await.transparent);
+}
+
 // ---- Source controls and link caps (Story 12.6 Lot E) ----
 
 /// The `max_active` of each stored link of stream `id`, by backend id.
@@ -2852,30 +2945,14 @@ fn the_published_enums_and_ranges_are_the_models() {
         .collect();
     assert_eq!(proxy, model);
 
-    // `LoadBalancing` lists no variants; this match fails to compile
-    // when one is added, which is when this list must grow with it.
-    let every_algorithm = |lb: &LoadBalancing| match lb {
-        LoadBalancing::RoundRobin
-        | LoadBalancing::ConsistentHash
-        | LoadBalancing::Random
-        | LoadBalancing::PeakEwma
-        | LoadBalancing::LeastConn
-        | LoadBalancing::P2c => (),
-    };
-    let algorithms = [
-        LoadBalancing::RoundRobin,
-        LoadBalancing::ConsistentHash,
-        LoadBalancing::Random,
-        LoadBalancing::PeakEwma,
-        LoadBalancing::LeastConn,
-    ];
-    algorithms.iter().for_each(every_algorithm);
-    let published: BTreeSet<String> =
-        enum_words(&property_block("StreamResponse", "load_balancing"))
-            .into_iter()
-            .collect();
-    let model: BTreeSet<String> = algorithms.iter().map(|a| a.as_str().to_string()).collect();
-    assert_eq!(published, model);
+    let algorithms: Vec<String> = LoadBalancing::VARIANTS
+        .iter()
+        .map(|a| a.as_str().to_string())
+        .collect();
+    assert_eq!(
+        enum_words(&property_block("StreamResponse", "load_balancing")),
+        algorithms
+    );
 
     for (field, start, end) in [
         (
