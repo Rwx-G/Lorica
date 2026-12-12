@@ -1635,10 +1635,14 @@ keeps serving.
 
 1.12.0 carries schema migrations from 85 on (Story 12.13's: the
 `load_balancing_ext` column on routes and streams, and the stream's
-`transparent` flag) and moves the canonical format from version 3 to 4,
-once for the whole release: every Phase 2 shape change rides that one
-step, starting with the `p2c` algorithm, which a 1.11.x decoder refuses
-as an unknown value, and the stream's `transparent` field. The order is
+`transparent` flag; Story 12.14's: the backend's `health_check_port`
+and `health_check_enabled_ext`) and moves the canonical format from
+version 3 to 4, once for the whole release: every Phase 2 shape change
+rides that one step, starting with the `p2c` algorithm, which a 1.11.x
+decoder refuses as an unknown value, the stream's `transparent` field,
+the UDP health check kinds and the backend's `health_check_port`. The
+blob carries a backend's one logical `health_check_enabled`, not the two
+columns it is stored in. The order is
 the usual one, **followers first, the control plane last**: once the
 control plane carries the 1.12.0 migrations, the schema gate refuses a
 follower still on 1.11.x.
@@ -1655,6 +1659,16 @@ changes. Each follower then pulls the version 4 blob of the current
 generation on its reconnect. A change made in the window is stored on
 the control plane and reaches the fleet once it runs 1.12.0.
 
+**Before upgrading, switch `close_on_backend_down` off on every
+port-range stream whose backends carry no enabled check.** 1.11.x
+accepted the setting there, where it never fired; 1.12.0 refuses it
+unless every backend the range stream links is checked, and a follower
+applies a blob only once the whole snapshot passes that rule. A control
+plane still holding such a stream after its upgrade sends a blob every
+1.12.0 follower refuses, so replication stays stopped until the setting
+is switched off or each of those backends gets a check with a
+`health_check_port`.
+
 Why the format moves this time, when 1.11.2 added fields to the blob
 behind serde defaults and kept version 3: a control plane rolled back to
 1.11.x would send a blob without `transparent`, and without the Phase 2
@@ -1670,7 +1684,8 @@ the same reason).
 **Rolling the control plane alone back to 1.11.x** is therefore the
 documented state of the previous step: 1.11.x opens the migrated
 database, serves its `p2c` routes and streams as `least_conn` and its
-transparent streams from its own address, and admits the 1.12.0
+transparent streams from its own address, leaves its UDP-checked and
+port-checked backends unprobed (passive detection only), and admits the 1.12.0
 followers, whose schema is ahead; every round then aborts on their
 version refusal until the control plane runs 1.12.0 again, while every
 node keeps serving.

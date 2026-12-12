@@ -69,7 +69,7 @@
 
 ### Gaps for Lorica
 
-- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is v1.12.0: weighted power of two choices and transparent TCP streams are built, the rest of Epic 12 Phase 2 is planned.
+- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is v1.12.0: weighted power of two choices, transparent TCP streams and active UDP health checks are built, the rest of Epic 12 Phase 2 is planned.
 - **HTTP/3 (QUIC)** - Caddy (since 2.6), Traefik v3 and HAProxy (frontend QUIC since 2.8) have production support, BunkerWeb enables NGINX's QUIC by default, and Nginx still documents `ngx_http_v3_module` as experimental. Upstream Pingora has no QUIC code: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged. Long-term gap.
 
 ---
@@ -312,6 +312,7 @@
 | Zero-downtime reload | Y | Y | Y | Y | Y | Y | Y | Y |
 | Health checks (TCP/HTTP) | Y | Y | Y | Paid | Y | Paid | Y | Y |
 | Active TCP health checks that speak the protocol (send / expect) | Y | P | N | Paid | Y | N | N | Y |
+| Active UDP health checks (send a datagram, expect an answer) | Y | ? | ? | Paid | N | ? | ? | Paid |
 | Circuit breaker | Y | N | P | P | Y | N | P | P |
 | Graceful drain | Y | Y | Y | Y | Y | Y | Y | Y |
 | Encrypted storage (AES) | Y | N | N | N | N | N | N | N |
@@ -322,7 +323,8 @@
 
 - **Worker process isolation** with protobuf command channel - only Nginx, the NGINX-based BunkerWeb and Sozu have comparable models.
 - **Circuit breaker** - failure tracking per (route, backend) with a half-open probe, so two routes sharing an upstream trip independently.
-- **Protocol-aware TCP health checks** (v1.11.0) - shipped templates and the operator's own send/expect probes, on the backends of routes and TCP streams, in plaintext TCP (UDP backends have no active check yet). HAProxy (`tcp-check`, `redis-check`, `mysql-check`) and Traefik (TCP `healthCheck` with `send` and `expect`) match it; Nginx keeps `match` in its commercial subscription, and Pingora's `TcpHealthCheck` only connects but its `HealthCheck` trait accepts a custom check.
+- **Active UDP health checks** (v1.12.0) - a shipped `dns` template or the operator's own datagram and expected answers, so a UDP backend that stops answering without sending ICMP (a hung resolver) leaves the pool; an ICMP port unreachable fails the probe at once. Nginx keeps `health_check udp` in its commercial subscription and HAProxy has UDP in its Enterprise edition only; Traefik's UDP services have no health check. The cells marked `?` were not checked. A `health_check_port` on any backend moves every probe to another port than the traffic port (nginx Plus `health_check port=`, HAProxy `port` on a `server`), which also gives the portless backends of a port-range stream a check.
+- **Protocol-aware TCP health checks** (v1.11.0) - shipped templates and the operator's own send/expect probes, on the backends of routes and TCP streams, in plaintext TCP. HAProxy (`tcp-check`, `redis-check`, `mysql-check`) and Traefik (TCP `healthCheck` with `send` and `expect`) match it; Nginx keeps `match` in its commercial subscription, and Pingora's `TcpHealthCheck` only connects but its `HealthCheck` trait accepts a custom check.
 - **Encrypted storage** - No competitor encrypts its configuration store at rest built in. Nginx loads passphrase-protected private keys (`ssl_password_file`), BunkerWeb encrypts only its 2FA seeds, and Caddy needs the third-party `caddy-encrypted-storage` module for its certificate storage.
 
 ### Gaps for Lorica
@@ -394,7 +396,7 @@ All table-stakes features (forward auth, basic auth, mTLS, retries, custom error
 | Gap | Plan |
 |---|---|
 | HTTP/3 (QUIC) | Planned for v2.0.0. Upstream Pingora has no QUIC code yet: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged |
-| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams) and transparent TCP streams from the client's address are built; still planned: active UDP health checks, protocol detection on a shared port, live stream handover across a hot upgrade, full nginx `stream {}` import |
+| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams), transparent TCP streams from the client's address and active UDP health checks with a check port are built; still planned: protocol detection on a shared port, live stream handover across a hot upgrade, full nginx `stream {}` import |
 | Service discovery (Docker labels, K8s Ingress) | Out of scope by design. Lorica targets standalone edge / bastion, not in-cluster deployment |
 | Config providers (etcd, Consul) | Out of scope by design. Same rationale as service discovery |
 | ACME TLS-ALPN-01 | Low priority. HTTP-01 and DNS-01 cover all real-world scenarios |

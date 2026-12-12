@@ -464,11 +464,15 @@ so `?dryrun=true` typed into a direct client is not an apply.
 
 A backend's `health_check` is a nested object the tools declare: its
 keys are `kind`, `path`, `template` and `timeout_ms`, and the schema's
-`enum` for `template` is rendered from the release's catalogue
-(`TCP_CHECK_TEMPLATES`) when the schema is built, so a model reads the
-template names the node accepts. That is `{"kind": "http", "path":
-"..."}`, `{"kind": "tcp_connect"}` or `{"kind": "tcp_template",
-"template": "..."}` (`docs/health-checks.md`). The keys of a custom
+`enum` for `template` is rendered from the release's catalogues
+(`TCP_CHECK_TEMPLATES` and, since 1.12.0, `UDP_CHECK_TEMPLATES`) when
+the schema is built, so a model reads the template names the node
+accepts. That is `{"kind": "http", "path": "..."}`, `{"kind":
+"tcp_connect"}`, `{"kind": "tcp_template", "template": "..."}` or
+`{"kind": "udp_template", "template": "..."}` (`docs/health-checks.md`).
+The backend's `health_check_port` (since 1.12.0) is a field of the
+backend tools like any other: a port is not a payload, and `null`
+clears it. The keys of a custom
 send/expect check, `send` and `expect`, are refused by the tool by name,
 with the reason the policy gives, before the call leaves; the node
 refuses the same check on its own (next section), whatever the client.

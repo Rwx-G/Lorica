@@ -424,12 +424,14 @@ upgrading again starts with none.
 
 **From 1.12.0 back to 1.11.x.** Story 12.13 adds two migrations: 85, a
 nullable `load_balancing_ext` column on `routes` and on `streams`, and
-86, `streams.transparent`, `INTEGER NOT NULL DEFAULT 0`. 1.11.2 opens
-a database carrying them and runs as before: its runner applies nothing
-above its own last migration (84), and both are additive, which
+86, `streams.transparent`, `INTEGER NOT NULL DEFAULT 0`. Story 12.14
+adds 87: `backends.health_check_port` and
+`backends.health_check_enabled_ext`, both nullable. 1.11.2 opens a
+database carrying them and runs as before: its runner applies nothing
+above its own last migration (84), and all three are additive, which
 `migrations_after_1_11_2_are_additive` holds every later migration to.
-Every statement 1.11.x runs on `routes` and `streams` names its columns,
-so it never reads or writes either new one.
+Every statement 1.11.x runs on `routes`, `streams` and `backends` names
+its columns, so it never reads or writes any new one.
 
 - **A `p2c` route or stream is served as `least_conn`, and the node
   starts.** 1.11.x reads `load_balancing` with a parser that takes an
@@ -463,6 +465,39 @@ so it never reads or writes either new one.
   validation refuses), so the stream binds, validates and replicates as
   edited. The stored flag is cleared by the next save under 1.12.0
   (`transparent_from_column` in `lorica-config/src/store/streams.rs`).
+- **A UDP-checked or port-checked backend is not probed, and stays in
+  the pool on passive detection alone.** 1.11.x would run such a check
+  wrongly: it reads a UDP kind as a kind it does not know, warns, and
+  takes it for a TCP connect, and it never reads `health_check_port`, so
+  it would probe the traffic port, or, on a portless backend, an address
+  with no port at all. Either way it would mark a healthy UDP or range
+  backend down. So 1.12.0 stores an enabled check that is a UDP kind or
+  carries a check port with `health_check_enabled` at 0, the column
+  1.11.x probes by,
+  and `health_check_enabled_ext` at 1; every other check stores
+  `health_check_enabled` as before and `ext` empty
+  (`health_check_enabled_to_columns` in
+  `lorica-config/src/store/row_helpers.rs`). The rolled-back node shows
+  those backends with checks off and judges them by its circuit breaker
+  only: a UDP backend that goes silent without ICMP stays in the pool
+  there. A backend such a check had marked down before the rollback
+  stays down, since nothing probes it again. Roll back with every such
+  backend up, or, under 1.11.x, send the backend an update with
+  `health_check_enabled: false`, which puts its status back to unknown
+  (that save rewrites its check, as the next point says).
+- **Back on 1.12.0, an edit made under 1.11.x wins here too.** 1.12.0
+  reads `ext` only while `health_check_enabled` is 0 and the stored
+  check is still one 1.11.x cannot run. 1.11.x never writes `ext` or the
+  check port, but any save of a backend under it writes back the check
+  as it read it: a UDP-checked backend saved there, for any field, comes
+  back as a disabled `tcp_connect` (or as the HTTP check of a path set
+  there), and needs its UDP check picked again. A port-checked backend
+  keeps its port, so it comes back with its check on, under whatever
+  kind 1.11.x saved, even if it was switched off there: 1.11.x already
+  reads it off, so that save changes nothing stored. 1.11.x refuses to
+  switch checks on for a backend of a UDP stream or a portless one; a
+  port-checked backend it switches on is probed there on its traffic
+  port, and stays on back on 1.12.0.
 - **The seccomp filter.** 1.11.x installs none. A hot downgrade still
   runs under the filter of the 1.12.0 process it replaces, since a
   filter is inherited and cannot be removed, until the next restart. A

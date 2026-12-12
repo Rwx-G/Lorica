@@ -1107,9 +1107,12 @@ behind the write scope beside it:
 A backend's active check is `health_check` since v1.11.0, as on the
 management API: `{"kind": "http", "path": "/healthz"}`,
 `{"kind": "tcp_connect"}`, or a protocol template the release ships,
-`{"kind": "tcp_template", "template": "redis_ping"}` with an optional
+`{"kind": "tcp_template", "template": "redis_ping"}` or, since 1.12.0,
+`{"kind": "udp_template", "template": "dns"}`, with an optional
 `timeout_ms`, replaced whole by an update (`docs/health-checks.md` has
-the templates and what each kind does). The older
+the templates and what each kind does). `health_check_port` (since
+1.12.0) moves every probe to that port; a token sets it like any other
+backend field, and `null` on an update clears it. The older
 `health_check_path` is deprecated and still accepted: alone, a path is
 an `http` check and the empty string a `tcp_connect`; beside
 `health_check`, it must be the same path (empty for `tcp_connect`) or
@@ -1117,8 +1120,9 @@ the write is a `400` naming both fields. Every backend answer carries
 both. An unknown `kind` or template, an `http` check without a path, or
 a key the kind does not have is a `422`, and so is a `timeout_ms`
 outside its bounds or a template check on a backend with `tls_upstream`
-on. A custom send/expect check (`tcp_send_expect`) is the dashboard's:
-see "A custom health-check payload is set in the dashboard" below.
+on. A custom send/expect check (`tcp_send_expect` or `udp_send_expect`)
+is the dashboard's: see "A custom health-check payload is set in the
+dashboard" below.
 
 **A token does not reach a stream through its backends (v1.11.0).**
 Streams are read on this plane (`streams:read`, above) and never
@@ -1233,8 +1237,8 @@ in either shape: an `http` `health_check` whose `path`, or a
 put back to it; a marker in any other path, or on a create, is a `400`
 naming both fields, so a probe credential is never replaced by the
 marker. A custom check's `send`, read as `{"text": "[redacted]"}`,
-follows it too: a `tcp_send_expect` check sent back exactly as it was
-read, `expect` and `timeout_ms` included, keeps the stored check; the
+follows it too: a `tcp_send_expect` or `udp_send_expect` check sent
+back exactly as it was read, `expect` and `timeout_ms` included, keeps the stored check; the
 marker with anything else changed, or on a create, is a `400` naming
 `health_check.send`, and the marker is never stored. The dashboard reads the values and is not subject to any of
 this.
@@ -1252,13 +1256,14 @@ direction is a 403 naming the field and the rule. `docs/mcp.md`
 constants by a test, and what is deliberately outside it.
 
 **A custom health-check payload is set in the dashboard.** A
-`tcp_send_expect` check makes the node send bytes an operator chose to
-the backend's address on every probe (PRD D9), so a token never authors
-one: a backend create carrying one, and an update that would create one
-or change a stored one, is a 403 naming `health_check` and the rule,
-preview included, and nothing is written. A token may set
-`tcp_connect`, `http` or `tcp_template` freely, which also moves a
-backend away from a custom check, and a stored custom check survives a
+`tcp_send_expect` or `udp_send_expect` check makes the node send bytes
+an operator chose to the backend's host on every probe (PRD D9), so a
+token never authors one: a backend create carrying one, and an update
+that would create one or change a stored one, is a 403 naming
+`health_check` and the rule, preview included, and nothing is written.
+A token may set `tcp_connect`, `http`, `tcp_template` or `udp_template`
+freely, which also moves a backend away from a custom check, and the
+`health_check_port`, a port rather than a payload; a stored custom check survives a
 token's patch of other fields, or the check sent back as read (above),
 on the address it was written for: a patch that moves the backend to
 another address while the custom check stays is a 403 too, since it

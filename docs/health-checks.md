@@ -9,8 +9,12 @@ own state: the health state does not replicate, since a backend down
 from one network may be up from another. This page says what a probe is, how often it
 runs, when a backend changes state, and how to read a failure.
 
-A backend attached to a UDP stream, or given without a port, keeps its
-active checks off: there is nothing a TCP probe could reach.
+Every probe targets the backend's address, or, when the backend sets
+`health_check_port`, the host of that address on that port ([The check
+port](#the-check-port)). Since 1.12.0 a backend of UDP streams can be
+checked too, by a UDP kind; which kinds a backend may carry follows
+from what it serves ([Which check fits which
+backend](#which-check-fits-which-backend)).
 
 ## The kinds of check
 
@@ -24,6 +28,8 @@ have.
 | `http` | Sends a GET of `path` to the backend the way the proxy reaches it: over TLS when `tls_upstream` is on, with `tls_sni` as the server name when set, and over HTTP/2 when `h2_upstream` is on (h2c in plaintext). HTTP routes only. | The answer has a success status. |
 | `tcp_template` | Connects, sends the bytes of a template the release ships, reads the answer. Plaintext TCP. | The answer matches one of the template's expected answers. |
 | `tcp_send_expect` | Connects, sends bytes the operator chose (or nothing), reads the answer. Plaintext TCP. | The answer matches one of the operator's expected answers. |
+| `udp_template` | Sends the datagram of a template the release ships, waits for a datagram back. Since 1.12.0. | A datagram back matches one of the template's expected answers. |
+| `udp_send_expect` | Sends a datagram the operator chose, waits for a datagram back. Since 1.12.0. | A datagram back matches one of the operator's expected answers, or any datagram comes back when `expect` is empty. |
 
 ```json
 {"kind": "tcp_connect"}
@@ -33,6 +39,11 @@ have.
  "send": {"text": "PING\r\n"},
  "expect": [{"match": "prefix", "bytes": {"text": "+PONG"}}],
  "timeout_ms": 2000}
+{"kind": "udp_template", "template": "dns"}
+{"kind": "udp_send_expect",
+ "send": {"text": "ping\n"},
+ "expect": [],
+ "timeout_ms": 1000}
 ```
 
 **Why `tcp_connect` is not enough.** The kernel completes a TCP
@@ -42,11 +53,20 @@ database or a cache in that state stays in rotation under a connect
 check until clients time out. A template or a send/expect check asks
 the backend to answer, which a hung process does not do.
 
+**Why a UDP check always sends.** UDP has no handshake: a datagram to a
+port nobody listens on draws an ICMP error at best, and a datagram to a
+process that is frozen draws nothing at all, exactly as a datagram the
+service chose to ignore. The only proof that a UDP service is up is an
+answer, so both UDP kinds send a datagram and wait for one back. Since
+the circuit breaker judges a UDP backend by ICMP errors alone
+([streams](streams.md#sessions)), a UDP check is what takes a backend
+that went silent out of the pool.
+
 `health_check_path` is the deprecated, older spelling of the same thing:
 a path is an `http` check, the empty string a `tcp_connect`. It is still
-accepted and still answered beside `health_check`. On a `tcp_template`
-or `tcp_send_expect` check it is `null`, and sending it empty leaves
-such a check as it is: the field only ever speaks of an HTTP path.
+accepted and still answered beside `health_check`. On a check of any
+other kind than `http` it is `null`, and sending it empty leaves such a
+check as it is: the field only ever speaks of an HTTP path.
 
 An `http` check's path is the target of the probe's request line, so
 since 1.11.2 a write that sets one holds it to what that line can
@@ -70,14 +90,28 @@ release. A template corrected in a later release reaches every backend
 that names it. A name the release does not ship is refused (`422`).
 `timeout_ms` is optional.
 
-The templates, their bytes and their answers are in the table below,
-which is rendered from the catalogue
-(`TCP_CHECK_TEMPLATES` in `lorica-automation-policy/src/health_templates.rs`)
-and checked against it by a test, so it is the list this release ships.
+There are two catalogues, one per transport: a `tcp_template` names a
+template of `TCP_CHECK_TEMPLATES` and a `udp_template` one of
+`UDP_CHECK_TEMPLATES` (both in
+`lorica-automation-policy/src/health_templates.rs`); a name from the
+other catalogue is refused. The templates, their bytes and their
+answers are in the tables below, which are rendered from the catalogues
+and checked against them by a test, so they are the lists this release
+ships.
+
 `redis_ping` accepts `-NOAUTH`: a Redis that requires authentication
 answers an unauthenticated `PING` with it, which proves the server is up
 and speaking its protocol. Any other answer, `-LOADING` while the
 dataset loads included, is a failure.
+
+`dns` sends one fixed query and accepts any DNS response carrying that
+query's transaction ID, whatever its response code: the check proves
+that the server answers, not that a name resolves. Its expected answers
+are prefixes of the response header, so the probe parses no DNS. A
+template is never applied by default: a backend has no protocol until a
+stream links it, and a DNS check on a syslog, game or WireGuard backend
+would take it out of the pool. A UDP backend is checked only once an
+operator picks a check for it.
 
 ### A custom send/expect check
 
@@ -96,21 +130,41 @@ dataset loads included, is a failure.
   byte above `0x7f`, which a JSON string cannot carry as itself.
 - `timeout_ms` is optional and bounds the whole probe.
 
+A `udp_send_expect` check differs in two places, because a UDP service
+that is sent nothing answers nothing:
+
+- `send` is **required** and may not be empty: it is the datagram the
+  probe sends.
+- `expect` may be empty or left out, and then **any** datagram back
+  passes. Otherwise it lists alternatives as above, each matched
+  against one whole datagram.
+
 The limits a custom check is held to, and the timeout's bounds and
-default, are in the table below. A check that breaks one is refused with
-`422`, the message naming the field (`health_check.expect[2].bytes`)
-and the limit; an empty `send`, an empty `expect`, an empty answer and a
-malformed hex string are refused the same way. Every writer checks them:
-the management API, the automation plane, the TOML import and a
-follower applying a replicated configuration.
+default, are in the table below; they are the same for both transports.
+A check that breaks one is refused with `422`, the message naming the
+field (`health_check.expect[2].bytes`) and the limit; an empty `send`,
+an empty `expect` on `tcp_send_expect`, an empty answer and a malformed
+hex string are refused the same way. Every writer checks them: the
+management API, the automation plane, the TOML import and a follower
+applying a replicated configuration.
 
-In the dashboard, the backend form's "Health Check Type" offers both
-kinds. The text field of a payload takes the escapes `\r`, `\n`, `\t`
-and `\\`, since a text input cannot hold a carriage return; any other
-byte is sent as hex. The backend list badges a template check
-`TCP <template>` and a custom one `TCP send/expect`.
+In the dashboard, the backend form's "Health Check Type" offers every
+kind, the UDP ones marked for UDP streams only. The text field of a
+payload takes the escapes `\r`, `\n`, `\t` and `\\`, since a text input
+cannot hold a carriage return; any other byte is sent as hex. When the
+backend serves a UDP stream whose ports include one the dashboard knows
+a template for (`UDP_TEMPLATE_BY_PORT` in
+`lorica-dashboard/frontend/src/routes/Backends.svelte`, which pairs the
+DNS port with `dns`), the form suggests that template; it
+is applied only on a click, and on a portless backend the click also
+fills the check port with that stream port. The form says before the
+save when the chosen kind does not fit what the backend serves, and
+keeps checks off on a portless backend until it has a check port. The
+backend list badges a template check `TCP <template>` or
+`UDP <template>`, a custom one `TCP send/expect` or `UDP send/expect`,
+and adds "on port N" when a check port is set.
 
-## TCP check templates and the limits of a custom check
+## Check templates and the limits of a custom check
 
 <!-- BEGIN health-check-templates: rendered by lorica-api/tests/health_check_template_fixture.rs, never edit by hand -->
 `tcp_template` (`TCP_CHECK_TEMPLATES`):
@@ -172,6 +226,52 @@ A stored custom payload that does not decode, which no validated write
 can produce, makes the probe a TCP connect rather than a failure, and a
 stored `timeout_ms` outside the bounds is held to them.
 
+## How a UDP probe decides
+
+A `udp_template` or `udp_send_expect` probe (`udp_probe` in
+`lorica/src/health.rs`):
+
+1. Takes one deadline, `timeout_ms` from now, for the whole probe:
+   resolving the address, sending and waiting for an answer. A host
+   name is resolved by the system resolver, and the first address it
+   returns is probed.
+2. Opens one UDP socket per probe, on an ephemeral port of the
+   target's address family, and connects it to the target. A connected
+   socket takes datagrams from that peer only, and reports an ICMP
+   port unreachable for it as a refused connection.
+3. Sends the datagram once. There is no retransmission within a probe:
+   a lost datagram is a failed probe, which one probe alone never turns
+   into a state change (below).
+4. Waits for datagrams until the deadline. Each one is matched whole and
+   alone against the expected answers, read into a buffer sized as in
+   step 3 of the TCP probe (a longer datagram is cut to it, so a
+   `contains` answer is looked for in its first `PROBE_READ_MAX_BYTES`
+   bytes). The first datagram that matches ends the probe healthy. One
+   that does not match is not a failure by itself, since it may be a
+   stray reply: the probe keeps waiting.
+5. Fails at once on an ICMP port unreachable (`connect_failed`), and at
+   the deadline otherwise: `no_match` when datagrams came back and none
+   matched, `response_timeout` when nothing came back. A paused or hung
+   service that sends no ICMP is the `response_timeout` case.
+
+A healthy UDP probe that took longer than `DEGRADED_THRESHOLD_MS` from
+its start makes the backend `degraded`.
+
+Probes run in the health loop, never in the stream engine. So a UDP
+probe leaves from the node's own address whatever the stream's
+`source_addresses` say, and the connect-time check the stream engine
+makes on every backend address ([streams](streams.md#local-backends))
+does not run on it. The sockets are plain UDP sockets: the ICMP error
+is read from the connected socket, never from a raw socket, which the
+process's seccomp filter refuses.
+
+A stored `udp_send_expect` whose payload does not decode, which no
+validated write can produce, is not probed at all: there is no connect
+to fall back on, and a backend is never marked down over bytes Lorica
+could not send. The backend keeps the status it has, as with passive
+detection alone, and the loop logs a warning at each interval until the
+check is rewritten.
+
 ## TLS upstreams
 
 An `http` check connects with the proxy's own upstream connector, so it
@@ -185,13 +285,74 @@ is not available to it: a backend that routes on the name it is asked
 for needs `tls_sni` set for its check to reach the right service. The
 `Host` header is `tls_sni` when set, the address otherwise.
 
-Both protocol kinds speak plaintext TCP. A backend's `tls_upstream` is
+With a check port, the `http` check connects to that port, and a `Host`
+header taken from the address carries it; `tls_sni`, when set, still
+wins, and the server name sent is unchanged.
+
+The two TCP protocol kinds speak plaintext TCP. A backend's `tls_upstream` is
 an HTTP route setting, and a stream configures its upstream TLS on the
 stream, so a backend shared by two streams has no single TLS setting a
 probe could use. A plaintext exchange can never succeed against a TLS
 port, so a `tcp_template` or `tcp_send_expect` check on a backend with
 `tls_upstream` on is refused (`422`, naming both fields). A TLS-only
-service (`rediss`, SMTPS) is checked by `tcp_connect`.
+service (`rediss`, SMTPS) is checked by `tcp_connect`. The UDP kinds
+are not held to `tls_upstream`: a backend with a UDP check serves UDP
+streams only, where the field means nothing.
+
+## The check port
+
+`health_check_port` (since 1.12.0, `1` to `65535`, absent by default)
+is the port every probe of the backend targets instead of its traffic
+port, whatever the check's kind: `http`, `tcp_connect`, the TCP and the
+UDP protocol kinds alike. The probe reaches the host of the backend's
+address on that port; traffic keeps going to the address as written. It
+is what nginx Plus's `health_check port=`, HAProxy's `port` on a
+`server` and Envoy's `health_check_config.port_value` do: a PostgreSQL
+backend on `5432` checked through its exporter on `9187`, for one.
+
+- **Without it, nothing changes.** A backend that does not set it is
+  probed on the stored address byte for byte, as before 1.12.0.
+- **On a portless backend it is the only way to a check.** A backend of
+  a port-range stream carries no port ([streams](streams.md)), and Lorica
+  never picks one for it: one portless backend may serve several ranges,
+  and its health is one state. With checks on and no check port, such a
+  backend is refused (`422`, below). The check then proves one port for
+  the whole range, as one circuit breaker covers every port of a range
+  backend.
+- **A local backend's check port answers to the same rule as its
+  traffic port**: it may not be a reserved port of a node that binds a
+  stream the backend serves, nor a listen port of a stream that node
+  binds (`stream_local_backend`, `409`; [local
+  backends](streams.md#local-backends)). The rule is checked at
+  validation; the connect-time check of the stream engine does not run
+  on probes.
+- **It is a port, not a payload.** An automation token with
+  `backends:write` and the MCP config tier may set and clear it.
+- On the management API, a create without it probes the traffic port;
+  an update leaves it as stored when the field is absent and clears it
+  with `null`. `0` is refused (`422`).
+
+## Which check fits which backend
+
+A check must speak the transport of what the backend serves. With
+checks enabled, a write is refused (`422`, naming the backend and the
+stream or route) when:
+
+- a backend linked to a UDP stream carries a check that is not a UDP
+  kind (`tcp_connect`, the default kind, included: enabling checks on
+  such a backend takes a UDP kind in the same write);
+- a backend linked to an HTTP route or a TCP stream carries a UDP kind;
+- a portless backend has no `health_check_port`;
+- a port-range stream sets `close_on_backend_down` and one of its
+  backends has no enabled check, since nothing would ever mark it down.
+  This holds both ways: disabling the check of a backend such a stream
+  links is refused too.
+
+With checks disabled, a backend may carry any kind: nothing runs it.
+The rules are those of `check_backend_attachments`
+(`lorica-config/src/models/stream.rs`), run on every write path: the
+management API for backends and streams, the replica apply and the
+import.
 
 ## How often a backend is probed, and when it changes state
 
@@ -229,6 +390,14 @@ published as its snake_case name, `response_timeout` for a backend that
 accepted the connection and said nothing, `no_match` for one that
 answered something else.
 
+A UDP probe reports from the same set, so the metric's labels are the
+same for every kind: `connect_failed` for an ICMP port unreachable (or
+an address that resolves to nothing), `response_timeout` when no
+datagram came back before the deadline, `no_match` when datagrams came
+back and none matched. Another ICMP error reported on the socket (a
+host or network unreachable) is `read_failed`, and a send the kernel
+refused is `send_failed`.
+
 The reason is visible in three places:
 
 - **The metric.** `lorica_backend_health_probe_failures_total`, labelled
@@ -240,28 +409,33 @@ The reason is visible in three places:
   carries no address and no byte read.
 - **The log.** Each probe logs at `debug`. When a backend is confirmed
   `down`, one `info` line, "backend marked down by its health check",
-  names the backend id, the address, the kind, the template (`-` for
-  none), the reason and how many bytes were read; for `no_match` it adds
-  the first bytes read (`LOGGED_READ_BYTES`), printable ASCII as is and
+  names the backend id, the address, the address probed (`probed=`,
+  since 1.12.0: the address itself, or its host on the check port), the
+  kind, the template (`-` for none), the reason and how many bytes were
+  read (for a UDP check, those of the last datagram that came back); for
+  `no_match` it adds the first bytes read (`LOGGED_READ_BYTES`),
+  printable ASCII as is and
   every other byte, the backslash included, as `\xNN`. It is written
   once per change of state and never per probe, so a backend cannot
   choose how fast Lorica writes its log.
 - **The alert.** The `backend_down` notification carries `check` (the
   template's name, or the kind) and `reason`, beside the backend's id,
-  address and name. It carries no payload and no byte the backend sent.
+  address (the traffic address, not the probed one) and name. It
+  carries no payload and no byte the backend sent.
 
 ## A custom payload is the dashboard's, and it is not a secret store
 
-A custom check makes the node send bytes an operator chose to the
-backend's address on every probe. So:
+A custom check (`tcp_send_expect` or `udp_send_expect`) makes the node
+send bytes an operator chose to the backend's host on every probe. So:
 
 - **It is written from the management plane only.** The dashboard and
   the management API (Operator and above) create and change it. An
   automation token, and the MCP config tier through it, may set
-  `tcp_connect`, `http` and `tcp_template`, may keep a stored custom
-  check exactly as it is, and may move a backend from one to any of
-  those kinds; it may not create one or change one (`403`, preview
-  included). The rule is `HEALTH_CHECK_PAYLOAD` in
+  `tcp_connect`, `http`, `tcp_template` and `udp_template`, and the
+  `health_check_port`, may keep a stored custom check exactly as it is,
+  and may move a backend from one to any of those kinds; it may not
+  create one or change one (`403`, preview included). The rule is
+  `HEALTH_CHECK_PAYLOAD` in
   `lorica-automation-policy/src/protections.rs`; `docs/automation.md`
   and `docs/mcp.md` say how each surface applies it.
 - **`send` is withheld below Operator.** A Viewer session, every
@@ -308,6 +482,10 @@ logging:
   socket closed with unread data is reset by the kernel. A server that
   logs resets differently from closes will log the probe that way.
 
+A UDP probe is one datagram per interval, from a new ephemeral port of
+the node each time; what a DNS server logs for a `dns` probe has not
+been observed.
+
 If the noise matters, raise the backend's `health_check_interval_s` or
 filter the probe's source address in the backend's logging.
 
@@ -317,6 +495,16 @@ Rolled back to 1.10.7, a node probes a backend with a template or a
 custom check by TCP connect, and the check comes back on re-upgrade
 unless a probe path was set meanwhile: `docs/hot-upgrade.md`,
 "Rollback".
+
+Rolled back to 1.11.x, a node does not probe a backend whose check it
+cannot run correctly: one with a UDP kind, which it does not know, and
+one with a `health_check_port`, which it never reads and would replace
+by the traffic port. 1.12.0 stores such a check as disabled in the
+column 1.11.x reads and enabled in one only 1.12.0 reads, so the
+rolled-back node serves those backends with passive detection alone
+instead of taking a healthy UDP or portless backend out of the pool.
+The check runs again on re-upgrade, and an edit made under 1.11.x
+wins: `docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x".
 
 More generally, a stored check of a kind or a template this binary does
 not know (written by a later release, then rolled back) reads as

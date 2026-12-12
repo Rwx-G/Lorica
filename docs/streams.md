@@ -26,12 +26,14 @@ What a stream is not:
   through the management API and the dashboard only (see
   [Management plane only](#management-plane-only)).
 
-1.12.0 (PRD [Epic 12](prd/epic-12-v1.11.0.md), Phase 2, Story 12.13)
-adds weighted power of two choices (`p2c`, see [Balancing](#balancing))
-and transparent proxying from the client's address (`transparent`, see
-[Transparent proxying](#transparent-proxying)). What is **still to come
-in 1.12.0**: active health
-checks for UDP backends, protocol detection on a shared TCP port with its
+1.12.0 (PRD [Epic 12](prd/epic-12-v1.11.0.md), Phase 2) adds weighted
+power of two choices (`p2c`, see [Balancing](#balancing)) and
+transparent proxying from the client's address (`transparent`, see
+[Transparent proxying](#transparent-proxying)), Story 12.13; and active
+health checks for UDP backends, with a check port that also gives the
+backends of a port range a check (see [Active health
+checks](#active-health-checks)), Story 12.14. What is **still to come
+in 1.12.0**: protocol detection on a shared TCP port with its
 "silent client" matcher, the **port 443 hairpin** that shares 443 between
 a stream and Lorica's own HTTPS listener (Story 12.15), live transfer of
 connections across a hot upgrade (Story 12.16), and import of nginx
@@ -67,9 +69,12 @@ ranges and defaults to the constants, so it is the place to read them.
   `tls_sni`, `tls_skip_verify`) never apply to a stream; a stream's own
   upstream TLS lives on the stream.
 - **UDP-only backends.** A backend linked by a UDP stream belongs to UDP
-  streams only and keeps its active checks off; attaching it to a route
-  or a TCP stream, or turning its checks on, is refused naming the
-  stream. In 1.11.0 a UDP backend relies on passive failure detection.
+  streams only; attaching it to a route or a TCP stream is refused
+  naming the stream. Since 1.12.0 its active check, when enabled, must
+  be a UDP kind (`udp_template` or `udp_send_expect`), and a UDP kind is
+  refused on a backend of a route or a TCP stream ([Active health
+  checks](#active-health-checks)). Until an operator picks one, a UDP
+  backend relies on passive failure detection, as in 1.11.x.
 - **Backups.** A link is primary or backup; a backup is a candidate only
   when no primary is. A stream with links has at least one primary.
 - **Targeting.** A stream replicates across the fleet like a route and
@@ -126,6 +131,8 @@ in `log-forward` sections only).
 | [`least_time connect`][n-least-time] | no equivalent | `peak_ewma` (connect latency) |
 | [`random two`][n-random] | [`balance random(2)`][h-balance] | `p2c` (weighted, fewer open connections wins; since 1.12.0) |
 | [`health_check`][n-hc] (commercial subscription) | [`option tcp-check`][h-tcp-check], [`tcp-check send`][h-tcp-check-send], [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check` of kind `tcp_template` or `tcp_send_expect` ([health checks](health-checks.md)) |
+| [`health_check udp`][n-hc] (commercial subscription) | Enterprise only | the backend's `health_check` of kind `udp_template` or `udp_send_expect` (since 1.12.0) |
+| [`health_check port=`][n-hc] (commercial subscription) | `port` on a [`server`][h-server] | the backend's `health_check_port` (since 1.12.0) |
 | [`proxy_connect_timeout`][n-connect] | [`timeout connect`][h-t-connect] | `connect_timeout_ms` |
 | [`proxy_timeout`][n-timeout] | [`timeout client`][h-t-client] and [`timeout server`][h-t-server] (or [`timeout tunnel`][h-t-tunnel]) | `idle_timeout_s` |
 | none | none | `total_timeout_s` |
@@ -361,7 +368,7 @@ worker process counts on its own.
 | `total_timeout_s` | both | per connection or session | off; `TOTAL_TIMEOUT_S_RANGE` |
 | `max_connect_attempts` | TCP | per connection | `DEFAULT_MAX_CONNECT_ATTEMPTS`, `MAX_CONNECT_ATTEMPTS_RANGE` |
 | `backend_keepalive`, `backend_keepalive_idle_s` | TCP | per backend socket | on; `DEFAULT_BACKEND_KEEPALIVE_IDLE_S`, `BACKEND_KEEPALIVE_IDLE_S_RANGE` |
-| `close_on_backend_down` | TCP (UDP from Story 12.14) | | off |
+| `close_on_backend_down` | both (UDP since 1.12.0) | | off; on a port range, every linked backend needs an enabled check |
 | `proxy_protocol_send` | both (`v1` TCP only) | | `off` |
 | `proxy_protocol_accept`, `proxy_protocol_trusted_cidrs` | TCP only, for good | | off; at most `PROXY_PROTOCOL_TRUSTED_CIDRS_MAX` entries |
 | `source_addresses` | both | per attempt (TCP), per session (UDP) | empty; at most `SOURCE_ADDRESSES_MAX` |
@@ -658,8 +665,8 @@ Lorica makes itself (a local address, a name that does not resolve, a
 source address that cannot be bound) does not. While the breaker is
 open the backend is skipped (`lorica_stream_breaker_denied_total`).
 Active health checks feed the same backend state as for routes
-([health checks](health-checks.md)); a confirmed health change reaches every
-worker's table at once.
+([Active health checks](#active-health-checks)); a confirmed health
+change reaches every worker's table at once.
 
 **No supervisor round trip on a connect, except to arbitrate a probe.**
 With workers, the breaker's state machine lives in the supervisor, and
@@ -719,6 +726,62 @@ attempt failed. A client waits about `max_connect_attempts x
 connect_timeout_ms` before that, plus the on-demand resolution of a
 name never resolved before.
 
+### Active health checks
+
+A stream's backends carry the active checks of [health
+checks](health-checks.md), with one health state per backend shared by
+every route and stream that links it. The check's kind follows the
+stream's protocol, and a write that mismatches them is refused (`422`,
+naming the stream and the backend) while checks are enabled:
+
+- a backend of a **TCP stream** takes any kind but the UDP ones,
+  usually `tcp_connect`, a TCP template or a TCP send/expect check;
+- a backend of a **UDP stream** (since 1.12.0) takes `udp_template` (a
+  template of the release's UDP catalogue, such as `dns`) or
+  `udp_send_expect` (a datagram of the operator's own and the answers
+  that count, any datagram back when none is listed). Templates are
+  offered, never applied: a UDP backend has no check until an operator
+  picks one, and the dashboard suggests the template that matches a
+  stream port it knows.
+
+**How a UDP backend is found down.** A probe sends one datagram from a
+connected UDP socket and waits for an answer within the check's
+`timeout_ms`; `HEALTH_FLIP_THRESHOLD` (`lorica/src/health.rs`) failed
+probes in a row, at the backend's `health_check_interval_s`, mark it
+down. A failed UDP probe reports one of the reasons TCP probes use,
+which the metric `lorica_backend_health_probe_failures_total` and the
+"backend marked down by its health check" log line carry:
+
+- `connect_failed`: the backend's host answered with an ICMP port
+  unreachable, which fails the probe at once;
+- `response_timeout`: nothing came back before the deadline, the case of
+  a paused or hung service that sends no ICMP, which the circuit breaker
+  never sees ([Sessions](#sessions));
+- `no_match`: datagrams came back and none matched what the check
+  expects.
+
+The log line names the address probed (`probed=`, since 1.12.0) beside
+the backend's address, since the two differ when a check port is set.
+
+**Probes run in the health loop, not in the stream engine.** They leave
+the supervisor (or the single process) from the node's own address,
+whatever the stream's `source_addresses` say; they send no PROXY header
+whatever `proxy_protocol_send` says; and the engine's connect-time
+check of [local backends](#local-backends) does not run on them. A
+probe is not a stream connection: it counts against no cap and writes
+no access-log row.
+
+**The check port.** `health_check_port` on a backend (since 1.12.0)
+moves every probe of it, whatever the kind, to the host of its address
+on that port, while traffic keeps its own port. It is the only way to
+check a **portless backend of a port-range stream**: Lorica never picks
+a port for it, and a portless backend with checks enabled and no check
+port is refused (`422`). The check then proves one port for the whole
+range, as one circuit breaker covers every port of such a backend. On a
+local backend, the check port is held to rule B like a traffic port
+([Local backends](#local-backends)). A token with `backends:write` and
+the MCP config tier may set it: a port is not a payload.
+
 ### Timeouts and keepalive
 
 - `connect_timeout_ms` bounds each attempt (on a stream with upstream
@@ -739,14 +802,20 @@ name never resolved before.
 **When a backend goes down**, it stops receiving new connections and
 established ones are left alone, unless the stream sets
 `close_on_backend_down` (HAProxy's `on-marked-down shutdown-sessions`):
-then the connections it serves end at once with `backend_down`. The
-setting is read from the snapshot each connection was accepted with.
-"Goes down" means marked down by an active health check, so the
-setting acts only on backends that have one: on a range stream, whose
-backends carry no port and so no active check, it is accepted and never
-fires. A UDP stream refuses it (`422`) until UDP backends get active
-checks in Story 12.14, since nothing marks a UDP backend down before
-then.
+then the connections it serves, or on a UDP stream its sessions, end at
+once with `backend_down`. The setting is read from the snapshot each
+connection was accepted with. "Goes down" means marked down by an
+active health check, so the setting acts only on backends that have
+one ([Active health checks](#active-health-checks)). Since 1.12.0 a UDP
+stream accepts it, its backends being checkable. A port-range stream
+accepts it only while every backend it links has an enabled check,
+which on a portless backend means a `health_check_port`: otherwise the
+write is refused (`422`, naming the stream and the backend), and so is
+a later write that disables the check of a backend the stream links. A
+range stream 1.11.x saved with the setting and unchecked backends is
+refused the same way after the upgrade, its writes and the replication
+of the configuration that holds it included: switch the setting off
+before upgrading ([cluster](cluster.md), "From 1.11.x to 1.12.0").
 
 ### Forwarding, buffers and half-close
 
@@ -919,7 +988,10 @@ Two rules hold, at validation and again at every connect:
   that binds the stream (management, HTTP, HTTPS, cluster, enrollment,
   automation) or a listen port of any stream that node binds, this one
   included, **flag or not** (`409`, `stream_local_backend`). This is
-  also what keeps a stream from forwarding to itself.
+  also what keeps a stream from forwarding to itself. Since 1.12.0 the
+  rule covers the backend's `health_check_port` too, which every probe
+  reaches on the same host; it is checked at validation only, since
+  probes run in the health loop and not through the connect-time check.
 
 What validation cannot see, and the connect-time check catches: a host
 name is not resolved at validation, and a control plane does not know a
@@ -1207,10 +1279,9 @@ with no access-log row.
 The algorithms are those of TCP except `peak_ewma` (a session has no
 connect latency); `least_conn` and `p2c` count sessions. Backups, the circuit
 breaker, `total_timeout_s`, `source_addresses` and
-`allow_local_backend` apply per session, with the same meaning.
-`close_on_backend_down` is refused on UDP until Story 12.14 gives UDP
-backends active checks: a UDP stream's backends carry none, so nothing
-would ever mark one down.
+`allow_local_backend` apply per session, with the same meaning, and so
+does `close_on_backend_down` since 1.12.0: a backend its UDP check marks
+down ends its tracked sessions with `backend_down`.
 **The breaker judges a UDP backend by ICMP errors only** (port, host or
 network unreachable before any response). A session that receives
 nothing before its idle timeout, while it was owed a response, counts as
@@ -1223,7 +1294,9 @@ a DNS server rate-limiting its answers), so counting silence would let
 five spoofed datagrams open the circuit for every client. An unanswered
 half-open probe closes the circuit, since it drew no ICMP error. A
 backend that goes silent without sending ICMP is therefore not detected
-passively; the UDP active checks of Story 12.14 are what will detect it.
+passively; a UDP active check is what detects it, as `response_timeout`
+([Active health checks](#active-health-checks)), and a UDP backend
+without one stays in the pool while silent.
 
 ### How a session ends
 
@@ -1589,8 +1662,9 @@ axis that could confine a listen address or a port. So:
 - the settings that open a hole are refused on every automation and MCP
   surface: lifting the UDP response bounds, PROXY accept and its trusted
   CIDRs, local backends, and custom health-check payloads (a token with
-  `backends:write` may pick a named template, never write a payload; see
-  [health checks](health-checks.md));
+  `backends:write` may pick a named template, TCP or UDP, and set a
+  `health_check_port`, never write a payload; see [health
+  checks](health-checks.md));
 - a token may not change the address of a backend any stream links
   (`403`), whether or not the stream sets `allow_local_backend`, and may
   not delete one (`409`); both refusals name the streams only to a token

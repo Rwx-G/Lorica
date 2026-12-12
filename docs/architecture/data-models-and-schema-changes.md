@@ -127,7 +127,16 @@
 >   on `routes` and `streams` (85), nullable, where an algorithm 1.11.x
 >   does not know (`p2c`) is stored so that `load_balancing` holds only
 >   values a rolled-back 1.11.x reads; and `streams.transparent` (86),
->   default 0. Both replicate with their row and are additive for 1.11.2
+>   default 0. Both replicate with their row. Migration 87 (Story 12.14)
+>   adds `backends.health_check_port` and
+>   `backends.health_check_enabled_ext`, both nullable with no default:
+>   the port every probe targets instead of the traffic port, and where
+>   an enabled check a 1.11.x binary cannot run (a UDP kind, or any kind
+>   with a check port) records that it is enabled, while
+>   `health_check_enabled` holds 0 for it so a rolled-back node does not
+>   probe it. The port replicates with the backend; the canonical blob
+>   carries one logical `health_check_enabled`, not the two columns.
+>   All three are additive for 1.11.2
 >   (`migrations_after_1_11_2_are_additive`; `docs/hot-upgrade.md`,
 >   "From 1.12.0 back to 1.11.x").
 >
@@ -176,7 +185,9 @@
 - `address`: TEXT - Backend address (e.g., `192.168.1.10:8080`)
 - `weight`: INTEGER - Load balancing weight (default: 100)
 - `health_status`: TEXT - `healthy`, `degraded`, `down`
-- `health_check_enabled`: BOOLEAN - Whether active health checks run
+- `health_check_enabled`: BOOLEAN - Whether active health checks run. Since 1.12.0 it holds 0 for an enabled check a 1.11.x binary cannot run, which `health_check_enabled_ext` then records
+- `health_check_enabled_ext`: INTEGER (nullable, since 1.12.0) - 1 for an enabled check that is a UDP kind or carries a `health_check_port`, read only while `health_check_enabled` is 0 and the stored check still needs it (`health_check_enabled_to_columns` and `health_check_enabled_from_columns` in `lorica-config/src/store/row_helpers.rs`)
+- `health_check_port`: INTEGER (nullable, since 1.12.0) - The port every probe targets instead of the traffic port, NULL for the traffic port
 - `health_check_interval_s`: INTEGER - Seconds between checks (default: 10)
 - `lifecycle_state`: TEXT - `normal`, `closing`, `closed`
 - `active_connections`: INTEGER - Current connection count
