@@ -10983,7 +10983,8 @@ components:
             brackets, `[2001:db8::1]`) for a backend that serves port-range
             streams only, which forward each listen port to the same
             backend port. A portless backend has its health check
-            disabled: there is no port to probe.
+            disabled unless it names a `health_check_port`: Lorica never
+            picks a port to probe for it.
         name:
           type: string
           description: Human-readable label; empty when unset.
@@ -11018,6 +11019,19 @@ components:
           maximum: 3600
         health_check:
           $ref: "#/components/schemas/HealthCheck"
+        health_check_port:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 65535
+          description: >-
+            The port every probe targets instead of the traffic port,
+            whatever the check's kind (since 1.12.0); null probes the
+            traffic port, as every backend was probed before. The only
+            way to check a portless backend: one port then speaks for
+            the whole range. On a local backend it answers to the rule a
+            traffic port does: never a node's port or a stream's (409,
+            `stream_local_backend`).
         health_check_path:
           type: string
           nullable: true
@@ -11064,7 +11078,8 @@ components:
           description: >-
             `host:port`, or a host without a port for a backend of
             port-range streams only, created with
-            `health_check_enabled: false` (see `Backend.address`).
+            `health_check_enabled: false` or a `health_check_port`
+            (see `Backend.address`; 422 otherwise).
         name:
           type: string
         group_name:
@@ -11087,6 +11102,13 @@ components:
             `default_health_check_interval_s` at the time of the create.
         health_check:
           $ref: "#/components/schemas/HealthCheck"
+        health_check_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: >-
+            See `Backend.health_check_port`; absent probes the traffic
+            port. 0 is refused (422 naming the field).
         health_check_path:
           type: string
           deprecated: true
@@ -11138,6 +11160,16 @@ components:
           maximum: 3600
         health_check:
           $ref: "#/components/schemas/HealthCheck"
+        health_check_port:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 65535
+          description: >-
+            See `Backend.health_check_port`. Absent keeps the stored
+            port, null clears it so probes target the traffic port
+            again (422 on a portless backend whose checks are on), and
+            0 is refused (422 naming the field).
         health_check_path:
           type: string
           deprecated: true
@@ -11653,11 +11685,14 @@ components:
             Close established connections to a backend that goes down,
             with the end reason `backend_down` (HAProxy's
             `on-marked-down shutdown-sessions`). Off, a backend going
-            down only stops receiving new connections. A backend goes
-            down by its active health check, so on a range stream, whose
-            backends carry no port and no check, it never acts. Refused
-            on a UDP stream (422) until UDP backends get active checks
-            (Story 12.14).
+            down only stops receiving new connections; on a UDP stream
+            its tracked sessions end. A backend goes down by its active
+            health check, so on a range stream, whose backends carry no
+            port, it is refused (422 naming the stream and the backend)
+            while any backend the stream links has no enabled check,
+            which on a portless backend needs a `health_check_port`;
+            a backend write switching such a check off is refused the
+            same way.
         proxy_protocol_send:
           allOf:
             - $ref: "#/components/schemas/StreamProxyProtocol"
@@ -13058,8 +13093,9 @@ components:
             type: string
           description: >-
             Existing backend ids (422 otherwise), the primaries. A backend
-            of a UDP stream may serve no route and no TCP stream and must
-            have its health check disabled (422 naming the stream). A
+            of a UDP stream may serve no route and no TCP stream, and with
+            its health check enabled it must carry a `udp_template` or
+            `udp_send_expect` check (422 naming the stream). A
             local backend needs `allow_local_backend` (422) and never
             reaches a node's port (409, `stream_local_backend`). Absent or
             empty on a TLS stream, whose backends are listed per rule

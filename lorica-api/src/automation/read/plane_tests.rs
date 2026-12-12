@@ -138,6 +138,7 @@ const AUTOMATION_READ_FIELD_NAMES: &[&str] = &[
     "health_check_enabled",
     "health_check_interval_s",
     "health_check_path",
+    "health_check_port",
     "health_status",
     "host",
     "hostname",

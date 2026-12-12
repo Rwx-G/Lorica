@@ -24,16 +24,19 @@ export interface TemplateExpectation {
 /** The name a `tcp_template` check stores. */
 export type TcpCheckTemplateName = 'redis_ping' | 'smtp_banner' | 'postgresql_ssl_request';
 
-/** A TCP check the release ships, referenced by name (`CheckTemplate`). */
-export interface CheckTemplate {
-  readonly name: TcpCheckTemplateName;
+/** The name a `udp_template` check stores. */
+export type UdpCheckTemplateName = 'dns';
+
+/** A check the release ships, referenced by name (`CheckTemplate`). */
+export interface CheckTemplate<Name extends string = TcpCheckTemplateName | UdpCheckTemplateName> {
+  readonly name: Name;
   readonly summary: string;
   readonly send: TemplateBytes | null;
   readonly expect: readonly TemplateExpectation[];
 }
 
-/** Every template, in `TCP_CHECK_TEMPLATES` order. */
-export const TCP_CHECK_TEMPLATES: readonly CheckTemplate[] = [
+/** Every `tcp_template` template, in `TCP_CHECK_TEMPLATES` order. */
+export const TCP_CHECK_TEMPLATES: readonly CheckTemplate<TcpCheckTemplateName>[] = [
   {
     name: 'redis_ping',
     summary: 'Redis: PING answered by +PONG, or by -NOAUTH from a server that requires authentication (it is up and speaking its protocol)',
@@ -58,6 +61,25 @@ export const TCP_CHECK_TEMPLATES: readonly CheckTemplate[] = [
     expect: [
       { match: 'prefix', bytes: { hex: '53', shown: 'S' } },
       { match: 'prefix', bytes: { hex: '4e', shown: 'N' } },
+    ],
+  },
+];
+
+/** Every `udp_template` template, in `UDP_CHECK_TEMPLATES` order. */
+export const UDP_CHECK_TEMPLATES: readonly CheckTemplate<UdpCheckTemplateName>[] = [
+  {
+    name: 'dns',
+    summary: 'DNS: a query for the root name servers, answered by any DNS response carrying its transaction ID, whatever its response code (the server answers, whether or not a name resolves)',
+    send: { hex: '4c6f000000010000000000000000020001', shown: 'Lo\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x01' },
+    expect: [
+      { match: 'prefix', bytes: { hex: '4c6f80', shown: 'Lo\\x80' } },
+      { match: 'prefix', bytes: { hex: '4c6f81', shown: 'Lo\\x81' } },
+      { match: 'prefix', bytes: { hex: '4c6f82', shown: 'Lo\\x82' } },
+      { match: 'prefix', bytes: { hex: '4c6f83', shown: 'Lo\\x83' } },
+      { match: 'prefix', bytes: { hex: '4c6f84', shown: 'Lo\\x84' } },
+      { match: 'prefix', bytes: { hex: '4c6f85', shown: 'Lo\\x85' } },
+      { match: 'prefix', bytes: { hex: '4c6f86', shown: 'Lo\\x86' } },
+      { match: 'prefix', bytes: { hex: '4c6f87', shown: 'Lo\\x87' } },
     ],
   },
 ];

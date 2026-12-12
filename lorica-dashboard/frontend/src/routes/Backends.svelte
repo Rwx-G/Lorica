@@ -10,6 +10,7 @@
     type RouteResponse,
     type StreamResponse,
     type TcpCheckTemplateName,
+    type UdpCheckTemplateName,
     type UpdateBackendRequest,
   } from '../lib/api';
   import { validateBackendAddress } from '../lib/backend-address';
@@ -29,6 +30,7 @@
     PROBE_TIMEOUT_MS_MIN,
     SEND_MAX_BYTES,
     TCP_CHECK_TEMPLATES,
+    UDP_CHECK_TEMPLATES,
     type CheckTemplate,
   } from '../lib/health-check-templates.generated';
   import StatusBadge from '../components/StatusBadge.svelte';
@@ -57,7 +59,7 @@
   let loading = $state(true);
 
   let showForm = $state(false);
-  let editingBackend: BackendResponse | null = $state(null);
+  let editingBackend = $state<BackendResponse | null>(null);
   let formAddress = $state('');
   let formName = $state('');
   let formGroupName = $state('');
@@ -68,7 +70,7 @@
   // `default_health_check_interval_s`, as it does for every other field
   // the form leaves empty.
   let formHealthCheckInterval: number | null = $state(null);
-  let formHealthCheckKind: HealthCheck['kind'] = $state('tcp_connect');
+  let formHealthCheckKind = $state<HealthCheck['kind']>('tcp_connect');
   let formHealthCheckPath = $state('');
 
   // A template or a custom send/expect check (Story 12.7). The limits
@@ -78,6 +80,9 @@
   type PayloadEncoding = 'text' | 'hex';
   interface ExpectDraft { match: MatchAnchor; encoding: PayloadEncoding; value: string }
   let formTemplate: TcpCheckTemplateName = $state(TCP_CHECK_TEMPLATES[0].name);
+  let formUdpTemplate: UdpCheckTemplateName = $state(UDP_CHECK_TEMPLATES[0].name);
+  // `null` probes the traffic port (Story 12.14).
+  let formHealthCheckPort: number | null = $state(null);
   // `null` leaves the probe timeout to the server default.
   let formProbeTimeout: number | null = $state(null);
   let formSendEncoding: PayloadEncoding = $state('text');
@@ -89,8 +94,27 @@
   }
 
   let selectedTemplate: CheckTemplate | undefined = $derived(
-    TCP_CHECK_TEMPLATES.find((template) => template.name === formTemplate),
+    formHealthCheckKind === 'udp_template'
+      ? UDP_CHECK_TEMPLATES.find((template) => template.name === formUdpTemplate)
+      : TCP_CHECK_TEMPLATES.find((template) => template.name === formTemplate),
   );
+
+  function probesOverUdp(kind: HealthCheck['kind']): boolean {
+    return kind === 'udp_template' || kind === 'udp_send_expect';
+  }
+
+  function isTemplateKind(kind: HealthCheck['kind']): boolean {
+    return kind === 'tcp_template' || kind === 'udp_template';
+  }
+
+  function isSendExpectKind(kind: HealthCheck['kind']): boolean {
+    return kind === 'tcp_send_expect' || kind === 'udp_send_expect';
+  }
+
+  // The template the form offers for a UDP stream listening on a port
+  // whose protocol the catalogue knows. Offered, never applied: the
+  // operator picks it with one click.
+  const UDP_TEMPLATE_BY_PORT: Partial<Record<number, UdpCheckTemplateName>> = { 53: 'dns' };
   let formTlsUpstream = $state(false);
   let formTlsSkipVerify = $state(false);
   let formTlsSni = $state('');
@@ -149,26 +173,85 @@
     return 'error' in check ? check.error : '';
   }
 
+  const addressIsPortless: boolean = $derived.by(() => {
+    const check = validateBackendAddress(formAddress);
+    return 'portless' in check && !!check.portless;
+  });
+
   /**
    * Why the form keeps active checks off, `''` when nothing does: a
-   * portless address has no port to probe, and a backend serving a UDP
-   * stream may have no active check until 1.12.0 (12.1 D-6). The server
-   * refuses both; the form says so before the save.
+   * portless address has no port to probe until it names a health check
+   * port (Story 12.14). The server refuses it; the form says so before
+   * the save.
    */
-  const checksBlockedBy: string = $derived.by(() => {
-    const check = validateBackendAddress(formAddress);
-    if ('portless' in check && check.portless) return 'No port to probe: a portless backend serves port-range streams only.';
-    const udp = editingBackend ? udpStreamsOf(usage[editingBackend.id]) : [];
-    if (udp.length > 0) {
-      const names = udp.map((s) => s.name).join(', ');
-      return `Serves UDP stream ${names}: active checks are not available until 1.12.0.`;
-    }
-    return '';
-  });
+  const checksBlockedBy: string = $derived(
+    addressIsPortless && formHealthCheckPort == null
+      ? 'No port to probe: a portless backend serves port-range streams only. Set a health check port to check it.'
+      : '',
+  );
 
   $effect(() => {
     if (checksBlockedBy !== '') formHealthCheckEnabled = false;
   });
+
+  /** The UDP streams the edited backend serves, none on a create. */
+  const udpUsers: StreamResponse[] = $derived(editingBackend ? udpStreamsOf(usage[editingBackend.id]) : []);
+
+  /** The routes and TCP streams the edited backend serves, by name. */
+  const nonUdpUsers: string[] = $derived.by(() => {
+    const u = editingBackend ? usage[editingBackend.id] : undefined;
+    if (!u) return [];
+    return [
+      ...u.routes.map((r) => `route ${r.hostname}`),
+      ...new Set(u.streams.filter((l) => l.stream.protocol !== 'udp').map((l) => `stream ${l.stream.name}`)),
+    ];
+  });
+
+  /**
+   * Why the chosen kind cannot probe what the backend serves, `''` when
+   * it can: a backend of UDP streams takes a UDP kind, and one serving a
+   * route or a TCP stream any other kind (Story 12.14). The server
+   * refuses the save while checks are on; the form says so first.
+   */
+  const kindMismatch: string = $derived.by(() => {
+    const udpKind = probesOverUdp(formHealthCheckKind);
+    if (!udpKind && udpUsers.length > 0) {
+      const names = [...new Set(udpUsers.map((s) => s.name))].join(', ');
+      return `Serves UDP stream ${names}: its active check must be a UDP template or a UDP send/expect.`;
+    }
+    if (udpKind && nonUdpUsers.length > 0) {
+      return `Serves ${nonUdpUsers.join(', ')} over TCP: a UDP check probes nothing it serves.`;
+    }
+    return '';
+  });
+
+  /**
+   * The UDP template the catalogue offers for a UDP stream the edited
+   * backend serves, when one of them listens on a port the catalogue
+   * knows and the form does not carry that template already.
+   */
+  const suggestedUdpTemplate: { template: UdpCheckTemplateName; stream: string; port: number } | null = $derived.by(() => {
+    for (const stream of udpUsers) {
+      for (const [port, template] of Object.entries(UDP_TEMPLATE_BY_PORT)) {
+        const listen = Number(port);
+        if (template === undefined || listen < stream.port_first || listen > stream.port_last) continue;
+        if (formHealthCheckKind === 'udp_template' && formUdpTemplate === template) return null;
+        return { template, stream: stream.name, port: listen };
+      }
+    }
+    return null;
+  });
+
+  function applySuggestedTemplate() {
+    // Read once: applying the template clears the suggestion.
+    const suggestion = suggestedUdpTemplate;
+    if (!suggestion) return;
+    formHealthCheckKind = 'udp_template';
+    formUdpTemplate = suggestion.template;
+    // A portless backend of a range has no traffic port to probe: the
+    // port the stream listens on is the one the template speaks to.
+    if (addressIsPortless && formHealthCheckPort == null) formHealthCheckPort = suggestion.port;
+  }
 
   /** The kinds of user a backend has, a kind it has none of left out. */
   function usageTitle(u: BackendUsage): string {
@@ -211,7 +294,11 @@
       const pathErr = validateHealthCheckPath(formHealthCheckPath);
       if (pathErr) return `Health check path ${pathErr}`;
     }
-    if (formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect') {
+    if (formHealthCheckPort != null && (!Number.isInteger(formHealthCheckPort) || formHealthCheckPort < 1 || formHealthCheckPort > 65535)) {
+      return 'Health check port must be an integer between 1 and 65535, or empty to probe the traffic port';
+    }
+    if (formHealthCheckEnabled && kindMismatch) return kindMismatch;
+    if (isTemplateKind(formHealthCheckKind) || isSendExpectKind(formHealthCheckKind)) {
       return validateExchange();
     }
     return '';
@@ -220,14 +307,18 @@
   /// The client-side mirror of the server's limits on a template or a
   /// custom check (`HealthCheck::validate` and the TLS refusal).
   function validateExchange(): string {
-    if (formTlsUpstream) return 'A template or a send/expect check speaks plaintext TCP: switch TLS upstream off, or use a TCP connect check';
+    if (formTlsUpstream && !probesOverUdp(formHealthCheckKind)) {
+      return 'A template or a send/expect check speaks plaintext TCP: switch TLS upstream off, or use a TCP connect check';
+    }
     if (formProbeTimeout != null && (formProbeTimeout < PROBE_TIMEOUT_MS_MIN || formProbeTimeout > PROBE_TIMEOUT_MS_MAX)) {
       return `Probe timeout must be between ${PROBE_TIMEOUT_MS_MIN} and ${PROBE_TIMEOUT_MS_MAX} ms`;
     }
-    if (formHealthCheckKind === 'tcp_template') return '';
+    if (isTemplateKind(formHealthCheckKind)) return '';
+    const udp = formHealthCheckKind === 'udp_send_expect';
+    if (udp && formSend === '') return 'A UDP send/expect check needs a datagram to send: a UDP service that is sent nothing answers nothing';
     const sendError = payloadError('Send', formSendEncoding, formSend, SEND_MAX_BYTES, true);
     if (sendError) return sendError;
-    if (formExpect.length === 0) return 'A send/expect check needs at least one answer; a check that expects nothing is a TCP connect';
+    if (formExpect.length === 0 && !udp) return 'A send/expect check needs at least one answer; a check that expects nothing is a TCP connect';
     if (formExpect.length > EXPECT_MAX_ALTERNATIVES) return `At most ${EXPECT_MAX_ALTERNATIVES} answers`;
     for (const [index, draft] of formExpect.entries()) {
       const error = payloadError(`Answer ${index + 1}`, draft.encoding, draft.value, EXPECT_MAX_BYTES, false);
@@ -310,10 +401,23 @@
         return {
           kind: 'tcp_send_expect',
           ...(formSend === '' ? {} : { send: payloadOf(formSendEncoding, formSend) }),
-          expect: formExpect.map((draft) => ({ match: draft.match, bytes: payloadOf(draft.encoding, draft.value) })),
+          expect: formExpectSent(),
+          ...withTimeout(),
+        };
+      case 'udp_template':
+        return { kind: 'udp_template', template: formUdpTemplate, ...withTimeout() };
+      case 'udp_send_expect':
+        return {
+          kind: 'udp_send_expect',
+          send: payloadOf(formSendEncoding, formSend),
+          expect: formExpectSent(),
           ...withTimeout(),
         };
     }
+  }
+
+  function formExpectSent() {
+    return formExpect.map((draft) => ({ match: draft.match, bytes: payloadOf(draft.encoding, draft.value) }));
   }
 
   /// Load a stored check into the form's fields.
@@ -321,6 +425,7 @@
     formHealthCheckKind = check.kind;
     formHealthCheckPath = check.kind === 'http' ? check.path : '';
     formTemplate = TCP_CHECK_TEMPLATES[0].name;
+    formUdpTemplate = UDP_CHECK_TEMPLATES[0].name;
     formProbeTimeout = null;
     formSendEncoding = 'text';
     formSend = '';
@@ -328,7 +433,10 @@
     if (check.kind === 'tcp_template') {
       formTemplate = check.template;
       formProbeTimeout = check.timeout_ms ?? null;
-    } else if (check.kind === 'tcp_send_expect') {
+    } else if (check.kind === 'udp_template') {
+      formUdpTemplate = check.template;
+      formProbeTimeout = check.timeout_ms ?? null;
+    } else if (check.kind === 'tcp_send_expect' || check.kind === 'udp_send_expect') {
       if (check.send) {
         const send = draftOf(check.send);
         formSendEncoding = send.encoding;
@@ -349,6 +457,10 @@
         return `TCP ${check.template}`;
       case 'tcp_send_expect':
         return 'TCP send/expect';
+      case 'udp_template':
+        return `UDP ${check.template}`;
+      case 'udp_send_expect':
+        return 'UDP send/expect';
     }
   }
 
@@ -418,6 +530,7 @@
     formHealthCheckEnabled = true;
     formHealthCheckInterval = null;
     hcIntervalError = '';
+    formHealthCheckPort = null;
     loadHealthCheck({ kind: 'tcp_connect' });
     hcPathError = '';
     formTlsUpstream = false;
@@ -440,6 +553,7 @@
     formWeight = b.weight;
     formHealthCheckEnabled = b.health_check_enabled;
     formHealthCheckInterval = b.health_check_interval_s;
+    formHealthCheckPort = b.health_check_port;
     loadHealthCheck(b.health_check);
     hcPathError = '';
     formTlsUpstream = b.tls_upstream;
@@ -471,6 +585,8 @@
         health_check_enabled: formHealthCheckEnabled,
         health_check_interval_s: formHealthCheckInterval ?? undefined,
         health_check: formHealthCheck(),
+        // Emptied, the port is sent `null`, which clears it.
+        health_check_port: formHealthCheckPort,
         tls_upstream: formTlsUpstream,
         tls_skip_verify: formTlsSkipVerify,
         tls_sni: formTlsSni,
@@ -492,6 +608,7 @@
         health_check_enabled: formHealthCheckEnabled,
         health_check_interval_s: formHealthCheckInterval ?? undefined,
         health_check: formHealthCheck(),
+        health_check_port: formHealthCheckPort ?? undefined,
         tls_upstream: formTlsUpstream,
         tls_skip_verify: formTlsSkipVerify,
         tls_sni: formTlsSni || undefined,
@@ -636,6 +753,9 @@
               <td>
                 {#if b.health_check_enabled}
                   <span class="badge-on">{describeHealthCheck(b.health_check)}</span>
+                  {#if b.health_check_port != null}
+                    <span class="text-muted small"> on port {b.health_check_port}</span>
+                  {/if}
                   <span class="text-muted small"> / {b.health_check_interval_s}s</span>
                 {:else}
                   <span class="text-muted">Disabled</span>
@@ -797,6 +917,8 @@
             <option value="http">HTTP GET (HTTP routes only)</option>
             <option value="tcp_template">TCP protocol template</option>
             <option value="tcp_send_expect">TCP send/expect (custom bytes)</option>
+            <option value="udp_template">UDP protocol template (UDP streams only)</option>
+            <option value="udp_send_expect">UDP send/expect (custom datagram, UDP streams only)</option>
           </select>
         </div>
         {#if formHealthCheckKind === 'http'}
@@ -814,10 +936,35 @@
               {/each}
             </select>
           </div>
+        {:else if formHealthCheckKind === 'udp_template'}
+          <div class="form-group">
+            <label for="backend-healthcheck-udp-template">Template</label>
+            <select id="backend-healthcheck-udp-template" bind:value={formUdpTemplate}>
+              {#each UDP_CHECK_TEMPLATES as template (template.name)}
+                <option value={template.name}>{template.name}</option>
+              {/each}
+            </select>
+          </div>
         {/if}
       </div>
 
-      {#if formHealthCheckKind === 'tcp_template' && selectedTemplate}
+      {#if suggestedUdpTemplate}
+        <div class="template-suggestion" role="note">
+          <span class="hint">
+            UDP stream {suggestedUdpTemplate.stream} listens on port {suggestedUdpTemplate.port}: the
+            <code>{suggestedUdpTemplate.template}</code> template checks the service it forwards to.
+          </span>
+          <button type="button" class="btn btn-secondary" onclick={applySuggestedTemplate}>Use {suggestedUdpTemplate.template}</button>
+        </div>
+      {/if}
+
+      <div class="form-group">
+        <label for="backend-healthcheck-port">Health Check Port</label>
+        <input id="backend-healthcheck-port" type="number" bind:value={formHealthCheckPort} min="1" max="65535" placeholder={addressIsPortless ? 'Required to check a portless backend' : 'Traffic port'} />
+        <span class="hint">The port every probe targets, whatever the check's kind. Empty probes the traffic port; a portless backend is checked only through this port.</span>
+      </div>
+
+      {#if isTemplateKind(formHealthCheckKind) && selectedTemplate}
         <div class="template-bytes" data-testid="template-bytes">
           <p class="hint">{selectedTemplate.summary}</p>
           <p class="hint">
@@ -827,9 +974,10 @@
         </div>
       {/if}
 
-      {#if formHealthCheckKind === 'tcp_send_expect'}
+      {#if isSendExpectKind(formHealthCheckKind)}
+        {@const udp = formHealthCheckKind === 'udp_send_expect'}
         <fieldset class="exchange">
-          <legend>Send/expect exchange (plaintext TCP)</legend>
+          <legend>{udp ? 'Send/expect exchange (one UDP datagram)' : 'Send/expect exchange (plaintext TCP)'}</legend>
           <div class="form-row">
             <div class="form-group">
               <label for="backend-healthcheck-send">Send</label>
@@ -844,12 +992,15 @@
             </div>
           </div>
           <span class="hint">
-            Leave empty to send nothing. Text takes the escapes \r, \n, \t and \\; use hex for any
+            {udp ? 'Required: a UDP service that is sent nothing answers nothing.' : 'Leave empty to send nothing.'}
+            Text takes the escapes \r, \n, \t and \\; use hex for any
             other byte. At most {SEND_MAX_BYTES} bytes. Never put a credential here: it is stored in
             clear and shown to every operator.
           </span>
 
-          <p class="exchange-label">Healthy when the backend answers, any of (at most {EXPECT_MAX_ALTERNATIVES}, {EXPECT_MAX_BYTES} bytes each):</p>
+          <p class="exchange-label">
+            Healthy when the backend answers, any of (at most {EXPECT_MAX_ALTERNATIVES}, {EXPECT_MAX_BYTES} bytes each){udp ? '; with no answer listed, any datagram back' : ''}:
+          </p>
           {#each formExpect as answer, index (index)}
             <div class="answer-row">
               <select aria-label="Answer {index + 1} match" bind:value={answer.match}>
@@ -861,18 +1012,20 @@
                 <option value="text">Text</option>
                 <option value="hex">Hex</option>
               </select>
-              <button type="button" class="link-btn" aria-label="Remove answer {index + 1}" disabled={formExpect.length === 1} onclick={() => { formExpect = formExpect.filter((_, i) => i !== index); }}>Remove</button>
+              <button type="button" class="link-btn" aria-label="Remove answer {index + 1}" disabled={formExpect.length === 1 && !udp} onclick={() => { formExpect = formExpect.filter((_, i) => i !== index); }}>Remove</button>
             </div>
           {/each}
           <button type="button" class="btn btn-secondary" disabled={formExpect.length >= EXPECT_MAX_ALTERNATIVES} onclick={() => { formExpect = [...formExpect, newExpectDraft()]; }}>Add an answer</button>
         </fieldset>
       {/if}
 
-      {#if formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect'}
+      {#if isTemplateKind(formHealthCheckKind) || isSendExpectKind(formHealthCheckKind)}
         <div class="form-group">
           <label for="backend-healthcheck-timeout">Probe Timeout (ms)</label>
           <input id="backend-healthcheck-timeout" type="number" bind:value={formProbeTimeout} min={PROBE_TIMEOUT_MS_MIN} max={PROBE_TIMEOUT_MS_MAX} placeholder="Default ({PROBE_TIMEOUT_MS_DEFAULT})" />
-          <span class="hint">Connect, send and read within this deadline, {PROBE_TIMEOUT_MS_MIN} to {PROBE_TIMEOUT_MS_MAX} ms.</span>
+          <span class="hint">
+            {probesOverUdp(formHealthCheckKind) ? 'Send and receive' : 'Connect, send and read'} within this deadline, {PROBE_TIMEOUT_MS_MIN} to {PROBE_TIMEOUT_MS_MAX} ms.
+          </span>
         </div>
       {/if}
 
@@ -884,6 +1037,8 @@
           </label>
           {#if checksBlockedBy}
             <span class="hint" role="note">{checksBlockedBy}</span>
+          {:else if formHealthCheckEnabled && kindMismatch}
+            <span class="hint" role="note">{kindMismatch}</span>
           {/if}
         </div>
         <div>
@@ -937,6 +1092,8 @@
   .checkbox-stack { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-2); margin-bottom: var(--space-4); }
   .template-bytes { margin-bottom: var(--space-4); }
   .template-bytes code { font-family: var(--font-mono, monospace); }
+  .template-suggestion { display: flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-4); }
+  .template-suggestion code { font-family: var(--font-mono, monospace); }
   .exchange { border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); margin: 0 0 var(--space-4); }
   .exchange legend { padding: 0 var(--space-2); font-size: var(--text-sm); color: var(--color-text-muted); }
   .exchange .encoding { flex: 0 0 auto; }

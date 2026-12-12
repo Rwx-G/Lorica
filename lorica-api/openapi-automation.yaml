@@ -2236,11 +2236,21 @@ components:
         must be an `ip:port` inside the token's `allowed_backend_cidrs`.
         Only the active check is restated below, because it changed
         shape in 1.11.0 and this plane takes fewer kinds of it than the
+        management API does, with the check port beside it (since
+        1.12.0), a port and not a payload, which this plane takes as the
         management API does; every other field is as `openapi.yaml`
         states it.
       properties:
         health_check:
           $ref: "#/components/schemas/AutomationHealthCheck"
+        health_check_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: >-
+            The port every probe targets instead of the traffic port,
+            whatever the check's kind; absent probes the traffic port.
+            The only way to check a backend without a port.
         health_check_path:
           type: string
           deprecated: true
@@ -2256,11 +2266,19 @@ components:
       description: >-
         The body `PUT /api/v1/backends/{id}` accepts on the management
         API, unchanged: `UpdateBackendRequest` in `openapi.yaml`, pinned
-        the same way as `ManagementRouteCreate`. The active check is
-        restated as on `ManagementBackendCreate`.
+        the same way as `ManagementRouteCreate`. The active check and
+        the check port are restated as on `ManagementBackendCreate`.
       properties:
         health_check:
           $ref: "#/components/schemas/AutomationHealthCheck"
+        health_check_port:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 65535
+          description: >-
+            As on create; absent keeps the stored port, null clears it
+            so probes target the traffic port again.
         health_check_path:
           type: string
           deprecated: true
@@ -2300,7 +2318,8 @@ components:
       description: >-
         The active check a backend write on this plane takes: every
         kind whose bytes ship with the release. A custom send/expect
-        check is written from the management API only (D9 of the
+        check, over TCP or over UDP, is written from the management
+        API only (D9 of the
         Epic 12 PRD): a body creating or changing one is refused (403)
         naming `health_check`, preview included, and the MCP config
         tier's backend tools refuse its `send` and `expect` before a

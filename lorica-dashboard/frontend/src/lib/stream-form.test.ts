@@ -79,7 +79,6 @@ const REFUSED: Record<string, StreamField[]> = {
     'max_connect_attempts',
     'backend_keepalive',
     'backend_keepalive_idle_s',
-    'close_on_backend_down',
     'upload_rate_bps',
     'download_rate_bps',
     'source_max_connections',
@@ -108,6 +107,10 @@ describe('fieldsFor and the body an edit sends', () => {
     expect(tabsFor('tcp', 'none')).not.toContain('udp');
     // A TLS stream links its backends per rule, on the Backends tab.
     expect(tabsFor('tcp', 'passthrough')).toContain('backends');
+  });
+
+  it('offers close_on_backend_down on a UDP stream, now its backends have active checks', () => {
+    expect(fieldsFor('udp', 'none').has('close_on_backend_down')).toBe(true);
   });
 });
 

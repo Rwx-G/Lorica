@@ -11,6 +11,7 @@ import {
   PROBE_TIMEOUT_MS_MIN,
   SEND_MAX_BYTES,
   TCP_CHECK_TEMPLATES,
+  UDP_CHECK_TEMPLATES,
 } from '../lib/health-check-templates.generated';
 import { BACKEND_WEIGHT_MAX, HEALTH_CHECK_PATH_MAX_BYTES } from '../lib/bench-limits.generated';
 import { toasts } from '../lib/toast';
@@ -31,6 +32,7 @@ function backend(overrides: Partial<BackendResponse> = {}): BackendResponse {
     health_check_enabled: true,
     health_check_interval_s: 10,
     health_check: { kind: 'tcp_connect' },
+    health_check_port: null,
     health_check_path: null,
     tls_upstream: false,
     tls_skip_verify: false,
@@ -486,16 +488,7 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     expect(dialog.textContent).toContain('Routes app.example.com');
   });
 
-  it('keeps checks off on a backend serving a UDP stream, and says why', async () => {
-    render(Backends);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Edit web-01' }));
-    const toggle = screen.getByLabelText('Health check enabled') as HTMLInputElement;
-    expect(toggle).toBeDisabled();
-    expect(toggle.checked).toBe(false);
-    expect(screen.getByRole('note')).toHaveTextContent('Serves UDP stream dns: active checks are not available until 1.12.0.');
-  });
-
-  it('accepts a portless address and forces checks off for it', async () => {
+  it('accepts a portless address and keeps checks off until it names a check port', async () => {
     const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
     render(Backends);
     await screen.findByText('web-01');
@@ -504,9 +497,21 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     const toggle = screen.getByLabelText('Health check enabled') as HTMLInputElement;
     expect(toggle).toBeDisabled();
     expect(screen.getByRole('note')).toHaveTextContent('No port to probe');
+    expect(screen.getByRole('note')).toHaveTextContent('Set a health check port');
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[0][0]).toMatchObject({ address: '192.0.2.10', health_check_enabled: false });
+
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
+    await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '192.0.2.10' } });
+    await fireEvent.input(screen.getByLabelText('Health Check Port'), { target: { value: '27015' } });
+    const enabled = screen.getByLabelText('Health check enabled') as HTMLInputElement;
+    expect(enabled).toBeEnabled();
+    expect(screen.queryByRole('note')).toBeNull();
+    await fireEvent.click(enabled);
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1][0]).toMatchObject({ address: '192.0.2.10', health_check_enabled: true, health_check_port: 27015 });
 
     await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
     await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '192.0.2.10:8080' } });
@@ -522,6 +527,200 @@ describe('Backends page: usage and portless addresses (Story 12.10 Lot E)', () =
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).not.toHaveBeenCalled();
     expect(screen.getAllByText(/Invalid bracketed IPv6 literal/).length).toBeGreaterThan(0);
+  });
+});
+
+describe('Backends page: UDP checks and the check port (Story 12.14)', () => {
+  const dnsStream = stream({ id: 's-dns', name: 'dns', protocol: 'udp', udp: udpSettings(), port_first: 53, port_last: 53, backend_ids: ['backend-1'] });
+  const syslog = stream({ id: 's-log', name: 'syslog', protocol: 'udp', udp: udpSettings(), port_first: 514, port_last: 514, backend_ids: ['backend-1'] });
+
+  function serving(streams: ReturnType<typeof stream>[], routes: RouteResponse[] = []) {
+    vi.mocked(api.listRoutes).mockResolvedValue({ data: { routes } });
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: streams.map((s) => ({ ...s, bind: null })) } });
+  }
+
+  async function editWeb01(): Promise<void> {
+    render(Backends);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit web-01' }));
+  }
+
+  it('offers every UDP template of the catalogue, shows its bytes, and sends it by name', async () => {
+    const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
+    render(Backends);
+    await screen.findByText('web-01');
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
+    await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:53' } });
+    await fireEvent.change(screen.getByLabelText('Health Check Type'), { target: { value: 'udp_template' } });
+    const select = screen.getByLabelText('Template');
+    expect(Array.from(select.querySelectorAll('option')).map((option) => option.value)).toEqual(
+      UDP_CHECK_TEMPLATES.map((template) => template.name),
+    );
+    for (const template of UDP_CHECK_TEMPLATES) {
+      await fireEvent.change(select, { target: { value: template.name } });
+      const shown = screen.getByTestId('template-bytes');
+      expect(shown).toHaveTextContent(template.summary);
+      for (const answer of template.expect) expect(shown).toHaveTextContent(`${answer.match} ${answer.bytes.shown}`);
+    }
+    expect(screen.getByText(/Send and receive within this deadline/)).toBeInTheDocument();
+    const last = UDP_CHECK_TEMPLATES[UDP_CHECK_TEMPLATES.length - 1];
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].health_check).toEqual({ kind: 'udp_template', template: last.name });
+  });
+
+  it('sends a custom datagram, takes an empty answer list, and refuses an empty datagram', async () => {
+    const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
+    render(Backends);
+    await screen.findByText('web-01');
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
+    await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:514' } });
+    await fireEvent.change(screen.getByLabelText('Health Check Type'), { target: { value: 'udp_send_expect' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Remove answer 1' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).not.toHaveBeenCalled();
+    expect(screen.getByText(/^A UDP send\/expect check needs a datagram to send/)).toBeInTheDocument();
+
+    await fireEvent.input(screen.getByLabelText('Send'), { target: { value: '0102', } });
+    await fireEvent.change(screen.getByLabelText('Send as'), { target: { value: 'hex' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].health_check).toEqual({ kind: 'udp_send_expect', send: { hex: '0102' }, expect: [] });
+  });
+
+  it('allows a UDP check on a TLS upstream, which streams ignore', async () => {
+    const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
+    render(Backends);
+    await screen.findByText('web-01');
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
+    await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:53' } });
+    await fireEvent.change(screen.getByLabelText('Health Check Type'), { target: { value: 'udp_template' } });
+    await fireEvent.click(screen.getByLabelText(/^TLS upstream/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a non-UDP check on a backend serving a UDP stream while checks are on, and says why', async () => {
+    serving([syslog]);
+    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
+    await editWeb01();
+    expect(screen.getByRole('note')).toHaveTextContent('Serves UDP stream syslog: its active check must be a UDP template or a UDP send/expect.');
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByLabelText('Health check enabled'));
+    expect(screen.queryByRole('note')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][1]).toMatchObject({ health_check_enabled: false });
+  });
+
+  it('refuses a UDP check on a backend serving a route or a TCP stream', async () => {
+    serving([stream({ id: 's-pg', name: 'pg', backend_ids: ['backend-1'] })], [
+      { id: 'r1', hostname: 'app.example.com', backends: ['backend-1'] } as RouteResponse,
+    ]);
+    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
+    await editWeb01();
+    expect(screen.queryByRole('note')).toBeNull();
+    await fireEvent.change(screen.getByLabelText('Health Check Type'), { target: { value: 'udp_template' } });
+    expect(screen.getByRole('note')).toHaveTextContent('Serves route app.example.com, stream pg over TCP: a UDP check probes nothing it serves.');
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('suggests the dns template for a UDP stream on port 53, and applies it only when asked', async () => {
+    serving([dnsStream]);
+    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
+    await editWeb01();
+    expect(screen.getByLabelText('Health Check Type')).toHaveValue('tcp_connect');
+    const use = screen.getByRole('button', { name: 'Use dns' });
+    expect(use.closest('[role="note"]')).toHaveTextContent('UDP stream dns listens on port 53');
+    await fireEvent.click(use);
+    expect(screen.getByLabelText('Health Check Type')).toHaveValue('udp_template');
+    expect(screen.getByLabelText('Template')).toHaveValue('dns');
+    expect(screen.queryByRole('button', { name: 'Use dns' })).toBeNull();
+    // A backend with a port keeps probing its traffic port.
+    expect(screen.getByLabelText('Health Check Port')).toHaveValue(null);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update.mock.calls[0][1].health_check).toEqual({ kind: 'udp_template', template: 'dns' });
+  });
+
+  it('suggests nothing for a UDP stream on a port the catalogue does not know', async () => {
+    serving([syslog]);
+    await editWeb01();
+    expect(screen.queryByRole('button', { name: /^Use / })).toBeNull();
+  });
+
+  it('gives a portless range backend the port 53 the template speaks to', async () => {
+    const range = stream({ id: 's-r', name: 'dns-range', protocol: 'udp', udp: udpSettings(), port_first: 50, port_last: 60, backend_ids: ['backend-1'] });
+    serving([range]);
+    vi.mocked(api.listBackends).mockResolvedValue({
+      data: { backends: [backend({ address: '192.0.2.53', health_check_enabled: false })] },
+    });
+    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
+    await editWeb01();
+    expect(screen.getByLabelText('Health check enabled')).toBeDisabled();
+    await fireEvent.click(screen.getByRole('button', { name: 'Use dns' }));
+    expect(screen.getByLabelText('Health Check Port')).toHaveValue(53);
+    await fireEvent.click(screen.getByLabelText('Health check enabled'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update.mock.calls[0][1]).toMatchObject({
+      health_check_enabled: true,
+      health_check_port: 53,
+      health_check: { kind: 'udp_template', template: 'dns' },
+    });
+  });
+
+  it('loads a stored check port, sends it back, and clears it with null when emptied', async () => {
+    vi.mocked(api.listBackends).mockResolvedValue({ data: { backends: [backend({ health_check_port: 9187 })] } });
+    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: backend() });
+    render(Backends);
+    expect(await screen.findByText(/on port 9187/)).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit web-01' }));
+    expect(screen.getByLabelText('Health Check Port')).toHaveValue(9187);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update.mock.calls[0][1].health_check_port).toBe(9187);
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit web-01' }));
+    await fireEvent.input(screen.getByLabelText('Health Check Port'), { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update.mock.calls[1][1].health_check_port).toBeNull();
+  });
+
+  it('refuses a check port out of range before sending anything', async () => {
+    const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
+    render(Backends);
+    await screen.findByText('web-01');
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
+    await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:8080' } });
+    await fireEvent.input(screen.getByLabelText('Health Check Port'), { target: { value: '65536' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).not.toHaveBeenCalled();
+    expect(screen.getByText(/^Health check port must be an integer between 1 and 65535/)).toBeInTheDocument();
+  });
+
+  it('leaves the check port out of a create that names none', async () => {
+    const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
+    render(Backends);
+    await screen.findByText('web-01');
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
+    await fireEvent.input(screen.getByLabelText(/^Address/), { target: { value: '10.0.0.20:8080' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(JSON.parse(JSON.stringify(create.mock.calls[0][0]))).not.toHaveProperty('health_check_port');
+  });
+
+  it('badges a UDP template by name and a custom datagram as send/expect', async () => {
+    vi.mocked(api.listBackends).mockResolvedValue({
+      data: {
+        backends: [
+          backend({ id: 'b-t', name: 'dns-01', health_check: { kind: 'udp_template', template: 'dns' } }),
+          backend({ id: 'b-c', name: 'custom-01', health_check: { kind: 'udp_send_expect', send: { hex: '01' }, expect: [] } }),
+        ],
+      },
+    });
+    render(Backends);
+    expect(await screen.findByText('UDP dns')).toBeInTheDocument();
+    expect(screen.getByText('UDP send/expect')).toBeInTheDocument();
   });
 });
 

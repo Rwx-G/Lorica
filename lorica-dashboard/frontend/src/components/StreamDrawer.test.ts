@@ -23,6 +23,7 @@ const BACKEND: BackendResponse = {
   health_check_enabled: false,
   health_check_interval_s: 10,
   health_check: { kind: 'tcp_connect' },
+  health_check_port: null,
   health_check_path: null,
   tls_upstream: false,
   tls_skip_verify: false,

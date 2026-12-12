@@ -81,6 +81,7 @@ use std::sync::OnceLock;
 use lorica_automation_policy::protections::backend::HEALTH_CHECK_PAYLOAD;
 use lorica_automation_policy::{
     AutomationScope, SETTINGS_ALLOWLIST, SETTINGS_ALLOWLIST_NAMES, TCP_CHECK_TEMPLATES,
+    UDP_CHECK_TEMPLATES,
 };
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
@@ -1132,10 +1133,11 @@ pub const READS: &[ToolSpec] = &[
         title: "Backends",
         summary: "Read every configured backend with its health, its open connection count \
                   and its live EWMA score. The active check is `health_check`, by `kind`; \
-                  `health_check_path` is its deprecated twin. Every query value of the probe \
-                  path, in `health_check.path` and `health_check_path` alike, reads as \
-                  `[redacted]`, and so does the whole `send` of a custom send/expect check; its \
-                  `expect` and a template's name are shown.",
+                  `health_check_path` is its deprecated twin, and `health_check_port`, when \
+                  set, is the port every probe targets instead of the traffic port. Every query \
+                  value of the probe path, in `health_check.path` and `health_check_path` alike, \
+                  reads as `[redacted]`, and so does the whole `send` of a custom send/expect \
+                  check, TCP or UDP; its `expect` and a template's name are shown.",
         scope: AutomationScope::BackendsRead,
         path: "/automation/v1/backends",
         resource: None,
@@ -1666,6 +1668,7 @@ const BACKEND_FIELDS: &[&str] = &[
     "health_check_enabled",
     "health_check_interval_s",
     "health_check_path",
+    "health_check_port",
     "name",
     "tls_skip_verify",
     "tls_sni",
@@ -1686,11 +1689,15 @@ const HEALTH_CHECK_PAYLOAD_FIELDS: &[(&str, &str)] = &[
     ("send", HEALTH_CHECK_PAYLOAD.why),
 ];
 
-/// The names a `tcp_template` check may reference, read from the
-/// release's catalogue when the schema is built.
+/// The names a `tcp_template` or a `udp_template` check may reference,
+/// read from the release's two catalogues when the schema is built. One
+/// enum for both kinds: the schema of `health_check` is one object, not
+/// one per kind, and the plane refuses a name its kind's catalogue does
+/// not ship.
 fn template_names() -> Vec<&'static str> {
     TCP_CHECK_TEMPLATES
         .iter()
+        .chain(UDP_CHECK_TEMPLATES)
         .map(|template| template.name)
         .collect()
 }
@@ -1838,11 +1845,14 @@ pub const MUTATIONS: &[Mutation] = &[
                   upstream a token creates verifies its certificate whenever TLS is on. The \
                   active check is `health_check`: `{\"kind\": \"http\", \"path\": \"/healthz\"}`, \
                   `{\"kind\": \"tcp_connect\"}`, or a protocol check the release ships, \
-                  `{\"kind\": \"tcp_template\", \"template\": ...}` with a `template` its schema \
-                  lists (plaintext TCP, so not on a backend with `tls_upstream` on). A custom \
-                  send/expect check, bytes of the caller's own, is set in the dashboard and \
-                  refused here. `health_check_path` is deprecated; sent beside `health_check`, \
-                  it must be the same path.",
+                  `{\"kind\": \"tcp_template\", \"template\": ...}` (plaintext TCP, so not on a \
+                  backend with `tls_upstream` on) or `{\"kind\": \"udp_template\", \"template\": \
+                  ...}` (for a backend of UDP streams only), with a `template` its schema lists \
+                  in that kind's catalogue. A custom send/expect check, TCP or UDP, bytes of the \
+                  caller's own, is set in the dashboard and refused here. `health_check_port` \
+                  (1 to 65535) makes every probe target that port instead of the traffic port; \
+                  it is the only way to check a backend without a port. `health_check_path` is \
+                  deprecated; sent beside `health_check`, it must be the same path.",
         scope: AutomationScope::BackendsWrite,
         verb: Verb::Post,
         path: "/automation/v1/backends",
@@ -1869,11 +1879,15 @@ pub const MUTATIONS: &[Mutation] = &[
                   while the upstream certificate is verified. A write in the other direction is \
                   refused, preview included; it is made in the dashboard. The active check is \
                   `health_check`, by `kind` (`http` with a `path`, `tcp_connect`, or \
-                  `tcp_template` with a `template` its schema lists), replaced whole; \
-                  `health_check_path` is deprecated and, sent beside it, must be the same \
-                  path. A probe path sent back exactly as read, in either shape, its \
-                  `[redacted]` values included, keeps the stored path; any other path carrying \
-                  `[redacted]` is refused. A custom send/expect check is set in the dashboard: \
+                  `tcp_template` or `udp_template` with a `template` its schema lists in that \
+                  kind's catalogue), replaced whole; a backend serving a UDP stream takes a UDP \
+                  kind only, and one serving a route or a TCP stream any other kind. \
+                  `health_check_port` sets the port every probe targets, and `null` clears it \
+                  back to the traffic port. `health_check_path` is deprecated and, sent beside \
+                  it, must be the same path. A probe path sent back exactly as read, in either \
+                  shape, its `[redacted]` values included, keeps the stored path; any other \
+                  path carrying `[redacted]` is refused. A custom send/expect check, TCP or \
+                  UDP, is set in the dashboard: \
                   this tool refuses its `send` and `expect` keys, so it cannot send one back, \
                   even exactly as read; a patch that leaves `health_check` out keeps it, on \
                   the backend's current address only: moving such a backend needs the same \
@@ -2187,6 +2201,12 @@ mod tests {
                             "expect": [{ "match": "prefix", "bytes": { "text": "+PONG" } }],
                             "timeout_ms": 2000 }),
                 ),
+                // Story 12.14: a UDP datagram of the caller's own is the
+                // same payload, and needs no `expect` to be one.
+                (
+                    "send",
+                    json!({ "kind": "udp_send_expect", "send": { "text": "PING" } }),
+                ),
             ] {
                 let refused = spec
                     .call_for(&arguments(check))
@@ -2207,25 +2227,44 @@ mod tests {
                 );
                 assert!(!refused.message.contains("PING"), "{}", refused.message);
             }
-            for template in TCP_CHECK_TEMPLATES {
-                let check = json!({ "kind": "tcp_template", "template": template.name,
-                                    "timeout_ms": 2000 });
-                let call = spec
-                    .call_for(&arguments(check.clone()))
-                    .expect("a template is the tier's to set");
-                assert_eq!(
-                    call.body.as_ref().map(|body| &body["health_check"]),
-                    Some(&check)
-                );
+            for (kind, templates) in [
+                ("tcp_template", TCP_CHECK_TEMPLATES),
+                ("udp_template", UDP_CHECK_TEMPLATES),
+            ] {
+                for template in templates {
+                    let check = json!({ "kind": kind, "template": template.name,
+                                        "timeout_ms": 2000 });
+                    let call = spec
+                        .call_for(&arguments(check.clone()))
+                        .expect("a template is the tier's to set");
+                    assert_eq!(
+                        call.body.as_ref().map(|body| &body["health_check"]),
+                        Some(&check)
+                    );
+                }
             }
+            // A check port is a port, not a payload (Story 12.14).
+            let mut with_port = minimal_arguments(spec);
+            with_port[body.argument] = json!({ "health_check_port": 9187 });
+            let call = spec
+                .call_for(&with_port)
+                .expect("a check port is the tier's to set");
+            assert_eq!(
+                call.body.as_ref().map(|body| &body["health_check_port"]),
+                Some(&json!(9187))
+            );
         }
         assert_eq!(tools, 4, "the create, the update and their previews");
     }
 
     #[test]
     fn the_health_check_schema_offers_the_catalogue_s_templates_and_no_payload() {
-        let names: Vec<&str> = TCP_CHECK_TEMPLATES.iter().map(|t| t.name).collect();
-        assert!(!names.is_empty());
+        let names: Vec<&str> = TCP_CHECK_TEMPLATES
+            .iter()
+            .chain(UDP_CHECK_TEMPLATES)
+            .map(|t| t.name)
+            .collect();
+        assert!(!TCP_CHECK_TEMPLATES.is_empty() && !UDP_CHECK_TEMPLATES.is_empty());
         for tool in ["lorica_backend_create", "lorica_backend_update"] {
             let spec = spec(tool);
             let schema = spec.input_schema();

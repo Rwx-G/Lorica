@@ -4527,3 +4527,129 @@ async fn an_edit_that_changes_the_shape_sends_only_the_new_shape() {
     let (status, answer) = node.update(&id, json!({ "tls_mode": "passthrough" })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
 }
+
+// ---- Story 12.14: the check port and close_on_backend_down ----
+
+#[tokio::test]
+async fn a_local_backend_s_check_port_answers_to_the_rule_its_traffic_port_does() {
+    // Story 12.3 AC #11 rule B, held to the port every probe reaches:
+    // a check port on a node's port or a stream's is refused as the
+    // traffic port would be, from the backend side and the stream side.
+    let node = Node::standalone().await;
+    node.created(tcp("pg", 6100)).await;
+    let backend = node.backend("127.0.0.1:5999").await;
+    let mut local = tcp("local", 6000);
+    local["allow_local_backend"] = json!(true);
+    local["backend_ids"] = json!([backend]);
+    node.created(local).await;
+
+    let uri = format!("/api/v1/backends/{backend}");
+    for (port, holder) in [
+        (6100, "`pg`"),
+        (6000, "`local`"),
+        (THIS_NODE.management, "management"),
+    ] {
+        let (status, answer) = node
+            .call("PUT", &uri, Some(json!({ "health_check_port": port })))
+            .await;
+        let message = local_backend_conflict(status, &answer);
+        assert!(
+            message.contains("stream `local`") && message.contains(holder),
+            "{port}: {message}"
+        );
+    }
+    let (_, read) = node.call("GET", &uri, None).await;
+    assert_eq!(
+        read["data"]["health_check_port"],
+        Value::Null,
+        "nothing set"
+    );
+    let (status, answer) = node
+        .call("PUT", &uri, Some(json!({ "health_check_port": 5998 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    // A stream linking a local backend whose check port is the node's.
+    let (status, answer) = node
+        .call(
+            "POST",
+            "/api/v1/backends",
+            Some(json!({
+                "address": "127.0.0.1:5997",
+                "health_check_port": THIS_NODE.management,
+            })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "unlinked, it reaches no stream: {answer}"
+    );
+    let checked_on_management = answer["data"]["id"].as_str().expect("an id").to_string();
+    let mut forwarder = tcp("forwarder", 6200);
+    forwarder["allow_local_backend"] = json!(true);
+    forwarder["backend_ids"] = json!([checked_on_management]);
+    let (status, answer) = node.create(forwarder).await;
+    let message = local_backend_conflict(status, &answer);
+    assert!(
+        message.contains("`forwarder`") && message.contains("management"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn close_on_backend_down_rides_a_udp_stream_and_a_range_only_over_checked_backends() {
+    let node = Node::standalone().await;
+
+    // Lifted on UDP: a UDP backend can be marked down by its own check.
+    let mut dns = udp("dns", 5353);
+    dns["close_on_backend_down"] = json!(true);
+    let created = node.created(dns).await;
+    assert_eq!(created["close_on_backend_down"], true);
+    let id = created["id"].as_str().expect("an id");
+    assert!(stored_stream(&node, id).await.close_on_backend_down);
+
+    // On a range, every backend it links must carry a check.
+    let portless = node.backend("game.example.com").await;
+    let mut game = udp("game", 27000);
+    game["port_last"] = json!(27002);
+    game["close_on_backend_down"] = json!(true);
+    game["backend_ids"] = json!([portless]);
+    let (status, answer) = node.create(game.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("`game`")
+            && message.contains("game.example.com")
+            && message.contains("close_on_backend_down"),
+        "{message}"
+    );
+
+    let backend_uri = format!("/api/v1/backends/{portless}");
+    let (status, answer) = node
+        .call(
+            "PUT",
+            &backend_uri,
+            Some(json!({
+                "health_check_enabled": true,
+                "health_check_port": 27015,
+                "health_check": { "kind": "udp_template", "template": "dns" },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let created = node.created(game).await;
+    assert_eq!(created["close_on_backend_down"], true);
+
+    // The check cannot then be switched off under the stream.
+    let (status, answer) = node
+        .call(
+            "PUT",
+            &backend_uri,
+            Some(json!({ "health_check_enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let (_, read) = node.call("GET", &backend_uri, None).await;
+    assert_eq!(read["data"]["health_check_enabled"], true);
+}

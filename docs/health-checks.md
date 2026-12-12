@@ -113,11 +113,19 @@ byte is sent as hex. The backend list badges a template check
 ## TCP check templates and the limits of a custom check
 
 <!-- BEGIN health-check-templates: rendered by lorica-api/tests/health_check_template_fixture.rs, never edit by hand -->
+`tcp_template` (`TCP_CHECK_TEMPLATES`):
+
 | Template | Sends | Expects, any of | What it proves |
 |---|---|---|---|
 | `redis_ping` | `PING\r\n` (hex `50494e470d0a`) | prefix `+PONG`, prefix `-NOAUTH` | Redis: PING answered by +PONG, or by -NOAUTH from a server that requires authentication (it is up and speaking its protocol) |
 | `smtp_banner` | nothing | prefix `220` | SMTP: the server's greeting starts with 220 |
 | `postgresql_ssl_request` | `\x00\x00\x00\x08\x04\xd2\x16/` (hex `0000000804d2162f`) | prefix `S`, prefix `N` | PostgreSQL: an SSLRequest answered by S (TLS offered) or N (TLS declined) |
+
+`udp_template` (`UDP_CHECK_TEMPLATES`):
+
+| Template | Sends | Expects, any of | What it proves |
+|---|---|---|---|
+| `dns` | `Lo\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01` (hex `4c6f000000010000000000000000020001`) | prefix `Lo\x80`, prefix `Lo\x81`, prefix `Lo\x82`, prefix `Lo\x83`, prefix `Lo\x84`, prefix `Lo\x85`, prefix `Lo\x86`, prefix `Lo\x87` | DNS: a query for the root name servers, answered by any DNS response carrying its transaction ID, whatever its response code (the server answers, whether or not a name resolves) |
 
 | Limit | Meaning | Value |
 |---|---|---|

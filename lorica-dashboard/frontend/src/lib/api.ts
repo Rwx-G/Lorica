@@ -58,7 +58,11 @@ import type {
   AdoptionUnavailableReason,
   CertificateSource,
 } from './adcs.generated';
-import type { MatchAnchor, TcpCheckTemplateName } from './health-check-templates.generated';
+import type {
+  MatchAnchor,
+  TcpCheckTemplateName,
+  UdpCheckTemplateName,
+} from './health-check-templates.generated';
 import type { CompressionEncoding } from './compression.generated';
 import type { LOAD_BALANCING_VALUES } from './route-bounds.generated';
 import type {
@@ -71,7 +75,7 @@ import type {
 } from './stream-vocabulary.generated';
 
 export type { AdcsKeyType, AdcsSubjectField, CertificateSource };
-export type { MatchAnchor, TcpCheckTemplateName };
+export type { MatchAnchor, TcpCheckTemplateName, UdpCheckTemplateName };
 
 export interface ApiError {
   code: string;
@@ -923,6 +927,18 @@ export type HealthCheck =
       send?: HealthCheckPayload;
       expect: HealthCheckExpectation[];
       timeout_ms?: number;
+    }
+  /// A UDP protocol check the release ships, by name (Story 12.14). For
+  /// a backend of UDP streams only.
+  | { kind: 'udp_template'; template: UdpCheckTemplateName; timeout_ms?: number }
+  /// A datagram of the operator's own and the answers that make the
+  /// probe healthy; an empty `expect` takes any datagram back. `send` is
+  /// read masked below Operator, as for `tcp_send_expect`.
+  | {
+      kind: 'udp_send_expect';
+      send: HealthCheckPayload;
+      expect: HealthCheckExpectation[];
+      timeout_ms?: number;
     };
 
 export interface BackendResponse {
@@ -937,6 +953,8 @@ export interface BackendResponse {
   health_check_enabled: boolean;
   health_check_interval_s: number;
   health_check: HealthCheck;
+  /** The port every probe targets instead of the traffic port (Story 12.14); `null` probes the traffic port. */
+  health_check_port: number | null;
   /** @deprecated since 1.11.0: `health_check`'s path when it is an `http` check. Read `health_check`. */
   health_check_path: string | null;
   tls_upstream: boolean;
@@ -4006,6 +4024,8 @@ export interface CreateBackendRequest {
   health_check_enabled?: boolean;
   health_check_interval_s?: number;
   health_check?: HealthCheck;
+  /** The port every probe targets instead of the traffic port; absent probes the traffic port. */
+  health_check_port?: number;
   /** @deprecated since 1.11.0: send `health_check`. Sent beside it, it must be the same path. */
   health_check_path?: string;
   tls_upstream?: boolean;
@@ -4022,6 +4042,8 @@ export interface UpdateBackendRequest {
   health_check_enabled?: boolean;
   health_check_interval_s?: number;
   health_check?: HealthCheck;
+  /** Absent keeps the stored check port, `null` clears it back to the traffic port. */
+  health_check_port?: number | null;
   /** @deprecated since 1.11.0: send `health_check`. Sent beside it, it must be the same path. */
   health_check_path?: string;
   tls_upstream?: boolean;

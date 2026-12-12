@@ -41,7 +41,7 @@ export function backendUsage(
   return usage;
 }
 
-/** The UDP streams among a backend's users, which keep its active checks off until 1.12.0. */
+/** The UDP streams among a backend's users, which hold its active check to a UDP kind (Story 12.14). */
 export function udpStreamsOf(usage: BackendUsage | undefined): StreamResponse[] {
   return (usage?.streams ?? []).filter((link) => link.stream.protocol === 'udp').map((link) => link.stream);
 }

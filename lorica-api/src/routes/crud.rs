@@ -3106,8 +3106,9 @@ fn validate_basic_auth_pair(route: &lorica_config::models::Route) -> Result<(), 
 /// `null`: with `#[serde(default)]` an absent key stays `None`, and
 /// this makes a present key `Some`, `null` included (`Some(None)`).
 /// For the fields where 0 is a value in its own right, so it cannot
-/// also be the "clear" sentinel the other numeric fields use.
-fn absent_or_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+/// also be the "clear" sentinel the other numeric fields use, and for
+/// the backend patch's `health_check_port`, where 0 is no port at all.
+pub(crate) fn absent_or_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

@@ -13,8 +13,16 @@
 //! check's path; a request sending both must send them agreeing
 //! ([`requested_health_check`]).
 //!
+//! `health_check_port` (Story 12.14) is the port every probe targets
+//! instead of the traffic port, whatever the check's kind; an update
+//! clears it with `null`. Its rules are the model's (0 is no port, a
+//! portless backend checks only through it) and, for a local backend,
+//! the one a traffic port answers to
+//! (`crate::streams::refuse_local_backend_on_its_streams`). A port is
+//! not a payload: the automation plane and the MCP config tier set it.
+//!
 //! A custom check's payload (`health_check.send` of a `tcp_send_expect`
-//! check, Story 12.7 D-8) is shown to Operator and SuperAdmin and
+//! check, Story 12.7 D-8, or of a `udp_send_expect` one) is shown to Operator and SuperAdmin and
 //! withheld from a Viewer session, as the automation plane withholds
 //! it from every token: a payload is where a credential would go, and
 //! the Viewer role's contract is that secrets are scrubbed. The two
@@ -65,6 +73,9 @@ pub struct BackendResponse {
     pub health_check_interval_s: i32,
     /// What one probe is, by `kind`.
     pub health_check: HealthCheck,
+    /// The port every probe targets instead of the traffic port
+    /// (Story 12.14); `None` probes the traffic port.
+    pub health_check_port: Option<u16>,
     /// Deprecated since 1.11.0: `health_check`'s path when it is an
     /// `http` check, `None` otherwise. Answered for clients written
     /// before the typed check.
@@ -99,8 +110,8 @@ pub struct BackendResponse {
 pub struct CreateBackendRequest {
     /// `host:port` upstream address, or a host without a port (a
     /// bracketed IPv6 literal for IPv6) for a backend that serves
-    /// port-range streams only, with its health check disabled.
-    /// Required.
+    /// port-range streams only, whose health check is disabled or names
+    /// a `health_check_port`. Required.
     pub address: String,
     /// Human-readable label.
     pub name: Option<String>,
@@ -116,6 +127,9 @@ pub struct CreateBackendRequest {
     /// What one probe is; `tcp_connect` when neither this nor
     /// `health_check_path` is sent.
     pub health_check: Option<HealthCheck>,
+    /// The port every probe targets instead of the traffic port, 1 to
+    /// 65535; absent probes the traffic port.
+    pub health_check_port: Option<u16>,
     /// Deprecated since 1.11.0 in favour of `health_check`: a path
     /// reads as an `http` check of that path, the empty string as
     /// `tcp_connect`. Sent beside `health_check`, it must agree with it.
@@ -151,6 +165,10 @@ pub struct UpdateBackendRequest {
     pub health_check_interval_s: Option<i32>,
     /// New active check, replacing the stored one whole.
     pub health_check: Option<HealthCheck>,
+    /// New check port: absent leaves the stored one, `null` clears it
+    /// so probes target the traffic port again.
+    #[serde(default, deserialize_with = "crate::routes::crud::absent_or_nullable")]
+    pub health_check_port: Option<Option<u16>>,
     /// Deprecated since 1.11.0 in favour of `health_check`, read as on
     /// create: a path sets an `http` check, the empty string
     /// `tcp_connect`. Sent alone, the empty string speaks of the HTTP
@@ -188,6 +206,7 @@ fn backend_to_response(
         health_check_enabled: b.health_check_enabled,
         health_check_interval_s: b.health_check_interval_s,
         health_check: b.health_check.clone(),
+        health_check_port: b.health_check_port,
         health_check_path: b.health_check.legacy_path().map(str::to_string),
         tls_upstream: b.tls_upstream,
         tls_skip_verify: b.tls_skip_verify,
@@ -455,7 +474,7 @@ pub(crate) async fn create_backend_as(
         // Set from the stored setting in the store closure below when
         // the body names none.
         health_check_interval_s: requested_interval.unwrap_or_default(),
-        health_check_port: None,
+        health_check_port: body.health_check_port,
         health_check_path: health_check.legacy_path().map(str::to_string),
         health_check,
         lifecycle_state: lorica_config::models::LifecycleState::Normal,
@@ -626,6 +645,9 @@ pub(crate) async fn update_backend_as(
         }
         if let Some(interval) = body.health_check_interval_s {
             backend.health_check_interval_s = interval;
+        }
+        if let Some(port) = body.health_check_port {
+            backend.health_check_port = port;
         }
         if let Some(check) = health_check {
             // The deprecated field speaks of the HTTP path alone: emptied
@@ -1396,47 +1418,189 @@ mod tests {
         }
     }
 
+    /// A stream of `protocol` named `name` on `port`, linking `backend`,
+    /// written to the store as a stream write would leave it.
+    async fn a_stream_linking(
+        node: &Node,
+        name: &str,
+        protocol: lorica_config::models::StreamProtocol,
+        port: u16,
+        backend: &str,
+    ) {
+        let store = node.state.store.lock().await;
+        let mut stream = lorica_config::models::Stream::new(
+            uuid::Uuid::new_v4().to_string(),
+            name.to_string(),
+            protocol,
+            "0.0.0.0".parse().expect("an address"),
+            port,
+            port,
+            chrono::Utc::now(),
+        );
+        // On an exposed address the listen-address rule wants an
+        // explicit per-source cap (Story 12.5 D-k).
+        if let Some(udp) = stream.udp.as_mut() {
+            udp.source_session_cap =
+                Some(lorica_config::models::UDP_EXPOSED_SOURCE_SESSION_CAP_MAX);
+        }
+        store.create_stream(&stream).expect("the stream is stored");
+        store
+            .set_stream_backends(&stream.id, &[backend.to_string()])
+            .expect("test setup: the link is valid as the backend stands");
+    }
+
+    fn dns() -> Value {
+        json!({ "kind": "udp_template", "template": "dns" })
+    }
+
+    /// Story 12.14, the kind rule: with checks on, a backend serving a
+    /// UDP stream takes a UDP check and nothing else, and one serving a
+    /// route or a TCP stream takes anything but a UDP check. Each
+    /// refusal is a 422 naming the stream (or the route) and the
+    /// backend, and leaves the row as it was.
     #[tokio::test]
-    async fn enabling_checks_on_a_backend_of_a_udp_stream_is_refused_naming_the_stream() {
+    async fn a_check_kind_that_cannot_probe_what_the_backend_serves_is_a_422() {
+        use lorica_config::models::StreamProtocol;
         let node = Node::new().await;
         let (_, created) = node
             .create(json!({ "address": "192.0.2.10:5353", "health_check_enabled": false }))
             .await;
-        let id = created["data"]["id"].as_str().expect("an id").to_string();
-        {
-            let store = node.state.store.lock().await;
-            let now = chrono::Utc::now();
-            let mut stream = lorica_config::models::Stream::new(
-                uuid::Uuid::new_v4().to_string(),
-                "dns-udp".to_string(),
-                lorica_config::models::StreamProtocol::Udp,
-                "0.0.0.0".parse().expect("an address"),
-                5353,
-                5353,
-                now,
-            );
-            // On an exposed address the listen-address rule wants an
-            // explicit per-source cap (Story 12.5 D-k).
-            if let Some(udp) = stream.udp.as_mut() {
-                udp.source_session_cap =
-                    Some(lorica_config::models::UDP_EXPOSED_SOURCE_SESSION_CAP_MAX);
-            }
-            store.create_stream(&stream).expect("the stream is stored");
-            store
-                .set_stream_backends(&stream.id, std::slice::from_ref(&id))
-                .expect("a backend with checks off may serve a UDP stream");
-        }
+        let udp_backend = created["data"]["id"].as_str().expect("an id").to_string();
+        a_stream_linking(&node, "dns-udp", StreamProtocol::Udp, 5353, &udp_backend).await;
 
         for body in [
             json!({ "health_check_enabled": true }),
             json!({ "health_check_enabled": true, "health_check": { "kind": "tcp_connect" } }),
+            json!({ "health_check_enabled": true, "health_check": http("/healthz") }),
+            json!({ "health_check_enabled": true, "health_check": template("redis_ping") }),
         ] {
-            let (status, answer) = node.update(&id, body).await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            let (status, answer) = node.update(&udp_backend, body.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
             let message = answer["error"]["message"].as_str().expect("a message");
-            assert!(message.contains("`dns-udp`"), "{message}");
+            assert!(
+                message.contains("`dns-udp`") && message.contains("192.0.2.10:5353"),
+                "{message}"
+            );
         }
-        assert!(!node.stored(&id).await.health_check_enabled);
+        assert!(!node.stored(&udp_backend).await.health_check_enabled);
+        let (status, answer) = node
+            .update(
+                &udp_backend,
+                json!({ "health_check_enabled": true, "health_check": dns() }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a UDP check on a UDP backend: {answer}"
+        );
+        assert_eq!(answer["data"]["health_check"]["kind"], "udp_template");
+
+        // The other way round, on a TCP stream and on a route.
+        let (_, created) = node.create(json!({ "address": "192.0.2.11:5432" })).await;
+        let tcp_backend = created["data"]["id"].as_str().expect("an id").to_string();
+        a_stream_linking(&node, "pg", StreamProtocol::Tcp, 5432, &tcp_backend).await;
+        let (_, created) = node.create(json!({ "address": "192.0.2.12:8080" })).await;
+        let route_backend = created["data"]["id"].as_str().expect("an id").to_string();
+        let (status, answer) = node
+            .call(
+                "POST",
+                "/api/v1/routes",
+                json!({ "hostname": "app.example.com" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let route_id = answer["data"]["id"].as_str().expect("an id").to_string();
+        node.state
+            .store
+            .lock()
+            .await
+            .link_route_backend(&route_id, &route_backend)
+            .expect("test setup: linked");
+
+        for (backend, names, address) in [
+            (&tcp_backend, "`pg`", "192.0.2.11:5432"),
+            (&route_backend, route_id.as_str(), "192.0.2.12:8080"),
+        ] {
+            for check in [
+                dns(),
+                json!({ "kind": "udp_send_expect", "send": { "text": "ping" } }),
+            ] {
+                let (status, answer) = node.update(backend, json!({ "health_check": check })).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{check}: {answer}"
+                );
+                let message = answer["error"]["message"].as_str().expect("a message");
+                assert!(
+                    message.contains(names) && message.contains(address),
+                    "{message}"
+                );
+            }
+            assert_eq!(
+                node.stored(backend).await.health_check,
+                lorica_config::models::HealthCheck::TcpConnect
+            );
+            // Switched off, the check is not judged against the link.
+            let (status, answer) = node
+                .update(
+                    backend,
+                    json!({ "health_check_enabled": false, "health_check": dns() }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+    }
+
+    /// Story 12.14: a check port on every write, absent on a backend
+    /// probed on its traffic port, kept by a patch that leaves it out,
+    /// cleared by `null`, and refused at 0.
+    #[tokio::test]
+    async fn a_check_port_is_written_answered_kept_and_cleared() {
+        let node = Node::new().await;
+        let (status, plain) = node.create(json!({ "address": "192.0.2.20:5432" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{plain}");
+        assert_eq!(plain["data"]["health_check_port"], Value::Null, "{plain}");
+
+        let (status, created) = node
+            .create(json!({ "address": "192.0.2.21:5432", "health_check_port": 9187 }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["data"]["health_check_port"], 9187);
+        let id = created["data"]["id"].as_str().expect("an id").to_string();
+        assert_eq!(node.stored(&id).await.health_check_port, Some(9187));
+
+        let (status, answer) = node.update(&id, json!({ "weight": 50 })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["health_check_port"], 9187, "kept");
+        let (status, answer) = node.update(&id, json!({ "health_check_port": 9188 })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(node.stored(&id).await.health_check_port, Some(9188));
+
+        for body in [
+            json!({ "address": "192.0.2.22:5432", "health_check_port": 0 }),
+            json!({ "health_check_port": 0 }),
+        ] {
+            let (status, answer) = if body.get("address").is_some() {
+                node.create(body.clone()).await
+            } else {
+                node.update(&id, body.clone()).await
+            };
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+            assert!(
+                answer["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("health_check_port")),
+                "{answer}"
+            );
+        }
+        assert_eq!(node.stored(&id).await.health_check_port, Some(9188));
+
+        let (status, answer) = node.update(&id, json!({ "health_check_port": null })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["health_check_port"], Value::Null);
+        assert_eq!(node.stored(&id).await.health_check_port, None);
     }
 
     /// A custom send/expect check sending `send`, as a body spells it.
@@ -1812,8 +1976,11 @@ mod tests {
         assert_eq!(node.stored(&id).await.health_check, stored_check);
     }
 
+    /// A portless backend checks only through a `health_check_port`
+    /// (Story 12.14): without one its checks stay off, a 422 naming the
+    /// backend and the field that would fix it; with one they run.
     #[tokio::test]
-    async fn a_portless_backend_is_stored_only_with_its_checks_off() {
+    async fn a_portless_backend_checks_only_through_its_check_port() {
         let node = Node::new().await;
         let (status, answer) = node
             .create(json!({ "address": "backend.example.com", "health_check_enabled": true }))
@@ -1821,7 +1988,8 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert!(answer["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("no port to probe")));
+            .is_some_and(|m| m.contains("backend.example.com has no port to probe")
+                && m.contains("health_check_port")));
 
         let (status, answer) = node
             .create(json!({ "address": "backend.example.com", "health_check_enabled": false }))
@@ -1832,6 +2000,26 @@ mod tests {
             .update(&id, json!({ "health_check_enabled": true }))
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        let (status, answer) = node
+            .update(
+                &id,
+                json!({ "health_check_enabled": true, "health_check_port": 53, "health_check": dns() }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(node.stored(&id).await.health_check_enabled);
+        let (status, answer) = node.update(&id, json!({ "health_check_port": null })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(node.stored(&id).await.health_check_port, Some(53));
+
+        let (status, answer) = node
+            .create(json!({
+                "address": "range.example.com",
+                "health_check_port": 9187,
+            }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(answer["data"]["health_check_enabled"], true);
     }
 
     /// The delete removed the backend and left its id in the route's

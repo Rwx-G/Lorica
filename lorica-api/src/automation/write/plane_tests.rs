@@ -4064,6 +4064,91 @@ async fn a_token_never_moves_a_custom_payload_to_another_address() {
     assert_eq!(stored_check(&f.state, &f.backend_id).await, template);
 }
 
+#[tokio::test]
+async fn a_token_sets_a_udp_template_and_a_check_port_and_never_a_custom_datagram() {
+    // Story 12.14, D9 on the UDP kinds: `udp_send_expect` carries bytes
+    // an operator chose and is refused like `tcp_send_expect`, preview
+    // included; `udp_template` ships with the release and a check port
+    // is a port, not a payload, so both are the token's to set.
+    let f = a_node_with_something_to_write().await;
+    let backend_path = format!("/automation/v1/backends/{}", f.backend_id);
+    let before = stored_check(&f.state, &f.backend_id).await;
+    let datagram = serde_json::json!({
+        "kind": "udp_send_expect",
+        "send": { "hex": "deadbeef" },
+        "expect": [],
+    });
+    for (what, method, path, body) in [
+        (
+            "an update with a datagram",
+            "PUT",
+            backend_path.clone(),
+            serde_json::json!({ "health_check": datagram }),
+        ),
+        (
+            "an update with a datagram, previewed",
+            "PUT",
+            format!("{backend_path}?dry_run=true"),
+            serde_json::json!({ "health_check": datagram }),
+        ),
+        (
+            "a create with a datagram",
+            "POST",
+            "/automation/v1/backends".to_string(),
+            serde_json::json!({ "address": "10.0.0.16:53", "health_check": datagram }),
+        ),
+    ] {
+        let response = automation_call(&f.state, method, &path, &f.bearer, Some(body)).await;
+        assert_payload_refused(response, "deadbeef", what).await;
+    }
+    assert_eq!(stored_check(&f.state, &f.backend_id).await, before);
+
+    let dns = serde_json::json!({ "kind": "udp_template", "template": "dns", "timeout_ms": 2000 });
+    let response = automation_call(
+        &f.state,
+        "PUT",
+        &backend_path,
+        &f.bearer,
+        Some(serde_json::json!({ "health_check": dns, "health_check_port": 5353 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let answer = parse_data(response).await;
+    assert_eq!(answer["health_check_port"], 5353, "{answer}");
+    assert_eq!(stored_check(&f.state, &f.backend_id).await, dns);
+    let response = automation_call(
+        &f.state,
+        "POST",
+        "/automation/v1/backends",
+        &f.bearer,
+        Some(serde_json::json!({
+            "address": "10.0.0.17:5432",
+            "health_check_port": 9187,
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(parse_data(response).await["health_check_port"], 9187);
+
+    let store = f.state.store.lock().await;
+    assert_eq!(
+        store
+            .get_backend(&f.backend_id)
+            .expect("store")
+            .expect("the backend")
+            .health_check_port,
+        Some(5353)
+    );
+    assert!(
+        store
+            .list_backends()
+            .expect("store")
+            .iter()
+            .all(|backend| backend.address != "10.0.0.16:53"),
+        "a refused create stored a backend"
+    );
+}
+
 // ---- Story 12.10 D-i: a token never unlinks a backend from a stream ----
 
 /// A TCP stream named `name` on `port` linking `backends` as primaries,

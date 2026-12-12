@@ -107,7 +107,7 @@ const ALWAYS: readonly StreamField[] = [
 
 /**
  * The settings of Story 12.3 a UDP stream gives a meaning to (Story 12.5 D-l); the others must hold their default there.
- * `close_on_backend_down` waits for UDP active checks (Story 12.14): until then nothing marks a UDP backend down.
+ * `close_on_backend_down` joined them with UDP active checks (Story 12.14): a down backend's sessions end.
  */
 const LIFTED_ON_UDP: readonly StreamField[] = [
   'load_balancing',
@@ -116,6 +116,7 @@ const LIFTED_ON_UDP: readonly StreamField[] = [
   'allow_local_backend',
   'proxy_protocol_send',
   'source_addresses',
+  'close_on_backend_down',
 ];
 
 /** Every Connection field, TCP's whole set. */
@@ -319,7 +320,12 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec & { section: StreamSec
   max_connect_attempts: { section: 'balancing', label: 'Connect attempts', kind: 'int', empty: 'server default' },
   backend_keepalive: { section: 'keepalive', label: 'TCP keepalive to backends', kind: 'bool' },
   backend_keepalive_idle_s: { section: 'keepalive', label: 'Keepalive idle (s)', kind: 'int', empty: 'server default' },
-  close_on_backend_down: { section: 'balancing', label: 'Close connections to a backend that goes down', kind: 'bool' },
+  close_on_backend_down: {
+    section: 'balancing',
+    label: 'Close connections to a backend that goes down',
+    kind: 'bool',
+    help: 'A backend goes down by its active health check, so this acts only on backends that carry one; on a port range the server refuses it while any linked backend has none.',
+  },
   proxy_protocol_send: { section: 'proxy', label: 'Send PROXY protocol', kind: 'choice' },
   proxy_protocol_accept: {
     section: 'proxy',
