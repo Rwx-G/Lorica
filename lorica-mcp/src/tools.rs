@@ -1186,12 +1186,13 @@ pub const READS: &[ToolSpec] = &[
         title: "Streams",
         summary: "Read every TCP and UDP stream: its listen address and ports, the backends \
                   it forwards to, every setting, and this node's bind state of it. Nothing is \
-                  withheld. Four fields widen what a stream accepts and are flags to read as \
+                  withheld. These fields widen what a stream does and are flags to read as \
                   such: `udp.unbounded_responses` lifts the response bounds that keep a UDP \
                   stream from amplifying, a match rule of kind `no_sni` admits clients that \
                   name no server, `allow_local_backend` lets the stream forward to this \
-                  node's own addresses, and `drains_on_upgrade` says a hot upgrade drains \
-                  its connections. Streams are created and changed on the management API \
+                  node's own addresses, `transparent` connects a TCP stream to its backends \
+                  from the client's own address, and `drains_on_upgrade` says a hot upgrade \
+                  drains its connections. Streams are created and changed on the management API \
                   only; no tool changes one.",
         scope: AutomationScope::StreamsRead,
         path: "/automation/v1/streams",
@@ -2404,6 +2405,19 @@ mod tests {
                 .contains(&format!("`{}`", AutomationScope::LogsRead.as_str())),
             "{}",
             logs.summary
+        );
+    }
+
+    #[test]
+    fn the_streams_tool_flags_a_transparent_stream() {
+        // Story 12.13: a transparent stream connects from its clients'
+        // addresses, which a model auditing the streams must read as a
+        // flag; the field rides the read, never a write (D9).
+        let streams = spec("lorica_streams");
+        assert!(
+            streams.summary.contains("`transparent`"),
+            "{}",
+            streams.summary
         );
     }
 

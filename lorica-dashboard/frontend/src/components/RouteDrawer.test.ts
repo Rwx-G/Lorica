@@ -4,6 +4,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { api, type RouteResponse, type RouteProtectionRecord, type GlobalSettingsResponse } from '../lib/api';
 import { auth } from '../lib/auth';
 import { clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { splitHash } from '../lib/router';
+import { settingsSectionHref, settingsSectionOf } from '../lib/settings-sections';
 import RouteDrawer from './RouteDrawer.svelte';
 
 function route(overrides: Partial<RouteResponse> = {}): RouteResponse {
@@ -205,6 +207,21 @@ describe('RouteDrawer protection records', () => {
       'shop.example.com',
     );
     expect(screen.getByRole('button', { name: 'Review in Settings' })).toBeInTheDocument();
+  });
+
+  it('closes and opens Settings on the protection records section', async () => {
+    vi.spyOn(api, 'listRouteProtectionRecords').mockResolvedValue({
+      data: { records: [record('shop.example.com')] },
+    });
+    window.location.hash = '#/routes';
+    const onclose = vi.fn();
+    drawer({ onclose });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Review in Settings' }));
+    expect(onclose).toHaveBeenCalledTimes(1);
+    expect(window.location.hash).toBe(settingsSectionHref('route_protection_records'));
+    const { path, query } = splitHash(window.location.hash.slice(1));
+    expect(path).toBe('/settings');
+    expect(settingsSectionOf(query)).toBe('route_protection_records');
   });
 
   it('says nothing when no record names the route', async () => {

@@ -61,6 +61,14 @@ import type {
 import type { MatchAnchor, TcpCheckTemplateName } from './health-check-templates.generated';
 import type { CompressionEncoding } from './compression.generated';
 import type { LOAD_BALANCING_VALUES } from './route-bounds.generated';
+import type {
+  STREAM_BIND_FAILURE_KINDS,
+  STREAM_BIND_STATE_KINDS,
+  STREAM_CEILING_BOUNDS,
+  STREAM_PROTOCOLS,
+  STREAM_PROXY_PROTOCOLS,
+  STREAM_TLS_MODES,
+} from './stream-vocabulary.generated';
 
 export type { AdcsKeyType, AdcsSubjectField, CertificateSource };
 export type { MatchAnchor, TcpCheckTemplateName };
@@ -3375,25 +3383,17 @@ export interface WorkerStatus {
 
 // --- Stream plane (Story 12.2) ---
 
-export type StreamProtocol = 'tcp' | 'udp';
+export type StreamProtocol = (typeof STREAM_PROTOCOLS)[number];
 
 /**
  * A stream's bind state on one node. `unknown` is the control plane's
  * answer for a node whose state it cannot vouch for: the node drifts
  * from its configuration, or its report was cut.
  */
-export type StreamBindStateKind = 'pending' | 'bound' | 'failed' | 'unknown';
+export type StreamBindStateKind = (typeof STREAM_BIND_STATE_KINDS)[number];
 
 /** Why a bind failed (`StreamBindFailureKind` in `openapi.yaml`). */
-export type StreamBindFailureKind =
-  | 'address_in_use'
-  | 'permission_denied'
-  | 'address_not_available'
-  | 'reserved_port'
-  | 'fd_budget'
-  | 'source_ports'
-  | 'transparent_capability'
-  | 'other';
+export type StreamBindFailureKind = (typeof STREAM_BIND_FAILURE_KINDS)[number];
 
 /** One stream's share of a node's fd budget. */
 export interface StreamBudgetShare {
@@ -3442,7 +3442,7 @@ export interface NodeStreamBudget {
   /** The UDP sessions the node can hold across its UDP streams. */
   session_ceiling: number;
   /** The limit that set `session_ceiling`, `fd_budget` on a tie. */
-  session_ceiling_bound_by: 'fd_budget' | 'source_ports';
+  session_ceiling_bound_by: (typeof STREAM_CEILING_BOUNDS)[number];
   /** The UDP streams' shares added up, each its `udp.max_sessions`. */
   udp_sessions_committed: number;
   /** Committed sessions past the ceiling or a pool's ports: writes that raise the demand are refused. */
@@ -3617,13 +3617,13 @@ export interface UpdateStreamSlaConfigRequest {
 // --- Streams (Stories 12.1 to 12.6, 12.10) ---
 
 /** The PROXY protocol header a stream sends its backends after connect. */
-export type StreamProxyProtocol = 'off' | 'v1' | 'v2';
+export type StreamProxyProtocol = (typeof STREAM_PROXY_PROTOCOLS)[number];
 
 /** A balancing algorithm, routes and streams alike, read from the list Rust renders. */
 export type StreamLoadBalancing = (typeof LOAD_BALANCING_VALUES)[number];
 
 /** How a TCP stream treats TLS (Story 12.4). */
-export type StreamTlsMode = 'none' | 'passthrough' | 'terminate';
+export type StreamTlsMode = (typeof STREAM_TLS_MODES)[number];
 
 /** A country allow or deny list, as on a route. */
 export interface StreamGeoIp {

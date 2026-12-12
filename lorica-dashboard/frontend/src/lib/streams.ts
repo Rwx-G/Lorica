@@ -195,13 +195,21 @@ export function bindFailures(status: StreamStatus | null): BindFailure[] {
 }
 
 /**
- * What an operator does about a failure whose kind word and OS error do
- * not say it: a kind Lorica reports before any socket call, so there is
- * no OS error to read.
+ * What an operator does about each failure kind, `null` where the kind
+ * word and the error text it carries already say it. Keyed by every kind,
+ * so a kind added in Rust does not compile here until it is given a
+ * remedy or a deliberate `null`.
  */
-export const BIND_FAILURE_REMEDY: Partial<Record<StreamBindFailureKind, string>> = {
+export const BIND_FAILURE_REMEDY: Readonly<Record<StreamBindFailureKind, string | null>> = {
+  address_in_use: null,
+  permission_denied: null,
+  address_not_available: null,
+  reserved_port: null,
+  fd_budget: null,
+  source_ports: null,
   transparent_capability:
     "the node's workers lack CAP_NET_RAW, which a transparent stream needs: grant it with the hardening guide's drop-in and restart Lorica (a hot upgrade keeps the old capabilities)",
+  other: null,
 };
 
 /** One line per failure: node, kind, port, OS error, since, and the remedy a kind names. */

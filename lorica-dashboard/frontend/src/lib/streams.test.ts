@@ -16,6 +16,7 @@ import {
   unboundCounts,
   type StreamBadgeKind,
 } from './streams';
+import { STREAM_BIND_FAILURE_KINDS } from './stream-vocabulary.generated';
 import { status, stream, udpSettings } from '../test-stream-fixtures';
 
 /**
@@ -130,6 +131,10 @@ describe('streamBadges', () => {
     const [b] = streamBadges(stream({ transparent: true }), st).filter((badge) => badge.kind === 'failed_bind');
     expect(b.help).toBe(`this node, transparent_capability, port 5432, ${BIND_FAILURE_REMEDY.transparent_capability}`);
     expect(b.help).toContain('CAP_NET_RAW');
+  });
+
+  it('says what every bind failure kind the API reports means, a remedy or a deliberate null', () => {
+    expect(Object.keys(BIND_FAILURE_REMEDY).sort()).toEqual([...STREAM_BIND_FAILURE_KINDS].sort());
   });
 });
 

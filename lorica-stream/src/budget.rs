@@ -364,6 +364,12 @@ pub enum CeilingBound {
     SourcePorts,
 }
 
+impl CeilingBound {
+    /// Every bound, in declaration order; the dashboard's vocabulary is
+    /// rendered from it.
+    pub const ALL: [CeilingBound; 2] = [CeilingBound::FdBudget, CeilingBound::SourcePorts];
+}
+
 /// A node's UDP session ceiling and the limit that bound it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionCeiling {
@@ -723,6 +729,13 @@ mod tests {
     /// The packaged unit's `LimitNOFILE`.
     const PACKAGED_LIMIT: u64 = 65_536;
     const DEFAULT_CAP: u32 = 2048;
+
+    #[test]
+    fn every_ceiling_bound_is_in_all_in_declaration_order() {
+        use crate::state::{serde_spelling, serde_variant_spellings};
+        let listed: Vec<String> = CeilingBound::ALL.iter().map(serde_spelling).collect();
+        assert_eq!(listed, serde_variant_spellings::<CeilingBound>());
+    }
 
     fn demand(id: &str, protocol: StreamProtocol, ports: u64) -> StreamDemand {
         StreamDemand {

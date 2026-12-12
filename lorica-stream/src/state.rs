@@ -85,6 +85,48 @@ pub enum BindStateKind {
     Unknown,
 }
 
+impl BindStateKind {
+    /// Every kind, in declaration order; the dashboard's vocabulary is
+    /// rendered from it.
+    pub const ALL: [BindStateKind; 4] = [
+        BindStateKind::Pending,
+        BindStateKind::Bound,
+        BindStateKind::Failed,
+        BindStateKind::Unknown,
+    ];
+}
+
+/// The spellings serde's derive accepts for the unit enum `T`, in
+/// declaration order, read from the error it gives a spelling it does not
+/// know. Derived from the enum itself, it is what holds a hand-written
+/// `ALL` to every variant.
+#[cfg(test)]
+pub(crate) fn serde_variant_spellings<T: serde::de::DeserializeOwned + std::fmt::Debug>(
+) -> Vec<String> {
+    let refusal = serde_json::from_str::<T>("\"\"")
+        .expect_err("no variant is spelled with nothing")
+        .to_string();
+    let (_, expected) = refusal
+        .split_once("expected ")
+        .unwrap_or_else(|| panic!("serde names the variants it expects: {refusal}"));
+    expected
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+/// The word serde writes for the unit variant `value`.
+#[cfg(test)]
+pub(crate) fn serde_spelling<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .expect("a unit variant serialises")
+        .as_str()
+        .expect("a unit variant serialises to a word")
+        .to_string()
+}
+
 impl BindState {
     /// The variant without its data.
     pub fn kind(&self) -> BindStateKind {
@@ -205,6 +247,12 @@ mod tests {
         DateTime::parse_from_rfc3339(s)
             .expect("test setup: timestamp")
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn every_bind_state_kind_is_in_all_in_declaration_order() {
+        let listed: Vec<String> = BindStateKind::ALL.iter().map(serde_spelling).collect();
+        assert_eq!(listed, serde_variant_spellings::<BindStateKind>());
     }
 
     #[test]
