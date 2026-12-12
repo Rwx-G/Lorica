@@ -973,6 +973,82 @@ mod tests {
         assert_eq!(target.get_stream(&sid("s-game")).expect("read"), Some(game));
     }
 
+    /// A route and a stream on `p2c` and a transparent TCP stream: the
+    /// export writes `p2c`, not the `least_conn` the `load_balancing`
+    /// column stores for a rolled-back node, and the import stores every
+    /// row as it was.
+    #[test]
+    fn p2c_and_transparent_round_trip_through_export_and_import() {
+        let source = store_with_streams();
+        let route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "hostname": "app.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "p2c",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a p2c route");
+        source.create_route(&route).expect("test setup: route");
+        let mut pg = sample_stream("s-pg", "pg", StreamProtocol::Tcp, 5432);
+        pg.load_balancing = LoadBalancing::P2c;
+        source.create_stream(&pg).expect("test setup: p2c stream");
+        let mut smtp = source
+            .get_stream(&sid("s-smtp"))
+            .expect("test setup: read")
+            .expect("test setup: stream");
+        smtp.transparent = true;
+        source
+            .update_stream(&smtp)
+            .expect("test setup: transparent");
+
+        let toml_text = export_to_toml(&source).expect("export");
+        let value: toml::Value = toml::from_str(&toml_text).expect("the export is TOML");
+        assert_eq!(
+            value["routes"][0]["load_balancing"].as_str(),
+            Some("p2c"),
+            "{toml_text}"
+        );
+        let exported_stream = |id: &str| {
+            value["streams"]
+                .as_array()
+                .expect("streams")
+                .iter()
+                .find(|s| s["id"].as_str() == Some(id))
+                .cloned()
+                .expect("the stream is exported")
+        };
+        assert_eq!(
+            exported_stream(&sid("s-pg"))["load_balancing"].as_str(),
+            Some("p2c")
+        );
+        assert_eq!(
+            exported_stream(&sid("s-smtp"))["transparent"].as_bool(),
+            Some(true)
+        );
+
+        let target = ConfigStore::open_in_memory().expect("target");
+        let data = parse_toml(&toml_text).expect("the export parses");
+        import_to_store(&target, &data).expect("the export imports");
+        // `Route` has no `PartialEq`: compared as the document it serialises to.
+        assert_eq!(
+            serde_json::to_value(target.list_routes().expect("routes")).expect("serialises"),
+            serde_json::to_value(source.list_routes().expect("routes")).expect("serialises")
+        );
+        assert_eq!(
+            target.list_streams().expect("streams"),
+            source.list_streams().expect("streams")
+        );
+        assert_eq!(
+            target
+                .get_route("r1")
+                .expect("read")
+                .expect("kept")
+                .load_balancing,
+            LoadBalancing::P2c
+        );
+        let imported = target.get_stream(&sid("s-smtp")).expect("read");
+        assert!(imported.expect("kept").transparent);
+    }
+
     #[test]
     fn engine_settings_and_backups_round_trip_through_export_and_import() {
         let source = store_with_streams();

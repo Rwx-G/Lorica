@@ -86,9 +86,11 @@ fn covers(ack: &NotificationAcknowledgement, event: &lorica_notify::AlertEvent) 
 /// mark are the node's own. The mark never moves back, so a repeat or an
 /// earlier `up_to` answers the acknowledgement in force and writes no
 /// audit row; one that moves it writes `notification.acknowledge`. An
-/// `up_to` later than this node's clock is refused: it would cover alerts
-/// not raised yet. Without an open log store there is nowhere to keep
-/// the mark, and the answer is 503.
+/// `up_to` later than this node's clock is taken as now: a mark past it
+/// would cover alerts not raised yet, and refusing it would leave the
+/// operator unable to acknowledge after the clock stepped back behind the
+/// newest alert. Without an open log store there is nowhere to keep the
+/// mark, and the answer is 503.
 pub async fn acknowledge_notification_history(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -96,16 +98,11 @@ pub async fn acknowledge_notification_history(
     Extension(session): Extension<Session>,
     Json(body): Json<AcknowledgeRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let now = Utc::now();
     let up_to = DateTime::parse_from_rfc3339(&body.up_to)
         .map_err(|e| ApiError::BadRequest(format!("up_to: not an RFC 3339 timestamp: {e}")))?
-        .with_timezone(&Utc);
-    let now = Utc::now();
-    if up_to > now {
-        return Err(ApiError::Unprocessable(
-            "up_to is later than this node's clock: an acknowledgement covers alerts already raised"
-                .into(),
-        ));
-    }
+        .with_timezone(&Utc)
+        .min(now);
     let Some(log_store) = state.log_store.clone() else {
         return Err(ApiError::ServiceUnavailable(
             "no log store is open on this node: the acknowledgement is kept beside the persisted \
@@ -349,26 +346,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mark_in_the_future_or_unreadable_is_refused() {
+    async fn a_mark_in_the_future_is_taken_as_now_and_an_unreadable_one_is_refused() {
+        let problem = raised(AlertType::BackendDown, 10);
+        let (state, sessions, limiter, _dir) =
+            state_with_history(std::slice::from_ref(&problem)).await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            ACKNOWLEDGE,
+            &admin,
+            acknowledge_body("yesterday"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let log_store = state.log_store.clone().expect("log store");
+        assert_eq!(
+            log_store.notification_acknowledgement().expect("read"),
+            None
+        );
+
+        // A clock stepped back behind the newest alert puts its timestamp
+        // in this node's future: the acknowledgement still goes through.
+        let tomorrow = chrono::Utc::now() + chrono::TimeDelta::days(1);
+        let before = chrono::Utc::now();
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            ACKNOWLEDGE,
+            &admin,
+            acknowledge_body(&tomorrow.to_rfc3339()),
+        )
+        .await;
+        let after = chrono::Utc::now();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mark = log_store
+            .notification_acknowledgement()
+            .expect("read")
+            .expect("the mark is kept")
+            .up_to;
+        assert!(before <= mark && mark <= after, "clamped to now: {mark}");
+        let history =
+            body_json(send(&state, &sessions, &limiter, "GET", HISTORY, &admin, None).await).await;
+        assert_eq!(history["data"]["events"][0]["acknowledged"], true);
+    }
+
+    #[tokio::test]
+    async fn a_field_other_than_up_to_is_refused_by_the_json_extractor() {
         let (state, sessions, limiter, _dir) = state_with_history(&[]).await;
         let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
-        let tomorrow = (chrono::Utc::now() + chrono::TimeDelta::days(1)).to_rfc3339();
-        for (up_to, expected) in [
-            (tomorrow.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
-            ("yesterday", StatusCode::BAD_REQUEST),
-        ] {
-            let response = send(
-                &state,
-                &sessions,
-                &limiter,
-                "POST",
-                ACKNOWLEDGE,
-                &admin,
-                acknowledge_body(up_to),
-            )
-            .await;
-            assert_eq!(response.status(), expected, "{up_to}");
-        }
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            ACKNOWLEDGE,
+            &admin,
+            Some(serde_json::json!({
+                "up_to": chrono::Utc::now().to_rfc3339(),
+                "acknowledged_by": "someone-else",
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // axum's own rejection, as the OpenAPI document says: plain text,
+        // not an `ErrorResponse`.
+        let content_type = response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(content_type.starts_with("text/plain"), "{content_type}");
         let log_store = state.log_store.clone().expect("log store");
         assert_eq!(
             log_store.notification_acknowledgement().expect("read"),

@@ -457,7 +457,12 @@ so it never reads or writes either new one.
   backends must not see that address, one that admits clients by source
   address for instance. The flag stays stored: 1.11.x never writes it,
   and a stream it creates is not transparent. Back on 1.12.0 the stream
-  is transparent again.
+  is transparent again, unless it was switched to UDP or given
+  `source_addresses` under 1.11.x: that edit wins, as for the algorithm,
+  and 1.12.0 reads the stream as not transparent (a combination its
+  validation refuses), so the stream binds, validates and replicates as
+  edited. The stored flag is cleared by the next save under 1.12.0
+  (`transparent_from_column` in `lorica-config/src/store/streams.rs`).
 - **The seccomp filter.** 1.11.x installs none. A hot downgrade still
   runs under the filter of the 1.12.0 process it replaces, since a
   filter is inherited and cannot be removed, until the next restart. A
@@ -534,7 +539,7 @@ the unit grants (the transparent-stream capability of the hardening
 guide, a higher `LimitNOFILE`) takes effect at a restart, never at an
 upgrade. Each generation installs Lorica's seccomp filter again over the
 inherited one, so each hot upgrade stacks one more. With the shipped
-unit's own filters, about 870 hot upgrades fit between two restarts
+unit's own filters, about 645 hot upgrades (x86_64) fit between two restarts
 (measured on Debian 12, systemd 252; the hardening guide has the
 arithmetic). Past it, the new generation cannot install its filter and
 exits with status 1 before it is ready. The running generation, which

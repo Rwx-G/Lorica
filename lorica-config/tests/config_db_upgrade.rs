@@ -1548,3 +1548,99 @@ fn a_transparent_stream_keeps_its_flag_across_a_1_11_2_rollback() {
     assert!(!new.transparent);
     assert_eq!(new.load_balancing, LoadBalancing::RoundRobin);
 }
+
+/// A transparent stream a rolled-back 1.11.2 node switched to UDP, or
+/// gave a source list, keeps `transparent = 1` on disk, since that node
+/// never names the column. The roll-forward reads it as not transparent,
+/// the newer intent, so the stream validates, a snapshot of it would
+/// replicate, and the next write here stores the cleared flag.
+#[test]
+fn a_1_11_2_edit_to_udp_or_a_source_list_clears_transparent_on_the_roll_forward() {
+    use lorica_config::models::{
+        LoadBalancing, StreamProtocol, UdpSettings, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
+    };
+
+    let udp = UdpSettings::default();
+    let edits = [
+        (
+            "switched to UDP",
+            format!(
+                "UPDATE streams SET protocol = 'udp', udp_max_sessions = {},
+                     udp_source_session_cap = {UDP_EXPOSED_SOURCE_SESSION_CAP_MAX},
+                     udp_requests_per_session = NULL, udp_responses_per_request = {},
+                     udp_response_bytes_ratio = {}, udp_unbounded_responses = 0,
+                     udp_source_datagram_rate = {}, udp_source_byte_rate = {},
+                     udp_max_datagram_bytes = {}
+                 WHERE id = ?1",
+                udp.max_sessions,
+                udp.responses_per_request,
+                udp.response_bytes_ratio,
+                udp.source_datagram_rate,
+                udp.source_byte_rate,
+                udp.max_datagram_bytes,
+            ),
+            StreamProtocol::Udp,
+        ),
+        (
+            "given a source list",
+            "UPDATE streams SET source_addresses = '[\"192.0.2.10\"]' WHERE id = ?1".to_string(),
+            StreamProtocol::Tcp,
+        ),
+    ];
+    for (edit, sql, protocol) in edits {
+        let dir = tempfile::tempdir().expect("test setup: tempdir");
+        let path = dir.path().join("lorica.db");
+        let store = store_on(&path, &LoadBalancing::RoundRobin);
+        let mut stream = store
+            .get_stream(P2C_STREAM_ID)
+            .expect("reads")
+            .expect("kept");
+        stream.transparent = true;
+        store.update_stream(&stream).expect("transparent on");
+        drop(store);
+
+        let raw = Connection::open(&path).expect("raw open");
+        raw.execute(&sql, rusqlite::params![P2C_STREAM_ID])
+            .expect("the 1.11.2 stream update runs");
+        let stored_flag = |raw: &Connection| -> bool {
+            raw.query_row(
+                "SELECT transparent FROM streams WHERE id = ?1",
+                rusqlite::params![P2C_STREAM_ID],
+                |row| row.get(0),
+            )
+            .expect("the column reads")
+        };
+        assert!(
+            stored_flag(&raw),
+            "{edit}: 1.11.2 left the column as it was"
+        );
+
+        let store = ConfigStore::open(&path, None).expect("the re-upgrade opens");
+        let read = store
+            .get_stream(P2C_STREAM_ID)
+            .expect("reads")
+            .expect("kept");
+        assert_eq!(read.protocol, protocol, "{edit}");
+        assert!(!read.transparent, "{edit}: the 1.11.2 edit wins");
+        read.validate()
+            .unwrap_or_else(|e| panic!("{edit}: the read stream validates: {e}"));
+        assert!(
+            store
+                .list_streams()
+                .expect("the load holds")
+                .iter()
+                .all(|s| !s.transparent),
+            "{edit}: the list read, which the replication snapshot takes, agrees"
+        );
+        let blob = lorica_config::canonical_bytes(&store).expect("the snapshot encodes");
+        let hash = lorica_config::canonical_hash(&store).expect("the snapshot hashes");
+        let replicated =
+            ConfigStore::prepare_replica(&blob, &hash).expect("a replica accepts the snapshot");
+        assert!(replicated.streams.iter().all(|s| !s.transparent), "{edit}");
+        store.update_stream(&read).expect("an API edit is accepted");
+        assert!(
+            !stored_flag(&raw),
+            "{edit}: the next write stores the cleared flag"
+        );
+    }
+}

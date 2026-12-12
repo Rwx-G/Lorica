@@ -209,6 +209,26 @@ fn rate_to_column(rate: Option<u64>, column: &str) -> Result<Option<i64>> {
     .transpose()
 }
 
+/// The `transparent` column as this release reads it: false on a UDP
+/// row or on one with `source_addresses`, whatever it stores.
+///
+/// A 1.11.x binary rolled back onto this database never names the
+/// column, so its edits leave a `1` behind them. If such an edit switched
+/// the stream to UDP or gave it a source list, the row carries a
+/// combination `Stream::validate` refuses. That edit is the newer intent,
+/// as for `load_balancing_ext` in `load_balancing_from_columns`: read
+/// literally, the stream would be held failed for a capability it no
+/// longer needs, every API edit of it would answer 422 on a toggle the
+/// dashboard hides on UDP, and a replica would refuse the snapshot. The
+/// next write here stores the normalised value.
+fn transparent_from_column(
+    stored: bool,
+    protocol: StreamProtocol,
+    source_addresses: &[IpAddr],
+) -> bool {
+    stored && protocol == StreamProtocol::Tcp && source_addresses.is_empty()
+}
+
 fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
     let id: String = row.get(0)?;
     let protocol: String = row.get(3)?;
@@ -238,6 +258,8 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
         ),
     )?;
     let tls_mode: String = row.get(36)?;
+    let source_addresses: Vec<IpAddr> = json_list(&row.get::<_, String>(22)?, "source_addresses")?;
+    let transparent = transparent_from_column(row.get(50)?, protocol, &source_addresses);
     Ok(Stream {
         id,
         name: row.get(1)?,
@@ -266,8 +288,8 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
             &row.get::<_, String>(21)?,
             "proxy_protocol_trusted_cidrs",
         )?,
-        source_addresses: json_list(&row.get::<_, String>(22)?, "source_addresses")?,
-        transparent: row.get(50)?,
+        source_addresses,
+        transparent,
         allow_local_backend: row.get(23)?,
         upload_rate_bps: rate_from_column(row.get(24)?, "upload_rate_bps")?,
         download_rate_bps: rate_from_column(row.get(25)?, "download_rate_bps")?,

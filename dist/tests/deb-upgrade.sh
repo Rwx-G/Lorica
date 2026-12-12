@@ -44,6 +44,10 @@
 #
 # `clean` installs the new package on a host that never had lorica: no
 # warning, the service active and enabled, every shipped path root's.
+# It then installs the transparent-stream drop-in exactly as
+# docs/security/hardening-guide.md writes it, restarts, and requires the
+# supervisor and a worker to hold CAP_NET_RAW in their effective set
+# under a seccomp filter; the drop-in is removed again at the end.
 #
 # The new package is always installed with `apt-get install`, never
 # `dpkg -i`: it depends on libgssapi-krb5-2, which apt resolves from the
@@ -62,6 +66,8 @@ fail() {
 
 # shellcheck source=persistence.sh
 . "$(dirname "$0")/persistence.sh"
+# shellcheck source=transparent-drop-in.sh
+. "$(dirname "$0")/transparent-drop-in.sh"
 
 APT_LISTS_FRESH=false
 
@@ -322,6 +328,7 @@ clean() {
     bad=$(not_root_owned)
     [ -z "$bad" ] || fail "not owned by root: $bad"
     echo "active, enabled, $SERVED_CERT written, every shipped path 0:0"
+    transparent_drop_in
 }
 
 usage="usage: $0 upgrade|upgrade-held <old.deb> <new.deb> | clean <new.deb>"

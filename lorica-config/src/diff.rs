@@ -648,6 +648,44 @@ mod tests {
         );
     }
 
+    /// The preview reports a change of algorithm, `p2c` against the
+    /// `least_conn` stored beside it included, and a change of
+    /// `transparent`.
+    #[test]
+    fn compute_diff_reports_a_changed_algorithm_and_transparent() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "hostname": "app.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "p2c",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a p2c route");
+        store.create_route(&route).expect("test setup: route");
+        let mut pg = sample_stream("s-1", "pg", StreamProtocol::Tcp, 5432);
+        pg.load_balancing = LoadBalancing::P2c;
+        store.create_stream(&pg).expect("test setup: stream");
+        let exported = export_to_toml(&store).expect("export");
+        let unchanged = parse_toml_for_preview(&exported).expect("the export parses");
+        assert!(compute_diff(&store, &unchanged).expect("diff").is_empty());
+
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.routes[0].load_balancing = LoadBalancing::LeastConn;
+        incoming.streams[0].load_balancing = LoadBalancing::LeastConn;
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(
+            diff.routes.modified,
+            vec!["app.example.com (r1)".to_string()]
+        );
+        assert_eq!(diff.streams.modified, vec![format!("pg ({})", sid("s-1"))]);
+
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.streams[0].transparent = true;
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert!(diff.routes.is_empty());
+        assert_eq!(diff.streams.modified, vec![format!("pg ({})", sid("s-1"))]);
+    }
+
     #[test]
     fn a_stream_differing_only_by_its_timestamps_is_unchanged() {
         let a = sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25);

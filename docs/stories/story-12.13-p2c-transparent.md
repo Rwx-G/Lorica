@@ -2,7 +2,7 @@
 title: 'Story 12.13: Weighted P2C and transparent proxying'
 type: 'feature'
 created: '2026-12-12'
-status: 'in-progress'
+status: 'in-review'
 baseline_commit: '52311fb7492d7326acf97e242087f17bb8c3960d'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -109,6 +109,25 @@ context:
 - 2026-12-12, orchestrator: the canonical format move to 4 rode Lot 1, since adding the `p2c` variant changes the shape digest and every lot's commit must be green.
 
 ## Review Triage Log
+
+| Id | Layer | Finding | Verdict | Route | Evidence |
+|----|-------|---------|---------|-------|----------|
+| VG1 | verification-gap | `bind.rs` edit-to-transparent test cannot see the pre-commit release | medium | patch | Deleting the `release_stale` call leaves the test green because `bind_desired` emits the same events; assert on `release_stale`'s own return and the Detach first. |
+| VG2 | verification-gap | The documented `CAP_NET_RAW` drop-in is never applied under the real unit | medium | patch | No CI or e2e applies it; `dist/tests/deb-upgrade.sh` already boots the unit, so it can apply the drop-in and assert the workers' effective set holds `CAP_NET_RAW`. |
+| VG3 | verification-gap | Capable branch of the transparent engine test binds 127.0.0.2/3, local without `IP_TRANSPARENT` | low | patch | `127.0.0.0/8` is local, so the branch passes without the option; use a TEST-NET client as the probe test does. |
+| EC1+BH1 | edge-case, blind | A kernel or sandbox without seccomp filter support refuses to start Lorica | medium | patch | `install_seccomp_filter` exits 1 on any error; the spec already runs unfiltered on an unsupported architecture, so EINVAL from `PR_SET_SECCOMP` takes the same path with a warning, and the CHANGELOG says under Changed where Lorica now refuses to start. |
+| EC2+EC8 | edge-case | `setcap` install: supervisor probe passes, workers exec'd under no_new_privs lack the capability | false | reject | Tested in Docker with a `cap_net_raw+ep` binary: started without no_new_privs, the parent gains the capability and a child exec'd after setting no_new_privs keeps it; started under no_new_privs (the unit), neither has it. Probe and workers always agree. `CAP_NET_ADMIN` passing the probe is correct (the kernel grants the option for it). |
+| EC3+EC4+EC7+BH5 | edge-case, blind | Rows edited by a rolled-back 1.11.x keep `transparent = 1` beside UDP or `source_addresses` | high | patch | 1.11.x never writes the column; back on 1.12.0 a UDP stream is held failed for `transparent_capability`, every API edit is refused 422 and the dashboard cannot clear the hidden toggle, and replication validation may refuse the snapshot. The reader normalises, as for `load_balancing_ext`: the 1.11.x edit is the newer intent, so `transparent` reads false on UDP or beside `source_addresses`, and the bind check also requires TCP. |
+| EC5 | edge-case | Clock stepped backwards: acknowledge refused 422, or new alerts read as acknowledged | low | patch (first half) / reject (second half) | Clamping `up_to` to now is a direct correction; alerts stamped before a stored mark after a backward step need a clock step of the alert window, unlikely, and the fix would add state. |
+| EC6 | edge-case | Transparent stream with a loopback backend fails at connect | low | reject | Needs `allow_local_backend` plus transparent to a loopback backend, an unlikely configuration; the failure is loud (`connect_failed`), and the fix would add a validation rule. |
+| BH2 | blind | Stacked-filter headroom is not observable | low | patch | The install already reads `/proc/self/status`; log `Seccomp_filters` with the install line so an operator sees it grow across hot upgrades. |
+| BH3 | blind | Residual risk list omits `SO_MARK` (permitted by `CAP_NET_RAW` since Linux 5.17) | medium | patch | Lorica's code sets neither `SO_MARK` nor `SO_BINDTODEVICE`; if no dependency does either, the filter refuses both with EPERM and the residual list shrinks to binding foreign addresses; otherwise document `SO_MARK`. |
+| BH4 | blind | A PROXY-carried address becomes the transparent source unchecked | medium | patch | Unspecified, loopback, multicast or broadcast carried addresses cannot be a connect source; fall back to the node address, counted `transparent_fallback`, and state in T12 and `docs/streams.md` that a trusted PROXY peer chooses the source address. |
+| BH6 | blind | OpenAPI promises a JSON 422 for an unknown field on acknowledge; axum answers plain text | low | patch | No `JsonRejection` mapping exists in `lorica-api/src`; document what the endpoint actually answers, as other endpoints do. |
+| BH7 | blind | Acknowledge offered on a node without a log store, where it can only 503 | low | reject | A node without a log store is a degraded state, rare, and telling it apart needs a new response field. |
+| BH8 | blind | The capability probe blames a missing capability for any socket error | low | patch | Only EPERM means a missing capability; any other error is reported as itself. |
+| BH9 | blind | An unknown `load_balancing_ext` warns on every read | low | reject | Only after rolling back from a release newer than 1.12.0; deduplicating needs state. |
+| BH10 | blind | No TOML export/import round-trip test for `p2c` and `transparent` | medium | patch | A backup that lost either would silently change behaviour on restore; add the round-trip and import-preview tests. |
 
 ## Design Notes
 

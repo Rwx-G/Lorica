@@ -6116,8 +6116,12 @@ paths:
         mark only moves forward: an `up_to` at or before the stored one
         changes nothing and answers the acknowledgement in force. A call
         that moves it writes the `notification.acknowledge` audit row.
-        The mark is the node's own, like its history: it is not
-        replicated, and a follower accepts it outside break-glass.
+        An `up_to` later than this node's clock is taken as now, so a
+        clock stepped back behind the newest alert does not block the
+        acknowledgement. The mark is the node's own, like its history:
+        it is not replicated, and a follower accepts it outside
+        break-glass. The body is `deny_unknown_fields`, so a field other
+        than `up_to` is a 422.
       security:
         - sessionCookie: []
       requestBody:
@@ -6144,12 +6148,14 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "422":
           description: >-
-            `up_to` is later than this node's clock, or the body carries a
-            field other than `up_to`
+            The body carries a field other than `up_to`, or `up_to` is
+            missing or not a string. The JSON extractor refuses it before
+            the handler runs, so the answer is its plain-text message, not
+            an `ErrorResponse`.
           content:
-            application/json:
+            text/plain:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                type: string
         "429":
           $ref: "#/components/responses/RateLimited"
         "503":
