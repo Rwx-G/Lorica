@@ -59,17 +59,19 @@
 | TLS termination on a TCP listener | Y | P | N | Y | Y | Y | Plug | Y |
 | PROXY protocol accepted, from trusted sources only | Y | P | P | Y | Y | Y | Y | Y |
 | PROXY protocol sent to backends | Y | N | P | P | Y | ? | Y | Y |
+| Protocol detection on a shared TCP port | Y | ? | ? | P | P | ? | Plug | Y |
 
 ### Lorica Notes
 
 - **TLS termination** - Lorica terminates TLS with rustls only; no OpenSSL, BoringSSL or s2n is linked. The competitors terminate TLS with their own stacks (Go `crypto/tls` for Traefik, OpenSSL-family libraries for HAProxy).
 - **Host matching** - case-insensitive, and a trailing dot or an IPv6 literal with a port resolves to the same route (canonical hostnames, fixed in v1.10.2); since v1.10.5 an IPv6 literal however it is written, and an IPv4 address only in dotted decimal, as browsers send it.
 - **Layer-4 rows** (v1.11.0) - Lorica sends a PROXY header from TCP streams (v1 or v2) and UDP streams (v2, per datagram), never from HTTP routes; Caddy's row is the reverse, sent from its HTTP transport. Nginx 1.30 sends v1 only, v2 being in the 1.31 mainline, and Sozu accepts and sends v2 only, hence `P`. Pingora's `P` cells are building blocks (`ServerApp`, the L4 connectors, `PreTlsProcess`) with no proxy app on top. HAProxy CE has no general UDP proxying; HAProxy Enterprise does.
+- **Protocol detection on a shared TCP port** (v1.12.0) - a `detect` stream reads a client's first bytes and routes TLS (by SNI and ALPN), HTTP/1.x, the HTTP/2 preface, SSH, PostgreSQL, RDP and OpenVPN over TCP to their own backends, refuses bytes no rule recognises, and sends a client that stays silent to one server-first backend only behind an allowlist or an acknowledgement; its HTTPS hairpin hands TLS to Lorica's own HTTPS listener with a PROXY v2 header, so 443 serves both. Checked on 2026-12-12 against each project's own documentation: Nginx's `ssl_preread` tells TLS from anything else (its "ssh and https on the same port" example maps an empty `$ssl_preread_protocol` to SSH) and names no other protocol, hence `P`; HAProxy matches any opening with `tcp-request inspect-delay` and `req.payload`, `req.proto_http` and `req.ssl_hello_type` ACLs written by the operator, hence `Y`; Traefik's TCP routers match `HostSNI`, `HostSNIRegexp`, `ClientIP` and `ALPN`, with HTTP routers taking over an entrypoint when no TCP router matches, and no matcher for SSH or PostgreSQL, hence `P`; Caddy needs the `caddy-l4` plugin, built with `xcaddy`. sslh, which has no column here, documents probes for HTTP, TLS with SNI and ALPN, SSH, WireGuard, OpenVPN, tinc, XMPP and SOCKS5, plus regular expressions. The cells marked `?` were not checked.
 - **Clients dialing an IP** (v1.10.5) - a client that sends no SNI gets the certificate whose IP SAN is the address it connected to, so a route named by an IP is served over HTTPS without a DNS name. Every competitor treats this as table stakes, so it carries no row.
 
 ### Gaps for Lorica
 
-- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is v1.12.0: weighted power of two choices, transparent TCP streams and active UDP health checks are built, the rest of Epic 12 Phase 2 is planned.
+- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is v1.12.0: weighted power of two choices, transparent TCP streams, active UDP health checks and protocol detection on a shared port with the HTTPS hairpin are built, the rest of Epic 12 Phase 2 is planned.
 - **HTTP/3 (QUIC)** - Caddy (since 2.6), Traefik v3 and HAProxy (frontend QUIC since 2.8) have production support, BunkerWeb enables NGINX's QUIC by default, and Nginx still documents `ngx_http_v3_module` as experimental. Upstream Pingora has no QUIC code: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged. Long-term gap.
 
 ---
@@ -396,7 +398,7 @@ All table-stakes features (forward auth, basic auth, mTLS, retries, custom error
 | Gap | Plan |
 |---|---|
 | HTTP/3 (QUIC) | Planned for v2.0.0. Upstream Pingora has no QUIC code yet: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged |
-| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams), transparent TCP streams from the client's address and active UDP health checks with a check port are built; still planned: protocol detection on a shared port, live stream handover across a hot upgrade, full nginx `stream {}` import |
+| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams), transparent TCP streams from the client's address, active UDP health checks with a check port, and protocol detection on a shared port with the HTTPS hairpin are built; still planned: live stream handover across a hot upgrade, full nginx `stream {}` import |
 | Service discovery (Docker labels, K8s Ingress) | Out of scope by design. Lorica targets standalone edge / bastion, not in-cluster deployment |
 | Config providers (etcd, Consul) | Out of scope by design. Same rationale as service discovery |
 | ACME TLS-ALPN-01 | Low priority. HTTP-01 and DNS-01 cover all real-world scenarios |

@@ -136,7 +136,20 @@
 >   `health_check_enabled` holds 0 for it so a rolled-back node does not
 >   probe it. The port replicates with the backend; the canonical blob
 >   carries one logical `health_check_enabled`, not the two columns.
->   All three are additive for 1.11.2
+>   Migration 88 (Story 12.15) adds five nullable columns to `streams`
+>   with no default, `STREAM_DETECT_COLUMNS` beside the migrations:
+>   `tls_mode_ext` and `match_rules_ext` (TEXT, the mode and the JSON
+>   rules), `no_sni_acknowledged_ext`, `clienthello_timeout_ms_ext` and
+>   `silent_client_acknowledged_ext` (INTEGER). Only a `detect` stream
+>   fills them; its `tls_mode`, `match_rules`, `no_sni_acknowledged` and
+>   `clienthello_timeout_ms` then hold `none`, `[]`, 0 and NULL, values a
+>   rolled-back 1.11.x parses, and its links keep their rules. The
+>   reader honours them only while `tls_mode` still holds `none`, and
+>   reads an unknown mode or rule there as the 1.11 columns say, with a
+>   warning (`tls_to_columns` and `tls_from_columns` in
+>   `lorica-config/src/store/streams.rs`). The canonical blob carries the
+>   one logical `tls_mode`, `detect` included, not the columns.
+>   All four are additive for 1.11.2
 >   (`migrations_after_1_11_2_are_additive`; `docs/hot-upgrade.md`,
 >   "From 1.12.0 back to 1.11.x").
 >

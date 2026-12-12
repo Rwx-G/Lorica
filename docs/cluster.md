@@ -1636,13 +1636,17 @@ keeps serving.
 1.12.0 carries schema migrations from 85 on (Story 12.13's: the
 `load_balancing_ext` column on routes and streams, and the stream's
 `transparent` flag; Story 12.14's: the backend's `health_check_port`
-and `health_check_enabled_ext`) and moves the canonical format from
-version 3 to 4, once for the whole release: every Phase 2 shape change
-rides that one step, starting with the `p2c` algorithm, which a 1.11.x
-decoder refuses as an unknown value, the stream's `transparent` field,
-the UDP health check kinds and the backend's `health_check_port`. The
-blob carries a backend's one logical `health_check_enabled`, not the two
-columns it is stored in. The order is
+and `health_check_enabled_ext`; Story 12.15's: the five `*_ext`
+detection columns of migration 88 on streams) and moves the canonical
+format from version 3 to 4, once for the whole release: every Phase 2
+shape change rides that one step, starting with the `p2c` algorithm,
+which a 1.11.x decoder refuses as an unknown value, the stream's
+`transparent` field, the UDP health check kinds, the backend's
+`health_check_port`, and the `detect` mode with its matcher kinds and
+`silent_client_acknowledged`. The blob carries a backend's one logical
+`health_check_enabled`, not the two columns it is stored in, and a
+`detect` stream as `detect`, not as the columns it is stored in. The
+order is
 the usual one, **followers first, the control plane last**: once the
 control plane carries the 1.12.0 migrations, the schema gate refuses a
 follower still on 1.11.x.
@@ -1685,10 +1689,27 @@ the same reason).
 documented state of the previous step: 1.11.x opens the migrated
 database, serves its `p2c` routes and streams as `least_conn` and its
 transparent streams from its own address, leaves its UDP-checked and
-port-checked backends unprobed (passive detection only), and admits the 1.12.0
-followers, whose schema is ahead; every round then aborts on their
-version refusal until the control plane runs 1.12.0 again, while every
-node keeps serving.
+port-checked backends unprobed (passive detection only), ends every
+connection of its `detect` streams `no_healthy_backend`, and admits the
+1.12.0 followers, whose schema is ahead; every round then aborts on
+their version refusal until the control plane runs 1.12.0 again, while
+every node keeps serving.
+
+**A `detect` stream also stops a fleet rolled back whole to 1.11.x
+from replicating.** 1.11.x reads such a stream as one that reads nothing
+before choosing (`tls_mode` `none`, no rule; `docs/hot-upgrade.md`,
+"From 1.12.0 back to 1.11.x"), while its links still name its rules. A
+1.11.x control plane sends it that way, and a 1.11.x follower's
+`prepare_replica` runs the attachment rule on the whole blob and refuses
+a rule link on a stream that reads no ClientHello (`RuleOnNonTlsStream`),
+so every round aborts. (A 1.12.0 follower refuses that blob earlier, on
+its format version, as above.) Every node keeps serving what it applied
+last, and nothing is misrouted. The way out, in order of preference:
+run 1.12.0 on the control plane again; or, under 1.11.x, delete the
+`detect` stream, or send it an update with an empty `backend_ids`,
+which removes its rule links and lets replication resume, at the cost of
+relinking its rules once back on 1.12.0. A 1.12.0 control plane
+replicates `detect` streams to 1.12.0 followers as any other stream.
 
 **Transparent streams are per node.** Each node asks its own kernel, at
 start, whether its processes may set `IP_TRANSPARENT`. A transparent

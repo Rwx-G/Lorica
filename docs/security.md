@@ -329,7 +329,9 @@ the trust list.
 address to that listener; do it only for the 443 hairpin of a stream in
 front of Lorica's own HTTPS listener, with that listener in `optional`
 so local tools that send no header keep working as the loopback client
-they are.
+they are. Since 1.12.0 each node checks that trust for every stream that
+hairpins to it, at bind and at every connect
+([streams.md](streams.md#the-https-hairpin)).
 
 Streams have a PROXY accept of their own, per stream and replicated with
 it, with no `optional` mode and never on UDP; [streams.md](streams.md)

@@ -32,13 +32,16 @@ transparent proxying from the client's address (`transparent`, see
 [Transparent proxying](#transparent-proxying)), Story 12.13; and active
 health checks for UDP backends, with a check port that also gives the
 backends of a port range a check (see [Active health
-checks](#active-health-checks)), Story 12.14. What is **still to come
-in 1.12.0**: protocol detection on a shared TCP port with its
-"silent client" matcher, the **port 443 hairpin** that shares 443 between
-a stream and Lorica's own HTTPS listener (Story 12.15), live transfer of
-connections across a hot upgrade (Story 12.16), and import of nginx
-`stream {}` blocks into streams (Story 12.17; in 1.11.0 the importer
-reports each stream `server` as not imported, with its line).
+checks](#active-health-checks)), Story 12.14; and protocol detection on
+a shared TCP port (`tls_mode: detect`) with its "silent client" matcher,
+and the **HTTPS hairpin** that lets a stream on 443 hand TLS to Lorica's
+own HTTPS listener with the client's address (Story 12.15, see
+[Protocol detection on a shared port](#protocol-detection-on-a-shared-port)
+and [The HTTPS hairpin](#the-https-hairpin)). What is **still to come
+in 1.12.0**: live transfer of connections across a hot upgrade (Story
+12.16), and import of nginx `stream {}` blocks into streams (Story
+12.17; in 1.11.0 the importer reports each stream `server` as not
+imported, with its line).
 
 **How numbers are given here.** A range or a default is the value of a
 named constant in the code, and the constant is the authority. Where a
@@ -149,6 +152,7 @@ in `log-forward` sections only).
 | `$ssl_preread_alpn_protocols` | [`req.ssl_alpn`][h-ssl-alpn] | `alpn` on a match rule |
 | [`preread_timeout`][n-preread-timeout] | [`tcp-request inspect-delay`][h-inspect-delay] | `clienthello_timeout_ms` |
 | [`preread_buffer_size`][n-preread-buf] | [`tune.bufsize`][h-bufsize] | `CLIENTHELLO_MAX_LEN`, a constant |
+| a [`map`][n-map] on [`$ssl_preread_protocol`][n-preread-protocol] whose empty value goes to SSH, the module's "ssh and https on the same port" example (TLS or not, no other protocol named) | [`tcp-request inspect-delay`][h-inspect-delay] + `use_backend` on [`req.payload`][h-req-payload], [`req.proto_http`][h-req-proto-http], [`req.ssl_hello_type`][h-ssl-hello-type] | `tls_mode: detect` + `match_rules` of protocol kinds (see [Protocol detection](#protocol-detection-on-a-shared-port)) |
 | [`listen`][n-listen] `... ssl` + [`ssl_certificate`][n-ssl-cert] | [`ssl`][h-bind-ssl] + [`crt`][h-bind-crt] on `bind` | `tls_mode: terminate` + `tls_terminate.certificate_ids` |
 | [`ssl_handshake_timeout`][n-hs-timeout] | [`timeout client`][h-t-client] | `clienthello_timeout_ms`, which covers the handshake |
 | [`ssl_verify_client`][n-verify-client] + [`ssl_client_certificate`][n-client-cert] | [`verify`][h-bind-verify] + [`ca-file`][h-bind-ca-file] on `bind` | `tls_terminate.client_auth` |
@@ -164,10 +168,14 @@ in `log-forward` sections only).
 | [`proxy_requests`][n-requests] | Enterprise only | `udp.requests_per_session` |
 | [`access_log`][n-log] | [`option tcplog`][h-tcplog] | the stream access log, always on (see [Observability](#observability)) |
 
+The protocol detection row was read on 2026-12-12, from the same pages
+(the HAProxy 3.4 manual's section 7.3.5).
+
 What has no row on purpose: hashing on an arbitrary key (`hash
 $variable`; layer 4 has no variables beyond the addresses Lorica already
 hashes on), HAProxy's generic stick tables, agent checks and payload
-inspection (`tcp-request content` on payload bytes). These are refused
+inspection beyond the closed set of protocols a `detect` stream knows
+(`tcp-request content` on arbitrary payload bytes). These are refused
 in writing in the PRD, not deferred.
 
 ### Defaults compared
@@ -255,6 +263,7 @@ not rely on it.
 [n-resolver]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#resolver
 [n-hc]: https://nginx.org/en/docs/stream/ngx_stream_upstream_hc_module.html#health_check
 [n-preread]: https://nginx.org/en/docs/stream/ngx_stream_ssl_preread_module.html#ssl_preread
+[n-preread-protocol]: https://nginx.org/en/docs/stream/ngx_stream_ssl_preread_module.html#var_ssl_preread_protocol
 [n-map]: https://nginx.org/en/docs/stream/ngx_stream_map_module.html#map
 [n-ssl-cert]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_certificate
 [n-hs-timeout]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_handshake_timeout
@@ -299,6 +308,9 @@ not rely on it.
 [h-inspect-delay]: https://docs.haproxy.org/3.4/configuration.html#4.2-tcp-request%20inspect-delay
 [h-ssl-sni]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.ssl_sni
 [h-ssl-alpn]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.ssl_alpn
+[h-req-payload]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.payload
+[h-req-proto-http]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.proto_http
+[h-ssl-hello-type]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.ssl_hello_type
 [h-bind-ssl]: https://docs.haproxy.org/3.4/configuration.html#5.1-ssl
 [h-bind-crt]: https://docs.haproxy.org/3.4/configuration.html#5.1-crt
 [h-bind-verify]: https://docs.haproxy.org/3.4/configuration.html#5.1-verify
@@ -405,19 +417,22 @@ ranges are the `DEFAULT_*` and `*_RANGE` constants of `UdpSettings`.
 
 ### TLS (Story 12.4), TCP only
 
-| Field | `none` | `passthrough` | `terminate` |
-|---|---|---|---|
-| `tls_mode` | default | | |
-| `match_rules` | refused | at least one | at least one |
-| `no_sni_acknowledged` | refused | required with a `no_sni` rule and no source allowlist, accepted with any `no_sni` rule, refused without one | same |
-| `clienthello_timeout_ms` | refused | optional, `CLIENTHELLO_TIMEOUT_MS_RANGE`, default `DEFAULT_CLIENTHELLO_TIMEOUT_MS` | same |
-| `tls_terminate` | refused | refused | required |
-| `upstream_tls` | optional (origination) | refused | optional (re-encryption) |
-| `drains_on_upgrade` | read-only: true when `upstream_tls` is set | false | true |
+| Field | `none` | `passthrough` | `terminate` | `detect` (since 1.12.0) |
+|---|---|---|---|---|
+| `tls_mode` | default | | | |
+| `match_rules` | refused | at least one, `tls` and `no_sni` kinds only | same | at least one, any kind, each protocol kind in one rule at most |
+| `no_sni_acknowledged` | refused | required with a `no_sni` rule and no source allowlist, accepted with any `no_sni` rule, refused without one | same | same |
+| `silent_client_acknowledged` | refused | refused | refused | required with a `silent_client` rule and no source allowlist, accepted with any `silent_client` rule, refused without one |
+| `clienthello_timeout_ms` | refused | optional, `CLIENTHELLO_TIMEOUT_MS_RANGE`, default `DEFAULT_CLIENTHELLO_TIMEOUT_MS` | same | same, the one deadline of detection |
+| `tls_terminate` | refused | refused | required | refused |
+| `upstream_tls` | optional (origination) | refused | optional (re-encryption) | refused |
+| `drains_on_upgrade` | read-only: true when `upstream_tls` is set | false | true | false |
 
 A field the chosen mode does not take is refused with `422` naming the
-field and the mode, never ignored. A UDP stream refuses every TLS field:
-there is no DTLS.
+field and the mode, never ignored, and so is a matcher kind the mode
+does not take (`StreamTlsMode::accepts_matcher`). A UDP stream refuses
+every TLS field, `detect` included: there is no DTLS, and no detection
+on UDP.
 
 ---
 
@@ -457,7 +472,11 @@ change (`retryable` in `lorica/src/startup/stream_plane/bind.rs`).
 `transparent_capability` (since 1.12.0) is a `transparent` stream on a
 node whose processes may not set `IP_TRANSPARENT`; only a restart with
 the capability clears it (see
-[Transparent proxying](#transparent-proxying)). A failed bind is a
+[Transparent proxying](#transparent-proxying)). `hairpin_untrusted`
+(since 1.12.0) is a stream whose backend is this node's HTTPS listener
+while that listener does not trust PROXY headers from loopback; the
+next configuration change judges it again (see
+[The HTTPS hairpin](#the-https-hairpin)). A failed bind is a
 configuration error, not a crash: every other listener keeps serving. It
 is reported on the stream in the API and the dashboard (a "failed bind"
 badge naming each node), in the audit chain (`stream.bind_failed`, once
@@ -994,6 +1013,7 @@ Two rules hold, at validation and again at every connect:
   rule covers the backend's `health_check_port` too, which every probe
   reaches on the same host; it is checked at validation only, since
   probes run in the health loop and not through the connect-time check.
+  Since 1.12.0 one shape is let through: the HTTPS hairpin, below.
 
 What validation cannot see, and the connect-time check catches: a host
 name is not resolved at validation, and a control plane does not know a
@@ -1011,6 +1031,80 @@ refused ones are dropped without a count.
 
 Forwarding loops through another node are not detected; they are
 bounded by the caps of each stream.
+
+### The HTTPS hairpin
+
+Since 1.12.0 a TCP stream may forward to the node's own HTTPS listener,
+so one port (443, typically) serves both a stream and Lorica's HTTPS
+routes: the stream reads the client's first bytes, sends TLS clients to
+the HTTPS listener over loopback with a PROXY v2 header, and the HTTPS
+routes see the client's real address in it (their access log, WAF, rate
+limits and bans). It is the one carve-out of rule B, and it holds only
+in this shape (`is_https_hairpin` in `lorica-config/src/listen_ports.rs`):
+
+- the stream is TCP and sends `proxy_protocol_send: v2`;
+- the backend's host is a loopback IP literal (`127.0.0.0/8`, `::1`,
+  or the IPv4-mapped form). `localhost` is not the hairpin: what a name
+  resolves to is the node's business, so it stays under rule B;
+- the backend's port is the node's HTTPS listener port, and no other
+  reserved port.
+
+Rule A still applies: the stream needs `allow_local_backend`, as for any
+loopback backend (`422` otherwise). Without PROXY v2 the HTTPS port is
+reserved as before (`409`, `stream_local_backend`). A `health_check_port`
+on the HTTPS port stays refused even when the backend is the hairpin,
+since probes carry no PROXY header, and a stream listening on the HTTPS
+port is still a port conflict. The hairpin works on any TCP stream, but
+it is what [protocol detection](#protocol-detection-on-a-shared-port)
+is for: a `detect` stream with a `tls` rule to the hairpin and rules for
+the other protocols that share the port.
+
+**Step by step**, on every node that binds the stream:
+
+1. **Move the HTTPS listener off the shared port.** It is the
+   `--https-port` option (default `DEFAULT_HTTPS_PORT` in
+   `lorica/src/cli.rs`), set in the unit's drop-in
+   ([installation](installation.md)), and takes a restart. The check
+   reads each node's own HTTPS port, so a node whose HTTPS listener is
+   on another port than the one the backend names sees no hairpin there:
+   keep the port the same on every node the stream targets.
+2. **Make the HTTPS listener read PROXY headers from loopback.** In
+   Settings, `proxy_protocol_https` to `optional` (or `required`) and the
+   loopback address in `proxy_protocol_trusted_cidrs`. These settings are
+   node-local and never replicated, so set them on each node. The address
+   to trust is the one the connection arrives from, the loopback address
+   of the backend's family whatever literal it names (`hairpin_source` in
+   `lorica-stream/src/local.rs`): `127.0.0.1` for an IPv4 backend,
+   `127.0.0.2` included, and `::1` for `[::1]`. What trusting loopback
+   costs is in [security.md](security.md#client-address-from-a-proxy-header-v1110):
+   any local process may then present any client address to that
+   listener, so `optional` keeps local tools that send no header working
+   as the loopback client they are.
+3. **Create the stream** on the shared port, `tls_mode: detect`,
+   `proxy_protocol_send: v2`, `allow_local_backend: true`, with a backend
+   `127.0.0.1:<HTTPS port>` serving a `tls` rule that names the HTTPS
+   hostnames (or a `no_sni` rule), and the other protocols' rules beside
+   it.
+
+**Each node checks the trust itself**, since the PROXY settings are its
+own. At every bind pass, a stream linking a hairpin backend that this
+node's HTTPS listener does not trust (its PROXY mode `off`, or the
+loopback source outside its trust list,
+`ProxyProtocolGate::trusts`) is held `failed` with the kind
+`hairpin_untrusted` before any bind, its detail naming the backend and
+the address to trust, with the `stream.bind_failed` audit row and the
+`stream_bind_failed` notification; every other stream binds. The retry
+tick does not clear it: the next configuration change, saving the PROXY
+settings included, judges it again. A stream already bound when the
+trust goes away keeps its port, and **every connect checks again**: the
+hairpin destination is refused when this node's HTTPS listener does not
+trust its source, the backend is excluded from that stream with one
+warning naming the rule `hairpin_untrusted` (counted in
+`lorica_stream_candidates_skipped_total{reason="local_destination"}`,
+and once per exclusion in
+`lorica_stream_backend_dns_local_excluded_total`), and a connection
+with no other candidate ends `no_healthy_backend`. So no PROXY header is
+sent to a listener that would not read it.
 
 ### DNS re-resolution
 
@@ -1049,7 +1143,10 @@ sixteenth is refused on `worker_fds`
 
 ## TLS at layer 4
 
-A TCP stream treats TLS in one of three modes (`tls_mode`):
+A TCP stream treats TLS in one of three modes (`tls_mode`), and since
+1.12.0 a fourth, `detect`, routes TLS clients as `passthrough` does
+beside other protocols (see
+[Protocol detection on a shared port](#protocol-detection-on-a-shared-port)):
 
 - **`none`**: bytes are forwarded as they come; nothing is read first.
   With `upstream_tls`, Lorica opens TLS towards the backend
@@ -1069,7 +1166,9 @@ Which fields each mode takes is the table under
 A TLS stream routes by `match_rules`, each a name, a matcher, and the
 backends serving it (`backend_ids`, `backup_backend_ids`,
 `backend_max_active` per rule; a backend serves at most one rule of a
-stream). Two matchers exist in 1.11.0:
+stream). Two matchers read a ClientHello, and they are the only kinds a
+`passthrough` or `terminate` stream takes (the protocol kinds of a
+`detect` stream are refused there with `422`):
 
 - **`tls`**: a ClientHello naming one of `server_names`, exact or
   wildcard, optionally restricted to `alpn` protocols;
@@ -1146,8 +1245,10 @@ that never comes, and the connection ends `clienthello_timeout`.
 `sslmode=require` opens with an 8-byte SSLRequest, which is not a TLS
 record, and is refused `invalid_client_hello`. PostgreSQL 17's direct
 TLS (`sslnegotiation=direct`) sends a real ClientHello with ALPN
-`postgresql` and is served by a rule. Matching on a protocol's own
-opening bytes is the protocol detection of 1.12.0.
+`postgresql` and is served by a rule. A `detect` stream serves both
+cases: its `postgresql` matcher reads the SSLRequest, and its
+`silent_client` matcher sends one server-first protocol to its backend
+(see [Protocol detection on a shared port](#protocol-detection-on-a-shared-port)).
 
 **Encrypted Client Hello (ECH).** With ECH the real server name is
 encrypted, and the ClientHello Lorica reads carries the outer, public
@@ -1256,6 +1357,139 @@ stream, TLS or not (see
 [Configuration changes, stops and upgrades](#configuration-changes-stops-and-upgrades));
 the flag names the streams that will keep draining once a later release
 transfers the others. It promises nothing more in 1.11.0.
+
+---
+
+## Protocol detection on a shared port
+
+Since 1.12.0 a TCP stream with `tls_mode: detect` serves several
+protocols on one port: it reads the client's first bytes, recognises
+the protocol they open, routes the connection by the rule of that
+protocol, and forwards the bytes it read unchanged before splicing the
+rest. It is sslh's job, and HAProxy's payload ACLs', with a closed set
+of protocols and no default backend. Nothing is terminated: a TLS
+client is routed by its ClientHello exactly as on a `passthrough`
+stream, and HTTP detected on a stream is forwarded as bytes, with none
+of a route's WAF, bot challenge or headers. Which fields the mode takes
+is the table under [The fields](#tls-story-124-tcp-only).
+
+### The matchers
+
+A rule of a `detect` stream carries one matcher of `StreamMatcherKind`
+(`lorica-config/src/models/stream.rs`), the closed set every surface
+derives its list from; the signatures are in
+`lorica-stream/src/detect.rs`, each with its byte vectors in the unit
+tests beside it. The two TLS kinds behave as on a passthrough stream,
+with their ambiguity rule; every other kind appears in at most one rule
+of a stream (`422` for a second), and no signature is configurable.
+
+| Kind | What the client's first bytes must be |
+|---|---|
+| `tls`, `no_sni` | A TLS ClientHello, read by the passthrough reader (`tls::client_hello::parse`) and matched by its server name and ALPN as on a passthrough stream (`tls::matcher::select`). A ClientHello no TLS rule matches is refused. PostgreSQL 17's direct TLS (`sslnegotiation=direct`) is a ClientHello with ALPN `postgresql`, so a `tls` rule naming the server and that ALPN serves it; a client connecting by IP address sends no SNI and reaches only a `no_sni` rule. |
+| `http1` | A request line: one of the methods of `HTTP1_METHODS`, upper case as sent, followed by one space. |
+| `http2` | The whole HTTP/2 client connection preface, `HTTP2_PREFACE` (RFC 9113 section 3.4): cleartext HTTP/2 with prior knowledge. HTTP/2 over TLS is a ClientHello with ALPN `h2`, for a `tls` rule. |
+| `ssh` | `SSH_PREFIX`, the opening of the identification string a client sends (RFC 4253 section 4.2). |
+| `postgresql` | An 8-byte header, a big-endian length then a code: an SSLRequest (`POSTGRESQL_SSL_REQUEST`) or a GSSENCRequest (`POSTGRESQL_GSSENC_REQUEST`) of length `POSTGRESQL_REQUEST_LEN`, a CancelRequest (`POSTGRESQL_CANCEL_REQUEST`) of length `POSTGRESQL_CANCEL_LEN`, or a StartupMessage whose protocol major version is `POSTGRESQL_PROTOCOL_MAJOR` (any minor) and whose length is above `POSTGRESQL_REQUEST_LEN` and at most `POSTGRESQL_MAX_STARTUP_LEN`, the server's own limit. The header decides; the rest of the message is forwarded, not read. |
+| `rdp` | A TPKT header (version `TPKT_VERSION`, a zero reserved byte, a length of at least `RDP_MIN_TPKT_LEN`) whose X.224 TPDU code is a Connection Request (`X224_CONNECTION_REQUEST`). |
+| `openvpn` | A 2-byte length of at least `OPENVPN_MIN_RESET_LEN`, then the opcode byte of a client hard reset (`OPENVPN_HARD_RESET_CLIENT_V2` or `OPENVPN_HARD_RESET_CLIENT_V3`) on key id 0, which is how an OpenVPN-over-TCP client opens its session. A server's reset does not match. |
+| `silent_client` | No byte at all: see [The silent client](#the-silent-client). |
+
+**The signatures are disjoint, so the order of the rules never decides
+anything.** TLS opens with a handshake record, RDP with its TPKT version,
+PostgreSQL with a length whose two high bytes are zero, OpenVPN with a
+non-zero length and an opcode no other signature has third, SSH with
+`SSH_PREFIX`, HTTP/2 with `HTTP2_PREFACE`, whose first word is no method
+of `HTTP1_METHODS`, and HTTP/1.x with one of those methods. A unit test holds every matcher's positive
+vectors against every other matcher
+(`no_vector_of_one_kind_matches_another_kind`).
+
+### How detection reads, and how it ends
+
+A connection to a `detect` stream is pending from accept, like one that
+reads a ClientHello, and holds one of the stream's pending slots and a
+read buffer of `CLIENTHELLO_BUFFER` bytes until a backend is being
+chosen (see [Pending connections](#pending-connections)). Everything
+below happens before any backend connection is opened, and before any
+byte is forwarded:
+
+1. **A trusted peer's PROXY header first**, when the stream accepts
+   them, under the same deadline as detection. A peer outside the trust
+   list whose first bytes are a PROXY signature ends
+   `proxy_header_invalid`, as on every stream.
+2. **Then the client's first bytes**, from the same buffer (bytes read
+   past the PROXY header count). After each read, the bytes are put to
+   the signatures of the kinds the stream has rules for, the ClientHello
+   reader first when it has a TLS rule. Detection ends with the first of:
+   - **a match**: the connection is routed by that rule's links, the
+     bytes read are replayed to the backend unchanged (after the PROXY
+     header the stream sends, if any), the access-log row's
+     `detected_protocol` holds the matcher's kind word, and the rule's
+     match is counted (`lorica_stream_rule_matched_total{stream_id,
+     rule}`). A TLS client also gets its SNI, ALPN and ECH in the row,
+     counts as a parsed ClientHello
+     (`lorica_stream_clienthello_total{outcome="parsed"}`), and, without
+     SNI, on `lorica_stream_no_sni_matched_total`;
+   - **no rule of the stream can match any more**: `refused` with
+     `no_match`, counted on `lorica_stream_refused_total`, as soon as the
+     bytes read rule out every rule, with no default backend (D7). Only
+     the kinds the stream has rules for are read, so a protocol it has
+     no rule for is refused like random bytes;
+   - **the buffer full while some rule could still match**: `refused`
+     with `no_match` too, so a client cannot hold the read open with a
+     prefix that never resolves;
+   - **the read deadline**: `clienthello_timeout_ms` after accept (the
+     one deadline of the stream, PROXY header included, default
+     `DEFAULT_CLIENTHELLO_TIMEOUT_MS`), then `detection_timeout`;
+   - **the client closing or resetting first**: `client_close`.
+
+`refused(no_match)` and `detection_timeout` rows go through the refusal
+log limiter like every pre-forwarding end
+([Refusals are counted](#refusals-are-counted-and-their-log-rows-are-rate-limited)).
+
+### The silent client
+
+Some protocols wait for the server to speak first (SMTP, FTP, MySQL): a
+client sends nothing until it reads the banner. A `silent_client {
+after_ms }` rule is the D7 way to serve one of them on a shared port,
+as `no_sni` is for TLS clients without SNI:
+
+- it routes a client that has sent **no byte at all** `after_ms` after
+  accept (a trusted PROXY header's time included) to its rule's backend,
+  which then speaks first; a client that sent any byte is judged by the
+  other rules. A stream without such a rule ends a silent client
+  `detection_timeout`;
+- `after_ms` is at least `Stream::SILENT_CLIENT_AFTER_MS_MIN` and below
+  the stream's read deadline (`422` otherwise), default
+  `Stream::DEFAULT_SILENT_CLIENT_AFTER_MS`, so a slow TLS or PostgreSQL
+  client still has time to send its opening;
+- its rule is served by **exactly one primary backend and no backup**
+  (`422` for a second backend or a backup link). A rule with no link is
+  accepted, as any rule is, and its clients end `no_healthy_backend`;
+- it is refused beside a protocol whose clients may wait before sending
+  (`StreamMatcherKind::clients_may_wait`: `ssh` and `openvpn`), whose
+  clients it would take for silent ones (`422`);
+- it needs a source allowlist (`source_allow_cidrs`) or
+  `silent_client_acknowledged: true`, and the acknowledgement is refused
+  without the rule;
+- it carries a permanent orange "silent client" badge (with
+  "allowlisted" or "acknowledged"), every client it routes is counted on
+  `lorica_stream_silent_client_matched_total{stream_id}`, its rows carry
+  `detected_protocol` `silent_client`, and the MCP and automation stream
+  reads name it among the flags to read.
+
+A silent client holds its pending slot for `after_ms`; the pending caps
+bound how many may wait at once.
+
+### Upgrades and rollbacks
+
+A `detect` stream terminates no TLS, so `drains_on_upgrade` is false; in
+1.12.0 it drains on a hot upgrade like every TCP stream. A node rolled
+back to 1.11.x does not know the
+mode: the stream binds there and ends every connection
+`no_healthy_backend` ([hot upgrade](hot-upgrade.md), "From 1.12.0 back
+to 1.11.x", has what a 1.11.x edit does to it, and
+[cluster](cluster.md), "From 1.11.x to 1.12.0", what it does to
+replication).
 
 ---
 
@@ -1552,7 +1786,7 @@ every client outside it. `/0` is refused in both (to refuse everyone,
 disable the stream), as are blank entries and IPv4-mapped networks.
 
 **What counts as a source allowlist** (for the UDP listen-address rule
-and the `no_sni` acknowledgement): any non-empty `source_allow_cidrs`,
+and the `no_sni` and `silent_client` acknowledgements): any non-empty `source_allow_cidrs`,
 however wide. A GeoIP allowlist does not count (a country is not an
 address range, and an unknown country passes), nor does the PROXY trust
 list (it names who may speak for a client, not which clients may
@@ -1611,8 +1845,9 @@ that job, per node where the HTTP cap is per process.
 
 A TCP connection is **pending** from accept while it still has a
 pre-forwarding read to finish (a trusted peer's PROXY header, a
-ClientHello), and gives its pending slot back once a backend is being
-chosen. A plain TCP stream with neither reads nothing first and never
+ClientHello, or on a `detect` stream the bytes detection reads, a
+silent client's wait included), and gives its pending slot back once a
+backend is being chosen. A plain TCP stream with neither reads nothing first and never
 holds one. The stream holds at most `min(max_pending_connections,
 max_connections)` pending connections on a node, and one source at most
 that over `PENDING_SOURCE_SHARE_DIVISOR` (at least one), so filling the
@@ -1620,7 +1855,7 @@ pending slots takes that many sources. Pending connections count within
 `max_connections`, so the setting adds nothing to the fd budget; it
 bounds the read buffers that wait on slow clients. At the defaults, a
 stream's pending ClientHello buffers take about 4.3 MiB per node at
-most (`CLIENTHELLO_BUFFER` each).
+most (`CLIENTHELLO_BUFFER` each); a detection buffer is the same size.
 
 ### Rates
 
@@ -1697,11 +1932,13 @@ Each variant's doc comment says when it is used. The families, briefly:
   timeout fired, no backend could be connected (`connect_failed`) or none
   was a candidate (`no_healthy_backend`).
 - **Refused before any byte was forwarded**: `refused`, with the
-  `StreamRefusal` word: no matching TLS rule (`no_match`, the D7 rule
-  below), a cap, a rate, a source filter, a TLS handshake that failed.
+  `StreamRefusal` word: no matching rule (`no_match`, the D7 rule of
+  [Rules, and no default backend](#rules-and-no-default-backend), and on
+  a `detect` stream bytes no rule recognises), a cap, a rate, a source
+  filter, a TLS handshake that failed.
 - **Pre-forwarding reads that did not complete**: `clienthello_timeout`,
-  `proxy_header_invalid` (and `detection_timeout`, reserved for the
-  protocol detection of 1.12.0).
+  `proxy_header_invalid`, and `detection_timeout` (since 1.12.0, a
+  `detect` stream whose read deadline passed before its rules decided).
 - **UDP session bounds**: `request_bound_reached`,
   `response_bound_reached` (see [UDP streams](#udp-streams)).
 - **Closed by Lorica**: `backend_down` (with `close_on_backend_down`),
@@ -1728,7 +1965,11 @@ address actually connected, the connect attempts, bytes each way (and
 datagrams each way on UDP), the duration and the time to connect, the
 TLS mode, SNI and ALPN, whether a client certificate was verified (never
 its subject), the end reason and, for a refusal, the refusal word.
-`detected_protocol` stays empty until the protocol detection of 1.12.0.
+`detected_protocol` (since 1.12.0) is the kind word of the matcher that
+chose the rule on a `detect` stream (for example `ssh`, `no_sni` or
+`silent_client`),
+Lorica's own word rather than anything the client sent, and empty on
+every other stream and on a connection detection refused.
 
 - **Stored** in its own table of the access-log database, kept to
   `stream_access_log_retention` rows (`0` for no limit; default
@@ -1758,8 +1999,9 @@ are defined. They cover, per stream: listener up, active and pending
 connections or sessions, accepted, ended by end reason, refused by
 refusal word, datagrams dropped by reason, bytes and datagrams each way,
 connect attempts, retries, breaker denials and skipped candidates; the
-PROXY header, ClientHello and handshake outcomes, the `no_sni`, ECH and
-SNI-mismatch counts and the matches per rule, UDP ceiling hits,
+PROXY header, ClientHello and handshake outcomes, the `no_sni`, silent
+client (since 1.12.0), ECH and SNI-mismatch counts and the matches per
+rule (TLS and detected alike), UDP ceiling hits,
 unknown GeoIP lookups and transparent fallbacks; and per (stream, backend):
 active connections, connects, bytes, connect failures by kind, connect
 latency as a histogram, upstream TLS failures; per backend, DNS failures
@@ -1875,9 +2117,12 @@ and since when; the unbounded-responses and `no_sni` badges say
 "allowlisted" when the stream has a source allowlist, and the `no_sni`
 one "acknowledged" otherwise when `no_sni_acknowledged` is set). A
 `transparent_capability` failure's tooltip also says what to do: grant
-the capability with the hardening guide's drop-in and restart. There is
-no silent-client badge yet: protocol detection (Story 12.15) is not
-built yet.
+the capability with the hardening guide's drop-in and restart, and a
+`hairpin_untrusted` one to trust loopback for PROXY on the HTTPS
+listener in Settings or stop sending PROXY v2 to it. The silent-client
+badge (since 1.12.0) says "allowlisted" or "acknowledged" as the
+`no_sni` one does, and a `detect` stream's mode shows as "Detect" beside
+its protocol.
 
 **Live counters are this node's.** The page polls `GET
 /api/v1/streams/status`, whose counters are the answering node's own

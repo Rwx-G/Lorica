@@ -426,12 +426,15 @@ upgrading again starts with none.
 nullable `load_balancing_ext` column on `routes` and on `streams`, and
 86, `streams.transparent`, `INTEGER NOT NULL DEFAULT 0`. Story 12.14
 adds 87: `backends.health_check_port` and
-`backends.health_check_enabled_ext`, both nullable. 1.11.2 opens a
-database carrying them and runs as before: its runner applies nothing
-above its own last migration (84), and all three are additive, which
-`migrations_after_1_11_2_are_additive` holds every later migration to.
-Every statement 1.11.x runs on `routes`, `streams` and `backends` names
-its columns, so it never reads or writes any new one.
+`backends.health_check_enabled_ext`, both nullable. Story 12.15 adds
+88: five nullable columns on `streams`, `tls_mode_ext`,
+`match_rules_ext`, `no_sni_acknowledged_ext`,
+`clienthello_timeout_ms_ext` and `silent_client_acknowledged_ext`.
+1.11.2 opens a database carrying them and runs as before: its runner
+applies nothing above its own last migration (84), and all four are
+additive, which `migrations_after_1_11_2_are_additive` holds every later
+migration to. Every statement 1.11.x runs on `routes`, `streams` and
+`backends` names its columns, so it never reads or writes any new one.
 
 - **A `p2c` route or stream is served as `least_conn`, and the node
   starts.** 1.11.x reads `load_balancing` with a parser that takes an
@@ -510,6 +513,52 @@ its columns, so it never reads or writes any new one.
   hides the field, so the form cannot clear it either. The way out is
   an API update of the stream with `close_on_backend_down: false`,
   under 1.12.0 before the rollback or under 1.11.x after it.
+- **A `detect` stream binds and ends every connection
+  `no_healthy_backend`.** 1.11.x fails its whole stream list on a
+  `tls_mode` or a matcher kind it does not know, so 1.12.0 never writes
+  `detect` or a protocol matcher where 1.11.x reads. A `detect` stream
+  stores, in the columns 1.11.x reads, the values of a stream that reads
+  nothing (`tls_mode` `none`, no rule, no acknowledgement, no read
+  deadline), and its mode, rules, acknowledgements and deadline in the
+  columns of migration 88; a `passthrough`, `terminate` or `none` stream
+  is stored exactly as 1.11.2 stores it (`tls_to_columns` in
+  `lorica-config/src/store/streams.rs`). Its links still name its rules,
+  so under 1.11.x the stream lists, binds and forwards nothing: a plain
+  stream asks for the links that serve no rule, finds none, and ends
+  each connection `no_healthy_backend`. Nothing is misrouted.
+- **Under 1.11.x, a write to a `detect` stream either fails or unlinks
+  it.** An update that leaves its backend lists out, and any write to a
+  backend it links, is refused: its rule links on a stream 1.11.x reads
+  as `none` break the attachment rule (`RuleOnNonTlsStream`). An update
+  that sends a backend list replaces its links, and is accepted: 1.11.x
+  shows the stream with no backend (its rule links appear nowhere in
+  the 1.11.x API answer), and its dashboard sends that empty list on
+  every save, so **any dashboard save of the stream under 1.11.x unlinks
+  every backend from it**. Deleting it is accepted too. Back on 1.12.0
+  an unlinked stream is the `detect` stream again with its rules and no
+  link, whose matched connections end `no_healthy_backend` until its
+  rules are linked again; one relinked under 1.11.x with a non-empty
+  `backend_ids` comes back with links that name no rule, which 1.12.0
+  refuses on any write touching the stream (`LinkWithoutRule`) until an
+  update sends its links per rule again, and which a 1.12.0 follower
+  refuses in a replicated configuration.
+- **Back on 1.12.0, a mode set under 1.11.x wins.** 1.12.0 reads the
+  migration-88 columns only while `tls_mode` still holds `none`, so a
+  `detect` stream switched to `passthrough` or `terminate` under 1.11.x
+  stays what it was switched to. One edit cannot be told apart: a switch
+  to another mode and back to `none` leaves the row as 1.11.x found it,
+  and it reads back as the `detect` stream it was. A mode or a rule in
+  those columns that this release does not know (written by a newer
+  one) is read as the 1.11 columns say, with a warning, rather than
+  failing the stream list.
+- **The HTTPS hairpin stops under 1.11.x.** 1.11.x has no carve-out:
+  its connect-time check refuses a local destination on a reserved port
+  whatever the stream sends, so a hairpin backend is excluded from every
+  stream there, logged once, and a connection with no other candidate
+  ends `no_healthy_backend`; a 1.11.x write of a stream linking it is
+  refused (`409`, `stream_local_backend`). HTTPS clients of the shared
+  port are not served until the node runs 1.12.0 again, or its HTTPS
+  listener is moved back to that port with the stream disabled.
 - **The seccomp filter.** 1.11.x installs none. A hot downgrade still
   runs under the filter of the 1.12.0 process it replaces, since a
   filter is inherited and cannot be removed, until the next restart. A
@@ -530,8 +579,10 @@ its columns, so it never reads or writes any new one.
 In a fleet, rolling the control plane alone back to 1.11.x stops
 configuration replication until it runs 1.12.0 again: its blobs carry
 the canonical format 3, which every 1.12.0 follower refuses. The nodes
-keep serving. `docs/cluster.md`, "From 1.11.x to 1.12.0", has the
-reason and the upgrade order.
+keep serving. A fleet rolled back whole to 1.11.x stops replicating too
+while a `detect` stream links backends, since every 1.11.x follower
+refuses its rule links. `docs/cluster.md`, "From 1.11.x to 1.12.0", has
+the reasons, the way out and the upgrade order.
 
 ## Metrics to watch
 

@@ -839,6 +839,18 @@ gives up is creating streams from CI. What to know about the reads:
   trust list and its `allow_local_backend` flag are what a reviewer of
   a stream must see, and its two PEM fields are public CA certificates,
   as a route's `mtls.ca_cert_pem` is.
+- **Some fields widen what a stream admits; read them as flags.** A
+  `no_sni` rule admits clients naming no server and, since 1.12.0, a
+  `silent_client` rule clients that send nothing, each behind a source
+  allowlist or its acknowledgement (`no_sni_acknowledged`,
+  `silent_client_acknowledged`); `allow_local_backend` lets a stream
+  reach the node's own addresses, its HTTPS listener included on a TCP
+  stream sending PROXY `v2` (the [HTTPS hairpin](streams.md#the-https-hairpin));
+  `transparent` and `udp.unbounded_responses` are among the others. A
+  `tls_mode` of `detect` routes each client by the protocol its first
+  bytes open and refuses the bytes no rule recognises. A stream log
+  row's `detected_protocol` is the kind word of the matcher that chose
+  the rule, Lorica's own, not text the client sent.
 - **`streams:read` reveals node names.** The status read names the
   nodes that bind each stream without `cluster:read`, because a bind
   state per node means nothing without the node.

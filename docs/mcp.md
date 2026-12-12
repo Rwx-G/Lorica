@@ -296,12 +296,19 @@ read` prints it with each tool's scope, and `tools/list` answers it.
 registers `lorica_streams` (every stream with its listen endpoint,
 backends, settings and this node's bind state, the flags an operator
 must notice named as such: unbounded UDP responses, a rule serving
-clients without SNI, `allow_local_backend`, `drains_on_upgrade`) and
+clients without SNI, a `silent_client` rule serving clients that send
+nothing and its `silent_client_acknowledged`, `allow_local_backend`
+(the node's own HTTPS listener included, for a TCP stream sending PROXY
+`v2`), `transparent`, `drains_on_upgrade`; and what a `detect` mode
+means: each client routed by the protocol its first bytes open, the
+bytes no rule recognises refused) and
 `lorica_stream_status` (on a control plane the bind state on every
 active node that binds the stream, named, and this node's live
 counters), both paginated and
 capped like the other reads, filtered by group, protocol and name, and
-`lorica_stream_logs`, the stream log rows, which the plane answers only
+`lorica_stream_logs`, the stream log rows (since 1.12.0 with the
+protocol a `detect` stream recognised, `detected_protocol`, a word of
+Lorica's own rather than client text), which the plane answers only
 to a token that also holds `logs:read` (a token minted with `--tier
 read` holds both). Nothing about a stream is withheld, and `streams:read` reveals
 the names of the nodes that bind streams. No tier has a stream
