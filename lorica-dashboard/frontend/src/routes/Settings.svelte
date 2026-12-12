@@ -3,7 +3,9 @@
   import {
     api,
     type GlobalSettingsResponse,
+    type NotificationAcknowledgement,
     type NotificationConfigResponse,
+    type NotificationHistoryEvent,
     type UserPreferenceResponse,
     type SecurityHeaderPreset,
     type DnsProviderResponse,
@@ -107,13 +109,8 @@
   let preferences: UserPreferenceResponse[] = $state([]);
 
   // Notification history
-  interface NotifEvent {
-    alert_type: string;
-    summary: string;
-    timestamp: string;
-    details: Record<string, string>;
-  }
-  let notifHistory: NotifEvent[] = $state([]);
+  let notifHistory: NotificationHistoryEvent[] = $state([]);
+  let acknowledgement = $state<NotificationAcknowledgement | null>(null);
 
   // Theme, stored on the server as the `theme` preference.
   let theme = $state<Theme>(currentTheme());
@@ -193,6 +190,7 @@
       historyError = res.error.message;
     } else if (res.data) {
       notifHistory = res.data.events;
+      acknowledgement = res.data.acknowledgement;
       historyError = '';
     }
   }
@@ -460,6 +458,7 @@
     <div class="section-anchor" data-settings-section="history">
       <NotificationHistoryTab
         {notifHistory}
+        {acknowledgement}
         loadError={historyError}
         expanded={expandedSections.history}
         toggleSection={() => toggleSection('history')}

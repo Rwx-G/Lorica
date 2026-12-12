@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import {
@@ -203,7 +203,7 @@ beforeEach(() => {
   vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
   vi.spyOn(api, 'getStreamStatus').mockResolvedValue({ data: { streams: [] } });
   vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
-  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0 } });
+  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0, acknowledgement: null } });
   vi.spyOn(api, 'getLoadTestStatus').mockResolvedValue({ data: { active: false } as never });
   vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: blocklistStatus() });
   vi.spyOn(api, 'getStreamBudget').mockResolvedValue({ data: { nodes: [] } });
@@ -770,7 +770,11 @@ describe('Overview with the API state of 1.11.2', () => {
   it('links the problem alerts to the notification history', async () => {
     const problem = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
     vi.mocked(api.notificationHistory).mockResolvedValue({
-      data: { events: [{ alert_type: problem, summary: 's', timestamp: new Date().toISOString(), details: {} }], total: 1 },
+      data: {
+        events: [{ alert_type: problem, summary: 's', timestamp: new Date().toISOString(), details: {}, acknowledged: false }],
+        total: 1,
+        acknowledgement: null,
+      },
     });
     render(Overview);
 
@@ -809,6 +813,60 @@ describe('Overview with the API state of 1.11.2', () => {
     render(Overview);
 
     await waitFor(() => expect(cardDetail('Blocklist IPs')).toBe('refreshed 3 hours ago'));
+  });
+});
+
+describe('Overview acknowledgement of the problem alerts', () => {
+  const problem = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
+  const newest = new Date(Date.now() - 60_000).toISOString();
+  const older = new Date(Date.now() - 3_600_000).toISOString();
+  const history = (acknowledged: boolean) => ({
+    data: {
+      events: [newest, older].map((timestamp) => ({ alert_type: problem, summary: 's', timestamp, details: {}, acknowledged })),
+      total: 2,
+      acknowledgement: acknowledged ? { up_to: newest, acknowledged_by: 'user01', acknowledged_at: newest } : null,
+    },
+  });
+
+  it('offers no acknowledgement to a Viewer', async () => {
+    vi.mocked(api.notificationHistory).mockResolvedValue(history(false));
+    render(Overview);
+
+    await screen.findByText('2 problem alerts in the last 24 hours');
+    expect(screen.queryByRole('button', { name: 'Acknowledge' })).toBeNull();
+  });
+
+  it('acknowledges up to the newest alert after a confirmation naming the count, then drops the line', async () => {
+    signIn('operator');
+    vi.mocked(api.notificationHistory).mockResolvedValueOnce(history(false)).mockResolvedValue(history(true));
+    const acknowledge = vi.spyOn(api, 'acknowledgeProblemAlerts').mockResolvedValue({
+      data: { up_to: newest, acknowledged_by: 'user01', acknowledged_at: newest },
+    });
+    render(Overview);
+
+    await screen.findByText('2 problem alerts in the last 24 hours');
+    await fireEvent.click(screen.getByRole('button', { name: 'Acknowledge' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toContain('Acknowledge 2 problem alerts of this node');
+    expect(acknowledge).not.toHaveBeenCalled();
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Acknowledge' }));
+    expect(acknowledge).toHaveBeenCalledWith(newest);
+    await waitFor(() => expect(screen.queryByText('2 problem alerts in the last 24 hours')).toBeNull());
+    expect(screen.getByText('Nothing to report')).toBeInTheDocument();
+  });
+
+  it('sends nothing when the confirmation is cancelled', async () => {
+    signIn('operator');
+    vi.mocked(api.notificationHistory).mockResolvedValue(history(false));
+    const acknowledge = vi.spyOn(api, 'acknowledgeProblemAlerts');
+    render(Overview);
+
+    await screen.findByText('2 problem alerts in the last 24 hours');
+    await fireEvent.click(screen.getByRole('button', { name: 'Acknowledge' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(acknowledge).not.toHaveBeenCalled();
   });
 });
 

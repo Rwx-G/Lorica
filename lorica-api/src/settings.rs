@@ -2067,23 +2067,31 @@ pub async fn test_notification(
 /// previous implementation returned `events.len()` as the total
 /// and would have silently plateaued at 200 once the history
 /// table filled up.
+///
+/// `acknowledgement` is the mark of
+/// [`crate::notification_acknowledgement`], `null` before the first or
+/// without a log store, and each event says whether the mark covers it.
 pub async fn notification_history(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::notification_acknowledgement::history_entries;
+
     // Read from persistent log store (survives restarts).
-    // Off the tokio worker (audit M-7 / backlog #23) - both calls
+    // Off the tokio worker (audit M-7 / backlog #23) - the calls
     // hit the SQLite WAL via `Mutex<Connection>` and an unrelated
     // proxy-side write would otherwise stall the reactor.
     if let Some(ref log_store) = state.log_store {
-        let (events, total) = log_db_blocking(log_store, move |store| {
+        let (events, total, acknowledgement) = log_db_blocking(log_store, move |store| {
             let events = store.list_notification_history(200)?;
             let total = store.notification_history_count()?;
-            Ok((events, total))
+            let acknowledgement = store.notification_acknowledgement()?;
+            Ok((events, total, acknowledgement))
         })
         .await?;
         return Ok(json_data(serde_json::json!({
-            "events": events,
+            "events": history_entries(events, acknowledgement.as_ref()),
             "total": total,
+            "acknowledgement": acknowledgement,
         })));
     }
     // Fallback to in-memory history. The in-memory ring buffer
@@ -2094,9 +2102,11 @@ pub async fn notification_history(
     } else {
         vec![]
     };
+    let total = events.len();
     Ok(json_data(serde_json::json!({
-        "events": events,
-        "total": events.len(),
+        "events": history_entries(events, None),
+        "total": total,
+        "acknowledgement": null,
     })))
 }
 

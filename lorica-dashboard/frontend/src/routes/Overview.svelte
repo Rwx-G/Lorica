@@ -27,7 +27,7 @@
   } from '../lib/api';
   import { canReadFleet, canWriteRole, isSuperAdminRole } from '../lib/auth';
   import { clusterStatus, versionSkew, type DriftReport, type ReplicationStatus } from '../lib/cluster';
-  import { formatBytes } from '../lib/format';
+  import { formatBytes, formatDateTime } from '../lib/format';
   import {
     armedCaptures,
     backendHealth,
@@ -49,9 +49,12 @@
     streamSlaHour,
     summedStreamRates,
     TOKEN_EXPIRY_NOTICE_DAYS,
+    type AlertAcknowledgement,
     type AlertHistoryEntry,
     type StreamRateTotals,
   } from '../lib/overview';
+  import { showToast } from '../lib/toast';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { bindSummary, type CounterSample } from '../lib/streams';
   import { usageTone } from '../lib/usage-tiers';
   import { settingsSectionHref } from '../lib/settings-sections';
@@ -457,6 +460,27 @@
     }
   }
 
+  /** The problem alerts the confirmation on screen would acknowledge, or none. */
+  let acknowledging = $state<AlertAcknowledgement | null>(null);
+
+  /**
+   * Acknowledge, for every operator of this node, the problem alerts the
+   * line counted: up to the newest one it showed, so an alert raised
+   * since the last refresh stays counted. The history is read again
+   * rather than patched here: which alerts the mark covers is the
+   * server's answer.
+   */
+  async function acknowledgeProblemAlerts(covered: AlertAcknowledgement) {
+    acknowledging = null;
+    const res = await api.acknowledgeProblemAlerts(covered.upTo);
+    if (res.error) {
+      showToast(res.error.message, 'error');
+      return;
+    }
+    showToast(`${plural(covered.count, 'problem alert')} acknowledged`, 'success');
+    await fetchAll();
+  }
+
   onMount(() => {
     void fetchAll();
     return visibleInterval(() => void fetchAll(), REFRESH_MS);
@@ -523,11 +547,29 @@
           {#each attention as line (line.kind)}
             <li>
               <a class="attention-line {line.level}" href={line.href} title={line.detail ?? ''}>{line.text}</a>
+              <!-- `canWriteRole`, not `canWrite`: the alerts are this node's,
+                   and authorize.rs admits the acknowledgement on a follower. -->
+              {#if line.acknowledge && $canWriteRole}
+                {@const covered = line.acknowledge}
+                <button class="btn btn-secondary btn-sm" onclick={() => (acknowledging = covered)}>Acknowledge</button>
+              {/if}
             </li>
           {/each}
         </ul>
       {/if}
     </section>
+
+    {#if acknowledging}
+      {@const covered = acknowledging}
+      <ConfirmDialog
+        title="Acknowledge Problem Alerts"
+        message={`Acknowledge ${plural(covered.count, 'problem alert')} of this node, the newest raised ${formatDateTime(covered.upTo)}, for every operator? The line clears until a new problem alert is raised; the notification history keeps them, marked acknowledged.`}
+        confirmLabel="Acknowledge"
+        confirmStyle="primary"
+        onconfirm={() => void acknowledgeProblemAlerts(covered)}
+        oncancel={() => (acknowledging = null)}
+      />
+    {/if}
 
     <!-- GETTING STARTED GUIDE -->
     {#if guideVisible}
@@ -917,7 +959,14 @@
     gap: var(--space-1);
   }
 
+  .attention li {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
   .attention-line {
+    flex: 1;
     display: block;
     padding: var(--space-1) var(--space-3);
     border-left: 3px solid;

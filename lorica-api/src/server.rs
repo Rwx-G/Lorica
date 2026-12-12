@@ -1482,6 +1482,14 @@ pub fn build_router(
             get(crate::settings::notification_history),
         )
         .route(
+            "/api/v1/notifications/history/acknowledge",
+            post(crate::notification_acknowledgement::acknowledge_notification_history).layer(rl(
+                "destructive_cud",
+                RL_DESTRUCTIVE_CUD,
+                RL_WINDOW_S,
+            )),
+        )
+        .route(
             "/api/v1/notifications/deliveries",
             get(crate::notification_deliveries::list_notification_deliveries),
         )

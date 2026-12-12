@@ -366,7 +366,7 @@ const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
     deliveries: deliveries([failingChannel, channelDeliveries({ id: 'n2', last_success_at: iso(-60_000) })]),
   },
   tokens_expiring: { tokens: [token(DAY_MS)] },
-  problem_alerts: { alerts: [{ alert_type: problemType, timestamp: iso(-HOUR_MS) }] },
+  problem_alerts: { alerts: [{ alert_type: problemType, timestamp: iso(-HOUR_MS), acknowledged: false }] },
   stream_budget_over: { streamBudget: { nodes: [{ node_name: null, over_ceiling: true } as NodeStreamBudget] } },
   probes_not_running: { probes: [probe({ running: false })] },
   geo_database_stale: {
@@ -432,8 +432,9 @@ describe('needsAttention', () => {
       certificates: [certificate(90 * DAY_MS)],
       cluster: cluster({ role: 'follower', connection_state: 'connected' }),
       alerts: [
-        { alert_type: problemType, timestamp: iso(-(PROBLEM_ALERT_WINDOW_HOURS + 1) * HOUR_MS) },
-        { alert_type: infoType, timestamp: iso(-HOUR_MS) },
+        { alert_type: problemType, timestamp: iso(-(PROBLEM_ALERT_WINDOW_HOURS + 1) * HOUR_MS), acknowledged: false },
+        { alert_type: problemType, timestamp: iso(-HOUR_MS), acknowledged: true },
+        { alert_type: infoType, timestamp: iso(-HOUR_MS), acknowledged: false },
       ],
       captures: [capture(true, -HOUR_MS), capture(false, HOUR_MS)],
       tokens: [token((TOKEN_EXPIRY_NOTICE_DAYS + 1) * DAY_MS), token(DAY_MS, iso(-HOUR_MS)), token(-HOUR_MS)],
@@ -624,5 +625,36 @@ describe('figures', () => {
     expect(summedStreamRates(first, second)).toEqual({ acceptedPerS: 2, bytesPerS: 200 });
     const restarted = streamSamples([streamStatus({ counters: counters(3, 10) })], NOW + 20_000);
     expect(summedStreamRates(second, restarted)).toEqual({ acceptedPerS: null, bytesPerS: null });
+  });
+});
+
+describe('the acknowledgement of the problem alerts', () => {
+  const problem = (offsetMs: number, acknowledged = false) => ({ alert_type: problemType, timestamp: iso(offsetMs), acknowledged });
+  const problemLine = (alerts: AttentionInputs['alerts']) =>
+    needsAttention({ now: NOW, alerts }).find((line) => line.kind === 'problem_alerts');
+
+  it('counts only the problem alerts the acknowledgement does not cover', () => {
+    const line = problemLine([problem(-HOUR_MS), problem(-2 * HOUR_MS, true), problem(-3 * HOUR_MS, true)]);
+    expect(line?.text).toBe(`1 problem alert in the last ${PROBLEM_ALERT_WINDOW_HOURS} hours`);
+    expect(line?.acknowledge).toEqual({ upTo: iso(-HOUR_MS), count: 1 });
+  });
+
+  it('drops the line once every problem alert is acknowledged, and a new one brings it back', () => {
+    const acknowledged = [problem(-2 * HOUR_MS, true), problem(-3 * HOUR_MS, true)];
+    expect(problemLine(acknowledged)).toBeUndefined();
+    const raisedSince = problemLine([problem(-60_000), ...acknowledged]);
+    expect(raisedSince?.acknowledge).toEqual({ upTo: iso(-60_000), count: 1 });
+  });
+
+  it('acknowledges up to the newest problem alert the line counted, whatever the order read', () => {
+    const line = problemLine([problem(-3 * HOUR_MS), problem(-HOUR_MS), problem(-2 * HOUR_MS)]);
+    expect(line?.acknowledge).toEqual({ upTo: iso(-HOUR_MS), count: 3 });
+  });
+
+  it('offers it on the event line alone: a state line clears when its cause is fixed', () => {
+    for (const kind of Object.keys(ATTENTION_KINDS) as AttentionKind[]) {
+      const [line] = needsAttention({ now: NOW, ...RAISES[kind] });
+      expect(line.acknowledge !== undefined, kind).toBe(kind === 'problem_alerts');
+    }
   });
 });

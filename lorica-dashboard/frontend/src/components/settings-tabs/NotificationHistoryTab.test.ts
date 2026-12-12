@@ -3,12 +3,13 @@ import { describe, it, expect, vi } from 'vitest';
 
 import NotificationHistoryTab from './NotificationHistoryTab.svelte';
 
-function event(alertType: string) {
+function event(alertType: string, acknowledged = false) {
   return {
     alert_type: alertType,
     summary: `${alertType} summary`,
     timestamp: '2026-10-21T00:00:00Z',
     details: {},
+    acknowledged,
   };
 }
 
@@ -39,5 +40,24 @@ describe('NotificationHistoryTab', () => {
     expect(screen.getByText('Cluster configuration refused')).toHaveClass('badge-red');
     expect(screen.getByText('Cluster drift')).toHaveClass('badge-orange');
     expect(screen.getByText('future_alert')).toHaveClass('badge-blue');
+  });
+
+  it('keeps an acknowledged alert in the list, muted and marked, and says who acknowledged', () => {
+    render(NotificationHistoryTab, {
+      props: {
+        notifHistory: [event('stream_bind_failed'), event('backend_down', true)],
+        acknowledgement: { up_to: '2026-10-21T00:00:00Z', acknowledged_by: 'user01', acknowledged_at: '2026-10-21T00:05:00Z' },
+        expanded: true,
+        toggleSection: vi.fn(),
+      },
+    });
+
+    const rows = screen.getAllByRole('row').slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).not.toHaveClass('acknowledged');
+    expect(rows[0].textContent).not.toContain('acknowledged');
+    expect(rows[1]).toHaveClass('acknowledged');
+    expect(rows[1].textContent).toContain('acknowledged');
+    expect(screen.getByText(/Problem alerts acknowledged up to .*, by user01/)).toBeInTheDocument();
   });
 });

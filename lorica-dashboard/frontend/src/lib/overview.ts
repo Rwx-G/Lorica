@@ -92,12 +92,26 @@ export interface AttentionLine {
   href: string;
   /** The specifics behind a line that sums several, for its tooltip. */
   detail?: string;
+  /**
+   * What acknowledging the line covers, on a line about events rather
+   * than a state: a state line resolves when its cause is fixed, an
+   * event line only when someone says it was seen.
+   */
+  acknowledge?: AlertAcknowledgement;
+}
+
+/** The problem alerts one acknowledgement covers. */
+export interface AlertAcknowledgement {
+  /** The newest one's `timestamp`, as the history answered it: the mark sent to the server. */
+  upTo: string;
+  count: number;
 }
 
 /** One entry of `GET /notifications/history`, the fields read here. */
 export interface AlertHistoryEntry {
   alert_type: string;
   timestamp: string;
+  acknowledged: boolean;
 }
 
 /**
@@ -455,6 +469,20 @@ const PROBLEM_TYPES: ReadonlySet<string> = new Set(
   ALERT_TYPES.filter((definition) => definition.tone === 'problem').map((definition) => definition.value),
 );
 
+/**
+ * The problem alerts of the window nobody acknowledged yet. Which alerts
+ * the acknowledgement covers is the server's answer (`acknowledged`),
+ * not a comparison made again here against its mark.
+ */
+export function unacknowledgedProblemAlerts(alerts: readonly AlertHistoryEntry[], now: number): AlertHistoryEntry[] {
+  return alerts.filter(
+    (alert) =>
+      PROBLEM_TYPES.has(alert.alert_type) &&
+      !alert.acknowledged &&
+      now - Date.parse(alert.timestamp) <= PROBLEM_ALERT_WINDOW_HOURS * HOUR_MS,
+  );
+}
+
 function alertLabelOf(type: string): string {
   return ALERT_TYPES.find((definition) => definition.value === type)?.label ?? type;
 }
@@ -710,17 +738,19 @@ function operationLines(inputs: AttentionInputs): Draft[] {
       detail: expiring.map((token) => token.name).join(', '),
     });
   }
-  const problems = (inputs.alerts ?? []).filter(
-    (alert) => PROBLEM_TYPES.has(alert.alert_type) && now - Date.parse(alert.timestamp) <= PROBLEM_ALERT_WINDOW_HOURS * HOUR_MS,
-  );
+  const problems = unacknowledgedProblemAlerts(inputs.alerts ?? [], now);
   if (problems.length > 0) {
     const byType = new Map<string, number>();
     for (const alert of problems) byType.set(alert.alert_type, (byType.get(alert.alert_type) ?? 0) + 1);
+    const newest = problems.reduce((latest, alert) =>
+      Date.parse(alert.timestamp) > Date.parse(latest.timestamp) ? alert : latest,
+    );
     drafts.push({
       kind: 'problem_alerts',
       text: `${plural(problems.length, 'problem alert')} in the last ${PROBLEM_ALERT_WINDOW_HOURS} hours`,
       href: settingsSectionHref('history'),
       detail: [...byType].map(([type, count]) => `${alertLabelOf(type)}: ${count}`).join('\n'),
+      acknowledge: { upTo: newest.timestamp, count: problems.length },
     });
   }
   const overCeiling = (inputs.streamBudget?.nodes ?? []).filter((node) => node.over_ceiling);

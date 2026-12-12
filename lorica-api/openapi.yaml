@@ -6068,23 +6068,96 @@ paths:
   /api/v1/notifications/history:
     get:
       tags: [Notifications]
-      summary: Recent notification dispatch attempts (in-memory ring buffer)
+      summary: This node's recent alerts and the acknowledgement of its problem alerts
+      description: >
+        The newest 200 alerts this node dispatched, newest first, read from
+        the log store, or from the in-memory ring when no log store is
+        open. `total` counts every stored alert. `acknowledgement` is the
+        mark set by `POST /notifications/history/acknowledge`, `null`
+        before the first or without a log store, and each event says
+        whether it covers it: only a problem alert raised at or before
+        the mark is acknowledged. Viewer.
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: Recent events + total count
+          description: Recent events, the total count and the acknowledgement
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  events:
-                    type: array
-                    items:
-                      type: object
-                  total:
-                    type: integer
+                  data:
+                    type: object
+                    required: [events, total, acknowledgement]
+                    properties:
+                      events:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NotificationHistoryEvent"
+                      total:
+                        type: integer
+                      acknowledgement:
+                        allOf:
+                          - $ref: "#/components/schemas/NotificationAcknowledgement"
+                        nullable: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/notifications/history/acknowledge:
+    post:
+      tags: [Notifications]
+      summary: Acknowledge this node's problem alerts up to the newest one seen (Operator+)
+      description: >
+        Marks every problem alert of this node's notification history
+        raised at or before `up_to` as acknowledged, for every operator of
+        the node: the Overview stops counting them, the history keeps them
+        and flags them, and a problem alert raised later counts again. The
+        mark only moves forward: an `up_to` at or before the stored one
+        changes nothing and answers the acknowledgement in force. A call
+        that moves it writes the `notification.acknowledge` audit row.
+        The mark is the node's own, like its history: it is not
+        replicated, and a follower accepts it outside break-glass.
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AcknowledgeNotificationsRequest"
+      responses:
+        "200":
+          description: The acknowledgement in force after the call
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/NotificationAcknowledgement"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: >-
+            `up_to` is later than this node's clock, or the body carries a
+            field other than `up_to`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: No log store is open on this node, so there is nowhere to keep the mark
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/notifications/deliveries:
     get:
@@ -7510,6 +7583,54 @@ components:
         failures_in_window:
           type: integer
           description: Failed sends within the response's `window_seconds`.
+    NotificationHistoryEvent:
+      type: object
+      description: One alert this node dispatched.
+      required: [alert_type, summary, details, timestamp, acknowledged]
+      properties:
+        alert_type:
+          type: string
+        summary:
+          type: string
+        details:
+          type: object
+          additionalProperties:
+            type: string
+        timestamp:
+          type: string
+          format: date-time
+        acknowledged:
+          type: boolean
+          description: >
+            A problem alert raised at or before the acknowledgement's
+            `up_to`. Always false for the other tones.
+    NotificationAcknowledgement:
+      type: object
+      description: >
+        The acknowledgement of a node's problem alerts: every problem alert
+        raised at or before `up_to` has been seen.
+      required: [up_to, acknowledged_by, acknowledged_at]
+      properties:
+        up_to:
+          type: string
+          format: date-time
+        acknowledged_by:
+          type: string
+          description: The username that last moved the mark.
+        acknowledged_at:
+          type: string
+          format: date-time
+    AcknowledgeNotificationsRequest:
+      type: object
+      additionalProperties: false
+      required: [up_to]
+      properties:
+        up_to:
+          type: string
+          format: date-time
+          description: >
+            The timestamp of the newest problem alert the operator saw, as
+            the history answered it.
     SecurityWindowCounts:
       type: object
       description: What was counted over one window.

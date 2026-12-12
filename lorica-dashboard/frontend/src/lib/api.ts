@@ -1749,6 +1749,34 @@ export interface NotificationDeliveries {
   channels: ChannelDeliveries[];
 }
 
+/**
+ * The acknowledgement of this node's problem alerts, shared by every
+ * operator: each problem alert raised at or before `up_to` has been seen.
+ */
+export interface NotificationAcknowledgement {
+  up_to: string;
+  acknowledged_by: string;
+  acknowledged_at: string;
+}
+
+/** One alert of `GET /notifications/history`. */
+export interface NotificationHistoryEvent {
+  alert_type: string;
+  summary: string;
+  timestamp: string;
+  details: Record<string, string>;
+  /** A problem alert the acknowledgement covers; always false for the other tones. */
+  acknowledged: boolean;
+}
+
+/** `GET /notifications/history`: this node's newest alerts, newest first. */
+export interface NotificationHistory {
+  events: NotificationHistoryEvent[];
+  total: number;
+  /** `null` before the first acknowledgement, or without a log store. */
+  acknowledgement: NotificationAcknowledgement | null;
+}
+
 // ---- DNS Providers ----
 
 export interface DnsProviderResponse {
@@ -2478,7 +2506,11 @@ export const api = {
     request<{ message: string; channel: string }>('POST', `/notifications/${id}/test`),
 
   notificationHistory: () =>
-    request<{ events: { alert_type: string; summary: string; timestamp: string; details: Record<string, string> }[]; total: number }>('GET', '/notifications/history'),
+    request<NotificationHistory>('GET', '/notifications/history'),
+
+  /** Operator and above; `upTo` is the newest problem alert's `timestamp`, as the history answered it. */
+  acknowledgeProblemAlerts: (upTo: string) =>
+    request<NotificationAcknowledgement>('POST', '/notifications/history/acknowledge', { up_to: upTo }),
 
   notificationDeliveries: () =>
     request<NotificationDeliveries>('GET', '/notifications/deliveries'),

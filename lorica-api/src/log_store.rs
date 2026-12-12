@@ -571,6 +571,21 @@ impl LogStore {
         )
         .map_err(|e| format!("failed to initialize notification history schema: {e}"))?;
 
+        // The acknowledgement of the history's problem alerts (1.12.0),
+        // one row at most. A table of its own, created whole, so a file
+        // an older release wrote gains it on this open, and an older
+        // release opening a file that holds it leaves it alone: none of
+        // its statements names it.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS notification_acknowledgement (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                up_to TEXT NOT NULL,
+                acknowledged_by TEXT NOT NULL,
+                acknowledged_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("failed to initialize notification acknowledgement schema: {e}"))?;
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1896,6 +1911,111 @@ impl LogStore {
         .map_err(|e| format!("failed to enforce notification retention: {e}"))?;
         Ok(to_delete as u64)
     }
+
+    /// The acknowledgement of this node's problem alerts, `None` until
+    /// an operator first acknowledges them.
+    pub fn notification_acknowledgement(
+        &self,
+    ) -> Result<Option<NotificationAcknowledgement>, String> {
+        let conn = self.conn.lock();
+        read_notification_acknowledgement(&conn)
+    }
+
+    /// Acknowledge every problem alert raised up to `up_to`, as `by` at
+    /// `at`, and answer the acknowledgement in force with whether this
+    /// call moved it.
+    ///
+    /// The mark only moves forward: an `up_to` at or before the stored
+    /// one changes nothing, so a second click, or an operator whose page
+    /// was older than a colleague's, never brings back alerts somebody
+    /// already acknowledged. The comparison is in the statement itself,
+    /// on the stored text: [`acknowledgement_time`] writes one fixed-width
+    /// UTC form, whose text order is time order, so another process
+    /// writing the same file between a read and a write could not move
+    /// it back either.
+    pub fn acknowledge_notifications(
+        &self,
+        up_to: chrono::DateTime<chrono::Utc>,
+        by: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(NotificationAcknowledgement, bool), String> {
+        let conn = self.conn.lock();
+        let moved = conn
+            .execute(
+                "INSERT INTO notification_acknowledgement (id, up_to, acknowledged_by, acknowledged_at)
+                 VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                    up_to = excluded.up_to,
+                    acknowledged_by = excluded.acknowledged_by,
+                    acknowledged_at = excluded.acknowledged_at
+                 WHERE excluded.up_to > notification_acknowledgement.up_to",
+                params![
+                    acknowledgement_time(up_to),
+                    by,
+                    acknowledgement_time(at)
+                ],
+            )
+            .map_err(|e| format!("failed to store the notification acknowledgement: {e}"))?
+            > 0;
+        let stored = read_notification_acknowledgement(&conn)?
+            .ok_or("the notification acknowledgement just written is not there")?;
+        Ok((stored, moved))
+    }
+}
+
+/// An operator's acknowledgement of a node's problem alerts: every
+/// problem alert of the notification history raised at or before
+/// `up_to` has been seen. One per node, beside the history it
+/// qualifies, shared by every operator of that node.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NotificationAcknowledgement {
+    /// The newest problem alert the acknowledgement covers.
+    pub up_to: chrono::DateTime<chrono::Utc>,
+    /// Who moved it last.
+    pub acknowledged_by: String,
+    /// When they did.
+    pub acknowledged_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The stored form of an acknowledgement time: UTC, nanoseconds always
+/// written, so two stored values compare as text the way they compare
+/// as times.
+fn acknowledgement_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+fn read_notification_acknowledgement(
+    conn: &Connection,
+) -> Result<Option<NotificationAcknowledgement>, String> {
+    use rusqlite::OptionalExtension;
+    let row = conn
+        .query_row(
+            "SELECT up_to, acknowledged_by, acknowledged_at
+             FROM notification_acknowledgement WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("failed to read the notification acknowledgement: {e}"))?;
+    let Some((up_to, acknowledged_by, acknowledged_at)) = row else {
+        return Ok(None);
+    };
+    let time = |stored: &str| {
+        chrono::DateTime::parse_from_rfc3339(stored)
+            .map(|at| at.with_timezone(&chrono::Utc))
+            .map_err(|e| format!("stored notification acknowledgement time {stored:?}: {e}"))
+    };
+    Ok(Some(NotificationAcknowledgement {
+        up_to: time(&up_to)?,
+        acknowledged_by,
+        acknowledged_at: time(&acknowledged_at)?,
+    }))
 }
 
 /// Audit-log storage (Story 8.9). See [`crate::audit`] for the chain
@@ -3663,6 +3783,70 @@ mod notification_history_tests {
     fn notification_history_count_on_empty_table() {
         let (store, _dir) = tmp_store();
         assert_eq!(store.notification_history_count().expect("count"), 0);
+    }
+
+    fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .expect("test setup: a fixture time")
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn the_acknowledgement_moves_forward_and_never_back() {
+        let (store, _dir) = tmp_store();
+        assert_eq!(store.notification_acknowledgement().expect("read"), None);
+
+        // Nanoseconds survive the round trip: an alert's own timestamp
+        // is what a client sends, and a mark rounded below it would
+        // leave that alert unacknowledged.
+        let first = at("2026-12-12T10:00:00.123456789+00:00");
+        let (ack, moved) = store
+            .acknowledge_notifications(first, "user01", at("2026-12-12T10:05:00Z"))
+            .expect("first acknowledgement");
+        assert!(moved);
+        assert_eq!(ack.up_to, first);
+        assert_eq!(ack.acknowledged_by, "user01");
+        assert_eq!(
+            store.notification_acknowledgement().expect("read"),
+            Some(ack.clone())
+        );
+
+        for (earlier_or_same, who) in [(first, "user02"), (at("2026-12-12T09:00:00Z"), "user03")] {
+            let (kept, moved) = store
+                .acknowledge_notifications(earlier_or_same, who, at("2026-12-12T10:06:00Z"))
+                .expect("a mark at or before the stored one");
+            assert!(!moved, "{earlier_or_same}");
+            assert_eq!(kept, ack, "the stored mark and its author stay");
+        }
+
+        // A nanosecond later than the stored mark is later.
+        let later = first + chrono::TimeDelta::nanoseconds(1);
+        let (moved_ack, moved) = store
+            .acknowledge_notifications(later, "user02", at("2026-12-12T10:07:00Z"))
+            .expect("a later mark");
+        assert!(moved);
+        assert_eq!(moved_ack.up_to, later);
+        assert_eq!(moved_ack.acknowledged_by, "user02");
+    }
+
+    #[test]
+    fn the_acknowledgement_outlives_a_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let up_to = at("2026-12-12T10:00:00Z");
+        {
+            let store = LogStore::open(dir.path()).expect("open store");
+            store
+                .acknowledge_notifications(up_to, "user01", at("2026-12-12T10:01:00Z"))
+                .expect("acknowledge");
+        }
+        let reopened = LogStore::open(dir.path()).expect("reopen");
+        assert_eq!(
+            reopened
+                .notification_acknowledgement()
+                .expect("read")
+                .map(|ack| ack.up_to),
+            Some(up_to)
+        );
     }
 }
 
