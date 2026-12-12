@@ -253,23 +253,39 @@ impl Conn {
     /// The address a transparent stream connects from (Story 12.13): the
     /// record's client, the PROXY-carried one when a trusted peer sent
     /// it. `None` on any other stream; `None` too, counted
-    /// `transparent_fallback`, when the header carried no client, the
-    /// connection then leaving from the node's own address rather than
-    /// being refused.
+    /// `transparent_fallback`, when the header carried no client or the
+    /// client is no [`connect_source`], the connection then leaving from
+    /// the node's own address rather than being refused.
     fn transparent_from(&self, snapshot: &Stream, stats: &StreamStats) -> Option<IpAddr> {
         if !snapshot.transparent {
             return None;
         }
-        if self.header_carried_no_client {
+        let source = (!self.header_carried_no_client)
+            .then(|| connect_source(self.record.client.ip()))
+            .flatten();
+        if source.is_none() {
             stats.transparent_fallback();
-            return None;
         }
-        Some(self.record.client.ip())
+        source
     }
 
     fn tls_record(&mut self) -> Option<&mut TlsRecord> {
         self.record.tls.as_mut()
     }
+}
+
+/// `client` as the source of a transparent connection, an IPv4-mapped
+/// IPv6 address unmapped, or `None` when no connection can leave from it:
+/// unspecified, loopback, multicast or the IPv4 broadcast address. A
+/// trusted PROXY peer chooses the address, so it is checked here rather
+/// than left to the kernel's refusal, which would end the connection.
+fn connect_source(client: IpAddr) -> Option<IpAddr> {
+    let client = client.to_canonical();
+    let unusable = client.is_unspecified()
+        || client.is_loopback()
+        || client.is_multicast()
+        || matches!(client, IpAddr::V4(v4) if v4.is_broadcast());
+    (!unusable).then_some(client)
 }
 
 /// A complete ClientHello, carrying what phase 2 decided with it.
@@ -1000,4 +1016,43 @@ fn handshake_refused(
     stats.refused(refusal);
     debug!(stream_id = %snapshot.id, outcome = outcome.as_str(), "TLS handshake refused");
     StreamEndReason::Refused(refusal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("an address")
+    }
+
+    #[test]
+    fn a_client_no_connection_can_leave_from_takes_the_node_address() {
+        for (class, client) in [
+            ("IPv4 unspecified", "0.0.0.0"),
+            ("IPv6 unspecified", "::"),
+            ("IPv4 loopback", "127.0.0.2"),
+            ("IPv6 loopback", "::1"),
+            ("IPv4 multicast", "224.0.0.1"),
+            ("IPv6 multicast", "ff02::1"),
+            ("IPv4 broadcast", "255.255.255.255"),
+            ("IPv4-mapped unspecified", "::ffff:0.0.0.0"),
+            ("IPv4-mapped loopback", "::ffff:127.0.0.1"),
+            ("IPv4-mapped multicast", "::ffff:239.1.2.3"),
+            ("IPv4-mapped broadcast", "::ffff:255.255.255.255"),
+        ] {
+            assert_eq!(connect_source(ip(client)), None, "{class}: {client}");
+        }
+    }
+
+    #[test]
+    fn a_unicast_client_is_the_source_an_ipv4_mapped_one_unmapped() {
+        for (client, source) in [
+            ("192.0.2.10", "192.0.2.10"),
+            ("2001:db8::10", "2001:db8::10"),
+            ("::ffff:198.51.100.7", "198.51.100.7"),
+        ] {
+            assert_eq!(connect_source(ip(client)), Some(ip(source)), "{client}");
+        }
+    }
 }

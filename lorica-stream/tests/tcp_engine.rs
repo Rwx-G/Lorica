@@ -1043,11 +1043,43 @@ async fn send_and_close(mut client: TcpStream, bytes: &[u8]) {
     read_to_end(&mut client).await;
 }
 
+/// Whether `/proc/net/tcp` holds a socket between `client` (any port)
+/// and `backend`, in any state. The backend's answer to a TEST-NET
+/// address has no route back here, so the connection never completes:
+/// the engine's `SYN_SENT` socket, or the backend's `SYN_RECV` one, is
+/// what shows the attempt left from `client`.
+fn a_socket_between(client: Ipv4Addr, backend: SocketAddr) -> bool {
+    // The kernel prints an address as the `u32` its network-order bytes
+    // make in memory, and a port in host order.
+    let hex = |ip: Ipv4Addr| format!("{:08X}", u32::from_ne_bytes(ip.octets()));
+    let IpAddr::V4(backend_ip) = backend.ip() else {
+        panic!("an IPv4 backend: {backend}");
+    };
+    let client = format!("{}:", hex(client));
+    let backend = format!("{}:{:04X}", hex(backend_ip), backend.port());
+    std::fs::read_to_string("/proc/net/tcp")
+        .expect("/proc/net/tcp")
+        .lines()
+        .skip(1)
+        .any(|line| {
+            let ends: Vec<&str> = line.split_whitespace().skip(1).take(2).collect();
+            match ends.as_slice() {
+                [a, b] => {
+                    (a.starts_with(&client) && *b == backend)
+                        || (b.starts_with(&client) && *a == backend)
+                }
+                _ => false,
+            }
+        })
+}
+
 /// A transparent stream behind a trusted PROXY peer (`127.0.0.1`) and
-/// direct clients alike. Whether the backend sees the client depends on
-/// the test process holding `CAP_NET_RAW` (a root container does, a CI
-/// runner user does not): both outcomes are asserted, and the fallback
-/// of a header that carries no client is the same either way.
+/// direct clients alike. A header without a client, a carried loopback
+/// client and a direct loopback client all leave from the node's address,
+/// counted. A carried TEST-NET client, an address the node does not own,
+/// is bound only with `IP_TRANSPARENT`: whether it is depends on the test
+/// process holding `CAP_NET_RAW` (a root container does, a CI runner user
+/// does not), and both outcomes are asserted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() {
     let capable = lorica_worker::stream_sockets::probe_transparent_capability().is_ok();
@@ -1056,14 +1088,22 @@ async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() 
     let mut s = accepting(&["127.0.0.1"], StreamProxyProtocol::Off);
     s.transparent = true;
     h.set(s, vec![(backend("b1", addr), false)]);
-    let ip = |n: u8| IpAddr::V4(Ipv4Addr::new(127, 0, 0, n));
+    let node = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-    // A header that carries no client: the node's own address, counted,
-    // never refused.
+    // No client, a carried loopback client, a direct loopback client:
+    // the node's own address each time, counted, never refused.
     send_and_close(h.connect().await, b"PROXY UNKNOWN\r\nping").await;
-    let peer = tokio::time::timeout(WAIT, seen.recv()).await.unwrap();
-    assert_eq!(peer.map(|p| p.ip()), Some(ip(1)));
-    assert_eq!(h.stats().transparent_fallback, 1);
+    send_and_close(
+        h.connect().await,
+        b"PROXY TCP4 127.0.0.2 127.0.0.1 51000 5432\r\nping",
+    )
+    .await;
+    send_and_close(h.connect_from(3).await, b"ping").await;
+    for _ in 0..3 {
+        let peer = tokio::time::timeout(WAIT, seen.recv()).await.unwrap();
+        assert_eq!(peer.map(|p| p.ip()), Some(node));
+    }
+    assert_eq!(h.stats().transparent_fallback, 3);
     assert_eq!(
         h.stats()
             .proxy_header
@@ -1071,32 +1111,33 @@ async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() 
         Some(&1)
     );
 
-    // The client a trusted peer's header carries, then a direct client.
-    send_and_close(
-        h.connect().await,
-        b"PROXY TCP4 127.0.0.2 127.0.0.1 51000 5432\r\nping",
-    )
-    .await;
-    send_and_close(h.connect_from(3).await, b"ping").await;
+    // A carried client the node does not own.
+    let foreign = Ipv4Addr::new(192, 0, 2, 10);
+    let mut client = h.connect().await;
+    client
+        .write_all(b"PROXY TCP4 192.0.2.10 127.0.0.1 51000 5432\r\nping")
+        .await
+        .unwrap();
     if capable {
-        for client in [ip(2), ip(3)] {
-            let peer = tokio::time::timeout(WAIT, seen.recv()).await.unwrap();
-            assert_eq!(peer.map(|p| p.ip()), Some(client));
-        }
+        wait_until("an attempt from the carried client", || {
+            a_socket_between(foreign, addr)
+        })
+        .await;
         assert_eq!(h.stats().source_bind_failed, 0);
     } else {
-        wait_until("both connections ended connect_failed", || {
-            ended(&h.stats(), StreamEndKind::ConnectFailed) == 2
+        wait_until("the connection ended connect_failed", || {
+            ended(&h.stats(), StreamEndKind::ConnectFailed) == 1
         })
         .await;
         assert_eq!(
             h.stats().source_bind_failed,
-            2,
+            1,
             "IP_TRANSPARENT refused is a failed source bind"
         );
         assert!(seen.try_recv().is_err(), "the backend saw nothing");
     }
-    assert_eq!(h.stats().transparent_fallback, 1);
+    assert_eq!(h.stats().transparent_fallback, 3);
+    drop(client);
 }
 
 // ---- local backends -----------------------------------------------------

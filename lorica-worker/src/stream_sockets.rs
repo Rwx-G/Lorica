@@ -440,7 +440,8 @@ pub fn set_bind_address_no_port(socket: &impl std::os::fd::AsFd) -> Result<(), n
 /// # Errors
 ///
 /// The refusal, `EPERM` when the capability is missing, or the error of
-/// a socket that could not be created.
+/// a socket that could not be created, which says nothing about the
+/// capability.
 pub fn probe_transparent_capability() -> io::Result<()> {
     Socket::new(Domain::IPV4, Type::STREAM, None)?.set_ip_transparent_v4(true)
 }

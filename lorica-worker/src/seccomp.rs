@@ -36,11 +36,18 @@
 //!   is the ordinary routing socket `getifaddrs(3)` opens, which the
 //!   stream engine's local check reads the host's addresses through, and
 //!   which needs no capability.
+//! - `setsockopt(2)` at the `SOL_SOCKET` level with `SO_MARK` (which
+//!   `CAP_NET_RAW` permits since Linux 5.17, and which selects a policy
+//!   route or a firewall verdict), `SO_BINDTODEVICE` or `SO_BINDTOIFINDEX`
+//!   (a socket tied to one interface, bypassing the routing table's
+//!   choice) fails with `EPERM`. Lorica sets none of them, and the
+//!   dependencies that can set one do so only when asked to.
 //! - Any other system call is allowed.
 //! - A call made under another architecture's convention than the
 //!   process's own (an `int 0x80` from an x86_64 process, which is how
-//!   `socketcall(2)` would be reached) fails with `EPERM`. On x86_64 the
-//!   x32 numbering of `socket` is matched as the native one.
+//!   `socketcall(2)` would be reached) fails with `EPERM`, and so does
+//!   any call by its x32 number on x86_64: neither Rust nor glibc makes
+//!   one, and x32 numbers its own `setsockopt` apart from the native one.
 //!
 //! It is installed with `prctl(PR_SET_SECCOMP)`, not `seccomp(2)`: the
 //! shipped unit's `SystemCallFilter=@system-service` allows `prctl` and
@@ -50,7 +57,10 @@
 //! process already runs a second thread: one started earlier would stay
 //! unfiltered. It is built by hand from classic BPF for x86_64 and
 //! aarch64; on any other architecture the process logs that it runs
-//! unfiltered.
+//! unfiltered, and so does a process whose kernel answers `EINVAL`, a
+//! kernel built without seccomp filters or a sandbox that does not offer
+//! them. Any other failure is returned, and the process refuses to
+//! start.
 //!
 //! A child inherits the filter across `fork` and `execv`, so a worker,
 //! which installs it again, runs under two identical filters, and each
@@ -60,13 +70,16 @@
 //! (32768) instructions, each counting its length plus four
 //! (`kernel/seccomp.c`). The shipped unit's own filters take a fixed
 //! share of that, measured at about 15300 instructions on Debian 12
-//! (systemd 252); what is left holds more than 800 hot upgrades without
+//! (systemd 252); what is left holds more than 600 hot upgrades without
 //! a restart (a test holds that bound). Past it, the next process that
 //! installs the filter refuses to start; a restart clears the lineage.
+//! The install reports the process's filter count (`Seccomp_filters` in
+//! `/proc/self/status`), which the server processes log, so the lineage
+//! is visible as it grows.
 //!
-//! What it leaves: `CAP_NET_RAW` also permits `SO_BINDTODEVICE`, which
-//! this filter does not cover; the hardening guide and the threat model
-//! say so.
+//! What it leaves: binding an address the node does not own, which is
+//! what `CAP_NET_RAW` is granted for; the hardening guide and the threat
+//! model say so.
 
 use std::io;
 
@@ -74,13 +87,22 @@ use std::io;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessFilter {
     /// The filter covers the process.
-    Installed,
+    Installed {
+        /// The seccomp filters the process now runs under, this one
+        /// included (`Seccomp_filters` in `/proc/self/status`); `None` on
+        /// a kernel that does not report it.
+        stacked_filters: Option<u32>,
+    },
     /// No filter is written for this architecture: the process runs
     /// unfiltered.
     Unsupported {
         /// The architecture, as `std::env::consts::ARCH` names it.
         arch: &'static str,
     },
+    /// The kernel refused the filter with `EINVAL`: it was built without
+    /// seccomp filters, or a sandbox does not offer them. The process
+    /// runs unfiltered.
+    NoKernelSupport,
 }
 
 /// Install the filter on the calling process, which must still be
@@ -93,8 +115,9 @@ pub enum ProcessFilter {
 ///
 /// The process already runs more than one thread (checked before
 /// anything is changed), its thread count could not be read from
-/// `/proc/self/status`, or `prctl(PR_SET_NO_NEW_PRIVS)` or
-/// `prctl(PR_SET_SECCOMP)` failed.
+/// `/proc/self/status`, `prctl(PR_SET_NO_NEW_PRIVS)` failed, or
+/// `prctl(PR_SET_SECCOMP)` failed with anything but `EINVAL`
+/// ([`ProcessFilter::NoKernelSupport`]).
 pub fn install_process_filter() -> io::Result<ProcessFilter> {
     imp::install()
 }
@@ -124,9 +147,14 @@ mod imp {
     /// x86_64 process can make x32 calls, which the kernel reports under
     /// the x86_64 architecture with this bit set.
     #[cfg(target_arch = "x86_64")]
-    const NUMBER_MASK: Option<u32> = Some(!0x4000_0000);
+    const X32_BIT: Option<u32> = Some(0x4000_0000);
     #[cfg(target_arch = "aarch64")]
-    const NUMBER_MASK: Option<u32> = None;
+    const X32_BIT: Option<u32> = None;
+
+    /// `SO_BINDTOIFINDEX` (`include/uapi/asm-generic/socket.h`, Linux
+    /// 5.0), `SO_BINDTODEVICE` by interface index; `libc` does not carry
+    /// it for this target.
+    pub(super) const SO_BINDTOIFINDEX: libc::c_int = 62;
 
     /// `SOCK_TYPE_MASK`: the type bits of `socket(2)`'s second argument,
     /// below `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
@@ -145,6 +173,7 @@ mod imp {
     const ARCH_OFFSET: u32 = 4;
     const ARG0_OFFSET: u32 = 16;
     const ARG1_OFFSET: u32 = 24;
+    const ARG2_OFFSET: u32 = 32;
 
     /// Where a conditional jump goes.
     #[derive(Clone, Copy)]
@@ -168,6 +197,12 @@ mod imp {
             then: Target,
             otherwise: Target,
         },
+        /// `if A & mask != 0 then .. else ..`.
+        JumpIfAnySet {
+            mask: u32,
+            then: Target,
+            otherwise: Target,
+        },
     }
 
     /// The program for this architecture: see the module doc.
@@ -181,15 +216,53 @@ mod imp {
             },
             Op::Load(NR_OFFSET),
         ];
-        if let Some(mask) = NUMBER_MASK {
-            ops.push(Op::And(mask));
+        if let Some(bit) = X32_BIT {
+            ops.push(Op::JumpIfAnySet {
+                mask: bit,
+                then: Target::Deny,
+                otherwise: Target::Skip(0),
+            });
         }
+        let setsockopt = [
+            Op::Load(ARG1_OFFSET),
+            Op::JumpIfEqual {
+                value: libc::SOL_SOCKET as u32,
+                then: Target::Skip(0),
+                otherwise: Target::Allow,
+            },
+            Op::Load(ARG2_OFFSET),
+            Op::JumpIfEqual {
+                value: libc::SO_MARK as u32,
+                then: Target::Deny,
+                otherwise: Target::Skip(0),
+            },
+            Op::JumpIfEqual {
+                value: libc::SO_BINDTODEVICE as u32,
+                then: Target::Deny,
+                otherwise: Target::Skip(0),
+            },
+            Op::JumpIfEqual {
+                value: SO_BINDTOIFINDEX as u32,
+                then: Target::Deny,
+                otherwise: Target::Allow,
+            },
+        ];
         ops.extend([
             Op::JumpIfEqual {
                 value: libc::SYS_io_uring_setup as u32,
                 then: Target::Deny,
                 otherwise: Target::Skip(0),
             },
+            Op::JumpIfEqual {
+                value: libc::SYS_setsockopt as u32,
+                then: Target::Skip(0),
+                otherwise: Target::Skip(
+                    u8::try_from(setsockopt.len()).expect("a seccomp jump fits in 8 bits"),
+                ),
+            },
+        ]);
+        ops.extend(setsockopt);
+        ops.extend([
             Op::JumpIfEqual {
                 value: libc::SYS_socket as u32,
                 then: Target::Skip(1),
@@ -261,6 +334,16 @@ mod imp {
                     jf: offset(at, otherwise),
                     k: value,
                 },
+                Op::JumpIfAnySet {
+                    mask,
+                    then,
+                    otherwise,
+                } => libc::sock_filter {
+                    code: (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
+                    jt: offset(at, then),
+                    jf: offset(at, otherwise),
+                    k: mask,
+                },
             })
             .collect();
         program.push(statement(
@@ -274,14 +357,31 @@ mod imp {
         program
     }
 
-    /// The `Threads:` count of `/proc/self/status`.
-    pub(super) fn thread_count() -> io::Result<usize> {
+    /// The count `field` (`Threads:`, `Seccomp_filters:`) of
+    /// `/proc/self/status`, `None` when the line is missing.
+    fn status_count(field: &str) -> io::Result<Option<u32>> {
         let status = std::fs::read_to_string("/proc/self/status")?;
-        status
+        Ok(status
             .lines()
-            .find_map(|line| line.strip_prefix("Threads:"))
-            .and_then(|count| count.trim().parse().ok())
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|count| count.trim().parse().ok()))
+    }
+
+    /// The `Threads:` count of `/proc/self/status`.
+    pub(super) fn thread_count() -> io::Result<u32> {
+        status_count("Threads:")?
             .ok_or_else(|| io::Error::other("/proc/self/status carries no Threads: line"))
+    }
+
+    /// What a refused `PR_SET_SECCOMP` means. `EINVAL` is the kernel's
+    /// answer when it has no seccomp filters (the program itself is
+    /// proven valid by this module's tests); anything else is a failure.
+    pub(super) fn refused(error: io::Error) -> io::Result<ProcessFilter> {
+        if error.raw_os_error() == Some(libc::EINVAL) {
+            Ok(ProcessFilter::NoKernelSupport)
+        } else {
+            Err(error)
+        }
     }
 
     pub(super) fn install() -> io::Result<ProcessFilter> {
@@ -308,11 +408,14 @@ mod imp {
                 &fprog as *const libc::sock_fprog,
             )
         };
-        if rc == 0 {
-            Ok(ProcessFilter::Installed)
-        } else {
-            Err(io::Error::last_os_error())
+        if rc != 0 {
+            return refused(io::Error::last_os_error());
         }
+        Ok(ProcessFilter::Installed {
+            // The filter is in place: a count that cannot be read only
+            // goes unreported.
+            stacked_filters: status_count("Seccomp_filters:").ok().flatten(),
+        })
     }
 }
 
@@ -378,8 +481,39 @@ mod tests {
         Ok(())
     }
 
+    /// `setsockopt(fd, level, name, value)` on a fresh TCP socket.
+    fn setsockopt(level: libc::c_int, name: libc::c_int, value: &[u8]) -> Result<(), i32> {
+        // SAFETY: plain system call, no pointer argument.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        // SAFETY: `value` is readable for the length passed with it.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                value.as_ptr().cast(),
+                libc::socklen_t::try_from(value.len()).expect("a short option value"),
+            )
+        };
+        let result = if rc < 0 {
+            Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        } else {
+            Ok(())
+        };
+        close(fd);
+        result
+    }
+
+    const ONE: [u8; 4] = 1_i32.to_ne_bytes();
     const ETH_P_ALL: libc::c_int = 0x0003_u16.to_be() as libc::c_int;
     const EPERM: Option<i32> = Some(libc::EPERM);
+
+    // The allowed `TCP_NOTSENT_LOWAT` case proves the level is checked,
+    // not only the option's number.
+    const _: () = assert!(libc::TCP_NOTSENT_LOWAT == libc::SO_BINDTODEVICE);
 
     fn cases() -> Vec<Case> {
         let mut cases = vec![
@@ -423,6 +557,37 @@ mod tests {
                 name: "socketpair(AF_UNIX, SOCK_RAW)",
                 call: || socketpair(libc::AF_UNIX, libc::SOCK_RAW),
                 refused_with: EPERM,
+            },
+            Case {
+                name: "setsockopt(SOL_SOCKET, SO_MARK)",
+                call: || setsockopt(libc::SOL_SOCKET, libc::SO_MARK, &ONE),
+                refused_with: EPERM,
+            },
+            Case {
+                name: "setsockopt(SOL_SOCKET, SO_BINDTODEVICE, \"lo\")",
+                call: || setsockopt(libc::SOL_SOCKET, libc::SO_BINDTODEVICE, b"lo\0"),
+                refused_with: EPERM,
+            },
+            Case {
+                name: "setsockopt(SOL_SOCKET, SO_BINDTOIFINDEX, 1)",
+                call: || setsockopt(libc::SOL_SOCKET, imp::SO_BINDTOIFINDEX, &ONE),
+                refused_with: EPERM,
+            },
+            Case {
+                name: "setsockopt(SOL_SOCKET, SO_REUSEADDR)",
+                call: || setsockopt(libc::SOL_SOCKET, libc::SO_REUSEADDR, &ONE),
+                refused_with: None,
+            },
+            Case {
+                name: "setsockopt(IPPROTO_TCP, TCP_NOTSENT_LOWAT), SO_BINDTODEVICE's number",
+                call: || {
+                    setsockopt(
+                        libc::IPPROTO_TCP,
+                        libc::TCP_NOTSENT_LOWAT,
+                        &16384_i32.to_ne_bytes(),
+                    )
+                },
+                refused_with: None,
             },
             Case {
                 name: "socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)",
@@ -486,18 +651,30 @@ mod tests {
                 refused_with: None,
             },
         ];
-        cases.extend(x32_case());
+        cases.extend(x32_cases());
         cases
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn x32_case() -> Option<Case> {
-        None
+    fn x32_cases() -> Vec<Case> {
+        Vec::new()
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn x32_case() -> Option<Case> {
-        Some(Case {
+    fn x32_cases() -> Vec<Case> {
+        let getpid = Case {
+            name: "getpid() by its x32 number",
+            call: || {
+                // SAFETY: plain system call, no argument.
+                let rc = unsafe { libc::syscall(0x4000_0000 | libc::SYS_getpid) };
+                if rc < 0 {
+                    return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+                }
+                Ok(())
+            },
+            refused_with: EPERM,
+        };
+        let socket = Case {
             name: "socket(AF_INET, SOCK_RAW, IPPROTO_TCP) by its x32 number",
             call: || {
                 // SAFETY: plain system call, no pointer argument.
@@ -516,7 +693,8 @@ mod tests {
                 Ok(())
             },
             refused_with: EPERM,
-        })
+        };
+        vec![getpid, socket]
     }
 
     /// `io_uring_setup(1, &params)`, the ring's descriptor closed.
@@ -539,8 +717,12 @@ mod tests {
     /// other threads.
     fn in_filtered_child(installs: usize, check: impl FnOnce() -> i32) -> i32 {
         in_child(|| {
-            let installed = (0..installs)
-                .all(|_| matches!(install_process_filter(), Ok(ProcessFilter::Installed)));
+            let installed = (0..installs).all(|_| {
+                matches!(
+                    install_process_filter(),
+                    Ok(ProcessFilter::Installed { .. })
+                )
+            });
             if installed {
                 check()
             } else {
@@ -608,9 +790,10 @@ mod tests {
             Err(errno) => format!("refused, errno {errno}"),
         };
         eprintln!(
-            "unfiltered raw socket: {}; unfiltered io_uring: {}",
+            "unfiltered raw socket: {}; unfiltered io_uring: {}; unfiltered SO_MARK: {}",
             unfiltered(socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP)),
             unfiltered(io_uring_setup()),
+            unfiltered(setsockopt(libc::SOL_SOCKET, libc::SO_MARK, &ONE)),
         );
         assert_cases_hold(1);
     }
@@ -675,9 +858,12 @@ mod tests {
     fn every_jump_lands_inside_the_program_and_it_ends_on_returns() {
         let program = imp::program();
         let ret = (libc::BPF_RET | libc::BPF_K) as u16;
-        let jeq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+        let jumps = [
+            (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
+        ];
         for (at, instruction) in program.iter().enumerate() {
-            if instruction.code == jeq {
+            if jumps.contains(&instruction.code) {
                 for offset in [instruction.jt, instruction.jf] {
                     assert!(at + 1 + usize::from(offset) < program.len(), "{at}");
                 }
@@ -697,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn more_than_800_hot_upgrades_fit_what_the_shipped_unit_leaves() {
+    fn more_than_600_hot_upgrades_fit_what_the_shipped_unit_leaves() {
         // `MAX_INSNS_PER_PATH` and the four-instruction penalty per filter,
         // `kernel/seccomp.c`.
         let max_insns_per_path = (1 << 18) / std::mem::size_of::<libc::sock_filter>();
@@ -710,6 +896,37 @@ mod tests {
         // A worker of the N-th successor carries N + 2 of this filter: one
         // per supervisor generation, and its own.
         let hot_upgrades = (max_insns_per_path - unit_share) / per_filter - 2;
-        assert!(hot_upgrades > 800, "{hot_upgrades}");
+        assert!(hot_upgrades > 600, "{hot_upgrades}");
+    }
+
+    #[test]
+    fn a_kernel_without_seccomp_filters_runs_unfiltered_and_any_other_refusal_fails() {
+        assert_eq!(
+            imp::refused(io::Error::from_raw_os_error(libc::EINVAL)).unwrap(),
+            ProcessFilter::NoKernelSupport
+        );
+        for errno in [libc::EFAULT, libc::EACCES, libc::ENOMEM] {
+            let refusal = imp::refused(io::Error::from_raw_os_error(errno)).unwrap_err();
+            assert_eq!(refusal.raw_os_error(), Some(errno));
+        }
+    }
+
+    #[test]
+    fn each_install_reports_the_stacked_filter_count() {
+        let code = in_child(|| {
+            let counts: Vec<Option<u32>> = (0..2)
+                .map(|_| match install_process_filter() {
+                    Ok(ProcessFilter::Installed { stacked_filters }) => stacked_filters,
+                    _ => Some(u32::MAX),
+                })
+                .collect();
+            match counts.as_slice() {
+                // A kernel that does not report the count.
+                [None, None] => 0,
+                [Some(first), Some(second)] if *first >= 1 && *second == first + 1 => 0,
+                _ => 1,
+            }
+        });
+        assert_eq!(code, 0, "the second install did not report one more filter");
     }
 }

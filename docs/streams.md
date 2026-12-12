@@ -839,11 +839,15 @@ so the backend sees the client as its TCP peer.
 
 - **The address** is the connection's client: the address a trusted
   peer's PROXY header carried when `proxy_protocol_accept` supplied one,
-  the socket peer otherwise. A PROXY `LOCAL` header, or one carrying no
-  TCP addresses (a load balancer's health check), carries no client: that
-  connection leaves from the node's own address instead of being
-  refused, and is counted on
-  `lorica_stream_transparent_fallback_total{stream_id}`.
+  the socket peer otherwise, an IPv4-mapped IPv6 address taken as the
+  IPv4 address it maps. A PROXY `LOCAL` header, or one carrying no TCP
+  addresses (a load balancer's health check), carries no client, and an
+  unspecified, loopback, multicast or IPv4 broadcast client is no
+  address a connection can leave from: such a connection leaves from the
+  node's own address instead of being refused, and is counted on
+  `lorica_stream_transparent_fallback_total{stream_id}`. Any other
+  address a trusted peer carries is used as is: that peer chooses the
+  source address of the connection, within unicast.
 - **The connect.** The backend socket sets `IP_TRANSPARENT`
   (`IPV6_TRANSPARENT` for an IPv6 client) and binds `(client, 0)` with
   `IP_BIND_ADDRESS_NO_PORT`, so the source port is the kernel's choice

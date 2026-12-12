@@ -159,13 +159,28 @@ pub(crate) type SourcePortsReader = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 /// supervisor logs once.
 fn read_transparent_capability() -> Result<(), String> {
     probe_transparent_capability().map_err(|e| {
-        let reason = format!(
-            "transparent streams need CAP_NET_RAW or CAP_NET_ADMIN in the workers, \
-             which this process does not hold (IP_TRANSPARENT refused: {e})"
-        );
+        let reason = transparent_capability_refusal(&e);
         info!(%reason, "transparent streams cannot bind on this node");
         reason
     })
+}
+
+/// The sentence for a failed probe: only a refusal of the option itself
+/// (`EPERM`, or `EACCES`) means the capability is missing; any other
+/// error, a socket that could not be created among them, is reported as
+/// itself.
+fn transparent_capability_refusal(probe: &std::io::Error) -> String {
+    if probe.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "transparent streams need CAP_NET_RAW or CAP_NET_ADMIN in the workers, \
+             which this process does not hold (IP_TRANSPARENT refused: {probe})"
+        )
+    } else {
+        format!(
+            "transparent streams cannot bind: asking the kernel whether this process \
+             may set IP_TRANSPARENT failed ({probe})"
+        )
+    }
 }
 
 /// [`usable_udp_source_ports`], with a failure logged.
@@ -408,5 +423,32 @@ impl<L: WorkerLink> StreamPlane<L> {
         let seq = self.next_seq;
         self.next_seq += 1;
         seq
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::transparent_capability_refusal;
+
+    // Linux's errno values; this crate does not depend on `libc`.
+    const EPERM: i32 = 1;
+    const EACCES: i32 = 13;
+    const EMFILE: i32 = 24;
+
+    #[test]
+    fn only_a_refused_option_blames_the_capability() {
+        for refused in [EPERM, EACCES] {
+            let reason = transparent_capability_refusal(&io::Error::from_raw_os_error(refused));
+            assert!(
+                reason.contains("which this process does not hold"),
+                "{reason}"
+            );
+        }
+        let other = io::Error::from_raw_os_error(EMFILE);
+        let reason = transparent_capability_refusal(&other);
+        assert!(!reason.contains("CAP_NET_RAW"), "{reason}");
+        assert!(reason.contains(&other.to_string()), "{reason}");
     }
 }

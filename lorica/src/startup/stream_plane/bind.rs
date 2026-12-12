@@ -1202,22 +1202,12 @@ mod tests {
         assert!(!bindable(port));
 
         // The edit keeps the bind key: the reconcile diff sees nothing.
+        // The release happens before the workers commit, so the pass's
+        // first step must carry it on its own.
         let edited = transparent("s1", port);
-        let mut events = plane
+        let events = plane
             .release_stale(std::slice::from_ref(&edited), STANDALONE, PASS)
             .await;
-        events.extend(
-            plane
-                .bind_desired(
-                    std::slice::from_ref(&edited),
-                    &[],
-                    STANDALONE,
-                    PASS,
-                    Trigger::Change,
-                )
-                .await,
-        );
-
         match events.as_slice() {
             [PlaneEvent::Released {
                 cause: ReleaseCause::Rebind,
@@ -1228,7 +1218,7 @@ mod tests {
                 os_error,
                 ..
             }] => assert_eq!(os_error, NO_CAPABILITY),
-            other => panic!("one release and one failure: {other:?}"),
+            other => panic!("one release and one failure before the commit: {other:?}"),
         }
         assert!(matches!(states.get("s1"), Some(BindState::Failed(_))));
         assert!(seen(&seen0).contains(&Seen::Detach {
@@ -1236,6 +1226,21 @@ mod tests {
             drain_ms: 30_000
         }));
         assert!(bindable(port), "the port is closed everywhere");
+
+        let after_commit = plane
+            .bind_desired(
+                std::slice::from_ref(&edited),
+                &[],
+                STANDALONE,
+                PASS,
+                Trigger::Change,
+            )
+            .await;
+        assert!(
+            after_commit.is_empty(),
+            "one event per entry: {after_commit:?}"
+        );
+        assert!(bindable(port), "still nothing bound for it");
 
         // Edited back, it binds again on the next change.
         let events = plane

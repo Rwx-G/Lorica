@@ -1399,7 +1399,10 @@ pub(crate) async fn try_init_otel_from_settings(
 /// [`lorica_worker::seccomp`]), first thing in `main` while the process
 /// is single-threaded. A failure ends the process with a line on stderr,
 /// logging not being up yet: under the unit's `CAP_NET_RAW` it would
-/// otherwise run able to open raw sockets.
+/// otherwise run able to open raw sockets. A kernel without seccomp
+/// filters is not a failure: the process runs unfiltered, as on an
+/// architecture the filter is not written for, and says so once logging
+/// is up.
 pub(crate) fn install_seccomp_filter() -> lorica_worker::seccomp::ProcessFilter {
     lorica_worker::seccomp::install_process_filter().unwrap_or_else(|e| {
         eprintln!("lorica: refusing to start, the seccomp filter could not be installed: {e}");
@@ -1409,15 +1412,21 @@ pub(crate) fn install_seccomp_filter() -> lorica_worker::seccomp::ProcessFilter 
 
 /// Log what [`install_seccomp_filter`] did, once logging is up.
 pub(crate) fn log_seccomp_filter(filter: lorica_worker::seccomp::ProcessFilter, role: &str) {
+    use lorica_worker::seccomp::ProcessFilter;
     match filter {
-        lorica_worker::seccomp::ProcessFilter::Installed => info!(
+        ProcessFilter::Installed { stacked_filters } => info!(
             role,
-            "seccomp filter installed: raw sockets, packet sockets and io_uring refused"
+            stacked_filters,
+            "seccomp filter installed: raw sockets, packet sockets, io_uring, SO_MARK and SO_BINDTODEVICE refused"
         ),
-        lorica_worker::seccomp::ProcessFilter::Unsupported { arch } => warn!(
+        ProcessFilter::Unsupported { arch } => warn!(
             role,
             arch,
             "no seccomp filter for this architecture: the process can open raw sockets if it holds CAP_NET_RAW"
+        ),
+        ProcessFilter::NoKernelSupport => warn!(
+            role,
+            "the kernel offers no seccomp filter (PR_SET_SECCOMP refused with EINVAL): the process runs unfiltered and can open raw sockets if it holds CAP_NET_RAW"
         ),
     }
 }
