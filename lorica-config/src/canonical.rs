@@ -104,8 +104,19 @@ pub const REPLICATED_HEALTH_STATUS: crate::models::HealthStatus =
 /// `health_check` to [`Backend`]. All three are unknown fields to a
 /// 1.10.x decoder, so a 1.10.x node must refuse a 1.11.0 blob by
 /// version. The number moves once per release, not once per field:
-/// every later 1.11.0 stream field rides 3, which
-/// `every_1_11_0_shape_rides_format_version_three` records.
+/// every later 1.11.0 stream field rode 3.
+///
+/// Raised to 4 by Story 12.13 (1.12.0, owner decision), once for the
+/// release: format 4 carries every Phase 2 shape change, the `p2c`
+/// variant of `LoadBalancing` first, then the stream fields of Stories
+/// 12.13 to 12.15, and `every_1_12_0_shape_rides_format_version_four`
+/// records it. Unlike 1.11.2's additions, those fields cannot ride 3
+/// behind serde defaults and the schema gate: a control plane rolled
+/// back to 1.11.x would send a blob without `transparent` and without
+/// the detection read mode, and its 1.12.0 followers would default both
+/// and silently switch transparency and detection off. Refused by
+/// version, that blob leaves every follower serving what it holds until
+/// the control plane is upgraded again.
 ///
 /// What the strict equality costs during a rollout, upgraded followers
 /// first and the control plane last: between the first follower's
@@ -126,7 +137,7 @@ pub const REPLICATED_HEALTH_STATUS: crate::models::HealthStatus =
 /// it digests the field-name set of the blob's whole type inventory,
 /// so a shape change that leaves this number alone fails there and the
 /// decision has to be taken deliberately.
-pub const CANONICAL_FORMAT_VERSION: u32 = 3;
+pub const CANONICAL_FORMAT_VERSION: u32 = 4;
 
 fn default_downstream_idle_timeout_s() -> u32 {
     crate::models::DEFAULT_DOWNSTREAM_IDLE_TIMEOUT_S
@@ -398,10 +409,10 @@ pub struct CanonicalGlobalSettings {
     /// Replicated because it decides when a fleet-wide edit cuts
     /// connections, which must not differ between the nodes serving
     /// it. The serde default is not a version argument (the field joined
-    /// under format version 3, the one version step of 1.11.0, and no
-    /// released blob lacks it): it keeps a 1.11.0 blob encoded before
-    /// the field existed decodable to the shipped default rather than
-    /// to 0, which the API refuses.
+    /// in format 3, 1.11.0's version step, no released blob lacks it,
+    /// and a node accepts only blobs of its own format): it keeps a blob
+    /// shaped before the field existed decodable to the shipped default
+    /// rather than to 0, which the API refuses.
     #[serde(default = "default_worker_drain_timeout_s")]
     pub worker_drain_timeout_s: u32,
     /// Per-node cap on stream listening sockets, Story 12.2. Replicated
@@ -1742,7 +1753,7 @@ mod tests {
         assert_eq!(decoded.stream_sla_configs, cut.stream_sla_configs);
     }
 
-    /// A version-3 blob written before Story 12.9 carries neither the
+    /// A blob shaped before Story 12.9 carries neither the
     /// stream SLA targets nor the stream access-log retention; it decodes
     /// to no target and the shipped retention.
     #[test]
@@ -2205,7 +2216,7 @@ mod tests {
         );
     }
 
-    /// A version-3 blob written before Story 12.3 carries none of the
+    /// A blob shaped before Story 12.3 carries none of the
     /// stream engine settings nor the backup flag; it decodes to their
     /// defaults, as a stream built by `Stream::new` holds them.
     #[test]
@@ -2234,7 +2245,7 @@ mod tests {
         assert_eq!(decoded.stream_backends, cfg.stream_backends);
     }
 
-    /// A version-3 blob written before Story 12.5 carries no `udp`
+    /// A blob shaped before Story 12.5 carries no `udp`
     /// object: a TCP stream decodes as it was, a UDP one with the UDP
     /// defaults, and a blob carrying them decodes them unchanged.
     #[test]
@@ -2373,7 +2384,7 @@ mod tests {
             .all(|s| s.tls_mode == crate::models::StreamTlsMode::None));
     }
 
-    /// A version-3 blob written before Story 12.6 carries none of the
+    /// A blob shaped before Story 12.6 carries none of the
     /// stream source controls nor the link's `max_active`; it decodes to
     /// their defaults, and a blob carrying them decodes them unchanged.
     #[test]
@@ -2441,12 +2452,12 @@ mod tests {
     }
 
     #[test]
-    fn the_canonical_format_version_is_three() {
+    fn the_canonical_format_version_is_four() {
         let bytes = encode_canonical(&fleet_config()).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
-        assert_eq!(peek["version"], 3);
-        assert_eq!(CANONICAL_FORMAT_VERSION, 3);
+        assert_eq!(peek["version"], 4);
+        assert_eq!(CANONICAL_FORMAT_VERSION, 4);
     }
 
     /// The field-name set of every type the canonical blob carries,
@@ -2517,7 +2528,8 @@ mod tests {
     /// stamped 3, and a 1.10.x peer is refused by version and by schema
     /// before it could meet the new fields. Pinned by
     /// `a_blob_without_the_stream_plane_settings_decodes_to_their_defaults`
-    /// and `every_1_11_0_shape_rides_format_version_three`.
+    /// and by the 1.11.0 guard on format 3, which
+    /// `every_1_12_0_shape_rides_format_version_four` replaced.
     ///
     /// Story 12.3 (1.11.0) moved it again inside the same cycle: `Stream`
     /// gained the TCP engine settings (D-q) and `StreamBackend` the
@@ -2638,8 +2650,20 @@ mod tests {
     /// control plane's blob to those defaults; a 1.11.1 follower is behind
     /// on schema and refused at the handshake before it meets the fields.
     /// Pinned by `a_1_11_1_blob_without_the_blocklist_source_decodes_to_the_built_in_feed`.
+    ///
+    /// Story 12.13 (1.12.0) moved it and, this time, the version, from 3
+    /// to 4 once for the release (see `CANONICAL_FORMAT_VERSION` for
+    /// why the Phase 2 fields cannot ride 3): `LoadBalancing` gained
+    /// `p2c`, which a 1.11.x decoder refuses as an unknown variant.
+    /// Stories 12.13 to 12.15 add their fields inside version 4 and
+    /// update this digest. Every 1.11.x blob is stamped 3 and refused by
+    /// version before any field is read, so the serde-default tests
+    /// named after a 1.11.1 blob or a blob shaped before a 1.11.0 story
+    /// now pin only those defaults. Pinned by
+    /// `a_blob_stamped_version_three_is_refused_by_version` and
+    /// `every_1_12_0_shape_rides_format_version_four`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "aeae24132575eabf283d15b2d0ec1ccc456ed88c7005ec4c8ec084cb83fc4425";
+        "e015d4af1d77ec5c1ba4440e0ab9eb6d9b7b00c612e230df81a0f8bad430eba6";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3029,18 +3053,19 @@ mod tests {
     // Story 10.4: ownership marks and the environment row
     // -----------------------------------------------------------------
 
-    /// A GUARD, not an accident: Story 12.1 takes the one version step
-    /// of 1.11.0 (D-3), and every 1.11.0 shape rides it. Stories 12.2
-    /// to 12.11 add stream fields inside version 3 and update
+    /// A GUARD, not an accident: Story 12.13 takes the one version step
+    /// of 1.12.0, and every 1.12.0 shape rides it. Stories 12.13 to
+    /// 12.15 add their fields inside version 4 and update
     /// `CANONICAL_SHAPE_DIGEST`; a second bump inside one release would
     /// tell a mixed-version fleet that two incompatible things happened
     /// when only one did. A change that moves this number must be
     /// deliberate about it; this test is where that deliberation gets
-    /// recorded. It replaces the 1.8.0 guard of the same kind (Story
-    /// 10.4 rode version 2 beside Story 10.1).
+    /// recorded. It replaces the 1.11.0 guard of the same kind (Stories
+    /// 12.2 to 12.11 rode version 3 beside Story 12.1), and still checks
+    /// what that guard did: the 1.11.0 shapes travel in a 1.12.0 blob.
     #[test]
-    fn every_1_11_0_shape_rides_format_version_three() {
-        assert_eq!(CANONICAL_FORMAT_VERSION, 3);
+    fn every_1_12_0_shape_rides_format_version_four() {
+        assert_eq!(CANONICAL_FORMAT_VERSION, 4);
         let mut cfg = fleet_config();
         cfg.backends[0].health_check = crate::models::HealthCheck::Http {
             path: "/healthz".to_string(),
@@ -3051,16 +3076,29 @@ mod tests {
             !cfg.stream_backends.is_empty(),
             "the fixture carries a stream link"
         );
+        assert!(!cfg.routes.is_empty(), "the fixture carries a route");
+        for route in &mut cfg.routes {
+            route.load_balancing = LoadBalancing::P2c;
+        }
+        for stream in &mut cfg.streams {
+            stream.load_balancing = LoadBalancing::P2c;
+        }
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
-        assert_eq!(peek["version"], 3, "a 1.11.0 blob is a version-3 blob");
+        assert_eq!(peek["version"], 4, "a 1.12.0 blob is a version-4 blob");
         for field in ["streams", "stream_backends"] {
             assert!(peek.get(field).is_some(), "{field} is on the wire");
         }
         assert_eq!(peek["backends"][0]["health_check"]["kind"], "http");
-        let decoded = decode_canonical(&bytes).expect("a version-3 decoder accepts it");
+        assert_eq!(peek["routes"][0]["load_balancing"], "p2c");
+        assert_eq!(peek["streams"][0]["load_balancing"], "p2c");
+        let decoded = decode_canonical(&bytes).expect("a version-4 decoder accepts it");
         assert_eq!(decoded.streams, cfg.streams);
+        assert!(decoded
+            .routes
+            .iter()
+            .all(|route| route.load_balancing == LoadBalancing::P2c));
         assert_eq!(
             decoded.backends[0].health_check,
             cfg.backends[0].health_check
@@ -3154,6 +3192,26 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_stamped_version_three_is_refused_by_version() {
+        // A 1.11.x control plane encodes version 3, without the Phase 2
+        // fields. Read with their defaults, it would silently switch
+        // transparency and detection off on every 1.12.0 follower, so it
+        // is refused, and by version rather than by whichever field the
+        // strict decoder would otherwise reach first.
+        let bytes = encode_canonical(&fleet_config()).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        root.as_object_mut()
+            .expect("test setup: the blob is an object")
+            .insert("version".to_string(), serde_json::json!(3));
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let err = decode_canonical(&older).expect_err("a version 3 blob is refused");
+        let message = err.to_string();
+        assert!(message.contains("format version 3"), "{message}");
+        assert!(message.contains("supports 4"), "{message}");
+    }
+
+    #[test]
     fn a_blob_stamped_version_two_is_refused_by_version() {
         // A 1.10.x control plane encodes version 2, without `streams`,
         // `stream_backends` or `Backend.health_check`. The refusal must
@@ -3183,7 +3241,7 @@ mod tests {
         let err = decode_canonical(&older).expect_err("a version 2 blob is refused");
         let message = err.to_string();
         assert!(message.contains("format version 2"), "{message}");
-        assert!(message.contains("supports 3"), "{message}");
+        assert!(message.contains("supports 4"), "{message}");
     }
 
     #[test]
@@ -3195,7 +3253,7 @@ mod tests {
         let err = decode_canonical(&bytes).expect_err("a version 1 blob is refused");
         let message = err.to_string();
         assert!(message.contains("format version 1"), "{message}");
-        assert!(message.contains("supports 3"), "{message}");
+        assert!(message.contains("supports 4"), "{message}");
     }
 
     #[test]

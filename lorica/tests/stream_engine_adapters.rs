@@ -179,6 +179,36 @@ fn least_conn_counts_what_the_engine_reports_and_ewma_learns_connect_latency() {
 }
 
 #[test]
+fn p2c_reads_the_connections_and_sessions_the_engines_report() {
+    // Two candidates are both drawn on every selection, so the one the
+    // engine reported fewer of wins whatever the accept instant seeds.
+    // The selector does not tell a TCP connection from a UDP session:
+    // both engines report through `connected` and `closed`.
+    for protocol in [StreamProtocol::Tcp, StreamProtocol::Udp] {
+        let selector = StreamSelector::new(0);
+        let backends = [
+            backend("a", "192.0.2.1:5432", HealthStatus::Healthy),
+            backend("b", "192.0.2.2:5432", HealthStatus::Healthy),
+        ];
+        let cands = candidates(&backends);
+        let mut s = stream(STREAM_ID, LoadBalancing::P2c);
+        s.protocol = protocol;
+        let address: SocketAddr = backends[1].address.parse().unwrap();
+
+        selector.connected(STREAM_ID, &backends[1], address, Duration::from_millis(1));
+        for _ in 0..32 {
+            assert_eq!(select(&selector, &s, &cands), 0, "{protocol:?}");
+        }
+        let other: SocketAddr = backends[0].address.parse().unwrap();
+        selector.connected(STREAM_ID, &backends[0], other, Duration::from_millis(1));
+        selector.connected(STREAM_ID, &backends[0], other, Duration::from_millis(1));
+        for _ in 0..32 {
+            assert_eq!(select(&selector, &s, &cands), 1, "{protocol:?}");
+        }
+    }
+}
+
+#[test]
 fn consistent_hash_keeps_a_client_on_one_backend() {
     let selector = StreamSelector::new(0);
     let backends: Vec<Backend> = (1..=5)

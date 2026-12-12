@@ -162,8 +162,8 @@ pub struct SelectionState<'a> {
     pub connections: &'a BackendConnections,
 }
 
-/// The seed of the `random` algorithm for a selection made at `at`:
-/// the instant hashed, as HTTP has always seeded it.
+/// The seed of the `random` and `p2c` algorithms for a selection made
+/// at `at`: the instant hashed, as HTTP has always seeded it.
 pub fn random_seed(at: &Instant) -> u64 {
     let mut hasher = DefaultHasher::new();
     at.hash(&mut hasher);
@@ -184,6 +184,8 @@ pub fn random_seed(at: &Instant) -> u64 {
 ///   ignored.
 /// - `least_conn`: the fewest open connections in `state.connections`,
 ///   the first on a tie.
+/// - `p2c`: [`power_of_two_choices`] on `random_seed` and
+///   `state.connections`.
 /// - `peak_ewma`: [`EwmaTracker::select_best`].
 ///
 /// `ring_addresses` is an `Option` rather than the slice Story 12.3
@@ -219,6 +221,7 @@ pub fn select_index(
             .min_by_key(|(_, b)| state.connections.get(&b.address))
             .map(|(i, _)| i)
             .unwrap_or(0),
+        LoadBalancing::P2c => power_of_two_choices(candidates, random_seed, state.connections),
         LoadBalancing::ConsistentHash => {
             let pairs: Vec<(&str, i32)> = match ring_addresses {
                 Some(ring) => ring
@@ -235,6 +238,68 @@ pub fn select_index(
         }
         LoadBalancing::RoundRobin => smooth_wrr(),
     }
+}
+
+/// Weighted power of two choices (Story 12.13): two distinct candidates
+/// drawn with probability proportional to `weight` (`max(1)`, as round
+/// robin reads it), the first from `seed`, the second from the others
+/// with `seed` passed through [`splitmix64`]; the one with fewer open
+/// connections in `connections` wins, the first draw on a tie. One
+/// candidate is that candidate.
+///
+/// Deterministic for a given `seed`, so a test replays a selection; in
+/// production the seed is [`random_seed`].
+pub fn power_of_two_choices(
+    candidates: &[&Backend],
+    seed: u64,
+    connections: &BackendConnections,
+) -> usize {
+    if candidates.len() < 2 {
+        return 0;
+    }
+    let first = weighted_draw(candidates, None, seed);
+    let second = weighted_draw(candidates, Some(first), splitmix64(seed));
+    let load = |index: usize| connections.get(&candidates[index].address);
+    if load(second) < load(first) {
+        second
+    } else {
+        first
+    }
+}
+
+/// The index of one of `candidates` but `excluded`, drawn from `seed`
+/// with probability proportional to its weight. The caller leaves at
+/// least one candidate in the draw.
+fn weighted_draw(candidates: &[&Backend], excluded: Option<usize>, seed: u64) -> usize {
+    let weight = |backend: &Backend| u64::from(backend.weight.max(1).unsigned_abs());
+    let drawn = || {
+        candidates
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| Some(*index) != excluded)
+    };
+    let total: u64 = drawn().map(|(_, backend)| weight(backend)).sum();
+    let mut target = seed % total.max(1);
+    let mut last = 0;
+    for (index, backend) in drawn() {
+        let w = weight(backend);
+        if target < w {
+            return index;
+        }
+        target -= w;
+        last = index;
+    }
+    last
+}
+
+/// The splitmix64 finaliser: a fixed 64-bit mix that turns one seed
+/// into an independent-looking second one, so P2C draws twice from the
+/// one `u64` a selection carries.
+fn splitmix64(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Per-(route, backend) circuit breaker.

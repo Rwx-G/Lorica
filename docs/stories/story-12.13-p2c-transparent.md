@@ -34,7 +34,7 @@ context:
 - `CANONICAL_FORMAT_VERSION` 3 to 4, strict equality kept; the reason (a rolled-back control plane's defaults would silently disable transparency and detection on followers) is written beside it. Migrations start at 85.
 - Every copy of the `LoadBalancing` value list is rendered from `LoadBalancing::VARIANTS` or asserted against it, including the three OpenAPI route schemas that miss `least_conn` today.
 - HTTP non-regression: a route without `p2c` selects exactly as before.
-- **Rollback-safe algorithm storage (owner decision 2026-12-12).** A 1.11.x binary reads an unknown `load_balancing` as `ConfigError::Corrupt` and `list_routes`/`list_streams` fail whole (`r??`): a `p2c` route would keep the node from starting, a `p2c` stream would unbind every stream and stop certificate reloads. So migration 85 adds `load_balancing_ext TEXT NULL` to `routes` and `streams`. A value 1.11.x knows is written to `load_balancing` with `ext` NULL; `p2c` is written as `load_balancing = 'least_conn'` and `load_balancing_ext = 'p2c'`; the reader takes `ext` when present and known, else `load_balancing`. A rolled-back node serves `p2c` routes and streams as `least_conn` and starts. The canonical blob carries the one logical value (format 4).
+- **Rollback-safe algorithm storage (owner decision 2026-12-12).** A 1.11.x binary reads an unknown `load_balancing` as `ConfigError::Corrupt` and `list_routes`/`list_streams` fail whole (`r??`): a `p2c` route would keep the node from starting, a `p2c` stream would unbind every stream and stop certificate reloads. So migration 85 adds `load_balancing_ext TEXT NULL` to `routes` and `streams`. A value 1.11.x knows is written to `load_balancing` with `ext` NULL; `p2c` is written as `load_balancing = 'least_conn'` and `load_balancing_ext = 'p2c'`; the reader takes `ext` only when it is present and known and `load_balancing` is `least_conn`, else `load_balancing` (so an edit a rolled-back 1.11.x node made, which leaves `ext` untouched, survives the roll-forward). A rolled-back node serves `p2c` routes and streams as `least_conn` and starts. The canonical blob carries the one logical value (format 4).
 - **Raw sockets taken away from workers (owner decision 2026-12-12).** `CAP_NET_RAW` lets an `AF_INET` raw socket receive a copy of every inbound TCP or UDP datagram addressed to the host (`raw(7)`), not only spoof. Every worker therefore installs a seccomp filter at start, always, capability or not: `socket()` (and `socketpair()`) with type `SOCK_RAW` or `SOCK_PACKET` fails with `EPERM`; any other syscall is allowed; the filter checks the architecture and is implemented for x86_64 and aarch64 (other architectures log once and run unfiltered). Built with libc (`prctl(PR_SET_NO_NEW_PRIVS)`, `PR_SET_SECCOMP`, a hand-written BPF program), no new dependency. The guide and the threat model state the residual (`SO_BINDTODEVICE`, which the capability also permits).
 
 **Never:**
@@ -81,7 +81,7 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Lot 1 (cargo, first): `enums.rs`, `lb.rs`, `proxy_wiring/tests.rs`, `stream_engine_adapters.rs`, `models/tests.rs`, `stream.rs` validation -- P2C variant and selection, `VariantArray`, the rewritten least-conn tests, a seeded distribution test (seeds `0..N`, wide window), HTTP non-regression for every other algorithm.
+- [x] Lot 1 (cargo, first): `enums.rs`, `lb.rs`, `proxy_wiring/tests.rs`, `stream_engine_adapters.rs`, `models/tests.rs`, `stream.rs` validation -- P2C variant and selection, `VariantArray`, the rewritten least-conn tests, a seeded distribution test (seeds `0..N`, wide window), HTTP non-regression for every other algorithm.
 - [ ] Lot 2 (cargo, after 1): store and migrations 85+ (`load_balancing_ext` on routes and streams, `transparent`), the ext reader and writer rule, `transparent` model field and validation, canonical format 4 with its tests and digest, rollback tests on the stored values.
 - [ ] Lot 3 (cargo, after 2): `connect.rs`, `selection.rs`, `stream_sockets.rs`, `stream_plane/bind.rs` and reconcile re-check, capability probe, `transparent_fallback` counter, the worker seccomp filter (`lorica-worker`, with tests that a raw socket is refused and a TCP, UDP and Unix socket is not).
 - [ ] Lot 4 (cargo + frontend, after 2, parallel with 3): API structs, OpenAPI, rendered `LOAD_BALANCING_VALUES` fixture and its assertions, automation read field list, dashboard types, labels, help modal, stream form, badge, tests.
@@ -100,6 +100,9 @@ context:
 ## Implementation Notes
 
 ## Spec Change Log
+
+- 2026-12-12, owner decision during Lot 6: the `load_balancing_ext` reader honours `ext` only when `load_balancing` is `least_conn`. Found by the e2e agent: a 1.11.x node edits `load_balancing` and never touches `ext`, so "ext wins" would silently revert a rollback-time edit on roll-forward. Frozen Boundaries line amended with the owner's approval.
+- 2026-12-12, orchestrator: the canonical format move to 4 rode Lot 1, since adding the `p2c` variant changes the shape digest and every lot's commit must be green.
 
 ## Review Triage Log
 

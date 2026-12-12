@@ -2859,7 +2859,8 @@ fn the_published_enums_and_ranges_are_the_models() {
         | LoadBalancing::ConsistentHash
         | LoadBalancing::Random
         | LoadBalancing::PeakEwma
-        | LoadBalancing::LeastConn => (),
+        | LoadBalancing::LeastConn
+        | LoadBalancing::P2c => (),
     };
     let algorithms = [
         LoadBalancing::RoundRobin,

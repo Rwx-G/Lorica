@@ -3909,21 +3909,21 @@ pub(crate) mod tests {
     #[test]
     fn udp_refuses_peak_ewma_and_proxy_protocol_v1() {
         let mut s = stream("s", "dns", StreamProtocol::Udp, 53);
-        for algorithm in [
-            LoadBalancing::RoundRobin,
-            LoadBalancing::ConsistentHash,
-            LoadBalancing::Random,
-            LoadBalancing::LeastConn,
-        ] {
-            s.load_balancing = algorithm.clone();
-            assert!(s.validate().is_ok(), "{algorithm:?}: {:?}", s.validate());
-        }
-        s.load_balancing = LoadBalancing::PeakEwma;
-        let err = s.validate().expect_err("peak_ewma on UDP");
-        assert!(err.contains("peak_ewma"), "{err}");
         let mut tcp = stream("t", "smtp", StreamProtocol::Tcp, 25);
-        tcp.load_balancing = LoadBalancing::PeakEwma;
-        assert!(tcp.validate().is_ok(), "peak_ewma stays a TCP choice");
+        // Every algorithm but `peak_ewma` serves UDP, `p2c` included: a
+        // session counts as a connection.
+        for algorithm in LoadBalancing::VARIANTS {
+            tcp.load_balancing = algorithm.clone();
+            assert!(tcp.validate().is_ok(), "{algorithm:?} on TCP");
+            s.load_balancing = algorithm.clone();
+            let verdict = s.validate();
+            if *algorithm == LoadBalancing::PeakEwma {
+                let err = verdict.expect_err("peak_ewma on UDP");
+                assert!(err.contains("peak_ewma"), "{err}");
+            } else {
+                assert!(verdict.is_ok(), "{algorithm:?}: {verdict:?}");
+            }
+        }
         s.load_balancing = LoadBalancing::RoundRobin;
         for &mode in StreamProxyProtocol::VARIANTS {
             s.proxy_protocol_send = mode;
@@ -4290,6 +4290,12 @@ pub(crate) mod tests {
         s.reset_for_shape(StreamProtocol::Udp, StreamTlsMode::None);
         assert!(s.udp.is_none());
         s.validate().expect("a plain TCP stream");
+
+        // `p2c` serves both protocols, so a switch keeps it.
+        s.load_balancing = LoadBalancing::P2c;
+        s.protocol = StreamProtocol::Udp;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::None);
+        assert_eq!(s.load_balancing, LoadBalancing::P2c);
     }
 
     #[test]

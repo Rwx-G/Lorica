@@ -46,9 +46,10 @@
 >   trips through serde for the API. Field names match the column
 >   names ; field doc-comments explain when each was added.
 > - `lorica-config/src/canonical.rs` - the cluster replication blob.
->   `CANONICAL_FORMAT_VERSION` is `3`; it moved from 1 to 2 during the
->   v1.8.0 cycle and to 3 in v1.11.0 (streams, their backend links and
->   the typed backend health check). The number moves once per release,
+>   `CANONICAL_FORMAT_VERSION` is `4`; it moved from 1 to 2 during the
+>   v1.8.0 cycle, to 3 in v1.11.0 (streams, their backend links and
+>   the typed backend health check) and to 4 in v1.12.0 (the Phase 2
+>   stream and balancing shapes). The number moves once per release,
 >   not once per field, guarded by a shape digest rather than by the
 >   integer alone.
 >

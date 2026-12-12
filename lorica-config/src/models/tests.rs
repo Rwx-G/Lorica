@@ -6,18 +6,28 @@ use super::*;
 
 #[test]
 fn test_load_balancing_round_trip() {
-    for (s, variant) in [
-        ("round_robin", LoadBalancing::RoundRobin),
-        ("consistent_hash", LoadBalancing::ConsistentHash),
-        ("random", LoadBalancing::Random),
-        ("peak_ewma", LoadBalancing::PeakEwma),
-    ] {
+    use strum::VariantArray as _;
+    for variant in LoadBalancing::VARIANTS {
+        let spelled = variant.as_str();
         assert_eq!(
-            s.parse::<LoadBalancing>().expect("test setup: parses"),
-            variant
+            spelled
+                .parse::<LoadBalancing>()
+                .expect("test setup: parses"),
+            *variant
         );
-        assert_eq!(variant.as_str(), s);
+        assert_eq!(
+            serde_json::to_value(variant).expect("serialises"),
+            serde_json::json!(spelled),
+            "serde and strum spell {variant:?} alike"
+        );
+        assert_eq!(
+            serde_json::from_value::<LoadBalancing>(serde_json::json!(spelled))
+                .expect("deserialises"),
+            *variant
+        );
     }
+    // The stored and wire spelling of the variant Story 12.13 added.
+    assert_eq!(LoadBalancing::P2c.as_str(), "p2c");
 }
 
 #[test]
