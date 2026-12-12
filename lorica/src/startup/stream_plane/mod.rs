@@ -73,6 +73,15 @@
 //! the same way on the next pass: its bind key did not change, so only
 //! that re-check sees the edit.
 //!
+//! **The HTTPS hairpin** (Story 12.15): a TCP stream may forward to this
+//! node's own HTTPS listener over loopback with PROXY v2, and the
+//! listener must trust the loopback source for that header to be read.
+//! That trust is node-local and never replicated, so every bind pass
+//! judges it from this node's settings, and a stream whose hairpin is
+//! not trusted is failed with `hairpin_untrusted` before any bind. A
+//! binding already held is left serving: the engine's connect-time check
+//! excludes the untrusted hairpin backend on every connection.
+//!
 //! **Hot upgrades** (Story 12.11): the outgoing plane hands its TCP
 //! listeners and its UDP slot sockets to the next generation
 //! ([`StreamPlaneHandle::handoff_fds`]), which adopts them in its first
@@ -341,6 +350,11 @@ pub(crate) struct StreamPlane<L> {
     /// the plane is built; the error is what a transparent stream's
     /// failed bind reports.
     transparent_capability: Result<(), String>,
+    /// The streams linking an HTTPS hairpin this node's HTTPS listener
+    /// does not trust (Story 12.15), by id, with the sentence their
+    /// failed bind reports; judged at the start of every bind pass
+    /// ([`StreamPlane::judge_hairpins`]).
+    untrusted_hairpins: BTreeMap<String, String>,
     /// TCP listeners inherited from the outgoing supervisor, adopted by
     /// the first pass that wants them and closed by it otherwise.
     inherited: Vec<(String, SocketAddr, OwnedFd)>,
@@ -391,6 +405,7 @@ impl<L: WorkerLink> StreamPlane<L> {
             source_ports: Box::new(read_usable_source_ports),
             usable_source_ports: None,
             transparent_capability: read_transparent_capability(),
+            untrusted_hairpins: BTreeMap::new(),
             inherited: Vec::new(),
             inherited_udp: Vec::new(),
             quiesced: false,

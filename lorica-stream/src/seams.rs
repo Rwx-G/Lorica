@@ -175,4 +175,12 @@ pub trait SourceGate: Send + Sync + 'static {
     /// `None` when it is unknown (no database on this node, or no entry
     /// for the address). Called only for a stream with a `geoip` list.
     fn country(&self, client: IpAddr) -> Option<[u8; 2]>;
+
+    /// Whether this node's HTTPS proxy listener reads a PROXY header from
+    /// a connection arriving from `peer` (its PROXY mode is not off and
+    /// its trust list holds `peer`): what the connect-time check of an
+    /// HTTPS hairpin asks (Story 12.15), with `peer` the loopback address
+    /// the hairpin arrives from. The node's own settings, never
+    /// replicated, read live so a change reaches the next connect.
+    fn https_listener_trusts(&self, peer: IpAddr) -> bool;
 }

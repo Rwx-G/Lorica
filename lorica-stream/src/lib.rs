@@ -37,7 +37,8 @@
 //!
 //! The TCP engine of Story 12.3 is [`tcp`], the UDP engine of Story 12.5
 //! is [`udp`]; what a TLS stream reads before forwarding (Story 12.4) is
-//! [`tls`]. What they share sits beside them: the [`seams`] the binary
+//! [`tls`], and what a detect stream reads (Story 12.15) is [`detect`].
+//! What they share sits beside them: the [`seams`] the binary
 //! implements (selection, breaker, resolution, the node's source
 //! controls), the backend selection both engines run around them
 //! (`selection`), the connect-time [`local`] check, the host-name
@@ -54,6 +55,7 @@ mod admission;
 pub mod budget;
 pub mod caps;
 pub mod counters;
+pub mod detect;
 pub mod handler;
 pub mod listener;
 pub mod local;

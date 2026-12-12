@@ -663,6 +663,8 @@ impl Inner {
             exclusions: &self.exclusions,
             counters: &self.counters,
             rotation: &self.rotation,
+            // `is_https_hairpin` takes TCP streams only.
+            https_trust: None,
         }
     }
 

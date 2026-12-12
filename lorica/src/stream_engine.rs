@@ -71,7 +71,7 @@ use lorica_tls::cert_resolver::{CertResolver, ResolvesServerCertByLocalIp};
 use lorica_waf::WafEngine;
 use tracing::{info, warn};
 
-use crate::connection_filter::GlobalConnectionFilter;
+use crate::connection_filter::{GlobalConnectionFilter, HttpListener};
 use crate::proxy_wiring::breaker_reports::{
     send_probe_success, HeldSuccesses, SUCCESS_REPORT_WINDOW,
 };
@@ -552,6 +552,11 @@ impl Resolve for HickoryResolve {
 /// The Story 8.9 per-IP cap of the connection filter is not applied
 /// (streams have per-node per-source caps), nor is the WAF auto-ban list
 /// (Story 12.6 Resolved 2).
+///
+/// The filter also carries the node's PROXY protocol gate, which the
+/// connect-time check of an HTTPS hairpin reads (Story 12.15) through
+/// [`ProxyProtocolGate::trusts`](crate::connection_filter::ProxyProtocolGate::trusts):
+/// the gate the HTTPS listener itself admits PROXY headers with.
 pub struct StreamSourceGate {
     connection_filter: Arc<GlobalConnectionFilter>,
     waf_engine: Arc<WafEngine>,
@@ -617,6 +622,12 @@ impl SourceGate for StreamSourceGate {
     fn country(&self, client: IpAddr) -> Option<[u8; 2]> {
         let code = self.geoip.lookup_country(client)?;
         <[u8; 2]>::try_from(code.as_str().as_bytes()).ok()
+    }
+
+    fn https_listener_trusts(&self, peer: IpAddr) -> bool {
+        self.connection_filter
+            .proxy_protocol()
+            .trusts(HttpListener::Https, &SocketAddr::new(peer, 0))
     }
 }
 

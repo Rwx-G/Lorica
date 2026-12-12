@@ -205,6 +205,10 @@ impl SourceGate for Ungated {
     fn country(&self, _: IpAddr) -> Option<[u8; 2]> {
         None
     }
+
+    fn https_listener_trusts(&self, _: IpAddr) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]

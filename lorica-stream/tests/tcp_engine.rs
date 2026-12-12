@@ -1641,11 +1641,53 @@ async fn two_thousand_silent_connections_never_pass_the_pending_cap() {
     wait_until("every pending slot given back", || region_pending(&h) == 0).await;
 }
 
-/// Story 12.15, before its detection reader: a detect stream reads
-/// before choosing, so it is pending from accept, and it fails closed,
-/// refusing every connection `no_match` without opening a backend.
+/// The I/O matrix's pending cap on a detect stream (Story 12.15): silent
+/// clients a stream without a `silent_client` rule waits on hold pending
+/// slots from accept, never more than the pending cap, and the ones past
+/// it are refused at accept, as on a TLS stream (Story 12.6 AC #5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_detect_stream_refuses_every_connection_no_match() {
+async fn silent_clients_of_a_detect_stream_never_pass_the_pending_cap() {
+    const SOURCES: u8 = 100;
+    const PER_SOURCE: usize = 20;
+    let h = Harness::new().await;
+    let (addr, accepted) = echo().await;
+    let mut s = stream();
+    s.tls_mode = StreamTlsMode::Detect;
+    s.match_rules = vec![StreamMatchRule {
+        name: "ssh".to_string(),
+        matcher: StreamMatcher::of_kind(StreamMatcherKind::Ssh),
+    }];
+    s.clienthello_timeout_ms = Some(60_000);
+    let cap = u64::from(s.effective_pending_connections());
+    assert!(PER_SOURCE as u64 <= u64::from(s.source_pending_share()));
+    h.set(s, vec![(backend("b1", addr), false)]);
+
+    let mut silent = Vec::with_capacity(usize::from(SOURCES) * PER_SOURCE);
+    for n in 0..SOURCES {
+        for _ in 0..PER_SOURCE {
+            silent.push(h.connect_from(n + 2).await);
+        }
+        assert!(region_pending(&h) <= cap, "past the cap after source {n}");
+    }
+    let total = silent.len() as u64;
+    wait_until("every connection admitted or refused", || {
+        let stats = h.stats();
+        stats.accepted == total
+            && stats.refused.get(&StreamRefusal::PendingCap).copied() == Some(total - cap)
+    })
+    .await;
+    assert_eq!(region_pending(&h), cap);
+    assert_eq!(h.stats().pending, cap);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "no backend was opened");
+    drop(silent);
+    wait_until("every pending slot given back", || region_pending(&h) == 0).await;
+}
+
+/// A detect stream whose matched rule has no link, the shape a 1.11.x
+/// node is left with: the protocol is recognised and the connection
+/// ends `no_healthy_backend` without opening anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detected_protocol_whose_rule_has_no_link_ends_no_healthy_backend() {
     let mut h = Harness::new().await;
     let (addr, accepted) = echo().await;
     let mut s = stream();
@@ -1657,12 +1699,11 @@ async fn a_detect_stream_refuses_every_connection_no_match() {
     h.set(s, vec![(backend("b1", addr), false)]);
 
     let mut client = h.connect().await;
-    let from = client.local_addr().unwrap();
     let _ = client.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await;
     assert!(read_to_end(&mut client).await.is_empty());
-    let row = h.refusal().await;
-    assert_eq!((row.refusal, row.client), (StreamRefusal::NoMatch, from));
-    assert_eq!(h.refused(StreamRefusal::NoMatch), 1);
+    let record = h.record().await;
+    assert_eq!(record.end_reason, StreamEndReason::NoHealthyBackend);
+    assert_eq!(record.detected_protocol.as_deref(), Some("ssh"));
     assert_eq!(accepted.load(Ordering::SeqCst), 0, "no backend was opened");
     wait_until("the pending slot given back", || {
         region_pending(&h) == 0 && h.stats().pending == 0

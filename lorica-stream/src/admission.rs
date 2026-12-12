@@ -636,6 +636,10 @@ mod tests {
             self.country_calls.fetch_add(1, Ordering::Relaxed);
             self.countries.get(&client).copied()
         }
+
+        fn https_listener_trusts(&self, _: IpAddr) -> bool {
+            false
+        }
     }
 
     #[derive(Default)]

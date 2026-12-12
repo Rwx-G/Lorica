@@ -632,6 +632,8 @@ pub struct StreamCountersEntry {
     pub geoip_unknown: u64,
     #[prost(uint64, tag = "26")]
     pub transparent_fallback: u64,
+    #[prost(uint64, tag = "27")]
+    pub silent_client_matched: u64,
 }
 
 /// One (stream, backend)'s counters, the connect latency histogram
@@ -1246,6 +1248,7 @@ mod tests {
                 pending: 29,
                 geoip_unknown: 30,
                 transparent_fallback: 47,
+                silent_client_matched: 48,
             }],
             links: vec![StreamLinkCountersEntry {
                 stream_id: "s1".into(),

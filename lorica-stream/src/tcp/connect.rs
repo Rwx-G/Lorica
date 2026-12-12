@@ -72,7 +72,7 @@ use crate::admission::{backend_at_cap, claim_backend};
 use crate::counters::{ConnectFailureKind, StreamCounters, StreamStats, UpstreamTlsFailure};
 use crate::local::BoundPorts;
 use crate::resolver::{LocalExclusions, ResolverCache};
-use crate::seams::{Admission, BackendSelector, BreakerGate};
+use crate::seams::{Admission, BackendSelector, BreakerGate, SourceGate};
 pub(crate) use crate::selection::Rotation;
 use crate::selection::{choose, is_candidate, primaries_or_backups, Eligible, LocalCheck};
 use crate::table::StreamTable;
@@ -93,6 +93,9 @@ pub(crate) struct Shared {
     pub(crate) resolver: Arc<ResolverCache>,
     pub(crate) counters: Arc<StreamCounters>,
     pub(crate) reserved: Option<ReservedPorts>,
+    /// The node's source controls, read here for the HTTPS listener's
+    /// PROXY trust an HTTPS hairpin needs (Story 12.15).
+    pub(crate) source_gate: Arc<dyn SourceGate>,
     pub(crate) exclusions: LocalExclusions,
     pub(crate) rotation: Rotation,
 }
@@ -508,6 +511,7 @@ impl Shared {
             exclusions: &self.exclusions,
             counters: &self.counters,
             rotation: &self.rotation,
+            https_trust: Some(self.source_gate.as_ref()),
         }
     }
 

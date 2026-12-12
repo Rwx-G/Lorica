@@ -51,8 +51,8 @@ pub const TCP_STREAM_BACKLOG: i32 = 65535;
 
 /// Why a stream binding failed, as reported on the stream (API, audit,
 /// alert). The errno-backed kinds come from [`Self::from_io_error`];
-/// `ReservedPort`, `FdBudget`, `SourcePorts` and `TransparentCapability`
-/// are the node-side checks run before any bind.
+/// every other kind but `Other` is a node-side check run before any
+/// bind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindFailureKind {
     /// `EADDRINUSE`: another socket holds the address and port.
@@ -73,13 +73,18 @@ pub enum BindFailureKind {
     /// `IP_TRANSPARENT` ([`probe_transparent_capability`]): its workers
     /// could not connect from the client's address.
     TransparentCapability,
+    /// The stream forwards to this node's HTTPS listener over loopback
+    /// with PROXY v2 (the HTTPS hairpin, Story 12.15), and that listener
+    /// does not trust PROXY headers from loopback on this node: its
+    /// header would not be read.
+    HairpinUntrusted,
     /// Any other error.
     Other,
 }
 
 impl BindFailureKind {
     /// Every kind, in declaration order.
-    pub const ALL: [BindFailureKind; 8] = [
+    pub const ALL: [BindFailureKind; 9] = [
         BindFailureKind::AddressInUse,
         BindFailureKind::PermissionDenied,
         BindFailureKind::AddressNotAvailable,
@@ -87,6 +92,7 @@ impl BindFailureKind {
         BindFailureKind::FdBudget,
         BindFailureKind::SourcePorts,
         BindFailureKind::TransparentCapability,
+        BindFailureKind::HairpinUntrusted,
         BindFailureKind::Other,
     ];
 
@@ -117,6 +123,7 @@ impl BindFailureKind {
             BindFailureKind::FdBudget => "fd_budget",
             BindFailureKind::SourcePorts => "source_ports",
             BindFailureKind::TransparentCapability => "transparent_capability",
+            BindFailureKind::HairpinUntrusted => "hairpin_untrusted",
             BindFailureKind::Other => "other",
         }
     }
@@ -488,6 +495,7 @@ mod tests {
                 BindFailureKind::TransparentCapability,
                 "transparent_capability",
             ),
+            (BindFailureKind::HairpinUntrusted, "hairpin_untrusted"),
             (BindFailureKind::Other, "other"),
         ];
         for (kind, spelling) in contract {

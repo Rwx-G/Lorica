@@ -294,13 +294,15 @@ impl Resolve for Dns {
 
 // ---- the node's source controls ------------------------------------------
 
-/// Refuses the addresses it holds; knows the countries it is told. A
-/// default gate refuses nobody and places nobody.
+/// Refuses the addresses it holds; knows the countries it is told; its
+/// HTTPS listener trusts the PROXY peers it is told. A default gate
+/// refuses nobody, places nobody and trusts nobody.
 #[derive(Default)]
 pub struct Gate {
     pub filtered: Mutex<HashSet<IpAddr>>,
     pub blocked: Mutex<HashSet<IpAddr>>,
     pub countries: Mutex<HashMap<IpAddr, [u8; 2]>>,
+    pub https_trusted: Mutex<HashSet<IpAddr>>,
 }
 
 impl SourceGate for Gate {
@@ -316,6 +318,10 @@ impl SourceGate for Gate {
 
     fn country(&self, client: IpAddr) -> Option<[u8; 2]> {
         self.countries.lock().unwrap().get(&client).copied()
+    }
+
+    fn https_listener_trusts(&self, peer: IpAddr) -> bool {
+        self.https_trusted.lock().unwrap().contains(&peer)
     }
 }
 

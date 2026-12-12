@@ -16,11 +16,17 @@
 //! attach what is new, refresh every worker, replay a respawned one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::time::Instant;
 
-use lorica_config::models::{NodeRole, Stream, StreamBackend, StreamProtocol};
+use lorica::connection_filter::{HttpListener, ProxyProtocolGate, ProxyProtocolSettings};
+use lorica_config::listen_ports::is_https_hairpin;
+use lorica_config::models::{
+    backend_address_host, Backend, NodeRole, Stream, StreamBackend, StreamProtocol,
+};
 use lorica_stream::caps::admitted_cap;
+use lorica_stream::local::hairpin_source;
 use lorica_stream::reconcile::desired_bindings;
 use lorica_stream::{
     diff, BindFailureKind, BindKey, BoundBinding, Detach, ReleaseCause, StreamDemand,
@@ -45,6 +51,52 @@ fn retryable(kind: BindFailureKind) -> bool {
     )
 }
 
+/// The streams of `streams` linking, through `links`, a backend of
+/// `backends` that is the HTTPS hairpin of a node whose HTTPS listener
+/// holds `https_port` ([`is_https_hairpin`]) while `trusts` says that
+/// listener does not read PROXY headers from the loopback source the
+/// hairpin arrives from ([`hairpin_source`]), by id, each with the
+/// sentence its failed bind reports, naming the first such backend.
+fn untrusted_hairpins(
+    streams: &[Stream],
+    links: &[StreamBackend],
+    backends: &[Backend],
+    https_port: u16,
+    trusts: impl Fn(IpAddr) -> bool,
+) -> BTreeMap<String, String> {
+    let mut untrusted: BTreeMap<String, String> = BTreeMap::new();
+    for link in links {
+        let (Some(stream), Some(backend)) = (
+            streams.iter().find(|s| s.id == link.stream_id),
+            backends.iter().find(|b| b.id == link.backend_id),
+        ) else {
+            continue;
+        };
+        if untrusted.contains_key(&stream.id)
+            || !is_https_hairpin(stream, &backend.address, https_port)
+        {
+            continue;
+        }
+        // A hairpin's host is a loopback literal.
+        let Ok(destination) = backend_address_host(&backend.address).parse::<IpAddr>() else {
+            continue;
+        };
+        let source = hairpin_source(destination);
+        if !trusts(source) {
+            untrusted.insert(
+                stream.id.clone(),
+                format!(
+                    "backend `{}` ({}) is the HTTPS hairpin, and this node's HTTPS listener \
+                     does not trust PROXY headers from {source}: set proxy_protocol_https and \
+                     add {source} to proxy_protocol_trusted_cidrs on this node",
+                    backend.name, backend.address
+                ),
+            );
+        }
+    }
+    untrusted
+}
+
 fn proto_of(protocol: StreamProtocol) -> StreamProto {
     match protocol {
         StreamProtocol::Tcp => StreamProto::Tcp,
@@ -55,6 +107,26 @@ fn proto_of(protocol: StreamProtocol) -> StreamProto {
 impl<L: WorkerLink> StreamPlane<L> {
     fn bound_list(&self) -> Vec<BoundBinding> {
         self.held.values().map(HeldBinding::bound).collect()
+    }
+
+    /// Judge every stream's HTTPS hairpin against this node's PROXY
+    /// settings (Story 12.15), for the bind pass that follows:
+    /// [`Self::bind_one`] fails a stream it finds untrusted with
+    /// `hairpin_untrusted`. `proxy_protocol` is read through the gate the
+    /// HTTPS listener itself admits PROXY headers with.
+    pub(crate) fn judge_hairpins(
+        &mut self,
+        streams: &[Stream],
+        links: &[StreamBackend],
+        backends: &[Backend],
+        proxy_protocol: &ProxyProtocolSettings,
+    ) {
+        let gate = ProxyProtocolGate::new();
+        gate.reload(proxy_protocol);
+        self.untrusted_hairpins =
+            untrusted_hairpins(streams, links, backends, self.reserved.https, |source| {
+                gate.trusts(HttpListener::Https, &SocketAddr::new(source, 0))
+            });
     }
 
     /// Whether a failure the retry tick would retry is held.
@@ -451,6 +523,18 @@ impl<L: WorkerLink> StreamPlane<L> {
                 &key,
                 name,
                 BindFailureKind::TransparentCapability,
+                reason,
+                key.port_first,
+                events,
+            );
+            return;
+        }
+        if let Some(reason) = self.untrusted_hairpins.get(&id) {
+            let reason = reason.clone();
+            self.fail(
+                &key,
+                name,
+                BindFailureKind::HairpinUntrusted,
                 reason,
                 key.port_first,
                 events,
@@ -1285,5 +1369,180 @@ mod tests {
 
         assert!(events.is_empty(), "{events:?}");
         assert!(matches!(states.get("s1"), Some(BindState::Bound { .. })));
+    }
+
+    // ---- the HTTPS hairpin (Story 12.15) ----
+
+    fn hairpin_backend(id: &str, address: &str) -> Backend {
+        Backend {
+            id: id.into(),
+            address: address.into(),
+            name: format!("backend-{id}"),
+            group_name: String::new(),
+            weight: 1,
+            health_status: lorica_config::models::HealthStatus::Healthy,
+            health_check_enabled: false,
+            health_check_interval_s: 10,
+            health_check_port: None,
+            health_check_path: None,
+            health_check: lorica_config::models::HealthCheck::default(),
+            lifecycle_state: lorica_config::models::LifecycleState::Normal,
+            active_connections: 0,
+            tls_upstream: false,
+            tls_skip_verify: false,
+            tls_sni: None,
+            h2_upstream: false,
+            managed_by: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    /// A TCP stream on `port` sending PROXY v2, linked to `backend`.
+    fn hairpin_stream(id: &str, port: u16) -> Stream {
+        let mut s = tcp(id, port);
+        s.proxy_protocol_send = lorica_config::models::StreamProxyProtocol::V2;
+        s.allow_local_backend = true;
+        s
+    }
+
+    fn proxy_settings(
+        https: lorica_config::models::ProxyProtocolMode,
+        trusted: &[&str],
+    ) -> ProxyProtocolSettings {
+        ProxyProtocolSettings {
+            https,
+            trusted_cidrs: trusted.iter().map(|t| t.to_string()).collect(),
+            ..ProxyProtocolSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_hairpin_is_untrusted_unless_the_https_listener_trusts_its_loopback_source() {
+        use lorica_config::models::ProxyProtocolMode;
+        let https = reserved().https;
+        let streams = vec![hairpin_stream("h1", 4443), hairpin_stream("h6", 4444)];
+        let backends = vec![
+            hairpin_backend("v4", &format!("127.0.0.1:{https}")),
+            hairpin_backend("v6", &format!("[::1]:{https}")),
+            hairpin_backend("elsewhere", "127.0.0.1:9000"),
+        ];
+        let links = vec![
+            StreamBackend::primary("h1", "v4"),
+            StreamBackend::primary("h1", "elsewhere"),
+            StreamBackend::primary("h6", "v6"),
+        ];
+        let judged = |settings: &ProxyProtocolSettings| {
+            let gate = ProxyProtocolGate::new();
+            gate.reload(settings);
+            untrusted_hairpins(&streams, &links, &backends, https, |source| {
+                gate.trusts(HttpListener::Https, &SocketAddr::new(source, 0))
+            })
+        };
+        let none = judged(&proxy_settings(ProxyProtocolMode::Off, &["127.0.0.1/32"]));
+        assert_eq!(
+            none.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["h1", "h6"],
+            "a listener off reads no header"
+        );
+        assert!(none["h1"].contains("backend `backend-v4`"), "{none:?}");
+        assert!(none["h1"].contains("127.0.0.1"), "{none:?}");
+        let v4_only = judged(&proxy_settings(
+            ProxyProtocolMode::Optional,
+            &["127.0.0.0/8"],
+        ));
+        assert_eq!(
+            v4_only.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["h6"]
+        );
+        assert!(v4_only["h6"].contains("::1"), "{v4_only:?}");
+        let both = judged(&proxy_settings(
+            ProxyProtocolMode::Required,
+            &["127.0.0.1/32", "::1/128"],
+        ));
+        assert!(both.is_empty(), "{both:?}");
+
+        // No PROXY v2, no hairpin: rule B refuses it elsewhere.
+        let mut plain = streams.clone();
+        plain[0].proxy_protocol_send = lorica_config::models::StreamProxyProtocol::Off;
+        let gate = ProxyProtocolGate::new();
+        assert!(
+            !untrusted_hairpins(&plain, &links, &backends, https, |source| {
+                gate.trusts(HttpListener::Https, &SocketAddr::new(source, 0))
+            })
+            .contains_key("h1")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_hairpin_fails_hairpin_untrusted_before_any_bind_and_binds_once_trusted() {
+        use lorica_config::models::ProxyProtocolMode;
+        let (w0, seen0) = FakeLink::new(&[]);
+        let (mut plane, states) = plane(vec![w0]);
+        let port = free_ports(2);
+        let streams = vec![hairpin_stream("h1", port), tcp("s1", port + 1)];
+        let backends = vec![hairpin_backend(
+            "v4",
+            &format!("127.0.0.1:{}", reserved().https),
+        )];
+        let links = vec![StreamBackend::primary("h1", "v4")];
+
+        plane.judge_hairpins(
+            &streams,
+            &links,
+            &backends,
+            &proxy_settings(ProxyProtocolMode::Off, &[]),
+        );
+        let events = plane
+            .bind_desired(&streams, &links, STANDALONE, PASS, Trigger::Change)
+            .await;
+        let failed = events.iter().find_map(|e| match e {
+            PlaneEvent::BindFailed {
+                key,
+                kind,
+                os_error,
+                port: at,
+                ..
+            } if key.stream_id == "h1" => Some((*kind, os_error.clone(), *at)),
+            _ => None,
+        });
+        let (kind, os_error, at) = failed.unwrap_or_else(|| panic!("{events:?}"));
+        assert_eq!((kind, at), (BindFailureKind::HairpinUntrusted, port));
+        assert!(
+            os_error.contains("proxy_protocol_trusted_cidrs"),
+            "{os_error}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PlaneEvent::Bound { key, .. } if key.stream_id == "s1")),
+            "another stream is unaffected: {events:?}"
+        );
+        assert!(matches!(states.get("h1"), Some(BindState::Failed(_))));
+        assert!(bindable(port), "nothing was bound for it");
+        assert!(!seen(&seen0)
+            .iter()
+            .any(|s| matches!(s, Seen::Attach { stream_id, .. } if stream_id == "h1")));
+        assert!(
+            !plane.has_retryable_failure(),
+            "a settings change, not the retry tick, clears it"
+        );
+
+        plane.judge_hairpins(
+            &streams,
+            &links,
+            &backends,
+            &proxy_settings(ProxyProtocolMode::Required, &["127.0.0.1/32"]),
+        );
+        let events = plane
+            .bind_desired(&streams, &links, STANDALONE, PASS, Trigger::Change)
+            .await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PlaneEvent::Bound { key, .. } if key.stream_id == "h1")),
+            "{events:?}"
+        );
+        assert!(matches!(states.get("h1"), Some(BindState::Bound { .. })));
     }
 }

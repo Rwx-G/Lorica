@@ -26,11 +26,11 @@
 //!    chosen, bounded in bytes and time, keeping what they read past
 //!    their need as the preamble. Here, a trusted peer's PROXY header,
 //!    then on a TLS stream the ClientHello, the rule it matches and, on
-//!    a terminating stream, the handshake (Story 12.4). A detect stream
-//!    (Story 12.15) reads its PROXY header under the same read deadline,
-//!    then ends `refused(no_match)`: this build has no detection reader
-//!    and fails closed. The whole phase holds one pending slot, given back
-//!    when phase 3 starts or the connection ends.
+//!    a terminating stream, the handshake (Story 12.4); on a detect
+//!    stream (Story 12.15) the client's first bytes and the rule their
+//!    protocol, or the client's silence, chooses. The whole phase holds
+//!    one pending slot, given back when phase 3 starts or the connection
+//!    ends.
 //! 3. **Connect** ([`super::connect`]) over the matched rule's links,
 //!    then the PROXY header to the backend in plaintext, before anything
 //!    else on the socket; with upstream TLS the header and the handshake
@@ -61,6 +61,17 @@
 //! through [`Rewind`], on the rule's config from the process's resolver,
 //! and the server name rustls read must be the one the rule was chosen
 //! by.
+//!
+//! **Phase 2 on a detect stream** (Story 12.15). One read deadline, the
+//! same `accept + clienthello_timeout_ms`, and one buffer of
+//! [`CLIENTHELLO_BUFFER`] bytes, the PROXY read's leftover copied in
+//! first. After each read the bytes are put to [`detect::decide`]: a
+//! protocol signature or a ClientHello some TLS rule matches routes the
+//! connection by that rule, with the bytes read as the preamble replayed
+//! unchanged; no rule able to match, or the buffer full undecided, ends
+//! `refused(no_match)`; the deadline ends `detection_timeout`. A
+//! `silent_client` rule routes a client that has sent no byte
+//! `after_ms` after accept. Nothing is terminated.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -70,7 +81,7 @@ use std::time::Duration;
 use chrono::Utc;
 use lorica_config::listen_ports::ReservedPorts;
 use lorica_config::models::{
-    Stream, StreamEndReason, StreamProtocol, StreamRefusal, StreamTlsMode,
+    Stream, StreamEndReason, StreamMatchRule, StreamProtocol, StreamRefusal, StreamTlsMode,
 };
 use lorica_config::route_selection::canonical_hostname;
 use lorica_core::protocols::proxy_protocol::{
@@ -89,6 +100,7 @@ use crate::admission::{AdmissionControl, Admitted};
 use crate::counters::{
     ClientHelloOutcome, HandshakeOutcome, ProxyHeaderOutcome, StreamCounters, StreamStats,
 };
+use crate::detect::{self, Detection};
 use crate::handler::{
     AcceptedConnection, ConnectOutcome, ConnectionObserver, ConnectionRecord, HandlerFuture,
     RefusalRecord, StreamHandler, TlsRecord,
@@ -178,6 +190,7 @@ impl TcpEngine {
                     resolver: parts.resolver,
                     counters: parts.counters,
                     reserved: parts.reserved_ports,
+                    source_gate: Arc::clone(&parts.source_gate),
                     exclusions: LocalExclusions::default(),
                     rotation: Rotation::default(),
                 },
@@ -300,6 +313,17 @@ struct Hello {
     rule: String,
     /// The instant phase 2 ends by, a terminating handshake included.
     deadline: Instant,
+}
+
+/// What phase 2 decided on a detect stream.
+struct Detected {
+    /// The buffer the client's first bytes were read into, replayed to
+    /// the backend unchanged: empty for a silent client.
+    buf: Vec<u8>,
+    /// The name of the rule that chose the backend.
+    rule: String,
+    /// A TLS client's server name, as matched.
+    server_name: Option<String>,
 }
 
 /// What phases 3 and 4 need from phase 2.
@@ -481,17 +505,30 @@ impl Inner {
         } else {
             (live.conn.record.local, Vec::new())
         };
-        // This build has no detection reader (Story 12.15): a detect
-        // stream accepts and admits as one that reads before choosing,
-        // then refuses every connection as no matcher matching, before
-        // any byte is forwarded. Failing closed keeps a detect stream
-        // from ever reaching a backend unclassified.
-        if snapshot.tls_mode == StreamTlsMode::Detect {
-            stats.refused(StreamRefusal::NoMatch);
-            return StreamEndReason::Refused(StreamRefusal::NoMatch);
+        let classify = snapshot.proxy_protocol_accept && !trusted;
+        if let (StreamTlsMode::Detect, Some(deadline)) = (snapshot.tls_mode, read_deadline) {
+            let detected = match self
+                .read_detection(live, &snapshot, &stats, preamble, deadline, classify)
+                .await
+            {
+                Ok(detected) => detected,
+                Err(reason) => return reason,
+            };
+            let route = Route {
+                rule: Some(&detected.rule),
+                destination,
+                preamble: detected.buf,
+                classify: false,
+                client_sni: detected.server_name.as_deref(),
+                // A detect stream originates no TLS (refused by the
+                // model's validation).
+                upstream: None,
+            };
+            return self
+                .connect_and_forward(&mut live.client, &mut live.conn, &snapshot, &stats, route)
+                .await;
         }
         let hello_deadline = read_deadline;
-        let classify = snapshot.proxy_protocol_accept && !trusted;
         let (hello, preamble) = match hello_deadline {
             None => (None, preamble),
             Some(deadline) => {
@@ -887,6 +924,146 @@ impl Inner {
                 }
                 Ok(Ok(Ok(n))) => filled += n,
             }
+        }
+    }
+
+    /// Phase 2 past the PROXY read on a detect stream (Story 12.15): the
+    /// client's first bytes, `leftover` first, read into the
+    /// [`CLIENTHELLO_BUFFER`] until [`detect::decide`] routes them or
+    /// refuses them, or, for a client still silent when its stream's
+    /// `silent_client` rule fires, that rule. Everything ends by
+    /// `deadline`, else `detection_timeout`. `classify`: an untrusted
+    /// peer of a stream that accepts PROXY headers opening with a PROXY
+    /// signature is refused as such, as on every other stream.
+    async fn read_detection(
+        &self,
+        live: &mut Live,
+        snapshot: &Stream,
+        stats: &StreamStats,
+        leftover: Vec<u8>,
+        deadline: Instant,
+        classify: bool,
+    ) -> Result<Detected, StreamEndReason> {
+        let mut buf = vec![0u8; CLIENTHELLO_BUFFER];
+        buf[..leftover.len()].copy_from_slice(&leftover);
+        let mut filled = leftover.len();
+        let peer = live.conn.record.peer;
+        let silent = detect::silent_client_rule(&snapshot.match_rules).map(|(rule, after_ms)| {
+            (
+                rule,
+                live.conn.accepted_at + Duration::from_millis(u64::from(after_ms)),
+            )
+        });
+        loop {
+            let detection = detect::decide(&snapshot.match_rules, &buf[..filled], buf.len());
+            let decided = !matches!(detection, Detection::NeedMore | Detection::NoMatch);
+            let prefix = if classify && !decided {
+                classify_prefix(&buf[..filled])
+            } else {
+                Prefix::NotProxy
+            };
+            match prefix {
+                Prefix::V1 | Prefix::V2 => {
+                    stats.proxy_header(ProxyHeaderOutcome::RefusedUntrustedPeer);
+                    return Err(StreamEndReason::ProxyHeaderInvalid);
+                }
+                Prefix::NeedMore | Prefix::NotProxy => {}
+            }
+            let refused = |why: &str| {
+                stats.refused(StreamRefusal::NoMatch);
+                debug!(stream_id = %snapshot.id, %peer, read = filled, why,
+                       "detection refused the client's first bytes");
+                Err(StreamEndReason::Refused(StreamRefusal::NoMatch))
+            };
+            let (rule, server_name) = match detection {
+                Detection::NeedMore => (None, None),
+                Detection::NoMatch if prefix == Prefix::NeedMore && filled < buf.len() => {
+                    (None, None)
+                }
+                Detection::NoMatch => return refused("no rule matches"),
+                Detection::Protocol(rule) => (Some(rule), None),
+                Detection::Tls { parsed, rule } => {
+                    stats.clienthello(ClientHelloOutcome::Parsed);
+                    if parsed.ech_offered {
+                        stats.ech_offered();
+                    }
+                    if let Some(tls) = live.conn.tls_record() {
+                        tls.server_name = parsed.server_name.clone();
+                        tls.offered_alpn = parsed.alpn.clone();
+                        tls.ech_offered = parsed.ech_offered;
+                    }
+                    let Some(rule) = rule else {
+                        return refused("a ClientHello no TLS rule matches");
+                    };
+                    if parsed.server_name.is_none() {
+                        stats.no_sni_matched();
+                    }
+                    (Some(rule), parsed.server_name)
+                }
+            };
+            if let Some(rule) = rule {
+                buf.truncate(filled);
+                return Ok(self.detected(&mut live.conn, snapshot, rule, buf, server_name));
+            }
+
+            let silent_at = silent.filter(|_| filled == 0).map(|(_, at)| at);
+            let room = &mut buf[filled..];
+            let client = &mut live.client;
+            let read = guarded(&mut live.conn.tracked, live.conn.total, async move {
+                tokio::select! {
+                    biased;
+                    read = tokio::time::timeout_at(deadline, client.read(room)) => Some(read),
+                    () = sleep_until_opt(silent_at) => None,
+                }
+            })
+            .await;
+            match read {
+                Err(reason) => return Err(reason),
+                Ok(None) => {
+                    // Only a stream with a silent rule arms the timer.
+                    let Some((rule, _)) = silent else {
+                        return Err(StreamEndReason::DetectionTimeout);
+                    };
+                    stats.silent_client_matched();
+                    return Ok(self.detected(&mut live.conn, snapshot, rule, Vec::new(), None));
+                }
+                Ok(Some(Err(_elapsed))) => return Err(StreamEndReason::DetectionTimeout),
+                Ok(Some(Ok(Ok(0)))) => return Err(StreamEndReason::ClientClose),
+                // A reset or another error before detection decided: the
+                // client's end, logged since nothing else says why.
+                Ok(Some(Ok(Err(e)))) => {
+                    debug!(stream_id = %snapshot.id, %peer, error = %e,
+                           "detection read failed");
+                    return Err(StreamEndReason::ClientClose);
+                }
+                Ok(Some(Ok(Ok(n)))) => filled += n,
+            }
+        }
+    }
+
+    /// The connection routed by `rule` of a detect stream, counted and
+    /// written to the record: the rule in the TLS record, its kind as
+    /// the detected protocol.
+    fn detected(
+        &self,
+        conn: &mut Conn,
+        snapshot: &Stream,
+        rule: &StreamMatchRule,
+        buf: Vec<u8>,
+        server_name: Option<String>,
+    ) -> Detected {
+        self.shared
+            .counters
+            .rule(&snapshot.id, &rule.name)
+            .matched();
+        if let Some(tls) = conn.tls_record() {
+            tls.rule = Some(rule.name.clone());
+        }
+        conn.record.detected_protocol = Some(rule.matcher.kind().as_str().to_string());
+        Detected {
+            buf,
+            rule: rule.name.clone(),
+            server_name,
         }
     }
 

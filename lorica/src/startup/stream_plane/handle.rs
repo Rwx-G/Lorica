@@ -19,7 +19,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lorica_config::models::{Stream, StreamBackend};
+use lorica::connection_filter::ProxyProtocolSettings;
+use lorica_config::models::{Backend, Stream, StreamBackend};
 use lorica_config::ConfigStore;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -32,6 +33,17 @@ use super::{
 };
 use crate::startup::drain::WORKER_KILL_MARGIN;
 use crate::startup::hot_upgrade::StreamHandoffFds;
+
+/// What one pass reads from the store, in one lock: the streams and
+/// their links, the backends and the node's PROXY settings an HTTPS
+/// hairpin is judged by (Story 12.15), and the pass settings.
+struct PassInputs {
+    streams: Vec<Stream>,
+    links: Vec<StreamBackend>,
+    backends: Vec<Backend>,
+    pass: PassSettings,
+    proxy_protocol: ProxyProtocolSettings,
+}
 
 /// A [`StreamPlane`] shared by the reload path, the retry tick, the
 /// worker monitor and the stop path, with what each pass reads (the
@@ -147,16 +159,21 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
         );
     }
 
-    async fn inputs(&self) -> Option<(Vec<Stream>, Vec<StreamBackend>, PassSettings)> {
+    async fn inputs(&self) -> Option<PassInputs> {
         let store = self.store.lock().await;
         let streams = store.list_streams();
         let links = store.list_stream_backends();
+        let backends = store.list_backends();
         let settings = store.get_global_settings();
-        match (streams, links, settings) {
-            (Ok(streams), Ok(links), Ok(settings)) => {
-                Some((streams, links, PassSettings::of(&settings)))
-            }
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+        match (streams, links, backends, settings) {
+            (Ok(streams), Ok(links), Ok(backends), Ok(settings)) => Some(PassInputs {
+                streams,
+                links,
+                backends,
+                pass: PassSettings::of(&settings),
+                proxy_protocol: ProxyProtocolSettings::from_global(&settings),
+            }),
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
                 warn!(error = %e, "stream plane: configuration unreadable; bindings left as they are");
                 None
             }
@@ -165,7 +182,7 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
 
     /// D-d step 1: before the workers commit a change.
     pub(crate) async fn before_commit(&self) {
-        let Some((streams, _, pass)) = self.inputs().await else {
+        let Some(PassInputs { streams, pass, .. }) = self.inputs().await else {
             return;
         };
         let events = self
@@ -185,15 +202,23 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
     }
 
     async fn bind_pass(&self, trigger: Trigger) {
-        let Some((streams, links, pass)) = self.inputs().await else {
+        let Some(PassInputs {
+            streams,
+            links,
+            backends,
+            pass,
+            proxy_protocol,
+        }) = self.inputs().await
+        else {
             return;
         };
-        let events = self
-            .plane
-            .lock()
-            .await
-            .bind_desired(&streams, &links, self.role().as_node_role(), pass, trigger)
-            .await;
+        let events = {
+            let mut plane = self.plane.lock().await;
+            plane.judge_hairpins(&streams, &links, &backends, &proxy_protocol);
+            plane
+                .bind_desired(&streams, &links, self.role().as_node_role(), pass, trigger)
+                .await
+        };
         self.record(events).await;
         self.publish_table().await;
     }
@@ -275,7 +300,7 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
 
     /// A worker came back: replay the live bindings to it.
     pub(crate) async fn replay(&self, worker: u32, link: L) {
-        let Some((_, _, pass)) = self.inputs().await else {
+        let Some(PassInputs { pass, .. }) = self.inputs().await else {
             return;
         };
         self.plane

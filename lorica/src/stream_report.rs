@@ -163,6 +163,7 @@ fn stream_entry(id: &str, s: &StreamCountersSnapshot) -> StreamCountersEntry {
         ceiling_reached,
         clienthello,
         no_sni_matched,
+        silent_client_matched,
         ech_offered,
         handshakes,
         sni_mismatch,
@@ -196,6 +197,7 @@ fn stream_entry(id: &str, s: &StreamCountersSnapshot) -> StreamCountersEntry {
         pending: *pending,
         geoip_unknown: *geoip_unknown,
         transparent_fallback: *transparent_fallback,
+        silent_client_matched: *silent_client_matched,
     }
 }
 
@@ -314,6 +316,7 @@ fn stream_snapshot(s: &StreamCountersEntry) -> StreamCountersSnapshot {
         ceiling_reached: s.ceiling_reached,
         clienthello: keys(&s.clienthello, &ClientHelloOutcome::ALL, |o| o.as_str()),
         no_sni_matched: s.no_sni_matched,
+        silent_client_matched: s.silent_client_matched,
         ech_offered: s.ech_offered,
         handshakes: keys(&s.handshakes, &HandshakeOutcome::ALL, |o| o.as_str()),
         sni_mismatch: s.sni_mismatch,
@@ -358,6 +361,7 @@ mod tests {
             ceiling_reached: 13,
             clienthello: every_word(&ClientHelloOutcome::ALL, 500),
             no_sni_matched: 14,
+            silent_client_matched: 29,
             ech_offered: 15,
             handshakes: every_word(&HandshakeOutcome::ALL, 600),
             sni_mismatch: 16,

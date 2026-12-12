@@ -118,6 +118,8 @@ pub enum StreamFamily {
     TlsHandshakes,
     /// Clients without SNI a `no_sni` rule admitted.
     NoSniMatched,
+    /// Clients that sent nothing, routed by a `silent_client` rule.
+    SilentClientMatched,
     /// ClientHellos offering ECH.
     EchOffered,
     /// Handshakes whose server name differed from the routed one.
@@ -167,6 +169,7 @@ impl StreamFamily {
             Self::ClientHello => "stream_clienthello_total",
             Self::TlsHandshakes => "stream_tls_handshakes_total",
             Self::NoSniMatched => "stream_no_sni_matched_total",
+            Self::SilentClientMatched => "stream_silent_client_matched_total",
             Self::EchOffered => "stream_ech_offered_total",
             Self::SniMismatch => "stream_sni_mismatch_total",
             Self::RuleMatched => "stream_rule_matched_total",
@@ -229,6 +232,7 @@ impl StreamFamily {
             | Self::GeoipUnknown
             | Self::TransparentFallback
             | Self::NoSniMatched
+            | Self::SilentClientMatched
             | Self::EchOffered
             | Self::SniMismatch => &["stream_id"],
         }
@@ -263,6 +267,9 @@ impl StreamFamily {
             Self::ClientHello => "ClientHello read outcomes on a TLS stream",
             Self::TlsHandshakes => "Handshake outcomes on a terminating stream",
             Self::NoSniMatched => "Clients without SNI a no_sni rule admitted",
+            Self::SilentClientMatched => {
+                "Clients that sent nothing, routed by a silent_client rule of a detect stream"
+            }
             Self::EchOffered => "ClientHellos carrying an encrypted_client_hello extension",
             Self::SniMismatch => "Handshakes whose server name differed from the one routed by",
             Self::RuleMatched => "ClientHellos a stream rule matched, per rule position",
@@ -554,6 +561,7 @@ impl Flat {
             ceiling_reached,
             clienthello,
             no_sni_matched,
+            silent_client_matched,
             ech_offered,
             handshakes,
             sni_mismatch,
@@ -605,6 +613,7 @@ impl Flat {
             self.counter(F::TlsHandshakes, &[id, outcome.as_str()], *n);
         }
         self.counter(F::NoSniMatched, &[id], *no_sni_matched);
+        self.counter(F::SilentClientMatched, &[id], *silent_client_matched);
         self.counter(F::EchOffered, &[id], *ech_offered);
         self.counter(F::SniMismatch, &[id], *sni_mismatch);
     }

@@ -48,6 +48,11 @@
 //! connections that left from the node's own address because their PROXY
 //! header carried no client. A failed transparent bind is a
 //! `source_bind_failed`, as any other source bind.
+//!
+//! A detect stream (Story 12.15) counts each rule it routes by in the
+//! per-rule `matched`, the ClientHellos it reads as a TLS stream does,
+//! and `silent_client_matched`: clients a `silent_client` rule routed
+//! for having sent nothing.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -389,6 +394,7 @@ pub struct StreamStats {
     ceiling_raised: AtomicBool,
     clienthello: Keyed<ClientHelloOutcome>,
     no_sni_matched: AtomicU64,
+    silent_client_matched: AtomicU64,
     ech_offered: AtomicU64,
     handshakes: Keyed<HandshakeOutcome>,
     sni_mismatch: AtomicU64,
@@ -512,6 +518,12 @@ impl StreamStats {
         bump(&self.no_sni_matched);
     }
 
+    /// Count a client that sent nothing, routed by a `silent_client`
+    /// rule (Story 12.15).
+    pub fn silent_client_matched(&self) {
+        bump(&self.silent_client_matched);
+    }
+
     /// Count a ClientHello carrying an `encrypted_client_hello`
     /// extension.
     pub fn ech_offered(&self) {
@@ -545,6 +557,7 @@ impl StreamStats {
         StreamCountersSnapshot {
             clienthello: self.clienthello.snapshot(),
             no_sni_matched: get(&self.no_sni_matched),
+            silent_client_matched: get(&self.silent_client_matched),
             ech_offered: get(&self.ech_offered),
             handshakes: self.handshakes.snapshot(),
             sni_mismatch: get(&self.sni_mismatch),
@@ -970,6 +983,9 @@ pub struct StreamCountersSnapshot {
     pub clienthello: HashMap<ClientHelloOutcome, u64>,
     /// TLS: clients without SNI a `no_sni` rule admitted.
     pub no_sni_matched: u64,
+    /// Detection: clients that sent nothing, routed by a
+    /// `silent_client` rule.
+    pub silent_client_matched: u64,
     /// TLS: ClientHellos carrying an `encrypted_client_hello` extension.
     pub ech_offered: u64,
     /// TLS: how terminating handshakes ended, per outcome.

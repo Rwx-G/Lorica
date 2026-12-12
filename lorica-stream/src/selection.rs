@@ -28,14 +28,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lorica_config::listen_ports::ReservedPorts;
+use lorica_config::listen_ports::{is_https_hairpin, ReservedPorts};
 use lorica_config::models::{backend_address_port, HealthStatus, LifecycleState, Stream};
 use tracing::warn;
 
 use crate::counters::{StreamCounters, StreamStats};
-use crate::local::{BoundPorts, LocalRefusal, NodeLocality};
+use crate::local::{hairpin_source, BoundPorts, HttpsHairpin, LocalRefusal, NodeLocality};
 use crate::resolver::{LocalExclusions, ResolverCache};
-use crate::seams::{BackendSelector, Candidate, SelectionRequest};
+use crate::seams::{BackendSelector, Candidate, SelectionRequest, SourceGate};
 use crate::table::{LinkedBackend, StreamTable};
 
 /// One candidate of a selection: a link, the addresses its backend has
@@ -185,13 +185,16 @@ impl Rotation {
 
 /// What the local check of a chosen backend reads (12.3 D-m): the
 /// node's interfaces and reserved ports, the process's exclusion
-/// register and counters, and the address rotation.
+/// register and counters, the address rotation, and (Story 12.15) the
+/// node's HTTPS PROXY trust, which an HTTPS hairpin needs: `None` on the
+/// UDP engine, where no backend is a hairpin.
 pub(crate) struct LocalCheck<'a> {
     pub(crate) resolver: &'a ResolverCache,
     pub(crate) reserved: Option<&'a ReservedPorts>,
     pub(crate) exclusions: &'a LocalExclusions,
     pub(crate) counters: &'a StreamCounters,
     pub(crate) rotation: &'a Rotation,
+    pub(crate) https_trust: Option<&'a dyn SourceGate>,
 }
 
 impl LocalCheck<'_> {
@@ -213,30 +216,56 @@ impl LocalCheck<'_> {
             bound,
         };
         let backend = &chosen.link.backend;
+        // The hairpin's shape is the configuration's (a loopback literal,
+        // so its one address is the literal); the trust is this node's.
+        let hairpin_trust = self.https_trust.filter(|_| {
+            self.reserved
+                .is_some_and(|reserved| is_https_hairpin(stream, &backend.address, reserved.https))
+        });
+        let hairpin = |destination: &SocketAddr| match hairpin_trust {
+            None => HttpsHairpin::None,
+            Some(gate) if gate.https_listener_trusts(hairpin_source(destination.ip())) => {
+                HttpsHairpin::Trusted
+            }
+            Some(_) => HttpsHairpin::Untrusted,
+        };
         let count = chosen.addresses.len();
         let offset = self.rotation.next_address();
         let mut refusal: Option<LocalRefusal> = None;
         let allowed: Vec<SocketAddr> = (0..count)
             .map(|i| SocketAddr::new(chosen.addresses[(offset + i) % count], chosen.port))
-            .filter(
-                |destination| match node.check(*destination, stream.allow_local_backend) {
+            .filter(|destination| {
+                match node.check(
+                    *destination,
+                    stream.allow_local_backend,
+                    hairpin(destination),
+                ) {
                     Ok(()) => true,
                     Err(r) => {
                         refusal = Some(r);
                         false
                     }
-                },
-            )
+                }
+            })
             .collect();
         if allowed.is_empty() {
             stats.local_destination_refused();
             if self.exclusions.set(&stream.id, &backend.id, true) {
                 self.counters.backend(&backend.id).dns_local_excluded();
-                warn!(stream_id = %stream.id, stream = %stream.name,
-                      backend_id = %backend.id, backend = %backend.name,
-                      addresses = ?chosen.addresses,
-                      rule = refusal.map_or("", |r| r.as_str()),
-                      "stream backend resolves to a refused local address: excluded from the stream");
+                if refusal == Some(LocalRefusal::HairpinUntrusted) {
+                    warn!(stream_id = %stream.id, stream = %stream.name,
+                          backend_id = %backend.id, backend = %backend.name,
+                          address = %backend.address,
+                          rule = LocalRefusal::HairpinUntrusted.as_str(),
+                          "stream backend is the HTTPS hairpin but this node's HTTPS listener \
+                           does not trust PROXY headers from loopback: excluded from the stream");
+                } else {
+                    warn!(stream_id = %stream.id, stream = %stream.name,
+                          backend_id = %backend.id, backend = %backend.name,
+                          addresses = ?chosen.addresses,
+                          rule = refusal.map_or("", |r| r.as_str()),
+                          "stream backend resolves to a refused local address: excluded from the stream");
+                }
             }
             return None;
         }
