@@ -2,10 +2,10 @@
 title: 'Story 12.14: Active health checks for UDP backends'
 type: 'feature'
 created: '2026-12-12'
-status: 'in-progress'
+status: 'in-review'
 baseline_commit: 'ca6b59b0c1ecf8aba57ca013c6c5f42c9eb5dac3'
 route: 'dispatch'
-review_loop_iteration: 0
+review_loop_iteration: 1
 context:
   - '{project-root}/docs/stories/epic-12-context.md'
   - '{project-root}/docs/prd/epic-12-v1.11.0.md'
@@ -35,7 +35,7 @@ context:
 - Link rules: `AttachmentRule::UdpWithActiveChecks` is replaced by a kind rule: with checks enabled, a non-UDP kind on a backend linked to a UDP stream is refused, and a UDP kind on a backend linked to a route or a TCP stream is refused. `PortlessWithActiveChecks` narrows to a portless backend with checks enabled and no `health_check_port`. Same rules on every surface that runs `check_backend_attachments` today.
 - `close_on_backend_down` is accepted on UDP streams (the `OnUdp::KeepsDefault` entry goes, its test is inverted). On a range stream it is refused unless every backend it links carries an enabled check.
 - Probes run in the health loop (`probe_for` / `probe`), never in the stream engine: no `source_addresses`, no connect-time `LocalCheck`. Plain UDP sockets only: nothing the process-wide seccomp filter refuses, no raw ICMP.
-- Rollback safety, the Story 12.13 principle ("every new value survives or fails loudly on a rollback"): 1.11.2 tolerates an unknown `health_check_json` kind (warns, reads it as absent, reconciles to `tcp_connect`) and would then TCP-probe the traffic port of an enabled backend, taking a UDP or portless backend out of the pool. So a check 1.11.x cannot run correctly (a UDP kind, or any kind with a `health_check_port`) is stored with the legacy `health_check_enabled = 0` and the new `health_check_enabled_ext = 1`; any other check stores `health_check_enabled` as today and `ext` NULL. The reader honours `ext` only when the legacy column is 0 and the stored check still needs it (a UDP kind or a check port), so an edit a rolled-back node made survives. A rolled-back node serves those backends with passive detection only. Migration 87 adds both columns. Canonical blob and API carry the one logical `health_check_enabled`; the canonical format stays 4 (digest moves).
+- Rollback safety, the Story 12.13 principle ("every new value survives or fails loudly on a rollback"): 1.11.2 tolerates an unknown `health_check_json` kind (warns, reads it as absent, reconciles to `tcp_connect`) and would then TCP-probe the traffic port of an enabled backend, taking a UDP or portless backend out of the pool. So a check 1.11.x cannot run correctly (a UDP kind, or any kind with a `health_check_port`) is stored with the legacy `health_check_enabled = 0` and the new `health_check_enabled_ext` naming why: `2` for a UDP kind, `1` for a check port on a kind 1.11.x knows; any other check stores `health_check_enabled` as today and `ext` NULL. The reader honours `ext` only when the legacy column is 0 and the reason still holds (`2`: the stored check is still a UDP kind; `1`: a check port is still set), so an edit a rolled-back node made survives, including its rewrite of a UDP check as `tcp_connect` on a backend that also has a check port (amended 2026-12-12, owner decision after review). A rolled-back node serves those backends with passive detection only. Migration 87 adds both columns. Canonical blob and API carry the one logical `health_check_enabled`; the canonical format stays 4 (digest moves).
 - HTTP and TCP non-regression: a backend without `health_check_port` and with a 1.11.x kind is stored, probed and served exactly as before.
 
 **Never:**
@@ -121,8 +121,28 @@ context:
 - 2026-12-12, owner decision (frozen block): the "Local check port" matrix row said 422 while the same row said "refused as a traffic port would be", which is 409 `stream_local_backend`. The owner chose 409, so one rule answers with one status whichever port it concerns.
 - 2026-12-12, Lot 1 (no change to the frozen block): the OpenAPI kind schemas, their contract-test samples and the redaction arms for the UDP kinds moved from Lot 3 into Lot 1, because adding the variants turns `every_health_check_kind_is_sampled` and the read/write kind pins red in `cargo test -p lorica-api`. Lot 3 keeps `health_check_port` on the API surfaces, MCP, the fixture and the dashboard.
 - 2026-12-12, upgrade fix after Lot 4 (no change to the frozen block, which only asks for the refusal): `RangeCloseWithoutCheck` left `check_backend_attachments` for its own `check_range_close_backends`, called from the store's `check_attachments_of` only. 1.11.x accepted `close_on_backend_down` on a range stream over unchecked backends (inert), and `check_backend_attachments` also runs on the replica apply and the import, so a 1.12.0 follower would have refused a 1.11.x control plane's whole configuration under the documented upgrade order. Such a stream now replicates and imports, stays inert, is logged once per round by `kept_outside_write_rules`, and the next management write touching it or its backends is refused until its backends carry a check or the flag is off.
+- 2026-12-12, owner decision after review (frozen block): `health_check_enabled_ext` now names why the check was hidden from 1.11.x (`2` UDP kind, `1` check port). Triggering finding: a 1.11.x save of a backend with a UDP check and a check port rewrites the check as `tcp_connect`; with a bare `1` the port kept `ext` live, so 1.12.0 read an enabled TCP check aimed at a UDP port, marked the backend Down and closed its sessions. Known-bad state avoided: an enabled non-UDP check on a UDP stream's backend after a roll-forward. KEEP: the two columns of migration 87, legacy `0` for every check 1.11.x cannot run, NULL `ext` for every other row, and every existing rollback test.
 
 ## Review Triage Log
+
+| # | Source | Finding | Verdict | Evidence | Route |
+|---|--------|---------|---------|----------|-------|
+| 1 | Edge Case | A 1.11.x edit of a UDP-checked backend with a check port reads back as an enabled `tcp_connect` | high | `health_check_enabled_from_columns` honours `ext == 1` whenever a port is set; 1.11.2 writes `tcp_connect` on save; the health loop then TCP-probes a UDP port | intent_gap, resolved by the owner (ext names its reason), patched |
+| 2 | Blind, Edge | A token keeps a stored custom payload while moving `health_check_port`, sending the operator's bytes to another port (C18) | high | `ensure_no_new_raw_payload` compares `address` only, and `health_check_port` is token-writable | patch |
+| 3 | Blind | The drain delete of a backend under a 1.11.x closing range stream is refused | medium | `delete_backend_as` marks `Closing` through `update_backend`, which runs `check_range_close_backends` | patch |
+| 4 | Blind, Edge | The UDP probe tries only the first resolved address | medium | `connected_udp_socket` takes `lookup_host(..).next()`; TCP probes connect through every address | patch |
+| 5 | Edge | A UDP answer longer than the read budget is truncated before a suffix or contains match | medium | the UDP buffer is `read_budget(&exchange.expect)` long and `recv` truncates a longer datagram | patch |
+| 6 | Verification Gap | The IPv6 branch of the UDP probe socket never runs in a test | medium | every UDP probe test binds `127.0.0.1` | patch |
+| 7 | Blind | The port-to-template suggestion is transcribed in `Backends.svelte` | medium | `UDP_TEMPLATE_BY_PORT` exists only in the dashboard; a template added to `UDP_CHECK_TEMPLATES` turns nothing red (`derived-not-transcribed.md`) | patch |
+| 8 | Verification Gap | `LIFTED_ON_UDP` in `stream-form.ts` copies the Rust `OnUdp` rule by hand | medium | no generated vector ties it to `TCP_ENGINE_FIELDS`; this story edited both sides | patch |
+| 9 | Edge | A UDP stream with `close_on_backend_down` cannot be edited on a rolled-back 1.11.x node | medium | 1.11.2 `Stream::validate` refuses the field on UDP at every write, its dashboard hides it; reads are not validated, so it fails loudly and the API can clear it | patch (document the way out) |
+| 10 | Blind, Edge, Verification Gap | A 1.11.x on-then-off of a port-checked backend reads back as on | low | the row is byte-identical to an untouched one; the comment and CHANGELOG claim every edit survives | patch (state the exception) |
+| 11 | Blind | The threat model has no row for the UDP probe risks (fixed DNS ID, probes outside `source_addresses` and the connect-time local check, a check port on the node's own address) | low | T11 was only reworded | patch |
+| 12 | Edge | Rule B refuses a local check port while checks are off | low | `local_backend_conflicts` reads `health_check_port` whatever `health_check_enabled` says; enabling checks later runs rule B again | patch |
+| 13 | Blind | Changing the check port or the kind keeps the health state | low | same behaviour as a 1.11.x path or kind change; three probes settle it | reject |
+| 14 | Blind | An unprobed UDP check is visible only in the log | low | only an unvalidated row can hold one; every writer validates | reject |
+| 15 | Blind | The story file contradicts itself (Lot 1 note) | low | the fix edits this spec | reject |
+| 16 | Blind | The MCP schema offers both catalogues to both template kinds | low | documented trade-off, refused with a named 422; a per-kind schema adds complexity | reject |
 
 ## Design Notes
 
