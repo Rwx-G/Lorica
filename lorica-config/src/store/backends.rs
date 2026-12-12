@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use rusqlite::{params, OptionalExtension};
 
-use super::row_helpers::row_to_backend;
+use super::row_helpers::{health_check_enabled_to_columns, row_to_backend};
 use super::{serialize_field, serialize_optional_field, ConfigStore};
 use crate::error::{ConfigError, Result};
 use crate::models::*;
@@ -16,7 +16,8 @@ use crate::models::*;
 const BACKEND_COLUMNS: &str = "id, address, name, group_name, weight, health_status, \
      health_check_enabled, health_check_interval_s, health_check_path, \
      lifecycle_state, active_connections, tls_upstream, created_at, updated_at, h2_upstream, \
-     tls_sni, tls_skip_verify, managed_by, health_check_json";
+     tls_sni, tls_skip_verify, managed_by, health_check_json, health_check_port, \
+     health_check_enabled_ext";
 
 /// How [`ConfigStore::delete_backend_unless_named`] ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +73,8 @@ impl ConfigStore {
     ///
     /// Refused when the backend breaks the stream attachment rule
     /// (`check_backend_attachments`): a portless backend with active
-    /// checks on, for one; when its health check breaks
+    /// checks on and no `health_check_port`, for one; when its health
+    /// check breaks
     /// `Backend::validate_health_check`; and when its `http` path breaks
     /// the path rule (`Backend::validate_http_check_path`).
     pub fn create_backend(&self, backend: &Backend) -> Result<()> {
@@ -92,12 +94,15 @@ impl ConfigStore {
         Self::validate_backend_fields(backend)?;
         let managed_by_json = serialize_optional_field("managed_by", backend.managed_by.as_ref())?;
         let (health_check_json, health_check_path) = health_check_columns(backend)?;
+        let (health_check_enabled, health_check_enabled_ext) =
+            health_check_enabled_to_columns(backend);
         self.conn.execute(
             "INSERT INTO backends (id, address, name, group_name, weight, health_status,
              health_check_enabled, health_check_interval_s, health_check_path,
              lifecycle_state, active_connections, tls_upstream, h2_upstream, created_at, updated_at, tls_sni, tls_skip_verify,
-             managed_by, health_check_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             managed_by, health_check_json, health_check_port, health_check_enabled_ext)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
+             ?20, ?21)",
             params![
                 backend.id,
                 backend.address,
@@ -105,7 +110,7 @@ impl ConfigStore {
                 backend.group_name,
                 backend.weight,
                 backend.health_status.as_str(),
-                backend.health_check_enabled,
+                health_check_enabled,
                 backend.health_check_interval_s,
                 health_check_path,
                 backend.lifecycle_state.as_str(),
@@ -118,6 +123,8 @@ impl ConfigStore {
                 backend.tls_skip_verify,
                 managed_by_json,
                 health_check_json,
+                backend.health_check_port,
+                health_check_enabled_ext,
             ],
         )?;
         Ok(())
@@ -146,8 +153,9 @@ impl ConfigStore {
 
     /// Update an existing backend. Returns `NotFound` if the ID does not
     /// exist, and refuses an update that breaks the stream attachment
-    /// rule (`check_backend_attachments`), such as turning active checks
-    /// on for a backend of a UDP stream; the error names the stream.
+    /// rule (`check_backend_attachments`), such as giving a backend of a
+    /// UDP stream an enabled check that is not a UDP one; the error
+    /// names the stream.
     ///
     /// The `http` path is held to the path rule only when it changes
     /// (`Backend::validate_http_check_path`): a row stored before the
@@ -169,12 +177,15 @@ impl ConfigStore {
         Self::validate_backend_fields(backend)?;
         let managed_by_json = serialize_optional_field("managed_by", backend.managed_by.as_ref())?;
         let (health_check_json, health_check_path) = health_check_columns(backend)?;
+        let (health_check_enabled, health_check_enabled_ext) =
+            health_check_enabled_to_columns(backend);
         let changed = self.conn.execute(
             "UPDATE backends SET address=?2, name=?3, group_name=?4, weight=?5,
              health_status=?6, health_check_enabled=?7, health_check_interval_s=?8,
              health_check_path=?9, lifecycle_state=?10, active_connections=?11,
              tls_upstream=?12, h2_upstream=?13, updated_at=?14, tls_sni=?15, tls_skip_verify=?16,
-             managed_by=?17, health_check_json=?18 WHERE id=?1",
+             managed_by=?17, health_check_json=?18, health_check_port=?19,
+             health_check_enabled_ext=?20 WHERE id=?1",
             params![
                 backend.id,
                 backend.address,
@@ -182,7 +193,7 @@ impl ConfigStore {
                 backend.group_name,
                 backend.weight,
                 backend.health_status.as_str(),
-                backend.health_check_enabled,
+                health_check_enabled,
                 backend.health_check_interval_s,
                 health_check_path,
                 backend.lifecycle_state.as_str(),
@@ -194,6 +205,8 @@ impl ConfigStore {
                 backend.tls_skip_verify,
                 managed_by_json,
                 health_check_json,
+                backend.health_check_port,
+                health_check_enabled_ext,
             ],
         )?;
         if changed == 0 {

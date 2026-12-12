@@ -363,7 +363,8 @@ impl std::error::Error for LocalBackendConflict {}
 ///
 /// The ports reached are the backend's own, or every port of the
 /// candidate's range for a portless backend, which therefore always
-/// meets the candidate itself. A node with no reported reserved ports is
+/// meets the candidate itself, and its `health_check_port` when it sets
+/// one, which every probe reaches (Story 12.14). A node with no reported reserved ports is
 /// checked against its streams only: `stream_port_conflicts` already
 /// refuses the candidate there. The addresses of a node's interfaces are
 /// unknown here; the engine's connect-time check covers them.
@@ -387,12 +388,20 @@ pub fn local_backend_conflicts(
             if !is_local_host(backend_address_host(&backend.address)) {
                 continue;
             }
-            let ports: Vec<u16> = match backend_address_port(&backend.address) {
+            let mut ports: Vec<u16> = match backend_address_port(&backend.address) {
                 Ok(Some(port)) => vec![port],
                 Ok(None) => (candidate.port_first..=candidate.port_last).collect(),
                 // The store refuses such an address; nothing to reach.
                 Err(_) => Vec::new(),
             };
+            // The check port is reached on the same host by every probe
+            // (Story 12.14), so it answers to the same rule.
+            if let Some(check_port) = backend.health_check_port {
+                if !ports.contains(&check_port) {
+                    ports.push(check_port);
+                    ports.sort_unstable();
+                }
+            }
             for port in ports {
                 let reserved = node
                     .reserved
@@ -823,6 +832,67 @@ mod tests {
             .len(),
             3
         );
+    }
+
+    /// Story 12.14: a local backend's check port is held to rule B as
+    /// its traffic port is, on a reserved port and on a stream's.
+    #[test]
+    fn a_local_backend_s_check_port_answers_to_the_same_rule() {
+        let nodes = standalone(distinct());
+        let candidate = on("c", "c", StreamProtocol::Tcp, "0.0.0.0", (5000, 5000));
+        let other = on("o", "dns", StreamProtocol::Udp, "192.0.2.10", (53, 53));
+        let mut backend = sample_stream_backend("b", "127.0.0.1:6000");
+        let found = |backend: &Backend| {
+            local_backend_conflicts(
+                &candidate,
+                std::slice::from_ref(backend),
+                &nodes,
+                std::slice::from_ref(&other),
+            )
+        };
+        assert!(found(&backend).is_empty(), "a free traffic port");
+
+        backend.health_check_port = Some(9443);
+        let on_reserved = found(&backend);
+        assert_eq!(on_reserved.len(), 1);
+        assert_eq!(on_reserved[0].port, 9443);
+        assert_eq!(
+            on_reserved[0].object,
+            LocalBackendObject::Reserved {
+                listener: ReservedListener::Management
+            }
+        );
+
+        backend.health_check_port = Some(53);
+        let on_stream = found(&backend);
+        assert_eq!(on_stream.len(), 1);
+        assert_eq!(
+            on_stream[0].object,
+            LocalBackendObject::Stream {
+                name: "dns".to_string()
+            }
+        );
+
+        // A remote backend's check port reaches no node.
+        let mut remote = sample_stream_backend("r", "192.0.2.10:6000");
+        remote.health_check_port = Some(9443);
+        assert!(found(&remote).is_empty());
+    }
+
+    /// A portless local backend's check port on its own range is one
+    /// conflict per port, not two for the port the range already holds.
+    #[test]
+    fn a_check_port_inside_the_range_is_reported_once() {
+        let nodes = standalone(distinct());
+        let candidate = on("c", "game", StreamProtocol::Udp, "0.0.0.0", (27000, 27002));
+        let mut backend = sample_stream_backend("b", "localhost");
+        backend.health_check_port = Some(27001);
+        let ports: Vec<u16> =
+            local_backend_conflicts(&candidate, std::slice::from_ref(&backend), &nodes, &[])
+                .iter()
+                .map(|c| c.port)
+                .collect();
+        assert_eq!(ports, vec![27000, 27001, 27002]);
     }
 
     #[test]

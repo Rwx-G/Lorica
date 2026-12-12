@@ -623,6 +623,14 @@ enum ProbeTarget {
         /// What to send and what to expect, within one deadline.
         exchange: Exchange,
     },
+    /// A UDP check (Story 12.14), which this health loop does not run
+    /// yet: every probe of it fails, with that reason logged.
+    UdpNotRunYet {
+        /// The backend's address.
+        address: String,
+        /// The check's kind.
+        kind: &'static str,
+    },
 }
 
 /// How an HTTP check reaches its backend: the address, TLS, SNI and
@@ -715,6 +723,12 @@ fn probe_for(backend: &Backend) -> ProbeTarget {
                 },
             }
         }
+        HealthCheck::UdpTemplate { .. } | HealthCheck::UdpSendExpect { .. } => {
+            ProbeTarget::UdpNotRunYet {
+                address: backend.address.clone(),
+                kind: backend.health_check.kind(),
+            }
+        }
     }
 }
 
@@ -727,6 +741,15 @@ async fn probe(backend: &Backend) -> ProbeOutcome {
         }
         ProbeTarget::TcpExchange { address, exchange } => {
             send_expect_probe(&address, &exchange).await
+        }
+        ProbeTarget::UdpNotRunYet { address, kind } => {
+            warn!(
+                backend_id = %backend.id,
+                address = %address,
+                kind,
+                "this build's health loop does not run UDP checks yet; the probe counts as failed"
+            );
+            ProbeOutcome::reading_nothing(ProbeResult::Down(ProbeFailure::ConnectFailed))
         }
     }
 }

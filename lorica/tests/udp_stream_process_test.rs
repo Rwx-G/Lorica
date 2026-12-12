@@ -94,6 +94,7 @@ fn seed_stream(
             health_status: HealthStatus::Unknown,
             health_check_enabled: false,
             health_check_interval_s: 10,
+            health_check_port: None,
             health_check_path: None,
             health_check: HealthCheck::TcpConnect,
             lifecycle_state: LifecycleState::Normal,

@@ -77,6 +77,7 @@ pub fn backend(id: &str, address: impl ToString) -> Backend {
         health_status: HealthStatus::Healthy,
         health_check_enabled: false,
         health_check_interval_s: 10,
+        health_check_port: None,
         health_check_path: None,
         health_check: HealthCheck::default(),
         lifecycle_state: LifecycleState::Normal,

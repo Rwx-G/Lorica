@@ -2658,14 +2658,18 @@ mod tests {
     /// Stories 12.13 to 12.15 add their fields inside version 4 and
     /// update this digest: Story 12.13's `Stream.transparent` first, a
     /// field a 1.11.x control plane's blob would leave at off on every
-    /// follower, which is why it rides 4 and not 3. Every 1.11.x blob is stamped 3 and refused by
+    /// follower, which is why it rides 4 and not 3. Story 12.14 added the
+    /// `udp_template` and `udp_send_expect` kinds, the UDP template
+    /// catalogue and `Backend.health_check_port`, inside 4 too: the blob
+    /// carries the one logical `health_check_enabled`, never the stored
+    /// pair a 1.11.x rollback reads. Every 1.11.x blob is stamped 3 and refused by
     /// version before any field is read, so the serde-default tests
     /// named after a 1.11.1 blob or a blob shaped before a 1.11.0 story
     /// now pin only those defaults. Pinned by
     /// `a_blob_stamped_version_three_is_refused_by_version` and
     /// `every_1_12_0_shape_rides_format_version_four`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "1f2bd63fc370db223411d5fb45d83df3a335a6f7bb301f3da14f60d6b3355101";
+        "8dbee177ee75206593e533ef01c3e53b085bcceb9ed4c9b1c3ecc368d8dbe207";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -2780,13 +2784,13 @@ mod tests {
     }
 
     /// The shape lines of a backend's health check (Story 12.7, D-4),
-    /// with `template_names` as the template catalogue: the accepted
-    /// kinds, each kind's fields, the payload spellings, the
-    /// expectation's fields and anchors, and the template names. A kind
-    /// or a template name a peer does not know makes it refuse the blob,
-    /// so each moves the digest; a template's bytes do not, since they
-    /// change nothing that decodes.
-    fn health_check_shape_lines(template_names: &[&str]) -> Vec<String> {
+    /// with `catalogues` as the TCP and UDP template names (Story
+    /// 12.14): the accepted kinds, each kind's fields, the payload
+    /// spellings, the expectation's fields and anchors, and the template
+    /// names. A kind or a template name a peer does not know makes it
+    /// refuse the blob, so each moves the digest; a template's bytes do
+    /// not, since they change nothing that decodes.
+    fn health_check_shape_lines(catalogues: &TemplateNames<'_>) -> Vec<String> {
         use crate::models::{Expectation, HealthCheck, MatchAnchor, Payload};
         let kinds = names_refused_with::<HealthCheck>(
             "HealthCheck",
@@ -2818,10 +2822,21 @@ mod tests {
             "unknown variant",
         );
         lines.push(format!("MatchAnchor({})", anchors.join(",")));
-        let mut names = template_names.to_vec();
-        names.sort_unstable();
-        lines.push(format!("TcpCheckTemplate({})", names.join(",")));
+        for (catalogue, names) in [
+            ("TcpCheckTemplate", catalogues.tcp),
+            ("UdpCheckTemplate", catalogues.udp),
+        ] {
+            let mut names = names.to_vec();
+            names.sort_unstable();
+            lines.push(format!("{catalogue}({})", names.join(",")));
+        }
         lines
+    }
+
+    /// The template names of each catalogue the digest reads.
+    struct TemplateNames<'a> {
+        tcp: &'a [&'a str],
+        udp: &'a [&'a str],
     }
 
     /// The shape lines of a stream's internally tagged TLS enums (Story
@@ -2858,18 +2873,20 @@ mod tests {
         lines
     }
 
-    fn catalogue_template_names() -> Vec<&'static str> {
-        lorica_automation_policy::TCP_CHECK_TEMPLATES
-            .iter()
-            .map(|template| template.name)
-            .collect()
+    fn catalogue_template_names(
+        catalogue: &[lorica_automation_policy::CheckTemplate],
+    ) -> Vec<&'static str> {
+        catalogue.iter().map(|template| template.name).collect()
     }
 
     /// One line per type, `Type(field,field,...)`, and one per unit
     /// enum field of a type, sorted twice so the digest depends on the
     /// shape and on nothing else.
     fn shape_lines() -> Vec<String> {
-        shape_lines_with(&catalogue_template_names())
+        shape_lines_with(&TemplateNames {
+            tcp: &catalogue_template_names(lorica_automation_policy::TCP_CHECK_TEMPLATES),
+            udp: &catalogue_template_names(lorica_automation_policy::UDP_CHECK_TEMPLATES),
+        })
     }
 
     /// One type of the blob's inventory, with the readers the guard runs
@@ -2935,14 +2952,14 @@ mod tests {
         ]
     }
 
-    /// [`shape_lines`] with `template_names` as the template catalogue.
-    fn shape_lines_with(template_names: &[&str]) -> Vec<String> {
+    /// [`shape_lines`] with `catalogues` as the template catalogues.
+    fn shape_lines_with(catalogues: &TemplateNames<'_>) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         for t in inventory() {
             lines.push(format!("{}({})", t.name, (t.fields)(t.name).join(",")));
             lines.extend((t.enum_fields)(t.name));
         }
-        lines.extend(health_check_shape_lines(template_names));
+        lines.extend(health_check_shape_lines(catalogues));
         lines.extend(stream_tls_shape_lines());
         lines.sort();
         lines
@@ -3005,15 +3022,32 @@ mod tests {
         );
     }
 
-    /// The guard really watches template names: one more name in the
-    /// catalogue is one more name a peer that lacks it would refuse.
+    /// The guard really watches template names: one more name in
+    /// either catalogue is one more name a peer that lacks it would
+    /// refuse.
     #[test]
     fn a_template_name_more_moves_the_shape_digest() {
-        let digest = |names: &[&str]| sha256_hex(shape_lines_with(names).join("\n").as_bytes());
-        let mut names = catalogue_template_names();
-        let shipped = digest(&names);
-        names.push("test_only_extra_template");
-        assert_ne!(digest(&names), shipped);
+        let tcp = catalogue_template_names(lorica_automation_policy::TCP_CHECK_TEMPLATES);
+        let udp = catalogue_template_names(lorica_automation_policy::UDP_CHECK_TEMPLATES);
+        let digest = |tcp: &[&str], udp: &[&str]| {
+            sha256_hex(
+                shape_lines_with(&TemplateNames { tcp, udp })
+                    .join("\n")
+                    .as_bytes(),
+            )
+        };
+        let shipped = digest(&tcp, &udp);
+        let mut more_tcp = tcp.clone();
+        more_tcp.push("test_only_extra_template");
+        assert_ne!(digest(&more_tcp, &udp), shipped);
+        let mut more_udp = udp.clone();
+        more_udp.push("test_only_extra_template");
+        assert_ne!(digest(&tcp, &more_udp), shipped);
+        assert_ne!(
+            digest(&more_tcp, &udp),
+            digest(&tcp, &more_udp),
+            "a name is watched in its own catalogue"
+        );
     }
 
     #[test]
@@ -3073,6 +3107,14 @@ mod tests {
             path: "/healthz".to_string(),
         };
         cfg.backends[0].health_check_path = Some("/healthz".to_string());
+        cfg.backends[0].health_check_port = Some(9187);
+        let udp_backend = cfg.backends.len() - 1;
+        cfg.backends[udp_backend].set_health_check(crate::models::HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        cfg.backends[udp_backend].health_check_enabled = true;
         assert!(!cfg.streams.is_empty(), "the fixture carries a stream");
         assert!(
             !cfg.stream_backends.is_empty(),
@@ -3098,6 +3140,15 @@ mod tests {
             assert!(peek.get(field).is_some(), "{field} is on the wire");
         }
         assert_eq!(peek["backends"][0]["health_check"]["kind"], "http");
+        assert_eq!(peek["backends"][0]["health_check_port"], 9187);
+        assert_eq!(
+            peek["backends"][udp_backend]["health_check"]["kind"],
+            "udp_template"
+        );
+        assert_eq!(
+            peek["backends"][udp_backend]["health_check_enabled"], true,
+            "the blob carries the one logical flag, not the stored pair"
+        );
         assert_eq!(peek["routes"][0]["load_balancing"], "p2c");
         assert_eq!(peek["streams"][0]["load_balancing"], "p2c");
         let on_the_wire = peek["streams"]
@@ -3117,10 +3168,11 @@ mod tests {
             .routes
             .iter()
             .all(|route| route.load_balancing == LoadBalancing::P2c));
-        assert_eq!(
-            decoded.backends[0].health_check,
-            cfg.backends[0].health_check
-        );
+        for (decoded, sent) in decoded.backends.iter().zip(&cfg.backends) {
+            assert_eq!(decoded.health_check, sent.health_check);
+            assert_eq!(decoded.health_check_port, sent.health_check_port);
+            assert_eq!(decoded.health_check_enabled, sent.health_check_enabled);
+        }
     }
 
     #[test]
@@ -3441,6 +3493,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             health_status: HealthStatus::Healthy,
             health_check_enabled: true,
             health_check_interval_s: 10,
+            health_check_port: None,
             health_check_path: None,
             health_check: crate::models::HealthCheck::TcpConnect,
             lifecycle_state: LifecycleState::Normal,

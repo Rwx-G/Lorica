@@ -1091,13 +1091,10 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
         name: "close_on_backend_down",
         at_default: |s| !s.close_on_backend_down,
         reset: |s| s.close_on_backend_down = false,
-        // Audit finding C20: what closes a session is a backend marked
-        // down, only an active check marks one, and a UDP stream's
-        // backends carry none (`AttachmentRule::UdpWithActiveChecks`).
-        // Story 12.14 brings UDP checks and lifts this.
-        on_udp: OnUdp::KeepsDefault(
-            "a UDP backend has no active health check until Story 12.14, so nothing marks it down",
-        ),
+        // Lifted by Story 12.14: a UDP backend's check marks it down,
+        // and the runtime closes its tracked sessions then. Audit
+        // finding C20 refused it while UDP backends had no check.
+        on_udp: OnUdp::Applies,
     },
     TcpEngineField {
         name: "proxy_protocol_send",
@@ -2456,9 +2453,22 @@ pub enum AttachmentRule {
         /// The TCP stream's name.
         tcp_stream: String,
     },
-    /// A backend of a UDP stream has active checks on; until UDP checks
-    /// exist (Story 12.14) it relies on passive detection.
-    UdpWithActiveChecks,
+    /// A backend of a UDP stream has an enabled check that is not a UDP
+    /// one (Story 12.14): an HTTP or TCP probe says nothing of a UDP
+    /// service.
+    NonUdpCheckOnUdpStream {
+        /// The check's kind.
+        kind: &'static str,
+    },
+    /// A backend with an enabled UDP check is linked to an HTTP route
+    /// (Story 12.14): a UDP answer says nothing of an HTTP service.
+    UdpCheckOnRoute {
+        /// The route.
+        route_id: String,
+    },
+    /// A backend with an enabled UDP check is linked to a TCP stream
+    /// (Story 12.14).
+    UdpCheckOnTcpStream,
     /// A backend with a port is linked to a port-range stream, which
     /// forwards each listen port to the same backend port.
     PortedOnRangeStream,
@@ -2470,9 +2480,14 @@ pub enum AttachmentRule {
         /// The route.
         route_id: String,
     },
-    /// A portless backend has active checks on: there is no port to
-    /// probe.
+    /// A portless backend has active checks on and no
+    /// `health_check_port`: there is no port to probe, and Lorica never
+    /// picks one for it (Story 12.14).
     PortlessWithActiveChecks,
+    /// A port-range stream sets `close_on_backend_down` and links a
+    /// backend without an enabled check, which nothing would ever mark
+    /// down (Story 12.14).
+    RangeCloseWithoutCheck,
     /// A backend whose address is local or a cloud instance metadata
     /// literal (`crate::local_address::needs_local_backend_flag`) is
     /// linked to a stream that does not set `allow_local_backend` (Story
@@ -2542,10 +2557,23 @@ impl std::fmt::Display for AttachmentConflict {
                 "backend {backend} serves UDP {on_stream} and cannot also serve TCP stream \
                  `{tcp_stream}`"
             ),
-            AttachmentRule::UdpWithActiveChecks => write!(
+            AttachmentRule::NonUdpCheckOnUdpStream { kind } => write!(
                 f,
-                "backend {backend} serves UDP {on_stream}, which has no active health check \
-                 yet; disable its health check first"
+                "backend {backend} serves UDP {on_stream} and its enabled `{kind}` health check \
+                 does not probe over UDP; give it a `udp_template` or `udp_send_expect` check, \
+                 or disable its health check"
+            ),
+            AttachmentRule::UdpCheckOnRoute { route_id } => write!(
+                f,
+                "backend {backend} serves route {route_id} and its enabled UDP health check \
+                 cannot probe an HTTP backend; give it a check of another kind, or disable its \
+                 health check ({on_stream} involved)"
+            ),
+            AttachmentRule::UdpCheckOnTcpStream => write!(
+                f,
+                "backend {backend} serves TCP {on_stream} and its enabled UDP health check \
+                 cannot probe a TCP backend; give it a check of another kind, or disable its \
+                 health check"
             ),
             AttachmentRule::PortedOnRangeStream => write!(
                 f,
@@ -2563,8 +2591,14 @@ impl std::fmt::Display for AttachmentConflict {
             ),
             AttachmentRule::PortlessWithActiveChecks => write!(
                 f,
-                "backend {backend} has no port to probe and must have its health check \
-                 disabled ({on_stream} involved)"
+                "backend {backend} has no port to probe; set its health_check_port, or disable \
+                 its health check ({on_stream} involved)"
+            ),
+            AttachmentRule::RangeCloseWithoutCheck => write!(
+                f,
+                "port-range {on_stream} sets close_on_backend_down, and backend {backend} has no \
+                 enabled health check to mark it down; enable one with a health_check_port, or \
+                 switch close_on_backend_down off"
             ),
             AttachmentRule::LocalBackend => write!(
                 f,
@@ -2613,11 +2647,15 @@ impl std::error::Error for AttachmentConflict {}
 ///
 /// 1. a backend with `managed_by` linked to any stream;
 /// 2. a backend linked to a UDP stream and also to a route or a TCP
-///    stream, or with active checks on (refused, never switched off: a
-///    write to a stream must not change a backend another surface may
-///    share);
+///    stream; and (Story 12.14) with checks enabled, a check that is not
+///    a UDP one on a backend of a UDP stream, or a UDP one on a backend
+///    of a route or a TCP stream (refused, never switched off: a write
+///    to a stream must not change a backend another surface may share);
 /// 3. a backend with a port on a port-range stream, a portless one on a
-///    single-port stream or a route, or portless with active checks on;
+///    single-port stream or a route, or portless with active checks on
+///    and no `health_check_port`; and (Story 12.14) a backend without an
+///    enabled check on a port-range stream that sets
+///    `close_on_backend_down`;
 /// 4. (Story 12.3) a local backend on a stream without
 ///    `allow_local_backend` (D-m rule A, IP literals and `localhost`
 ///    names: a name is not resolved here), a backup link on a stream
@@ -2709,8 +2747,25 @@ pub fn check_backend_attachments(
                     },
                 ));
             }
-            if backend.health_check_enabled {
-                return Err(conflict(Some(udp), AttachmentRule::UdpWithActiveChecks));
+            if backend.health_check_enabled && !backend.health_check.probes_over_udp() {
+                return Err(conflict(
+                    Some(udp),
+                    AttachmentRule::NonUdpCheckOnUdpStream {
+                        kind: backend.health_check.kind(),
+                    },
+                ));
+            }
+        } else if backend.health_check_enabled && backend.health_check.probes_over_udp() {
+            if let Some(route_id) = first_route {
+                return Err(conflict(
+                    streams.first().copied(),
+                    AttachmentRule::UdpCheckOnRoute {
+                        route_id: route_id.to_string(),
+                    },
+                ));
+            }
+            if let Some(tcp) = streams.iter().find(|s| s.protocol == StreamProtocol::Tcp) {
+                return Err(conflict(Some(tcp), AttachmentRule::UdpCheckOnTcpStream));
             }
         }
 
@@ -2727,6 +2782,12 @@ pub fn check_backend_attachments(
                     AttachmentRule::PortlessOnSinglePortStream,
                 ));
             }
+            if stream.is_range() && stream.close_on_backend_down && !backend.health_check_enabled {
+                return Err(conflict(
+                    Some(stream),
+                    AttachmentRule::RangeCloseWithoutCheck,
+                ));
+            }
         }
         if portless {
             if let Some(route_id) = first_route {
@@ -2737,7 +2798,7 @@ pub fn check_backend_attachments(
                     },
                 ));
             }
-            if backend.health_check_enabled {
+            if backend.health_check_enabled && backend.health_check_port.is_none() {
                 return Err(conflict(
                     streams.first().copied(),
                     AttachmentRule::PortlessWithActiveChecks,
@@ -3135,6 +3196,7 @@ pub(crate) mod tests {
             health_status: HealthStatus::Unknown,
             health_check_enabled: false,
             health_check_interval_s: 10,
+            health_check_port: None,
             health_check_path: None,
             health_check: HealthCheck::TcpConnect,
             lifecycle_state: LifecycleState::Normal,
@@ -3501,7 +3563,27 @@ pub(crate) mod tests {
         let mut checked = backend("b", "192.0.2.10:53");
         checked.health_check_enabled = true;
         let with_checks = refused(&fixture(checked, vec![udp()], &[]));
-        assert_eq!(with_checks.rule, AttachmentRule::UdpWithActiveChecks);
+        assert_eq!(
+            with_checks.rule,
+            AttachmentRule::NonUdpCheckOnUdpStream {
+                kind: "tcp_connect"
+            }
+        );
+
+        let udp_checked_on_tcp = refused(&fixture(udp_checked("192.0.2.10:25"), vec![tcp()], &[]));
+        assert_eq!(udp_checked_on_tcp.rule, AttachmentRule::UdpCheckOnTcpStream);
+
+        let mut closing_range = range("g", "game", StreamProtocol::Udp);
+        closing_range.close_on_backend_down = true;
+        let close_without_check = refused(&fixture(
+            backend("b", "backend.example.com"),
+            vec![closing_range],
+            &[],
+        ));
+        assert_eq!(
+            close_without_check.rule,
+            AttachmentRule::RangeCloseWithoutCheck
+        );
 
         let mut managed = backend("b", "192.0.2.10:25");
         managed.managed_by = Some(ManagedBy::Automation {
@@ -3527,6 +3609,8 @@ pub(crate) mod tests {
             &shared_with_route,
             &shared_with_tcp,
             &with_checks,
+            &udp_checked_on_tcp,
+            &close_without_check,
             &managed,
             &portless_single,
             &ported_range,
@@ -3561,11 +3645,125 @@ pub(crate) mod tests {
         let with_checks = refused(&fixture(checked.clone(), vec![game()], &[]));
         assert_eq!(with_checks.rule, AttachmentRule::PortlessWithActiveChecks);
         assert!(with_checks.to_string().contains("`game`"), "{with_checks}");
+        assert!(
+            with_checks.to_string().contains("health_check_port"),
+            "{with_checks}"
+        );
 
         // Unattached, the rule still holds: there is nothing to probe.
-        let alone = refused(&fixture(checked, Vec::new(), &[]));
+        let alone = refused(&fixture(checked.clone(), Vec::new(), &[]));
         assert_eq!(alone.rule, AttachmentRule::PortlessWithActiveChecks);
         assert_eq!(alone.stream, None);
+
+        // A check port gives it one (Story 12.14), linked or not.
+        checked.health_check_port = Some(9187);
+        assert!(fixture(checked.clone(), vec![game()], &[]).check().is_ok());
+        assert!(fixture(checked, Vec::new(), &[]).check().is_ok());
+    }
+
+    /// A backend with an enabled UDP check (`udp_template dns`).
+    fn udp_checked(address: &str) -> Backend {
+        let mut checked = backend("b", address);
+        checked.health_check_enabled = true;
+        checked.set_health_check(HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        checked
+    }
+
+    /// Story 12.14's kind rule: with checks enabled, a UDP check fits a
+    /// backend of UDP streams only and every other check every backend
+    /// but those. A disabled check of either kind fits anywhere.
+    #[test]
+    fn the_check_kind_must_fit_the_protocol_the_backend_serves() {
+        let udp = || stream("u", "dns", StreamProtocol::Udp, 53);
+        let tcp = || stream("t", "dns-tcp", StreamProtocol::Tcp, 53);
+        assert!(fixture(udp_checked("192.0.2.10:53"), vec![udp()], &[])
+            .check()
+            .is_ok());
+
+        let on_route = refused(&fixture(udp_checked("192.0.2.10:53"), Vec::new(), &["r-1"]));
+        assert_eq!(
+            on_route.rule,
+            AttachmentRule::UdpCheckOnRoute {
+                route_id: "r-1".to_string()
+            }
+        );
+        assert!(on_route.to_string().contains("r-1"), "{on_route}");
+
+        let on_tcp = refused(&fixture(udp_checked("192.0.2.10:53"), vec![tcp()], &[]));
+        assert_eq!(on_tcp.rule, AttachmentRule::UdpCheckOnTcpStream);
+        assert!(on_tcp.to_string().contains("`dns-tcp`"), "{on_tcp}");
+
+        for check in [
+            HealthCheck::TcpConnect,
+            HealthCheck::Http {
+                path: "/healthz".to_string(),
+            },
+        ] {
+            let mut checked = backend("b", "192.0.2.10:53");
+            checked.health_check_enabled = true;
+            checked.set_health_check(check.clone());
+            let conflict = refused(&fixture(checked, vec![udp()], &[]));
+            assert_eq!(
+                conflict.rule,
+                AttachmentRule::NonUdpCheckOnUdpStream { kind: check.kind() }
+            );
+            assert!(conflict.to_string().contains("`dns`"), "{conflict}");
+        }
+
+        // Unlinked, a UDP check is accepted: the backend serves nothing yet.
+        assert!(fixture(udp_checked("192.0.2.10:53"), Vec::new(), &[])
+            .check()
+            .is_ok());
+        // Disabled, any check fits any link.
+        let mut disabled = udp_checked("192.0.2.10:53");
+        disabled.health_check_enabled = false;
+        assert!(fixture(disabled, vec![tcp()], &["r-1"]).check().is_ok());
+    }
+
+    /// Story 12.14: a range stream may close sessions on a backend going
+    /// down only when every backend it links can be marked down.
+    #[test]
+    fn close_on_backend_down_on_a_range_needs_a_checked_backend() {
+        let closing = || {
+            let mut s = range("g", "game", StreamProtocol::Udp);
+            s.close_on_backend_down = true;
+            s
+        };
+        let mut checked = udp_checked("backend.example.com");
+        checked.health_check_port = Some(53);
+        assert!(fixture(checked, vec![closing()], &[]).check().is_ok());
+
+        let unchecked = refused(&fixture(
+            backend("b", "backend.example.com"),
+            vec![closing()],
+            &[],
+        ));
+        assert_eq!(unchecked.rule, AttachmentRule::RangeCloseWithoutCheck);
+        assert!(unchecked.to_string().contains("`game`"), "{unchecked}");
+        assert!(
+            unchecked.to_string().contains("close_on_backend_down"),
+            "{unchecked}"
+        );
+
+        // Off, the range stream takes an unchecked backend as before.
+        let mut open = closing();
+        open.close_on_backend_down = false;
+        assert!(
+            fixture(backend("b", "backend.example.com"), vec![open], &[])
+                .check()
+                .is_ok()
+        );
+        // A single-port stream needs no check for it: a check, if any,
+        // is what marks its backends down.
+        let mut single = stream("s", "edge", StreamProtocol::Tcp, 25);
+        single.close_on_backend_down = true;
+        assert!(fixture(backend("b", "192.0.2.10:25"), vec![single], &[])
+            .check()
+            .is_ok());
     }
 
     #[test]
@@ -4238,6 +4436,7 @@ pub(crate) mod tests {
                 "load_balancing",
                 "idle_timeout_s",
                 "total_timeout_s",
+                "close_on_backend_down",
                 "proxy_protocol_send",
                 "source_addresses",
                 "allow_local_backend",
@@ -4246,18 +4445,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn close_on_backend_down_is_refused_on_udp_until_udp_backends_have_checks() {
-        // Audit finding C20: a UDP stream's backends carry no active
-        // check, so nothing ever marks one down and the setting would be
-        // accepted and never act.
-        let mut udp = stream("u", "dns", StreamProtocol::Udp, 53);
-        udp.close_on_backend_down = true;
-        let err = udp.validate().expect_err("refused on UDP");
-        assert!(err.contains("close_on_backend_down"), "{err}");
-        assert!(err.contains("Story 12.14"), "{err}");
-        let mut tcp = stream("t", "pg", StreamProtocol::Tcp, 5432);
-        tcp.close_on_backend_down = true;
-        assert!(tcp.validate().is_ok(), "{:?}", tcp.validate());
+    fn close_on_backend_down_is_accepted_on_udp_now_udp_backends_have_checks() {
+        // Story 12.14 lifts audit finding C20's refusal: a UDP check
+        // marks a UDP backend down, and the runtime closes its sessions.
+        for protocol in [StreamProtocol::Udp, StreamProtocol::Tcp] {
+            let mut s = stream("s", "edge", protocol, 53);
+            s.close_on_backend_down = true;
+            assert!(s.validate().is_ok(), "{protocol:?}: {:?}", s.validate());
+        }
     }
 
     #[test]

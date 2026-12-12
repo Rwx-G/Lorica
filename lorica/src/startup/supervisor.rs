@@ -3921,6 +3921,7 @@ mod supervisor_tests {
             health_status: lorica_config::models::HealthStatus::Healthy,
             health_check_enabled: false,
             health_check_interval_s: 10,
+            health_check_port: None,
             health_check_path: None,
             health_check: lorica_config::models::HealthCheck::TcpConnect,
             lifecycle_state: lorica_config::models::LifecycleState::Normal,

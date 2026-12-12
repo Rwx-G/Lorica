@@ -10748,11 +10748,17 @@ components:
         speaks plaintext TCP and is refused (422) on a backend with
         `tls_upstream` on, as is a check outside its limits, the
         refusal naming the field (`health_check.expect[2].bytes`).
+        Since 1.12.0 the `udp_template` and `udp_send_expect` kinds
+        probe over UDP; with checks enabled, a UDP check on a backend of
+        a route or a TCP stream, or any other check on a backend of a
+        UDP stream, is refused (422) naming the stream or the route.
       oneOf:
         - $ref: "#/components/schemas/HttpHealthCheck"
         - $ref: "#/components/schemas/TcpConnectHealthCheck"
         - $ref: "#/components/schemas/TcpTemplateHealthCheck"
         - $ref: "#/components/schemas/TcpSendExpectHealthCheck"
+        - $ref: "#/components/schemas/UdpTemplateHealthCheck"
+        - $ref: "#/components/schemas/UdpSendExpectHealthCheck"
       discriminator:
         propertyName: kind
         mapping:
@@ -10760,6 +10766,8 @@ components:
           tcp_connect: "#/components/schemas/TcpConnectHealthCheck"
           tcp_template: "#/components/schemas/TcpTemplateHealthCheck"
           tcp_send_expect: "#/components/schemas/TcpSendExpectHealthCheck"
+          udp_template: "#/components/schemas/UdpTemplateHealthCheck"
+          udp_send_expect: "#/components/schemas/UdpSendExpectHealthCheck"
 
     HttpHealthCheck:
       type: object
@@ -10866,6 +10874,66 @@ components:
           maximum: 10000
           default: 5000
           description: The deadline of the whole probe, connect, send and read.
+
+    UdpTemplateHealthCheck:
+      type: object
+      description: >-
+        A UDP protocol check the release ships, referenced by name
+        (since 1.12.0): the probe sends the template's datagram and is
+        healthy when an answer matching one of the template's comes back
+        within `timeout_ms`; an ICMP port unreachable fails it at once.
+        Offered, never applied by default. The automation plane and the
+        MCP config tier may set one; see `docs/health-checks.md` for
+        each template's bytes.
+      required: [kind, template]
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum: [udp_template]
+        template:
+          type: string
+          enum: [dns]
+          description: The template, by name.
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 5000
+          description: The deadline of the whole probe, send and receive.
+
+    UdpSendExpectHealthCheck:
+      type: object
+      description: >-
+        A datagram of the operator's own to send and the answers that
+        make the probe healthy, any one of them, within `timeout_ms`
+        (since 1.12.0); with no `expect`, any datagram back is healthy.
+        Written from this API only, by an Operator or a SuperAdmin, and
+        read with `send` masked below Operator, as
+        `TcpSendExpectHealthCheck` states for its bytes.
+      required: [kind, send]
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum: [udp_send_expect]
+        send:
+          description: The datagram the probe sends; an empty one is refused.
+          x-max-decoded-bytes: 1024
+          allOf:
+            - $ref: "#/components/schemas/HealthCheckPayload"
+        expect:
+          type: array
+          minItems: 0
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/HealthCheckExpectation"
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 5000
+          description: The deadline of the whole probe, send and receive.
 
     HealthCheckPayload:
       type: object

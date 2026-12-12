@@ -429,6 +429,56 @@ pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
     })
 }
 
+/// Whether a 1.11.x binary would probe a backend wrongly if it probed
+/// it at all (Story 12.14): a UDP check, which it reads as a kind it
+/// does not know and so as a TCP connect, or any check aimed at a
+/// `health_check_port`, a column it never reads, so it would probe the
+/// traffic port instead. Either way it would mark a healthy UDP or
+/// portless backend down and take it out of the pool.
+fn check_outruns_1_11(check: &HealthCheck, port: Option<u16>) -> bool {
+    check.probes_over_udp() || port.is_some()
+}
+
+/// The `health_check_enabled` and `health_check_enabled_ext` columns a
+/// backend's one logical `health_check_enabled` is written to (Story
+/// 12.14).
+///
+/// A 1.11.x binary probes every backend whose `health_check_enabled`
+/// column is set. So an enabled check it cannot run correctly
+/// ([`check_outruns_1_11`]) is stored as `health_check_enabled = 0`
+/// with `health_check_enabled_ext = 1`, and a rolled-back node serves
+/// that backend with passive detection only. Any other backend stores
+/// its flag as before and `ext` NULL.
+pub(super) fn health_check_enabled_to_columns(backend: &Backend) -> (bool, Option<bool>) {
+    if backend.health_check_enabled
+        && check_outruns_1_11(&backend.health_check, backend.health_check_port)
+    {
+        (false, Some(true))
+    } else {
+        (backend.health_check_enabled, None)
+    }
+}
+
+/// The logical `health_check_enabled` a row stores, read back from the
+/// two columns [`health_check_enabled_to_columns`] writes, beside the
+/// check and the check port the row is read as.
+///
+/// `ext` is honoured only while the legacy column is 0 and the check
+/// still needs it. A 1.11.x binary edits `health_check_enabled` and the
+/// check, never `ext` nor the port: a row it switched on reads as on,
+/// and a row whose UDP check it replaced (its path written over the
+/// typed check, see [`HealthCheck::reconcile`]) without a check port
+/// reads as it left it, off. The edit a rolled-back node made survives
+/// the roll-forward.
+pub(super) fn health_check_enabled_from_columns(
+    legacy: bool,
+    ext: Option<bool>,
+    check: &HealthCheck,
+    port: Option<u16>,
+) -> bool {
+    legacy || (ext == Some(true) && check_outruns_1_11(check, port))
+}
+
 pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
     let health_check_path: Option<String> = row.get(8)?;
     // Column index 18 (Story 12.1 migration V72): NULL on every row a
@@ -455,6 +505,27 @@ pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
             }
         };
     let health_check = HealthCheck::reconcile(stored_check, health_check_path.as_deref());
+    // Columns 19 and 20 (Story 12.14 migration V87): NULL on every row
+    // written before them and on every row a 1.11.x binary inserted.
+    // A port outside 1..=65535 is no row any writer stored: a damaged
+    // database, refused as one.
+    let health_check_port = match row.get::<_, Option<i64>>(19)? {
+        None => None,
+        Some(port) => Some(
+            u16::try_from(port)
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| {
+                    ConfigError::Corrupt(format!("stored health_check_port {port} is not a port"))
+                })?,
+        ),
+    };
+    let health_check_enabled = health_check_enabled_from_columns(
+        row.get(6)?,
+        row.get::<_, Option<bool>>(20)?,
+        &health_check,
+        health_check_port,
+    );
     Ok(Backend {
         id: row.get(0)?,
         address: row.get(1)?,
@@ -463,8 +534,9 @@ pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
         weight: row.get(4)?,
         health_status: HealthStatus::from_str(&row.get::<_, String>(5)?)
             .map_err(|e| ConfigError::Corrupt(format!("stored health_status is invalid: {e}")))?,
-        health_check_enabled: row.get(6)?,
+        health_check_enabled,
         health_check_interval_s: row.get(7)?,
+        health_check_port,
         health_check_path,
         health_check,
         lifecycle_state: LifecycleState::from_str(&row.get::<_, String>(9)?)

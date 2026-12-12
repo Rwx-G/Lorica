@@ -117,6 +117,7 @@ fn make_backend(id: &str, address: &str, healthy: bool) -> Backend {
         },
         health_check_enabled: true,
         health_check_interval_s: 10,
+        health_check_port: None,
         health_check_path: None,
         health_check: lorica_config::models::HealthCheck::TcpConnect,
         lifecycle_state: LifecycleState::Normal,

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The named TCP health-check templates (Story 12.7, D-4).
+//! The named TCP health-check templates (Story 12.7, D-4), and the UDP
+//! ones beside them (Story 12.14).
 //!
 //! # Why protocol bytes live in a policy crate
 //!
@@ -55,11 +56,14 @@ pub struct TemplateExpectation {
 /// A named send/expect exchange shipped with the release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckTemplate {
-    /// The name a backend's `tcp_template` check stores.
+    /// The name a backend's `tcp_template` or `udp_template` check
+    /// stores, unique within its catalogue.
     pub name: &'static str,
     /// One line for an operator choosing a template.
     pub summary: &'static str,
-    /// What the probe sends once connected, if anything.
+    /// What the probe sends once connected, if anything. Always
+    /// something for a UDP template: a UDP probe that sends nothing
+    /// can never be answered.
     pub send: Option<&'static [u8]>,
     /// The answers that make the probe healthy, any one of them.
     pub expect: &'static [TemplateExpectation],
@@ -109,9 +113,101 @@ pub const TCP_CHECK_TEMPLATES: &[CheckTemplate] = &[
     },
 ];
 
-/// The template named `name`, if the release ships one.
+/// The template named `name` of `TCP_CHECK_TEMPLATES`, if the release
+/// ships one.
 pub fn tcp_check_template(name: &str) -> Option<&'static CheckTemplate> {
     TCP_CHECK_TEMPLATES
+        .iter()
+        .find(|template| template.name == name)
+}
+
+/// The transaction ID of the `dns` template's query, which its answer
+/// must carry back.
+const DNS_QUERY_ID: [u8; 2] = [0x4c, 0x6f];
+
+/// The `dns` template's query: a header with [`DNS_QUERY_ID`], no flag
+/// set (a standard query, recursion not desired, so a recursive
+/// resolver answers from what it holds) and one question, then the root
+/// name, type NS, class IN. A query every DNS server can answer
+/// without resolving anything.
+const DNS_ROOT_NS_QUERY: [u8; 17] = [
+    DNS_QUERY_ID[0],
+    DNS_QUERY_ID[1],
+    0x00,
+    0x00, // flags: QR clear, opcode 0, RD clear
+    0x00,
+    0x01, // QDCOUNT 1
+    0x00,
+    0x00, // ANCOUNT
+    0x00,
+    0x00, // NSCOUNT
+    0x00,
+    0x00, // ARCOUNT
+    0x00, // the root name
+    0x00,
+    0x02, // QTYPE NS
+    0x00,
+    0x01, // QCLASS IN
+];
+
+/// The answers the `dns` template accepts: its transaction ID, then a
+/// first flags byte with QR set and opcode 0, whatever AA, TC and RD
+/// say (`0x80` to `0x87`). The second flags byte, which holds the
+/// RCODE, is not read: the check proves the service answers, not that
+/// a name resolves. Prefix alternatives, so the matcher parses no DNS.
+const DNS_RESPONSE_PREFIXES: &[TemplateExpectation] = &[
+    TemplateExpectation {
+        anchor: MatchAnchor::Prefix,
+        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x80],
+    },
+    TemplateExpectation {
+        anchor: MatchAnchor::Prefix,
+        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x81],
+    },
+    TemplateExpectation {
+        anchor: MatchAnchor::Prefix,
+        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x82],
+    },
+    TemplateExpectation {
+        anchor: MatchAnchor::Prefix,
+        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x83],
+    },
+    TemplateExpectation {
+        anchor: MatchAnchor::Prefix,
+        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x84],
+    },
+    TemplateExpectation {
+        anchor: MatchAnchor::Prefix,
+        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x85],
+    },
+    TemplateExpectation {
+        anchor: MatchAnchor::Prefix,
+        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x86],
+    },
+    TemplateExpectation {
+        anchor: MatchAnchor::Prefix,
+        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x87],
+    },
+];
+
+/// Every template a `udp_template` check may name (Story 12.14). Each
+/// one sends a datagram; an answer is the first datagram back that
+/// matches one of its alternatives. Offered, never applied by default:
+/// a backend has no protocol until it is linked, and a DNS check on a
+/// syslog backend would take it out of the pool.
+pub const UDP_CHECK_TEMPLATES: &[CheckTemplate] = &[CheckTemplate {
+    name: "dns",
+    summary: "DNS: a query for the root name servers, answered by any DNS response carrying \
+              its transaction ID, whatever its response code (the server answers, whether \
+              or not a name resolves)",
+    send: Some(&DNS_ROOT_NS_QUERY),
+    expect: DNS_RESPONSE_PREFIXES,
+}];
+
+/// The template named `name` of `UDP_CHECK_TEMPLATES`, if the release
+/// ships one.
+pub fn udp_check_template(name: &str) -> Option<&'static CheckTemplate> {
+    UDP_CHECK_TEMPLATES
         .iter()
         .find(|template| template.name == name)
 }
@@ -120,15 +216,34 @@ pub fn tcp_check_template(name: &str) -> Option<&'static CheckTemplate> {
 mod tests {
     use super::*;
 
+    /// Both catalogues, each with its lookup.
+    #[allow(clippy::type_complexity)] // a test table, named once
+    const CATALOGUES: &[(
+        &str,
+        &[CheckTemplate],
+        fn(&str) -> Option<&'static CheckTemplate>,
+    )] = &[
+        ("tcp", TCP_CHECK_TEMPLATES, tcp_check_template),
+        ("udp", UDP_CHECK_TEMPLATES, udp_check_template),
+    ];
+
+    fn every_template() -> impl Iterator<Item = &'static CheckTemplate> {
+        TCP_CHECK_TEMPLATES.iter().chain(UDP_CHECK_TEMPLATES)
+    }
+
     #[test]
     fn template_names_are_unique_snake_case_words() {
-        let mut seen = std::collections::HashSet::new();
-        for template in TCP_CHECK_TEMPLATES {
-            assert!(
-                seen.insert(template.name),
-                "{} is listed twice",
-                template.name
-            );
+        for (catalogue, templates, _) in CATALOGUES {
+            let mut seen = std::collections::HashSet::new();
+            for template in *templates {
+                assert!(
+                    seen.insert(template.name),
+                    "{} is listed twice in the {catalogue} catalogue",
+                    template.name
+                );
+            }
+        }
+        for template in every_template() {
             let mut chars = template.name.chars();
             assert!(
                 chars.next().is_some_and(|c| c.is_ascii_lowercase()),
@@ -145,7 +260,7 @@ mod tests {
 
     #[test]
     fn every_template_expects_something_and_sends_bytes_when_it_sends() {
-        for template in TCP_CHECK_TEMPLATES {
+        for template in every_template() {
             assert!(!template.expect.is_empty(), "{}", template.name);
             assert!(
                 template.expect.iter().all(|e| !e.bytes.is_empty()),
@@ -158,11 +273,60 @@ mod tests {
     }
 
     #[test]
-    fn a_template_is_found_by_its_name_and_only_by_it() {
-        for template in TCP_CHECK_TEMPLATES {
-            assert_eq!(tcp_check_template(template.name), Some(template));
+    fn every_udp_template_sends_a_datagram() {
+        for template in UDP_CHECK_TEMPLATES {
+            assert!(
+                template.send.is_some_and(|send| !send.is_empty()),
+                "{}",
+                template.name
+            );
         }
-        assert_eq!(tcp_check_template("no_such_template"), None);
+    }
+
+    #[test]
+    fn a_template_is_found_by_its_name_and_only_by_it() {
+        for (catalogue, templates, lookup) in CATALOGUES {
+            for template in *templates {
+                assert_eq!(lookup(template.name), Some(template), "{catalogue}");
+            }
+            assert_eq!(lookup("no_such_template"), None, "{catalogue}");
+        }
+        for template in UDP_CHECK_TEMPLATES {
+            assert_eq!(
+                tcp_check_template(template.name),
+                None,
+                "a UDP template is not a TCP one"
+            );
+        }
+    }
+
+    /// The DNS query is the 17 bytes RFC 1035 lays out for one question
+    /// on the root name, and its answers are read from the same rule
+    /// rather than listed again: a first flags byte is accepted exactly
+    /// when QR is set and the opcode is 0.
+    #[test]
+    fn the_dns_template_queries_the_root_and_accepts_every_standard_response() {
+        let dns = udp_check_template("dns").expect("the release ships a DNS template");
+        let query = dns.send.expect("the DNS template sends a query");
+        assert_eq!(query.len(), 12 + 1 + 4, "header, root name, type and class");
+        assert_eq!(&query[2..4], [0x00, 0x00], "a standard query, RD clear");
+        assert_eq!(&query[4..6], [0x00, 0x01], "one question");
+        assert_eq!(&query[6..12], [0; 6], "no other record");
+        assert_eq!(&query[12..], [0x00, 0x00, 0x02, 0x00, 0x01], "root, NS, IN");
+
+        for flags in 0..=u8::MAX {
+            let response = [query[0], query[1], flags, 0x05];
+            let accepted = dns
+                .expect
+                .iter()
+                .any(|e| e.anchor == MatchAnchor::Prefix && response.starts_with(e.bytes));
+            assert_eq!(accepted, flags & 0xf8 == 0x80, "flags {flags:#04x}");
+            let other_id = [query[0], query[1] ^ 0xff, flags, 0x00];
+            assert!(
+                !dns.expect.iter().any(|e| other_id.starts_with(e.bytes)),
+                "another transaction's answer is not this probe's"
+            );
+        }
     }
 
     #[test]

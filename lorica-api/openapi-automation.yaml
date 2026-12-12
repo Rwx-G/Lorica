@@ -2276,13 +2276,16 @@ components:
         `openapi.yaml` states it. A later release adds kinds as new
         `kind` values. Every query value of an `http` check's `path`
         reads as `[redacted]` on this plane, and the whole `send` of a
-        `tcp_send_expect` check reads as `{"text": "[redacted]"}`; its
-        `expect` and a template's name are shown.
+        `tcp_send_expect` or `udp_send_expect` check reads as
+        `{"text": "[redacted]"}`; its `expect` and a template's name are
+        shown.
       oneOf:
         - $ref: "#/components/schemas/HttpHealthCheck"
         - $ref: "#/components/schemas/TcpConnectHealthCheck"
         - $ref: "#/components/schemas/TcpTemplateHealthCheck"
         - $ref: "#/components/schemas/TcpSendExpectHealthCheck"
+        - $ref: "#/components/schemas/UdpTemplateHealthCheck"
+        - $ref: "#/components/schemas/UdpSendExpectHealthCheck"
       discriminator:
         propertyName: kind
         mapping:
@@ -2290,6 +2293,8 @@ components:
           tcp_connect: "#/components/schemas/TcpConnectHealthCheck"
           tcp_template: "#/components/schemas/TcpTemplateHealthCheck"
           tcp_send_expect: "#/components/schemas/TcpSendExpectHealthCheck"
+          udp_template: "#/components/schemas/UdpTemplateHealthCheck"
+          udp_send_expect: "#/components/schemas/UdpSendExpectHealthCheck"
 
     AutomationHealthCheck:
       description: >-
@@ -2311,12 +2316,14 @@ components:
         - $ref: "#/components/schemas/HttpHealthCheck"
         - $ref: "#/components/schemas/TcpConnectHealthCheck"
         - $ref: "#/components/schemas/TcpTemplateHealthCheck"
+        - $ref: "#/components/schemas/UdpTemplateHealthCheck"
       discriminator:
         propertyName: kind
         mapping:
           http: "#/components/schemas/HttpHealthCheck"
           tcp_connect: "#/components/schemas/TcpConnectHealthCheck"
           tcp_template: "#/components/schemas/TcpTemplateHealthCheck"
+          udp_template: "#/components/schemas/UdpTemplateHealthCheck"
 
     HttpHealthCheck:
       type: object
@@ -2387,6 +2394,66 @@ components:
         expect:
           type: array
           minItems: 1
+          maxItems: 8
+          items:
+            type: object
+            required: [match, bytes]
+            properties:
+              match:
+                type: string
+                enum: [prefix, contains]
+              bytes:
+                type: object
+                description: "`{\"text\": ...}` or `{\"hex\": ...}`, as `openapi.yaml` states."
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 5000
+
+    UdpTemplateHealthCheck:
+      type: object
+      description: >-
+        A UDP protocol check the release ships, referenced by name
+        (since 1.12.0), as `UdpTemplateHealthCheck` in `openapi.yaml`
+        states it.
+      required: [kind, template]
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum: [udp_template]
+        template:
+          type: string
+          enum: [dns]
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 5000
+
+    UdpSendExpectHealthCheck:
+      type: object
+      description: >-
+        A custom UDP check as a read on this plane answers it (since
+        1.12.0): `send` is always `{"text": "[redacted]"}`. Written from
+        the management API only; see `AutomationHealthCheck`.
+      required: [kind, send]
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum: [udp_send_expect]
+        send:
+          type: object
+          description: Masked whole on this plane.
+          properties:
+            text:
+              type: string
+              enum: ["[redacted]"]
+        expect:
+          type: array
+          minItems: 0
           maxItems: 8
           items:
             type: object

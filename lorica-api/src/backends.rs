@@ -455,6 +455,7 @@ pub(crate) async fn create_backend_as(
         // Set from the stored setting in the store closure below when
         // the body names none.
         health_check_interval_s: requested_interval.unwrap_or_default(),
+        health_check_port: None,
         health_check_path: health_check.legacy_path().map(str::to_string),
         health_check,
         lifecycle_state: lorica_config::models::LifecycleState::Normal,

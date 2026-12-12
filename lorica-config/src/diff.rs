@@ -686,6 +686,39 @@ mod tests {
         assert_eq!(diff.streams.modified, vec![format!("pg ({})", sid("s-1"))]);
     }
 
+    /// Story 12.14: the preview reports a changed check port and a
+    /// changed UDP check, and a UDP-checked backend read back through the
+    /// stored pair (`health_check_enabled = 0`, `ext = 1`) is unchanged.
+    #[test]
+    fn compute_diff_reports_a_changed_check_port_and_udp_check() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut dns = sample_stream_backend("b-1", "192.0.2.53:53");
+        dns.health_check_enabled = true;
+        dns.set_health_check(crate::models::HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        store.create_backend(&dns).expect("test setup: backend");
+        let exported = export_to_toml(&store).expect("export");
+        let unchanged = parse_toml_for_preview(&exported).expect("the export parses");
+        assert!(compute_diff(&store, &unchanged).expect("diff").is_empty());
+
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.backends[0].health_check_port = Some(5353);
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(diff.backends.modified.len(), 1, "{diff:?}");
+
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.backends[0].set_health_check(crate::models::HealthCheck::UdpSendExpect {
+            send: crate::models::Payload::Text("ping".to_string()),
+            expect: Vec::new(),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(diff.backends.modified.len(), 1, "{diff:?}");
+    }
+
     #[test]
     fn a_stream_differing_only_by_its_timestamps_is_unchanged() {
         let a = sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25);

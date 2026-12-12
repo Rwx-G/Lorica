@@ -85,7 +85,7 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Lot 1 (cargo, first): model (kinds, UDP catalogue, `health_check_port`, validation, the kind and portless link rules, `close_on_backend_down` on UDP and on range streams), store (migration 87, the `ext` writer and reader rule, rollback tests on stored rows), `local_backend_conflicts` for the check port, canonical digest, import/export/diff tests, and every compile fix the new variants force (including the HTTP-visible API structs so `lorica-api` stays green).
+- [x] Lot 1 (cargo, first): model (kinds, UDP catalogue, `health_check_port`, validation, the kind and portless link rules, `close_on_backend_down` on UDP and on range streams), store (migration 87, the `ext` writer and reader rule, rollback tests on stored rows), `local_backend_conflicts` for the check port, canonical digest, import/export/diff tests, and every compile fix the new variants force (including the HTTP-visible API structs so `lorica-api` stays green).
 - [ ] Lot 2 (cargo, after 1): the health loop: `UdpExchange` probe, `health_check_port` targeting for every kind, unit tests against a local UDP socket (answer, silence, ICMP refusal, wrong answer, empty expect) and the per-kind non-regression without a port.
 - [ ] Lot 3 (cargo + frontend, after 1, parallel with 2): API (OpenAPI both documents, contract tests, automation write list, D9 predicate, redaction), the template fixture, MCP schema and descriptions, dashboard (types, kind and port fields, DNS suggestion on port 53, `checksBlockedBy` rewritten, tests).
 - [ ] Lot 4 (docs, after 2 and 3): every doc in the Code Map and the CHANGELOG.
@@ -101,7 +101,17 @@ context:
 
 ## Implementation Notes
 
+- 2026-12-12, Lot 1. Catalogue: `UDP_CHECK_TEMPLATES` and `udp_check_template` beside the TCP ones (`lorica-automation-policy/src/health_templates.rs`); `dns` sends a 17-byte root/NS/IN query with transaction ID `0x4c6f` and accepts that ID followed by a first flags byte in `0x80..=0x87`, pinned by a test that derives acceptance from the QR/opcode rule over every flags byte. `UdpCheckTemplateName` and `TcpCheckTemplateName` come from one macro, so the two references decode alike.
+- Model: `HealthCheck::UdpTemplate` and `HealthCheck::UdpSendExpect` (`send` required, `expect` defaulting to empty on the wire), `HealthCheck::probes_over_udp()` for the kind rule, `validate_expectations` shared by both send/expect kinds. `exchanges_plaintext_bytes` stays false for UDP kinds: `tls_upstream` speaks of routes, and the kind rule keeps a UDP-checked backend off routes. `Backend.health_check_port: Option<u16>`, `skip_serializing_if` none; `0` is refused in `Backend::validate_health_check`, which every writer runs (replica apply and import included).
+- Link rules: `UdpWithActiveChecks` became `NonUdpCheckOnUdpStream { kind }`, plus `UdpCheckOnRoute { route_id }` and `UdpCheckOnTcpStream`; `PortlessWithActiveChecks` now needs no `health_check_port`. The range-stream rule for `close_on_backend_down` is the new `AttachmentRule::RangeCloseWithoutCheck`, checked in `check_backend_attachments` rather than `Stream::validate`, since it reads the linked backends and must also refuse a later write that disables a linked backend's check.
+- Store: migration 87 adds `backends.health_check_port` and `backends.health_check_enabled_ext` (both nullable INTEGER). `row_helpers::health_check_enabled_to_columns` / `_from_columns` implement the `ext` rule; the predicate "a check 1.11.x cannot run" is a UDP kind or any check port. Tests in `store/mod.rs` pin the stored pairs, the reads, the update both ways, and four edits a rolled-back node can make (switch on, rewrite the check as `tcp_connect`, set a path, edit a port-checked row whose port it never sees).
+- Canonical: the shape guard reads both catalogues (`TemplateNames`); format stays 4, digest moved. The 1.12.0 version-four test carries a port-checked and a UDP-checked backend.
+- Interim until Lot 2: `lorica/src/health.rs` maps a UDP kind to `ProbeTarget::UdpNotRunYet`, which fails every probe (`connect_failed`) with a WARN saying the loop does not run UDP checks yet; `health_check_port` is not yet applied to any probe. Lot 2 replaces both.
+- Pulled forward from Lot 3 to keep `cargo test -p lorica-api` green: the two UDP kinds in both OpenAPI documents (read `oneOf` and discriminator, `udp_template` in `AutomationHealthCheck`), `every_health_check_kind` and the catalogue/limits pins in `openapi_contract.rs`, and the redaction arms (`udp_send_expect`'s `send` is masked like a TCP payload, with a test). Not done here: `health_check_port` in the API request/response structs and OpenAPI, MCP schema and descriptions, the template fixture, dashboard (`stream-form.ts` still says `close_on_backend_down` waits for Story 12.14).
+
 ## Spec Change Log
+
+- 2026-12-12, Lot 1 (no change to the frozen block): the OpenAPI kind schemas, their contract-test samples and the redaction arms for the UDP kinds moved from Lot 3 into Lot 1, because adding the variants turns `every_health_check_kind_is_sampled` and the read/write kind pins red in `cargo test -p lorica-api`. Lot 3 keeps `health_check_port` on the API surfaces, MCP, the fixture and the dashboard.
 
 ## Review Triage Log
 

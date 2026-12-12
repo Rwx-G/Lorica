@@ -1049,6 +1049,71 @@ mod tests {
         assert!(imported.expect("kept").transparent);
     }
 
+    /// Story 12.14: a UDP-checked backend and a port-checked one export
+    /// their check, their port and their one logical enabled flag, not
+    /// the pair the store keeps for a rolled-back node, and import as
+    /// they were.
+    #[test]
+    fn udp_checks_and_check_ports_round_trip_through_export_and_import() {
+        let source = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut dns = sample_stream_backend("b-dns", "192.0.2.53:53");
+        dns.health_check_enabled = true;
+        dns.set_health_check(crate::models::HealthCheck::UdpSendExpect {
+            send: crate::models::Payload::Hex("0001".to_string()),
+            expect: Vec::new(),
+            timeout_ms: 1_500,
+        });
+        source
+            .create_backend(&dns)
+            .expect("test setup: UDP-checked");
+        let mut pg = sample_stream_backend("b-pg", "192.0.2.10:5432");
+        pg.health_check_enabled = true;
+        pg.health_check_port = Some(9187);
+        source
+            .create_backend(&pg)
+            .expect("test setup: port-checked");
+
+        let toml_text = export_to_toml(&source).expect("export");
+        let value: toml::Value = toml::from_str(&toml_text).expect("the export is TOML");
+        let exported = |id: &str| {
+            value["backends"]
+                .as_array()
+                .expect("backends")
+                .iter()
+                .find(|b| b["id"].as_str() == Some(id))
+                .cloned()
+                .expect("the backend is exported")
+        };
+        assert_eq!(
+            exported("b-dns")["health_check"]["kind"].as_str(),
+            Some("udp_send_expect"),
+            "{toml_text}"
+        );
+        assert_eq!(
+            exported("b-dns")["health_check_enabled"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            exported("b-pg")["health_check_port"].as_integer(),
+            Some(9187)
+        );
+        assert_eq!(
+            exported("b-pg")["health_check_enabled"].as_bool(),
+            Some(true)
+        );
+
+        let target = ConfigStore::open_in_memory().expect("target");
+        let data = parse_toml(&toml_text).expect("the export parses");
+        import_to_store(&target, &data).expect("the export imports");
+        let read = |store: &ConfigStore| {
+            serde_json::to_value(store.list_backends().expect("backends")).expect("serialises")
+        };
+        assert_eq!(read(&target), read(&source));
+        let imported = target.get_backend("b-pg").expect("read").expect("kept");
+        assert_eq!(imported.health_check_port, Some(9187));
+        assert!(imported.health_check_enabled);
+    }
+
     #[test]
     fn engine_settings_and_backups_round_trip_through_export_and_import() {
         let source = store_with_streams();

@@ -218,6 +218,7 @@ const MIGRATIONS: &[Migration] = &[
     (84, migrate_certificate_renewal_leaf),
     (85, migrate_load_balancing_ext),
     (86, migrate_stream_transparent),
+    (87, migrate_backend_health_check_port),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -2041,6 +2042,20 @@ fn migrate_stream_transparent(conn: &Connection) -> rusqlite::Result<()> {
     add_column_if_absent(conn, "streams", "transparent", "INTEGER NOT NULL DEFAULT 0")
 }
 
+/// `backends.health_check_port` and `backends.health_check_enabled_ext`
+/// (Story 12.14). The port a probe targets instead of the traffic port,
+/// NULL for the traffic port; and where an enabled check a 1.11.x
+/// binary cannot run is recorded, so `health_check_enabled` holds 0 for
+/// it and a rolled-back node does not probe it
+/// (`row_helpers::health_check_enabled_to_columns`). Both nullable, no
+/// default: NULL on every row written before them, which is what each
+/// of those rows meant. A 1.11.x binary writes the table with explicit
+/// column lists and names neither.
+fn migrate_backend_health_check_port(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(conn, "backends", "health_check_port", "INTEGER")?;
+    add_column_if_absent(conn, "backends", "health_check_enabled_ext", "INTEGER")
+}
+
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
 /// which the matchers no longer let cover one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3236,6 +3251,178 @@ mod migration_tests {
         );
     }
 
+    /// A backend stored by 1.11.2, before migration 87, reads back once
+    /// it has run (twice) with no check port and its flag as stored.
+    #[test]
+    fn a_backend_stored_before_migration_87_keeps_its_flag_and_has_no_check_port() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for column in ["health_check_port", "health_check_enabled_ext"] {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE backends DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 1.11.2 shape");
+        }
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO backends (id, address, health_check_enabled, health_check_json,
+                     created_at, updated_at)
+                 VALUES ('b-on', '192.0.2.10:5432', 1, '{\"kind\":\"tcp_connect\"}',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('b-off', '192.0.2.11:5432', 0, '{\"kind\":\"tcp_connect\"}',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+            )
+            .expect("test setup: 1.11.2 rows");
+        for _ in 0..2 {
+            migrate_backend_health_check_port(&store.conn).expect("migration 87 runs");
+        }
+        for (id, enabled) in [("b-on", true), ("b-off", false)] {
+            let backend = store.get_backend(id).expect("reads").expect("kept");
+            assert_eq!(backend.health_check_enabled, enabled, "{id}");
+            assert_eq!(backend.health_check_port, None, "{id}");
+        }
+    }
+
+    /// The two stored columns of `id`: `health_check_enabled` as a
+    /// 1.11.x binary reads it, and `health_check_enabled_ext`.
+    fn stored_check_flags(store: &ConfigStore, id: &str) -> (bool, Option<bool>) {
+        store
+            .conn
+            .query_row(
+                "SELECT health_check_enabled, health_check_enabled_ext FROM backends WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("test setup: the row is there")
+    }
+
+    fn dns_check() -> crate::models::HealthCheck {
+        crate::models::HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        }
+    }
+
+    /// Story 12.14 AC #4, on the stored columns: a check a 1.11.x binary
+    /// cannot run (a UDP kind, or any kind aimed at a check port) leaves
+    /// `health_check_enabled` at 0, which is the column 1.11.2 probes
+    /// by, while every other check stores its flag as 1.11.2 did. This
+    /// release reads each back as it was written.
+    #[test]
+    fn a_check_1_11_cannot_run_is_stored_off_for_it_and_read_back_on() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let backend = |id: &str, address: &str, enabled: bool| {
+            let mut b = crate::models::sample_stream_backend(id, address);
+            b.health_check_enabled = enabled;
+            b
+        };
+        let mut udp = backend("b-udp", "192.0.2.53:53", true);
+        udp.set_health_check(dns_check());
+        let mut port = backend("b-port", "192.0.2.10:5432", true);
+        port.health_check_port = Some(9187);
+        let mut portless = backend("b-range", "backend.example.com", true);
+        portless.set_health_check(dns_check());
+        portless.health_check_port = Some(53);
+        let plain = backend("b-plain", "192.0.2.20:5432", true);
+        let mut udp_off = backend("b-udp-off", "192.0.2.54:53", false);
+        udp_off.set_health_check(dns_check());
+        let mut port_off = backend("b-port-off", "192.0.2.11:5432", false);
+        port_off.health_check_port = Some(9187);
+        for (b, stored, read_on) in [
+            (&udp, (false, Some(true)), true),
+            (&port, (false, Some(true)), true),
+            (&portless, (false, Some(true)), true),
+            (&plain, (true, None), true),
+            (&udp_off, (false, None), false),
+            (&port_off, (false, None), false),
+        ] {
+            store.create_backend(b).expect("test setup: backend");
+            assert_eq!(stored_check_flags(&store, &b.id), stored, "{}", b.id);
+            let read = store.get_backend(&b.id).expect("reads").expect("kept");
+            assert_eq!(read.health_check_enabled, read_on, "{}", b.id);
+            assert_eq!(read.health_check, b.health_check, "{}", b.id);
+            assert_eq!(read.health_check_port, b.health_check_port, "{}", b.id);
+        }
+
+        // An update goes through the same writer, both ways.
+        let mut toggled = plain.clone();
+        toggled.health_check_port = Some(9187);
+        store.update_backend(&toggled).expect("a port added");
+        assert_eq!(stored_check_flags(&store, "b-plain"), (false, Some(true)));
+        toggled.health_check_port = None;
+        store.update_backend(&toggled).expect("the port removed");
+        assert_eq!(stored_check_flags(&store, "b-plain"), (true, None));
+    }
+
+    /// What a node rolled back to 1.11.2 does to those rows, and what
+    /// this release reads after the roll-forward: 1.11.2 writes
+    /// `health_check_enabled`, `health_check_json` (its own reading of
+    /// the check) and `health_check_path`, never the port nor `ext`.
+    /// Its edit is what the row means afterwards.
+    #[test]
+    fn an_edit_made_while_rolled_back_survives_the_roll_forward() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let create = |id: &str, address: &str, udp: bool, port: Option<u16>| {
+            let mut b = crate::models::sample_stream_backend(id, address);
+            b.health_check_enabled = true;
+            if udp {
+                b.set_health_check(dns_check());
+            }
+            b.health_check_port = port;
+            store.create_backend(&b).expect("test setup: backend");
+        };
+        let rolled_back_edit = |id: &str, sql: &str| {
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE backends SET {sql} WHERE id = ?1"),
+                    params![id],
+                )
+                .expect("test setup: a 1.11.2 edit");
+            store.get_backend(id).expect("reads").expect("kept")
+        };
+
+        // 1.11.2 switched the UDP-checked backend's check on: on it is.
+        create("b-on", "192.0.2.53:53", true, None);
+        let read = rolled_back_edit("b-on", "health_check_enabled = 1");
+        assert!(read.health_check_enabled);
+
+        // 1.11.2 edited a UDP-checked backend: it read the check as a TCP
+        // connect and wrote that back. Without a check port, what it left
+        // is a TCP connect switched off.
+        create("b-udp", "192.0.2.54:53", true, None);
+        let read = rolled_back_edit(
+            "b-udp",
+            "health_check_json = '{\"kind\":\"tcp_connect\"}', weight = 7",
+        );
+        assert_eq!(read.health_check, crate::models::HealthCheck::TcpConnect);
+        assert!(!read.health_check_enabled);
+
+        // 1.11.2 set a path on it: an HTTP check, off, as it left it.
+        create("b-path", "192.0.2.55:53", true, None);
+        let read = rolled_back_edit("b-path", "health_check_path = '/healthz'");
+        assert_eq!(
+            read.health_check,
+            crate::models::HealthCheck::Http {
+                path: "/healthz".to_string()
+            }
+        );
+        assert!(!read.health_check_enabled);
+
+        // 1.11.2 edited a port-checked backend: the port it never saw is
+        // still there, so the check is still one 1.11.2 cannot run, and
+        // it is on again.
+        create("b-port", "192.0.2.10:5432", false, Some(9187));
+        let read = rolled_back_edit(
+            "b-port",
+            "health_check_json = '{\"kind\":\"tcp_connect\"}', weight = 7",
+        );
+        assert_eq!(read.health_check_port, Some(9187));
+        assert!(read.health_check_enabled);
+        assert_eq!(read.weight, 7);
+    }
+
     /// A stream and a link written with the 12.1 columns only read back,
     /// once migration 75 has run (twice), as `Stream::new` builds them:
     /// the column defaults are the model's.
@@ -3593,6 +3780,8 @@ mod migration_tests {
             ("routes", "load_balancing_ext"),
             ("streams", "load_balancing_ext"),
             ("streams", "transparent"),
+            ("backends", "health_check_port"),
+            ("backends", "health_check_enabled_ext"),
         ] {
             assert!(
                 new_columns.contains_key(&(table.to_string(), column.to_string())),

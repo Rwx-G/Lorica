@@ -1974,13 +1974,17 @@ fn tagged_enum_vocabulary(name: &str) -> Option<BTreeSet<String>> {
 /// type decodes.
 fn every_health_check_kind() -> Vec<lorica_config::models::HealthCheck> {
     use lorica_config::models::{
-        Expectation, HealthCheck, MatchAnchor, Payload, TcpCheckTemplateName,
+        Expectation, HealthCheck, MatchAnchor, Payload, TcpCheckTemplateName, UdpCheckTemplateName,
         PROBE_TIMEOUT_MS_DEFAULT,
     };
     let template = lorica_automation_policy::TCP_CHECK_TEMPLATES
         .first()
         .and_then(|template| TcpCheckTemplateName::new(template.name))
         .expect("the release ships a template");
+    let udp_template = lorica_automation_policy::UDP_CHECK_TEMPLATES
+        .first()
+        .and_then(|template| UdpCheckTemplateName::new(template.name))
+        .expect("the release ships a UDP template");
     vec![
         HealthCheck::Http {
             path: "/healthz".to_string(),
@@ -1995,6 +1999,18 @@ fn every_health_check_kind() -> Vec<lorica_config::models::HealthCheck> {
             expect: vec![Expectation {
                 anchor: MatchAnchor::Prefix,
                 bytes: Payload::Text("+PONG".to_string()),
+            }],
+            timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
+        },
+        HealthCheck::UdpTemplate {
+            template: udp_template,
+            timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
+        },
+        HealthCheck::UdpSendExpect {
+            send: Payload::Text("ping".to_string()),
+            expect: vec![Expectation {
+                anchor: MatchAnchor::Prefix,
+                bytes: Payload::Text("pong".to_string()),
             }],
             timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
         },
@@ -2109,21 +2125,36 @@ fn both_documents_publish_the_template_catalogue_and_the_check_limits() {
         EXPECT_MAX_ALTERNATIVES, EXPECT_MAX_BYTES, PROBE_TIMEOUT_MS_DEFAULT, PROBE_TIMEOUT_MS_MAX,
         PROBE_TIMEOUT_MS_MIN, SEND_MAX_BYTES,
     };
-    let names: Vec<&str> = lorica_automation_policy::TCP_CHECK_TEMPLATES
-        .iter()
-        .map(|template| template.name)
-        .collect();
-    let catalogue = format!("[{}]", names.join(", "));
+    let catalogue_of = |templates: &[lorica_automation_policy::CheckTemplate]| {
+        let names: Vec<&str> = templates.iter().map(|template| template.name).collect();
+        format!("[{}]", names.join(", "))
+    };
     for (document, yaml) in [
         ("openapi.yaml", MANAGEMENT_DOCUMENT),
         ("openapi-automation.yaml", AUTOMATION_DOCUMENT),
     ] {
-        assert_eq!(
-            schema_property_keyword(yaml, "TcpTemplateHealthCheck", "template", "enum"),
-            Some(catalogue.clone()),
-            "{document}: the template enum is not the catalogue"
-        );
-        for schema in ["TcpTemplateHealthCheck", "TcpSendExpectHealthCheck"] {
+        for (schema, templates) in [
+            (
+                "TcpTemplateHealthCheck",
+                lorica_automation_policy::TCP_CHECK_TEMPLATES,
+            ),
+            (
+                "UdpTemplateHealthCheck",
+                lorica_automation_policy::UDP_CHECK_TEMPLATES,
+            ),
+        ] {
+            assert_eq!(
+                schema_property_keyword(yaml, schema, "template", "enum"),
+                Some(catalogue_of(templates)),
+                "{document}: the {schema} template enum is not the catalogue"
+            );
+        }
+        for schema in [
+            "TcpTemplateHealthCheck",
+            "TcpSendExpectHealthCheck",
+            "UdpTemplateHealthCheck",
+            "UdpSendExpectHealthCheck",
+        ] {
             let bounds = extract_schema_property_bounds(yaml, schema);
             assert_eq!(
                 bounds.get("timeout_ms"),
@@ -2139,14 +2170,17 @@ fn both_documents_publish_the_template_catalogue_and_the_check_limits() {
                 "{document}: {schema}.timeout_ms default"
             );
         }
-        assert_eq!(
-            schema_property_keyword(yaml, "TcpSendExpectHealthCheck", "expect", "maxItems"),
-            Some(EXPECT_MAX_ALTERNATIVES.to_string()),
-            "{document}: expect.maxItems"
-        );
+        for schema in ["TcpSendExpectHealthCheck", "UdpSendExpectHealthCheck"] {
+            assert_eq!(
+                schema_property_keyword(yaml, schema, "expect", "maxItems"),
+                Some(EXPECT_MAX_ALTERNATIVES.to_string()),
+                "{document}: {schema}.expect.maxItems"
+            );
+        }
     }
     for (schema, property, limit) in [
         ("TcpSendExpectHealthCheck", "send", SEND_MAX_BYTES),
+        ("UdpSendExpectHealthCheck", "send", SEND_MAX_BYTES),
         ("HealthCheckExpectation", "bytes", EXPECT_MAX_BYTES),
     ] {
         assert_eq!(

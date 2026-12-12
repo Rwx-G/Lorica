@@ -49,6 +49,14 @@ pub struct Backend {
     /// ([`HealthCheck::reconcile`]).
     #[serde(default)]
     pub health_check: HealthCheck,
+    /// The port every active probe targets instead of the traffic port,
+    /// whatever its kind (Story 12.14), 1 to 65535; `None` probes the
+    /// traffic port, as every backend was probed before 1.12.0. The only
+    /// way to check a portless backend: the operator names the port, and
+    /// one port then speaks for the whole range. A port, not a payload,
+    /// so a token with `backends:write` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check_port: Option<u16>,
     /// `Enabled` / `Draining` / `Disabled`. Updated by the drain
     /// controller; the LB skips anything that is not `Enabled`.
     pub lifecycle_state: LifecycleState,
