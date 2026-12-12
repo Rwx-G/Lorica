@@ -146,8 +146,8 @@ assert_json "$VERIFY_BROKEN" "$LOCAL_CHAIN | .first_break_reason" "chain_hash_mi
 log "=== audit smoke: RBAC floors ==="
 OP_PW="AuditOperator!4242"
 VIEW_PW="AuditViewer!424242"
-api_post "/api/v1/users" "{\"username\":\"auditop\",\"password\":\"$OP_PW\",\"role\":\"operator\"}" >/dev/null
-api_post "/api/v1/users" "{\"username\":\"auditview\",\"password\":\"$VIEW_PW\",\"role\":\"viewer\"}" >/dev/null
+api_post "/api/v1/users" "{\"username\":\"auditop\",\"password\":\"$OP_PW\",\"role\":\"operator\",\"must_change_password\":false}" >/dev/null
+api_post "/api/v1/users" "{\"username\":\"auditview\",\"password\":\"$VIEW_PW\",\"role\":\"viewer\",\"must_change_password\":false}" >/dev/null
 
 OP_SESSION=$(login_as auditop "$OP_PW")
 VIEW_SESSION=$(login_as auditview "$VIEW_PW")
