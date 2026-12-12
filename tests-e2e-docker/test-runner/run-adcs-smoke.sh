@@ -218,9 +218,9 @@ assert_json "$BODY" '.data.allowed_templates | join(",")' "LoricaWebServer,Loric
 # above learn how it is reached.
 VIEWER_PW="AdcsSmokeViewer!4242"
 OPERATOR_PW="AdcsSmokeOperator!4242"
-call POST /api/v1/users "$(jq -nc --arg p "$VIEWER_PW" '{username:"adcs-viewer",password:$p,role:"viewer"}')"
+call POST /api/v1/users "$(jq -nc --arg p "$VIEWER_PW" '{username:"adcs-viewer",password:$p,role:"viewer",must_change_password:false}')"
 expect_code 201 "viewer account created"
-call POST /api/v1/users "$(jq -nc --arg p "$OPERATOR_PW" '{username:"adcs-operator",password:$p,role:"operator"}')"
+call POST /api/v1/users "$(jq -nc --arg p "$OPERATOR_PW" '{username:"adcs-operator",password:$p,role:"operator",must_change_password:false}')"
 expect_code 201 "operator account created"
 VIEWER_SESSION=$(login_user adcs-viewer "$VIEWER_PW" || true)
 OPERATOR_SESSION=$(login_user adcs-operator "$OPERATOR_PW" || true)
