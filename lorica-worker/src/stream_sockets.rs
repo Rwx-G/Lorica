@@ -51,8 +51,8 @@ pub const TCP_STREAM_BACKLOG: i32 = 65535;
 
 /// Why a stream binding failed, as reported on the stream (API, audit,
 /// alert). The errno-backed kinds come from [`Self::from_io_error`];
-/// `ReservedPort`, `FdBudget` and `SourcePorts` are the node-side checks
-/// run before any bind.
+/// `ReservedPort`, `FdBudget`, `SourcePorts` and `TransparentCapability`
+/// are the node-side checks run before any bind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindFailureKind {
     /// `EADDRINUSE`: another socket holds the address and port.
@@ -69,19 +69,24 @@ pub enum BindFailureKind {
     /// The binding's UDP sessions would commit more ephemeral source ports
     /// than a source address has usable ([`usable_udp_source_ports`]).
     SourcePorts,
+    /// The stream is `transparent` and this process may not set
+    /// `IP_TRANSPARENT` ([`probe_transparent_capability`]): its workers
+    /// could not connect from the client's address.
+    TransparentCapability,
     /// Any other error.
     Other,
 }
 
 impl BindFailureKind {
     /// Every kind, in declaration order.
-    pub const ALL: [BindFailureKind; 7] = [
+    pub const ALL: [BindFailureKind; 8] = [
         BindFailureKind::AddressInUse,
         BindFailureKind::PermissionDenied,
         BindFailureKind::AddressNotAvailable,
         BindFailureKind::ReservedPort,
         BindFailureKind::FdBudget,
         BindFailureKind::SourcePorts,
+        BindFailureKind::TransparentCapability,
         BindFailureKind::Other,
     ];
 
@@ -111,6 +116,7 @@ impl BindFailureKind {
             BindFailureKind::ReservedPort => "reserved_port",
             BindFailureKind::FdBudget => "fd_budget",
             BindFailureKind::SourcePorts => "source_ports",
+            BindFailureKind::TransparentCapability => "transparent_capability",
             BindFailureKind::Other => "other",
         }
     }
@@ -424,6 +430,21 @@ pub fn set_bind_address_no_port(socket: &impl std::os::fd::AsFd) -> Result<(), n
     )
 }
 
+/// Whether this process may set `IP_TRANSPARENT`, asked of the kernel
+/// itself by setting it on a throwaway socket (Story 12.13): the kernel
+/// grants it to `CAP_NET_RAW` or `CAP_NET_ADMIN` in the socket's network
+/// namespace (`do_ip_setsockopt`, `net/ipv4/ip_sockglue.c`), which is a
+/// rule no reading of `/proc` would reproduce exactly. Workers are forked
+/// from the process that asks, so they hold what it holds.
+///
+/// # Errors
+///
+/// The refusal, `EPERM` when the capability is missing, or the error of
+/// a socket that could not be created.
+pub fn probe_transparent_capability() -> io::Result<()> {
+    Socket::new(Domain::IPV4, Type::STREAM, None)?.set_ip_transparent_v4(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +483,10 @@ mod tests {
             (BindFailureKind::ReservedPort, "reserved_port"),
             (BindFailureKind::FdBudget, "fd_budget"),
             (BindFailureKind::SourcePorts, "source_ports"),
+            (
+                BindFailureKind::TransparentCapability,
+                "transparent_capability",
+            ),
             (BindFailureKind::Other, "other"),
         ];
         for (kind, spelling) in contract {
@@ -568,6 +593,41 @@ mod tests {
         let addresses = interface_addresses().expect("getifaddrs");
         assert!(addresses.contains(&IpAddr::from([127, 0, 0, 1])));
         assert!(addresses.iter().all(|ip| *ip == ip.to_canonical()));
+    }
+
+    /// The probe is the kernel's own answer: when it says the capability
+    /// is held, a socket can leave from an address no interface carries
+    /// (the transparent bind), and when it says not, the very option the
+    /// stream engine sets is refused the same way. Which branch runs
+    /// depends on the test process (a root container holds `CAP_NET_RAW`,
+    /// a CI runner user does not); both are real assertions.
+    #[test]
+    fn the_transparent_probe_is_the_kernels_rule() {
+        let foreign: SocketAddr = "192.0.2.10:0".parse().unwrap();
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        set_bind_address_no_port(&socket).expect("setsockopt");
+        let plain = socket.bind(&foreign.into());
+        assert_eq!(
+            plain.map_err(|e| e.raw_os_error()),
+            Err(Some(Errno::EADDRNOTAVAIL as i32)),
+            "an address no interface carries is refused without IP_TRANSPARENT"
+        );
+
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        match probe_transparent_capability() {
+            Ok(()) => {
+                socket.set_ip_transparent_v4(true).expect("IP_TRANSPARENT");
+                set_bind_address_no_port(&socket).expect("setsockopt");
+                socket
+                    .bind(&foreign.into())
+                    .expect("a transparent socket binds the client's address");
+            }
+            Err(probe) => {
+                assert_eq!(probe.raw_os_error(), Some(Errno::EPERM as i32), "{probe}");
+                let refused = socket.set_ip_transparent_v4(true).unwrap_err();
+                assert_eq!(refused.raw_os_error(), Some(Errno::EPERM as i32));
+            }
+        }
     }
 
     #[test]

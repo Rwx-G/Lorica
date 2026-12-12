@@ -43,6 +43,11 @@
 //! reason, keeps a `pending` gauge of the connections in their
 //! pre-forwarding reads, and counts `geoip_unknown`: clients a stream's
 //! GeoIP list could not place, which pass.
+//!
+//! A transparent stream (Story 12.13) counts `transparent_fallback`: its
+//! connections that left from the node's own address because their PROXY
+//! header carried no client. A failed transparent bind is a
+//! `source_bind_failed`, as any other source bind.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -374,6 +379,7 @@ pub struct StreamStats {
     local_destination_refused: AtomicU64,
     source_family_mismatch: AtomicU64,
     source_bind_failed: AtomicU64,
+    transparent_fallback: AtomicU64,
     datagrams_upload: AtomicU64,
     datagrams_download: AtomicU64,
     dropped: Keyed<DatagramDropReason>,
@@ -451,6 +457,13 @@ impl StreamStats {
     /// Count a failed source bind.
     pub fn source_bind_failed(&self) {
         bump(&self.source_bind_failed);
+    }
+
+    /// Count a connection of a transparent stream that connects from the
+    /// node's own address: its trusted peer's PROXY header (`LOCAL`, or
+    /// no TCP addresses) carried no client to connect from.
+    pub fn transparent_fallback(&self) {
+        bump(&self.transparent_fallback);
     }
 
     /// Count one client datagram of `bytes` bytes forwarded to a backend
@@ -548,6 +561,7 @@ impl StreamStats {
             local_destination_refused: get(&self.local_destination_refused),
             source_family_mismatch: get(&self.source_family_mismatch),
             source_bind_failed: get(&self.source_bind_failed),
+            transparent_fallback: get(&self.transparent_fallback),
             datagrams_upload: get(&self.datagrams_upload),
             datagrams_download: get(&self.datagrams_download),
             dropped: self.dropped.snapshot(),
@@ -935,8 +949,12 @@ pub struct StreamCountersSnapshot {
     pub local_destination_refused: u64,
     /// Candidates skipped for want of a source address of their family.
     pub source_family_mismatch: u64,
-    /// Failed source binds.
+    /// Failed source binds, the transparent bind to the client's address
+    /// included.
     pub source_bind_failed: u64,
+    /// TCP: connections of a transparent stream that connected from the
+    /// node's own address, their PROXY header having carried no client.
+    pub transparent_fallback: u64,
     /// UDP: client datagrams forwarded to a backend.
     pub datagrams_upload: u64,
     /// UDP: backend datagrams forwarded to a client.

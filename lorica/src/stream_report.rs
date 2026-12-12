@@ -156,6 +156,7 @@ fn stream_entry(id: &str, s: &StreamCountersSnapshot) -> StreamCountersEntry {
         local_destination_refused,
         source_family_mismatch,
         source_bind_failed,
+        transparent_fallback,
         datagrams_upload,
         datagrams_download,
         dropped,
@@ -194,6 +195,7 @@ fn stream_entry(id: &str, s: &StreamCountersSnapshot) -> StreamCountersEntry {
         sni_mismatch: *sni_mismatch,
         pending: *pending,
         geoip_unknown: *geoip_unknown,
+        transparent_fallback: *transparent_fallback,
     }
 }
 
@@ -305,6 +307,7 @@ fn stream_snapshot(s: &StreamCountersEntry) -> StreamCountersSnapshot {
         local_destination_refused: s.local_destination_refused,
         source_family_mismatch: s.source_family_mismatch,
         source_bind_failed: s.source_bind_failed,
+        transparent_fallback: s.transparent_fallback,
         datagrams_upload: s.datagrams_upload,
         datagrams_download: s.datagrams_download,
         dropped: keys(&s.dropped, DatagramDropReason::VARIANTS, drop_word),
@@ -348,6 +351,7 @@ mod tests {
             local_destination_refused: 8,
             source_family_mismatch: 9,
             source_bind_failed: 10,
+            transparent_fallback: 28,
             datagrams_upload: 11,
             datagrams_download: 12,
             dropped: every_word(DatagramDropReason::VARIANTS, 400),

@@ -243,9 +243,30 @@ struct Conn {
     /// The connection's counts in its stream's region, given back when
     /// it ends; the pending slot is given back when phase 3 starts.
     admitted: Admitted,
+    /// A trusted peer's PROXY header was accepted without carrying a
+    /// client (`LOCAL`, or no TCP addresses): the record's client is the
+    /// peer, which is no client a transparent stream may connect from.
+    header_carried_no_client: bool,
 }
 
 impl Conn {
+    /// The address a transparent stream connects from (Story 12.13): the
+    /// record's client, the PROXY-carried one when a trusted peer sent
+    /// it. `None` on any other stream; `None` too, counted
+    /// `transparent_fallback`, when the header carried no client, the
+    /// connection then leaving from the node's own address rather than
+    /// being refused.
+    fn transparent_from(&self, snapshot: &Stream, stats: &StreamStats) -> Option<IpAddr> {
+        if !snapshot.transparent {
+            return None;
+        }
+        if self.header_carried_no_client {
+            stats.transparent_fallback();
+            return None;
+        }
+        Some(self.record.client.ip())
+    }
+
     fn tls_record(&mut self) -> Option<&mut TlsRecord> {
         self.record.tls.as_mut()
     }
@@ -392,6 +413,7 @@ impl Inner {
                     .map(|s| accepted_at + Duration::from_secs(u64::from(s))),
                 record,
                 admitted,
+                header_carried_no_client: false,
             },
         };
 
@@ -564,10 +586,13 @@ impl Inner {
             }) => {
                 stats.proxy_header(outcome);
                 let mut destination = live.conn.record.local;
-                if let Some((source, carried_destination)) = carried {
-                    live.conn.record.proxied_from = Some(live.conn.record.peer);
-                    live.conn.record.client = source;
-                    destination = carried_destination;
+                match carried {
+                    Some((source, carried_destination)) => {
+                        live.conn.record.proxied_from = Some(live.conn.record.peer);
+                        live.conn.record.client = source;
+                        destination = carried_destination;
+                    }
+                    None => live.conn.header_carried_no_client = true,
                 }
                 if let Err(refusal) = self.admission.admit_carried(
                     &mut live.conn.admitted,
@@ -872,6 +897,7 @@ impl Inner {
             table: &conn.table,
             listen_port: conn.record.local.port(),
             client: conn.record.client.ip(),
+            transparent_from: conn.transparent_from(snapshot, stats),
             accepted_at: conn.accepted_at.into_std(),
             bound: &conn.bound_ports,
             stats,

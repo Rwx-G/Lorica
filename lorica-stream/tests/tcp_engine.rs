@@ -1014,6 +1014,91 @@ async fn an_untrusted_peer_header_forwards_nothing_and_ping_is_forwarded() {
     assert_eq!(record.proxied_from, None);
 }
 
+// ---- transparent streams (Story 12.13) -------------------------------
+
+/// Hands over the peer address of each connection it accepts, then reads
+/// the connection to its end.
+async fn peers() -> (SocketAddr, mpsc::UnboundedReceiver<SocketAddr>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, peer) = listener.accept().await.unwrap();
+            let _ = tx.send(peer);
+            tokio::spawn(async move {
+                let mut all = Vec::new();
+                let _ = socket.read_to_end(&mut all).await;
+            });
+        }
+    });
+    (addr, rx)
+}
+
+/// Send `bytes` on `client`, close its side, and wait for the engine to
+/// close the other.
+async fn send_and_close(mut client: TcpStream, bytes: &[u8]) {
+    client.write_all(bytes).await.unwrap();
+    client.shutdown().await.unwrap();
+    read_to_end(&mut client).await;
+}
+
+/// A transparent stream behind a trusted PROXY peer (`127.0.0.1`) and
+/// direct clients alike. Whether the backend sees the client depends on
+/// the test process holding `CAP_NET_RAW` (a root container does, a CI
+/// runner user does not): both outcomes are asserted, and the fallback
+/// of a header that carries no client is the same either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() {
+    let capable = lorica_worker::stream_sockets::probe_transparent_capability().is_ok();
+    let h = Harness::new().await;
+    let (addr, mut seen) = peers().await;
+    let mut s = accepting(&["127.0.0.1"], StreamProxyProtocol::Off);
+    s.transparent = true;
+    h.set(s, vec![(backend("b1", addr), false)]);
+    let ip = |n: u8| IpAddr::V4(Ipv4Addr::new(127, 0, 0, n));
+
+    // A header that carries no client: the node's own address, counted,
+    // never refused.
+    send_and_close(h.connect().await, b"PROXY UNKNOWN\r\nping").await;
+    let peer = tokio::time::timeout(WAIT, seen.recv()).await.unwrap();
+    assert_eq!(peer.map(|p| p.ip()), Some(ip(1)));
+    assert_eq!(h.stats().transparent_fallback, 1);
+    assert_eq!(
+        h.stats()
+            .proxy_header
+            .get(&ProxyHeaderOutcome::AcceptedLocal),
+        Some(&1)
+    );
+
+    // The client a trusted peer's header carries, then a direct client.
+    send_and_close(
+        h.connect().await,
+        b"PROXY TCP4 127.0.0.2 127.0.0.1 51000 5432\r\nping",
+    )
+    .await;
+    send_and_close(h.connect_from(3).await, b"ping").await;
+    if capable {
+        for client in [ip(2), ip(3)] {
+            let peer = tokio::time::timeout(WAIT, seen.recv()).await.unwrap();
+            assert_eq!(peer.map(|p| p.ip()), Some(client));
+        }
+        assert_eq!(h.stats().source_bind_failed, 0);
+    } else {
+        wait_until("both connections ended connect_failed", || {
+            ended(&h.stats(), StreamEndKind::ConnectFailed) == 2
+        })
+        .await;
+        assert_eq!(
+            h.stats().source_bind_failed,
+            2,
+            "IP_TRANSPARENT refused is a failed source bind"
+        );
+        assert!(seen.try_recv().is_err(), "the backend saw nothing");
+    }
+    assert_eq!(h.stats().transparent_fallback, 1);
+}
+
 // ---- local backends -----------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

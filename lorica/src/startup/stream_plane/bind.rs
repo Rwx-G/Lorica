@@ -74,7 +74,14 @@ impl<L: WorkerLink> StreamPlane<L> {
             return Vec::new();
         }
         let actions = diff(streams, role, &self.bound_list());
-        self.detach(actions.detach, pass).await
+        let mut events = self.detach(actions.detach, pass).await;
+        // Before the commit too, so no worker serves the edited stream
+        // from a socket it cannot open.
+        events.extend(
+            self.release_transparent_without_capability(streams, pass)
+                .await,
+        );
+        events
     }
 
     /// D-d step 3, after the workers commit: detach what step 1 could
@@ -94,6 +101,10 @@ impl<L: WorkerLink> StreamPlane<L> {
         }
         let actions = diff(streams, role, &self.bound_list());
         let mut events = self.detach(actions.detach, pass).await;
+        events.extend(
+            self.release_transparent_without_capability(streams, pass)
+                .await,
+        );
         self.usable_source_ports = (self.source_ports)();
         let now = Instant::now();
         self.draining.retain(|d| d.until > now);
@@ -316,6 +327,55 @@ impl<L: WorkerLink> StreamPlane<L> {
         events
     }
 
+    /// Release every held binding whose stream is now transparent when
+    /// this process may not set `IP_TRANSPARENT`, and fail it with
+    /// `transparent_capability` (Story 12.13). An edit to `transparent`
+    /// keeps the bind key, so [`diff`] never sees it; without this the
+    /// workers would keep serving the stream from the node's address, or
+    /// end every connection `connect_failed`. The release is a rebind's,
+    /// which is what the next pass attempts, and that attempt fails at
+    /// the same check without a second event.
+    async fn release_transparent_without_capability(
+        &mut self,
+        streams: &[Stream],
+        pass: PassSettings,
+    ) -> Vec<PlaneEvent> {
+        let Err(reason) = &self.transparent_capability else {
+            return Vec::new();
+        };
+        let reason = reason.clone();
+        let (detaches, names): (Vec<Detach>, Vec<String>) = self
+            .held
+            .values()
+            .filter_map(|b| {
+                let stream = streams
+                    .iter()
+                    .find(|s| s.id == b.key.stream_id && s.transparent)?;
+                let detach = Detach {
+                    binding: b.bound(),
+                    cause: ReleaseCause::Rebind,
+                };
+                Some((detach, stream.name.clone()))
+            })
+            .unzip();
+        if detaches.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<BindKey> = detaches.iter().map(|d| d.binding.key.clone()).collect();
+        let mut events = self.detach(detaches, pass).await;
+        for (key, name) in keys.iter().zip(names) {
+            self.fail(
+                key,
+                &name,
+                BindFailureKind::TransparentCapability,
+                reason.clone(),
+                key.port_first,
+                &mut events,
+            );
+        }
+        events
+    }
+
     fn fail(
         &mut self,
         key: &BindKey,
@@ -382,6 +442,21 @@ impl<L: WorkerLink> StreamPlane<L> {
             return;
         }
         let stream_of = |id: &str| streams.iter().find(|s| s.id == id);
+        if let (Some(_), Err(reason)) = (
+            stream_of(&id).filter(|s| s.transparent),
+            &self.transparent_capability,
+        ) {
+            let reason = reason.clone();
+            self.fail(
+                &key,
+                name,
+                BindFailureKind::TransparentCapability,
+                reason,
+                key.port_first,
+                events,
+            );
+            return;
+        }
         let others: Vec<StreamDemand> = self
             .held
             .values()
@@ -1042,5 +1117,168 @@ mod tests {
             .await;
 
         assert!(matches!(states.get("t1"), Some(BindState::Bound { .. })));
+    }
+
+    const NO_CAPABILITY: &str = "transparent streams need CAP_NET_RAW (test)";
+
+    fn transparent(id: &str, port: u16) -> Stream {
+        let mut s = tcp(id, port);
+        s.transparent = true;
+        s
+    }
+
+    #[tokio::test]
+    async fn a_transparent_stream_without_the_capability_fails_before_any_bind() {
+        let (w0, seen0) = FakeLink::new(&[]);
+        let (plane, states) = plane(vec![w0]);
+        let mut plane = plane.with_transparent_capability(Err(NO_CAPABILITY.into()));
+        let port = free_ports(2);
+        let streams = vec![transparent("t1", port), tcp("s1", port + 1)];
+
+        let events = plane
+            .bind_desired(&streams, &[], STANDALONE, PASS, Trigger::Change)
+            .await;
+
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(
+            events.contains(&PlaneEvent::BindFailed {
+                key: BindKey::of(&streams[0]),
+                name: "t1".into(),
+                kind: BindFailureKind::TransparentCapability,
+                os_error: NO_CAPABILITY.into(),
+                port,
+            }),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PlaneEvent::Bound { key, .. } if key.stream_id == "s1")),
+            "another stream is unaffected: {events:?}"
+        );
+        assert!(matches!(states.get("t1"), Some(BindState::Failed(_))));
+        assert!(bindable(port), "nothing was bound for it");
+        assert!(!seen(&seen0)
+            .iter()
+            .any(|s| matches!(s, Seen::Attach { stream_id, .. } if stream_id == "t1")));
+        assert!(
+            !plane.has_retryable_failure(),
+            "only a restart gives the process a capability"
+        );
+        let again = plane
+            .bind_desired(&streams, &[], STANDALONE, PASS, Trigger::Change)
+            .await;
+        assert!(again.is_empty(), "one event per entry: {again:?}");
+
+        // The same stream on a process that holds it binds.
+        let (w0, _) = FakeLink::new(&[]);
+        let (mut capable, states) = super::super::test_support::plane(vec![w0]);
+        let events = capable
+            .bind_desired(&streams[..1], &[], STANDALONE, PASS, Trigger::Change)
+            .await;
+        assert!(
+            matches!(events.as_slice(), [PlaneEvent::Bound { .. }]),
+            "{events:?}"
+        );
+        assert!(matches!(states.get("t1"), Some(BindState::Bound { .. })));
+    }
+
+    #[tokio::test]
+    async fn an_edit_to_transparent_without_the_capability_releases_and_fails_the_binding() {
+        let (w0, seen0) = FakeLink::new(&[]);
+        let (plane, states) = plane(vec![w0]);
+        let mut plane = plane.with_transparent_capability(Err(NO_CAPABILITY.into()));
+        let port = free_ports(1);
+        let before = tcp("s1", port);
+        plane
+            .bind_desired(
+                std::slice::from_ref(&before),
+                &[],
+                STANDALONE,
+                PASS,
+                Trigger::Change,
+            )
+            .await;
+        assert!(!bindable(port));
+
+        // The edit keeps the bind key: the reconcile diff sees nothing.
+        let edited = transparent("s1", port);
+        let mut events = plane
+            .release_stale(std::slice::from_ref(&edited), STANDALONE, PASS)
+            .await;
+        events.extend(
+            plane
+                .bind_desired(
+                    std::slice::from_ref(&edited),
+                    &[],
+                    STANDALONE,
+                    PASS,
+                    Trigger::Change,
+                )
+                .await,
+        );
+
+        match events.as_slice() {
+            [PlaneEvent::Released {
+                cause: ReleaseCause::Rebind,
+                bind_gen: 1,
+                ..
+            }, PlaneEvent::BindFailed {
+                kind: BindFailureKind::TransparentCapability,
+                os_error,
+                ..
+            }] => assert_eq!(os_error, NO_CAPABILITY),
+            other => panic!("one release and one failure: {other:?}"),
+        }
+        assert!(matches!(states.get("s1"), Some(BindState::Failed(_))));
+        assert!(seen(&seen0).contains(&Seen::Detach {
+            stream_id: "s1".into(),
+            drain_ms: 30_000
+        }));
+        assert!(bindable(port), "the port is closed everywhere");
+
+        // Edited back, it binds again on the next change.
+        let events = plane
+            .bind_desired(
+                std::slice::from_ref(&before),
+                &[],
+                STANDALONE,
+                PASS,
+                Trigger::Change,
+            )
+            .await;
+        assert!(
+            matches!(events.as_slice(), [PlaneEvent::Bound { bind_gen: 2, .. }]),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_to_transparent_with_the_capability_keeps_the_binding() {
+        let (w0, _) = FakeLink::new(&[]);
+        let (mut plane, states) = plane(vec![w0]);
+        let port = free_ports(1);
+        plane
+            .bind_desired(&[tcp("s1", port)], &[], STANDALONE, PASS, Trigger::Change)
+            .await;
+
+        let edited = transparent("s1", port);
+        let mut events = plane
+            .release_stale(std::slice::from_ref(&edited), STANDALONE, PASS)
+            .await;
+        events.extend(
+            plane
+                .bind_desired(
+                    std::slice::from_ref(&edited),
+                    &[],
+                    STANDALONE,
+                    PASS,
+                    Trigger::Change,
+                )
+                .await,
+        );
+
+        assert!(events.is_empty(), "{events:?}");
+        assert!(matches!(states.get("s1"), Some(BindState::Bound { .. })));
     }
 }

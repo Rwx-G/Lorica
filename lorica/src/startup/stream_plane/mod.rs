@@ -63,6 +63,16 @@
 //!   what the node counted for the stream passes, so a node already past
 //!   its ceiling (a narrowed port range) can still move a stream.
 //!
+//! **Transparent streams** (Story 12.13): whether this process may set
+//! `IP_TRANSPARENT` is asked of the kernel once, when the plane is built
+//! at process start ([`probe_transparent_capability`]); a hot upgrade
+//! inherits the capabilities of the process it replaces, so only a
+//! restart changes the answer. Without the capability a transparent
+//! stream is failed with `transparent_capability` before any bind, and a
+//! held binding whose stream became transparent is released and failed
+//! the same way on the next pass: its bind key did not change, so only
+//! that re-check sees the edit.
+//!
 //! **Hot upgrades** (Story 12.11): the outgoing plane hands its TCP
 //! listeners and its UDP slot sockets to the next generation
 //! ([`StreamPlaneHandle::handoff_fds`]), which adopts them in its first
@@ -89,8 +99,10 @@ use lorica_stream::{
     BindFailureKind, BindKey, BoundBinding, FdBudget, NodeCapsRegions, StreamBindStates,
     StreamDemand,
 };
-use lorica_worker::stream_sockets::{usable_udp_source_ports, BoundPort};
-use tracing::warn;
+use lorica_worker::stream_sockets::{
+    probe_transparent_capability, usable_udp_source_ports, BoundPort,
+};
+use tracing::{info, warn};
 
 use crate::startup::hot_upgrade::StreamUdpFd;
 
@@ -140,6 +152,21 @@ pub(crate) const UDP_DRAIN_RELEASE_MARGIN: Duration = Duration::from_secs(2);
 /// when the host's figures cannot be read (the source-port constraint is
 /// then left out, never guessed).
 pub(crate) type SourcePortsReader = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Whether this process may connect from a client's address, as
+/// [`probe_transparent_capability`] asks the kernel; the error is the
+/// sentence a transparent stream's failed bind reports, which the
+/// supervisor logs once.
+fn read_transparent_capability() -> Result<(), String> {
+    probe_transparent_capability().map_err(|e| {
+        let reason = format!(
+            "transparent streams need CAP_NET_RAW or CAP_NET_ADMIN in the workers, \
+             which this process does not hold (IP_TRANSPARENT refused: {e})"
+        );
+        info!(%reason, "transparent streams cannot bind on this node");
+        reason
+    })
+}
 
 /// [`usable_udp_source_ports`], with a failure logged.
 fn read_usable_source_ports() -> Option<u64> {
@@ -295,6 +322,10 @@ pub(crate) struct StreamPlane<L> {
     source_ports: SourcePortsReader,
     /// `U` as read at the start of the current pass.
     usable_source_ports: Option<u64>,
+    /// Whether this process may set `IP_TRANSPARENT`, probed once when
+    /// the plane is built; the error is what a transparent stream's
+    /// failed bind reports.
+    transparent_capability: Result<(), String>,
     /// TCP listeners inherited from the outgoing supervisor, adopted by
     /// the first pass that wants them and closed by it otherwise.
     inherited: Vec<(String, SocketAddr, OwnedFd)>,
@@ -344,6 +375,7 @@ impl<L: WorkerLink> StreamPlane<L> {
             caps: Arc::new(StdMutex::new(NodeCapsRegions::new(worker_count))),
             source_ports: Box::new(read_usable_source_ports),
             usable_source_ports: None,
+            transparent_capability: read_transparent_capability(),
             inherited: Vec::new(),
             inherited_udp: Vec::new(),
             quiesced: false,
@@ -362,6 +394,13 @@ impl<L: WorkerLink> StreamPlane<L> {
     #[cfg(test)]
     fn with_source_ports(mut self, reader: SourcePortsReader) -> Self {
         self.source_ports = reader;
+        self
+    }
+
+    /// Take `capability` as the probe's answer instead of the kernel's.
+    #[cfg(test)]
+    fn with_transparent_capability(mut self, capability: Result<(), String>) -> Self {
+        self.transparent_capability = capability;
         self
     }
 

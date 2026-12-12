@@ -8443,7 +8443,7 @@ components:
             The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
-          enum: [round_robin, consistent_hash, random, peak_ewma]
+          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn, p2c]
         waf_enabled:
           type: boolean
           description: >-
@@ -8900,7 +8900,7 @@ components:
             The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
-          enum: [round_robin, consistent_hash, random, peak_ewma]
+          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn, p2c]
           default: round_robin
         waf_enabled:
           type: boolean
@@ -9346,7 +9346,7 @@ components:
             The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
-          enum: [round_robin, consistent_hash, random, peak_ewma]
+          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn, p2c]
         waf_enabled:
           type: boolean
           description: >-
@@ -11297,7 +11297,7 @@ components:
         meaning, per session, and refuses a non-default value of the
         others with a 422 naming the field and why; `proxy_protocol_accept`
         is refused on UDP for good, a UDP source address being spoofable,
-        as are `peak_ewma` and `proxy_protocol_send` `v1`. Its own
+        as are `peak_ewma`, `transparent` and `proxy_protocol_send` `v1`. Its own
         settings are `udp`. The source controls (Story 12.6), from
         `source_allow_cidrs` to `open_rate`, apply to both protocols:
         they judge a TCP connection before any byte is forwarded and a
@@ -11401,14 +11401,16 @@ components:
           description: Node names the stream is pinned to; empty is fleet-wide.
         load_balancing:
           type: string
-          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn]
+          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn, p2c]
           default: round_robin
           description: >-
             How a backend is chosen per connection, with the algorithms
-            routes use. Weights apply to `round_robin` and
-            `consistent_hash` (on the client address); `least_conn` and
-            `peak_ewma` (on connect latency) are counted per worker
-            process.
+            routes use. Weights apply to `round_robin`, `consistent_hash`
+            (on the client address) and `p2c`, which draws two distinct
+            backends in proportion to their weight and keeps the one with
+            fewer open connections (UDP sessions count as connections).
+            `least_conn`, `p2c` and `peak_ewma` (on connect latency) are
+            counted per worker process.
         connect_timeout_ms:
           type: integer
           minimum: 100
@@ -11500,10 +11502,14 @@ components:
             Whether backend connections leave from the client's own
             address (Story 12.13, nginx's `proxy_bind $remote_addr
             transparent`): the address a PROXY header carried when
-            `proxy_protocol_accept` supplied one, else the peer's. TCP
-            only, and exclusive with `source_addresses`. A node whose
+            `proxy_protocol_accept` supplied one, else the peer's. A PROXY
+            `LOCAL` or `UNKNOWN` header carries no client address, and that
+            connection leaves from the node's own. TCP only (422 on a UDP
+            stream), and exclusive with `source_addresses` (422). Needs
+            policy routing configured outside Lorica. A node whose
             workers lack `CAP_NET_RAW` holds the stream failed with the
-            bind failure kind `transparent_capability`.
+            bind failure kind `transparent_capability`. Not settable from
+            the automation or MCP surfaces, which write no stream.
         allow_local_backend:
           type: boolean
           default: false
@@ -12239,7 +12245,7 @@ components:
             `failed` only: the OS error's text (`Address already in use
             (os error 98)`), or the node's own sentence for a refusal no
             system call made (`reserved_port`, `fd_budget`,
-            `source_ports`).
+            `source_ports`, `transparent_capability`).
         port:
           type: integer
           description: "`failed` only: the port that failed; for a range, the first that did."
@@ -12257,8 +12263,12 @@ components:
         `reserved_port` (one of the node's own listeners), `fd_budget`
         (the node's fd budget), `source_ports` (a UDP stream's sessions
         would need more ephemeral source ports than the node has, Story
-        12.5), `other`.
-      enum: [address_in_use, permission_denied, address_not_available, reserved_port, fd_budget, source_ports, other]
+        12.5), `transparent_capability` (a `transparent` stream on a node
+        whose process may not set `IP_TRANSPARENT`, which needs
+        `CAP_NET_RAW` or `CAP_NET_ADMIN`; checked before the bind and
+        again when a bound stream is edited to `transparent`, Story
+        12.13), `other`.
+      enum: [address_in_use, permission_denied, address_not_available, reserved_port, fd_budget, source_ports, transparent_capability, other]
 
     StreamBudgetView:
       type: object
@@ -12807,6 +12817,8 @@ components:
           $ref: "#/components/schemas/StreamResponse/properties/proxy_protocol_trusted_cidrs"
         source_addresses:
           $ref: "#/components/schemas/StreamResponse/properties/source_addresses"
+        transparent:
+          $ref: "#/components/schemas/StreamResponse/properties/transparent"
         allow_local_backend:
           $ref: "#/components/schemas/StreamResponse/properties/allow_local_backend"
         upload_rate_bps:
@@ -12926,6 +12938,8 @@ components:
           $ref: "#/components/schemas/StreamResponse/properties/proxy_protocol_trusted_cidrs"
         source_addresses:
           $ref: "#/components/schemas/StreamResponse/properties/source_addresses"
+        transparent:
+          $ref: "#/components/schemas/StreamResponse/properties/transparent"
         allow_local_backend:
           $ref: "#/components/schemas/StreamResponse/properties/allow_local_backend"
         upload_rate_bps:

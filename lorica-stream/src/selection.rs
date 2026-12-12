@@ -144,11 +144,25 @@ impl Rotation {
     /// the same family for, and those source addresses starting from the
     /// stream's next in turn (12.3 D-f). Empty sources when the stream
     /// sets none; `None` when no destination has a source of its family.
+    ///
+    /// `transparent_client` is the client address a transparent stream
+    /// connects from (Story 12.13), the stream's one source address then:
+    /// a destination of the other family is passed over as any other
+    /// source would make it be. `None` on every other stream, and on a
+    /// transparent one whose client is unknown, which connects from the
+    /// node's own address.
     pub(crate) fn sources(
         &self,
         stream: &Stream,
+        transparent_client: Option<IpAddr>,
         destinations: &[SocketAddr],
     ) -> Option<(SocketAddr, Vec<IpAddr>)> {
+        if let Some(client) = transparent_client {
+            return destinations
+                .iter()
+                .find(|destination| destination.is_ipv4() == client.is_ipv4())
+                .map(|destination| (*destination, vec![client]));
+        }
         if stream.source_addresses.is_empty() {
             return destinations.first().map(|d| (*d, Vec::new()));
         }
@@ -261,7 +275,7 @@ mod tests {
         let s = stream(&["192.0.2.1", "2001:db8::1", "192.0.2.2", "192.0.2.3"]);
         let v4 = [at("198.51.100.1:5432")];
         let firsts: Vec<IpAddr> = (0..4)
-            .map(|_| rotation.sources(&s, &v4).unwrap().1[0])
+            .map(|_| rotation.sources(&s, None, &v4).unwrap().1[0])
             .collect();
         let ip = |a: &str| a.parse::<IpAddr>().unwrap();
         assert_eq!(
@@ -273,7 +287,7 @@ mod tests {
                 ip("192.0.2.1")
             ]
         );
-        let (_, ordered) = rotation.sources(&s, &v4).unwrap();
+        let (_, ordered) = rotation.sources(&s, None, &v4).unwrap();
         assert_eq!(
             ordered,
             [ip("192.0.2.2"), ip("192.0.2.3"), ip("192.0.2.1")],
@@ -285,16 +299,47 @@ mod tests {
     fn a_destination_without_a_source_of_its_family_is_passed_over() {
         let rotation = Rotation::default();
         let s = stream(&["2001:db8::1"]);
-        assert_eq!(rotation.sources(&s, &[at("198.51.100.1:5432")]), None);
+        assert_eq!(rotation.sources(&s, None, &[at("198.51.100.1:5432")]), None);
         let mixed = [at("198.51.100.1:5432"), at("[2001:db8::9]:5432")];
         assert_eq!(
-            rotation.sources(&s, &mixed),
+            rotation.sources(&s, None, &mixed),
             Some((mixed[1], vec!["2001:db8::1".parse().unwrap()]))
         );
         let unset = stream(&[]);
         assert_eq!(
-            rotation.sources(&unset, &mixed),
+            rotation.sources(&unset, None, &mixed),
             Some((mixed[0], Vec::new()))
+        );
+    }
+
+    #[test]
+    fn a_transparent_stream_leaves_from_its_client_on_a_destination_of_its_family() {
+        let rotation = Rotation::default();
+        let mut s = stream(&[]);
+        s.transparent = true;
+        let mixed = [at("[2001:db8::9]:5432"), at("198.51.100.1:5432")];
+        let v4_client: IpAddr = "192.0.2.10".parse().unwrap();
+        let v6_client: IpAddr = "2001:db8::10".parse().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                rotation.sources(&s, Some(v4_client), &mixed),
+                Some((mixed[1], vec![v4_client])),
+                "the client, never a rotation"
+            );
+        }
+        assert_eq!(
+            rotation.sources(&s, Some(v6_client), &mixed),
+            Some((mixed[0], vec![v6_client]))
+        );
+        assert_eq!(
+            rotation.sources(&s, Some(v6_client), &mixed[1..]),
+            None,
+            "an IPv6 client cannot reach an IPv4-only backend: the candidate is passed over"
+        );
+        assert_eq!(
+            rotation.sources(&s, None, &mixed),
+            Some((mixed[0], Vec::new())),
+            "a client unknown to a transparent stream connects from the node"
         );
     }
 }

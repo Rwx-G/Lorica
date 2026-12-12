@@ -109,6 +109,9 @@ pub enum StreamFamily {
     CeilingReached,
     /// Clients the stream's GeoIP list could not place.
     GeoipUnknown,
+    /// Connections of a transparent stream that left from the node's own
+    /// address, their PROXY header having carried no client.
+    TransparentFallback,
     /// ClientHello read outcomes.
     ClientHello,
     /// Terminating handshake outcomes.
@@ -160,6 +163,7 @@ impl StreamFamily {
             Self::ProxyHeader => "stream_proxy_header_total",
             Self::CeilingReached => "stream_ceiling_reached_total",
             Self::GeoipUnknown => "stream_geoip_unknown_total",
+            Self::TransparentFallback => "stream_transparent_fallback_total",
             Self::ClientHello => "stream_clienthello_total",
             Self::TlsHandshakes => "stream_tls_handshakes_total",
             Self::NoSniMatched => "stream_no_sni_matched_total",
@@ -223,6 +227,7 @@ impl StreamFamily {
             | Self::BreakerDenied
             | Self::CeilingReached
             | Self::GeoipUnknown
+            | Self::TransparentFallback
             | Self::NoSniMatched
             | Self::EchOffered
             | Self::SniMismatch => &["stream_id"],
@@ -252,6 +257,9 @@ impl StreamFamily {
                 "Times a UDP stream reached its session ceiling, per process edge"
             }
             Self::GeoipUnknown => "Clients a stream's GeoIP list could not place, let through",
+            Self::TransparentFallback => {
+                "Transparent stream connections that left from the node's address, no client carried"
+            }
             Self::ClientHello => "ClientHello read outcomes on a TLS stream",
             Self::TlsHandshakes => "Handshake outcomes on a terminating stream",
             Self::NoSniMatched => "Clients without SNI a no_sni rule admitted",
@@ -539,6 +547,7 @@ impl Flat {
             local_destination_refused,
             source_family_mismatch,
             source_bind_failed,
+            transparent_fallback,
             datagrams_upload,
             datagrams_download,
             dropped,
@@ -588,6 +597,7 @@ impl Flat {
         }
         self.counter(F::CeilingReached, &[id], *ceiling_reached);
         self.counter(F::GeoipUnknown, &[id], *geoip_unknown);
+        self.counter(F::TransparentFallback, &[id], *transparent_fallback);
         for (outcome, n) in clienthello {
             self.counter(F::ClientHello, &[id, outcome.as_str()], *n);
         }

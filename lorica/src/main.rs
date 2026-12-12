@@ -289,6 +289,15 @@ fn main() {
             init_logging(&cli.log_level, &cli.log_format, cli.log_file.as_deref());
             startup_banner(&cli);
 
+            // Before the API, any listener or any worker (Story 12.13): the
+            // unit's CAP_NET_RAW reaches this process too, and every child,
+            // hot-upgrade successor included, inherits the filter.
+            startup::install_seccomp_filter(if cli.workers.is_multi_process() {
+                "supervisor"
+            } else {
+                "single-process"
+            });
+
             if cli.workers.is_multi_process() {
                 startup::supervisor::run_supervisor(cli);
                 return;

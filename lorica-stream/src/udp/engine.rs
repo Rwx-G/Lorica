@@ -568,7 +568,10 @@ impl Inner {
             else {
                 continue;
             };
-            let Some((address, sources)) = self.rotation.sources(stream, &destinations) else {
+            // No transparent UDP stream exists: `Stream::validate` refuses
+            // the flag on UDP (Story 12.13).
+            let Some((address, sources)) = self.rotation.sources(stream, None, &destinations)
+            else {
                 stats.source_family_mismatch();
                 debug!(stream_id = %stream.id, backend_id = %backend.id,
                        "no source address of the backend's family: candidate skipped");

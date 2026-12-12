@@ -1395,6 +1395,28 @@ pub(crate) async fn try_init_otel_from_settings(
     }
 }
 
+/// Install the process's seccomp filter (Story 12.13,
+/// [`lorica_worker::seccomp`]) and log what it did. A failure ends the
+/// process: under the unit's `CAP_NET_RAW` it would otherwise run able to
+/// open raw sockets.
+pub(crate) fn install_seccomp_filter(role: &str) {
+    match lorica_worker::seccomp::install_process_filter() {
+        Ok(lorica_worker::seccomp::ProcessFilter::Installed) => info!(
+            role,
+            "seccomp filter installed: raw sockets, packet sockets and io_uring refused"
+        ),
+        Ok(lorica_worker::seccomp::ProcessFilter::Unsupported { arch }) => warn!(
+            role,
+            arch,
+            "no seccomp filter for this architecture: the process can open raw sockets if it holds CAP_NET_RAW"
+        ),
+        Err(e) => {
+            error!(role, error = %e, "failed to install the seccomp filter");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Restrict private key file permissions to owner-only read.
 pub(crate) fn restrict_key_permissions(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;

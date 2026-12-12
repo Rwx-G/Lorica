@@ -248,7 +248,10 @@ pub(super) fn plane(links: Vec<FakeLink>) -> (StreamPlane<FakeLink>, StreamBindS
         states.clone(),
         TEST_ACK_TIMEOUT,
     )
-    .with_source_ports(Box::new(|| Some(DEFAULT_RANGE_USABLE_PORTS)));
+    .with_source_ports(Box::new(|| Some(DEFAULT_RANGE_USABLE_PORTS)))
+    // Whatever the test process holds: a test of the missing capability
+    // says so.
+    .with_transparent_capability(Ok(()));
     (plane, states)
 }
 

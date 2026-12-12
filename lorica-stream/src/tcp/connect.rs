@@ -26,6 +26,12 @@
 //! candidate can be passed over (a breaker `Deny`, a local destination,
 //! no source address of its family) removes it for this connection.
 //!
+//! A transparent stream (Story 12.13) connects from its client's address,
+//! the one source of the connection: a backend of the other family is
+//! passed over as `source_family_mismatch`, and a socket the kernel will
+//! not let set `IP_TRANSPARENT` is a failed source bind, so a worker
+//! without the capability ends such connections `connect_failed`.
+//!
 //! On a TLS stream (Story 12.4) the candidates are the matched rule's
 //! links. With upstream TLS an attempt is TCP connect, the PROXY header
 //! in plaintext, then the TLS handshake, all under the one connect
@@ -97,6 +103,11 @@ pub(crate) struct Request<'a> {
     pub(crate) table: &'a StreamTable,
     pub(crate) listen_port: u16,
     pub(crate) client: IpAddr,
+    /// The address a transparent stream connects from (Story 12.13): the
+    /// record's client, the PROXY-carried one when a trusted peer sent
+    /// it. `None` on any other stream, and on a transparent stream whose
+    /// PROXY header carried no client, which connects from the node.
+    pub(crate) transparent_from: Option<IpAddr>,
     pub(crate) accepted_at: std::time::Instant,
     pub(crate) bound: &'a BoundPorts,
     pub(crate) stats: &'a StreamStats,
@@ -372,6 +383,11 @@ impl Shared {
             *attempts += 1;
             request.stats.connect_attempt(*attempts == 1);
             let started = Instant::now();
+            let source = match (source, request.transparent_from) {
+                (Some(client), Some(_)) => Source::Transparent(client),
+                (Some(address), None) => Source::Bound(address),
+                (None, _) => Source::Node,
+            };
             match open(stream, address, source, connect_timeout).await {
                 Ok(socket) => {
                     let socket = match tls {
@@ -496,15 +512,15 @@ impl Shared {
     }
 
     /// The first destination with a source address of its family, and
-    /// that source (the stream's next in turn); `None` source when the
-    /// stream sets no source address.
+    /// that source (the stream's next in turn, or a transparent stream's
+    /// client); `None` source when the stream sets no source address.
     fn pick_source(
         &self,
         request: &Request<'_>,
         destinations: &[SocketAddr],
     ) -> Option<(SocketAddr, Option<IpAddr>)> {
         self.rotation
-            .sources(request.stream, destinations)
+            .sources(request.stream, request.transparent_from, destinations)
             .map(|(destination, sources)| (destination, sources.first().copied()))
     }
 }
@@ -527,12 +543,27 @@ async fn originate(
     upstream::connect(config, name, socket).await
 }
 
+/// The address a backend connection leaves from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Whatever the kernel's routing picks on the node.
+    Node,
+    /// One of the stream's `source_addresses`.
+    Bound(IpAddr),
+    /// The client's own address (Story 12.13): `IP_TRANSPARENT` lets the
+    /// socket bind an address the node does not carry.
+    Transparent(IpAddr),
+}
+
 /// Open one backend connection: socket, source bind, connect within
-/// `timeout`, `TCP_NODELAY`, keepalive.
+/// `timeout`, `TCP_NODELAY`, keepalive. A source is bound to port 0 with
+/// `IP_BIND_ADDRESS_NO_PORT`, so the port is chosen at connect per
+/// 4-tuple; a transparent source sets `IP_TRANSPARENT` first, a refusal
+/// of which (a worker without the capability) is a failed source bind.
 async fn open(
     stream: &Stream,
     destination: SocketAddr,
-    source: Option<IpAddr>,
+    source: Source,
     timeout: Duration,
 ) -> Result<TcpStream, AttemptError> {
     let socket = if destination.is_ipv4() {
@@ -541,11 +572,25 @@ async fn open(
         TcpSocket::new_v6()
     }
     .map_err(|e| AttemptError::Local(e, false))?;
-    if let Some(source) = source {
+    let address = match source {
+        Source::Node => None,
+        Source::Bound(address) => Some(address),
+        Source::Transparent(client) => {
+            let socket = SockRef::from(&socket);
+            if client.is_ipv4() {
+                socket.set_ip_transparent_v4(true)
+            } else {
+                socket.set_ip_transparent_v6(true)
+            }
+            .map_err(|e| AttemptError::Local(e, true))?;
+            Some(client)
+        }
+    };
+    if let Some(address) = address {
         lorica_worker::stream_sockets::set_bind_address_no_port(&socket)
             .map_err(|e| AttemptError::Local(e.into(), true))?;
         socket
-            .bind(SocketAddr::new(source, 0))
+            .bind(SocketAddr::new(address, 0))
             .map_err(|e| AttemptError::Local(e, true))?;
     }
     let connected = match tokio::time::timeout(timeout, socket.connect(destination)).await {
