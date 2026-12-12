@@ -1514,15 +1514,22 @@ mod tests {
     /// The root keeps the configured mode while no pattern hands its
     /// certificates elsewhere, and gains search for "other" (never read)
     /// as soon as one does, whatever the order certificates are
-    /// exported in. chmod needs no capability, so this runs everywhere.
+    /// exported in. The global group is the process's own, which any
+    /// process may give a file it owns, so the root's group is always
+    /// applied and this runs without CAP_CHOWN. A per-host directory
+    /// whose group could not be applied keeps its owner bits alone
+    /// ([`mode_for_group`]), which is what an unprivileged run sees for
+    /// the other group's directory.
     #[cfg(unix)]
     #[test]
     fn root_mode_follows_the_acl_set_not_the_last_export() {
         let tmp = tempfile::tempdir().expect("test setup");
+        let own_gid = fs::metadata(tmp.path()).expect("stat").gid();
+        let other_gid = own_gid.wrapping_add(1);
         let settings = GlobalSettings {
             cert_export_enabled: true,
             cert_export_dir: Some(tmp.path().to_string_lossy().into_owned()),
-            cert_export_group_gid: Some(500),
+            cert_export_group_gid: Some(own_gid),
             cert_export_dir_mode: 0o750,
             ..GlobalSettings::default()
         };
@@ -1531,7 +1538,7 @@ mod tests {
         let internal = dummy_cert("b.internal.example.com", pem, "k");
 
         let same_group = vec![
-            acl_with_gid("acl-prod", "*.prod.example.com", Some(500)),
+            acl_with_gid("acl-prod", "*.prod.example.com", Some(own_gid)),
             acl_with_gid("acl-internal", "*.internal.example.com", None),
         ];
         export_certificate(&settings, &same_group, &prod).expect("export");
@@ -1539,14 +1546,23 @@ mod tests {
 
         let other_group = vec![
             acl_with_gid("acl-prod", "*.prod.example.com", None),
-            acl_with_gid("acl-internal", "*.internal.example.com", Some(9999)),
+            acl_with_gid("acl-internal", "*.internal.example.com", Some(other_gid)),
         ];
         for cert in [&internal, &prod, &internal] {
             export_certificate(&settings, &other_group, cert).expect("export");
             assert_eq!(mode_of(tmp.path()), 0o750 | OTHER_SEARCH);
         }
-        for host in ["a.prod.example.com", "b.internal.example.com"] {
-            assert_eq!(mode_of(&tmp.path().join(host)), 0o750, "{host}");
+        for (host, gid) in [
+            ("a.prod.example.com", own_gid),
+            ("b.internal.example.com", other_gid),
+        ] {
+            let dir = tmp.path().join(host);
+            let group_applied = fs::metadata(&dir).expect("stat").gid() == gid;
+            assert_eq!(
+                mode_of(&dir),
+                mode_for_group(0o750, group_applied),
+                "{host}"
+            );
         }
     }
 
