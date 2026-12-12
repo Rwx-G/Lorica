@@ -2,7 +2,7 @@
 title: 'Story 12.13: Weighted P2C and transparent proxying'
 type: 'feature'
 created: '2026-12-12'
-status: 'in-review'
+status: 'done'
 baseline_commit: '52311fb7492d7326acf97e242087f17bb8c3960d'
 route: 'dispatch'
 review_loop_iteration: 0
