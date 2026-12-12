@@ -295,3 +295,9 @@ above.
 - 2026-11-18: Spike outcome recorded (Romain G.). Status: Spike done.
 - 2026-11-21: Constraints from the Phase 1 audit recorded (A-M4 on AC
   #3, A-L4 on the transfer channel) (Romain G.).
+- 2026-12-12: The 1.12.0 cycle adopts the outcome above as written,
+  plus three additions (UDP datagrams in hand travel with the session,
+  forwarding to the old generation for a session that fails adoption,
+  a `transfer` switch in the upgrade policy). The PRD's ACs and IVs are
+  amended accordingly, under "Story 12.16", "Decided at the start of
+  the 1.12.0 cycle" (Romain G.).

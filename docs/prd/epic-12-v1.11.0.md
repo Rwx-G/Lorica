@@ -14,6 +14,13 @@
 
 *Amended 2026-11-25 (release run, owner decision):* NFR1 and Story 12.12 AC #4 measure against the latest release, now **1.10.10**, where they name 1.10.7. `main` shipped 1.10.8 to 1.10.10 after the 2026-11-16 amendment and 1.11.0 carries them, so a 1.10.7 baseline measured those patch releases as well as this epic: on the release run, 1.11.0's HTTP p99 at a fixed rate was 1.08 x 1.10.7 [1.039, 1.127] and 0.985 x 1.10.10 [0.893, 1.099]. Every p99 series of Story 12.12 pools 20 runs per arm instead of 10, since 10 left a bootstrap interval about as wide as NFR1's 5 % threshold on the release machine. The rollback scenarios (Story 12.12 D-h) and the mixed-version step keep 1.10.7; this decision does not touch them.
 
+*Amended 2026-12-12 (start of the 1.12.0 cycle, owner decisions):* Phase 2 starts from `main` at `1e079c78`, which is **1.11.2**: 1.11.0 shipped Phase 1 on 2026-12-04, then 1.11.1 and 1.11.2 followed. Phase 2 was re-checked against that code the same day, story by story; nothing in the two patch releases changed the stream engine, the drain, the caps regions, the upgrade flow, UDP checks, detection or the reserved ports. What changed is collected here and in a section "Decided at the start of the 1.12.0 cycle" at the end of each Phase 2 story, which supersedes the text above it where the two differ; an acceptance criterion rewritten in place says "amended 2026-12-12". Epic-wide:
+- **Baselines move to 1.11.2.** NFR1 and Story 12.18 AC #2 measure against the 1.11.2 binary; the rollback scenarios and the mixed-version step that pinned 1.10.7 pin 1.11.2. 1.11.2 added migrations 82 to 84, so 1.12.0's migrations start at 85.
+- **D5's "today"** describes the code before 1.11.0. Phase 1 made `worker_drain_timeout_s` real (`lorica/src/startup/drain.rs`, `WorkerManager::drain_for_handoff`), and Story 12.11 made the hot upgrade use it.
+- **The canonical format moves from 3 to 4 once for the release, and the decoder stays strict** (owner decision): a node accepts a blob only at exactly its own version. From the first follower's upgrade to the control plane's, no configuration change reaches any node, as in the 1.10.x to 1.11.0 step; traffic is unaffected, and replication resumes when the control plane is upgraded. Story 12.13 owns the change and the `docs/cluster.md` section.
+- **Story 12.16 ships reduced**, as its spike recommended, **plus three additions** taken from the 2026-12-12 survey (see "What the survey says beyond the matrix"): UDP datagrams read but not yet forwarded travel with the session, a UDP session that fails adoption is served by the old generation through forwarding, and the transfer can be switched off in the upgrade policy.
+- **Story 12.14 adds a check port** (`health_check_port`), which also gives range streams active checks, and drops the RADIUS template.
+
 **Epic Goal:** Make Lorica a layer-4 reverse proxy on a par with nginx `stream {}` and HAProxy `mode tcp`, for TCP and UDP. An operator who needs to front a database, a DNS resolver, an SSH bastion or a TLS service that must not be terminated should not have to run a second proxy next to Lorica, and should not drop Lorica from a shortlist because a layer-4 box is empty. Once parity is reached, the epic goes past it where the survey shows gaps the field leaves open.
 
 **Why now, and why here rather than in 2.0:** the roadmap placed "TCP/L4 proxying" in v2.0.0 next to HTTP/3. The two are unrelated in the code: HTTP/3 is a new HTTP transport, stream proxying is a second data plane beside HTTP. Keeping them together delays the one that adopters ask about for no technical reason. HTTP/3 stays in 2.0.0 on its own.
@@ -47,7 +54,7 @@ It follows that:
 
 **D5 - Established connections survive a hot upgrade where that can be done safely, and the PRD states where it cannot.** Today the old generation (the supervisor and workers of the binary being replaced) drains for a hard-coded 30 s and then kills its workers (`drain_for_handoff`, `lorica-worker/src/manager.rs`), so any stream longer than 30 s is cut by every upgrade, even though `docs/hot-upgrade.md` already documents a `worker_drain_timeout_s` setting that does not exist. The survey found no competitor that hands over established layer-4 connections: Envoy documents that they drain or are dropped, and forwards only in-flight UDP datagrams to the new process, not session state.
 - **Phase 1, v1.11.0 (Stories 12.2 and 12.11):** the drain delay becomes the real, configurable `worker_drain_timeout_s` (Story 12.2 AC #7), hot upgrade uses it for HTTP and streams (Story 12.11), and every connection an upgrade closes says so.
-- **Phase 2, v1.12.0 (Story 12.16, after a feasibility spike run during the 1.11.0 cycle):** TCP passthrough connections and UDP sessions are transferred to the new generation. A connection that does not reach a quiesce point (no forwarded bytes held in userspace) within `transfer_timeout`, or whose transfer fails at any step, stays with the old generation and drains. A connection is never split between generations.
+- **Phase 2, v1.12.0 (Story 12.16, after a feasibility spike run during the 1.11.0 cycle):** TCP passthrough connections and UDP sessions are transferred to the new generation. *Amended 2026-12-12:* a connection parks at once and carries the bytes its userspace buffers hold, with no quiesce wait (Story 12.16 AC #2); a connection whose transfer fails at any step stays with the old generation and drains, and a UDP session whose adoption fails stays with the old generation, which the new one forwards its datagrams to. A connection is never split between generations.
 - **Streams where Lorica terminates or originates TLS always drain** (D8).
 
 **D6 - Safe by default on UDP.** A UDP listener is a potential amplifier, and a UDP source address is spoofable, so every per-source control is a courtesy to honest clients, not a defence. The defaults bound the reflection itself:
@@ -89,6 +96,7 @@ What this gives up: creating streams from CI with a token. Adding listen-address
 - `lorica-api/openapi.yaml` for the stream resource and the backend health-check shape, kept green against the contract test.
 - `streams:read` turns red every artefact listed where `AutomationScope` is defined: the serde rename test, `AUTOMATION_AUDIT_REASONS`, `lorica-api/openapi.yaml`, `lorica-api/openapi-automation.yaml`, and `automation-scopes.generated.ts` checked by `lorica-api/tests/automation_scope_fixture.rs`. All move in one commit (Story 12.10 AC #2).
 - `CHANGELOG.md` under Added and Security. The README feature list and roadmap.
+- *Phase 2 (amended 2026-12-12):* `docs/cluster.md` "Running a Mixed-Version Fleet" gains "From 1.11.x to 1.12.0" (Story 12.13); `docs/hot-upgrade.md` describes live transfer, the `transfer` policy and what a rollback to 1.11.x does (Stories 12.13 and 12.16); the hardening guide and the threat model replace their 1.11.0 placeholders for transparent mode (Story 12.13); `docs/streams.md` gains UDP checks, the check port, detection and the hairpin, and drops "1.12.0" from its forward references; `CONTRIBUTING.md`'s e2e profile table is generated or checked (Story 12.18 AC #4).
 
 ---
 
@@ -121,6 +129,7 @@ Verified against official documentation on 2026-09-28. nginx 1.31.x is the mainl
 | Active health: TCP connect | Paid | Yes | Yes | Yes | Plugin | P1 (exists today) |
 | Active health: send/expect | Paid | Yes | Yes | Yes | No | P1, Story 12.7 |
 | Active health: UDP | Paid | Paid | No | No | Not stated | P2, Story 12.14, **no open-source competitor** |
+| Active health on a port other than the traffic port | Paid (`health_check port=`) | Yes (`port` on `server`) | Not verified | Yes (`health_check_config.port_value`) | Not verified | P2, Story 12.14 (`health_check_port`), added 2026-12-12 |
 | Active health: agent check | No | Yes | No | No | No | Refused |
 | Connection limit per source IP | Yes | Yes | Yes (InFlightConn) | No | No | P1, Story 12.6 |
 | Connection limit per listener / backend | Yes | Yes | Yes | Yes | No | P1, Story 12.6 |
@@ -152,6 +161,8 @@ On UDP, HAProxy states that "general-purpose UDP load balancing ... is available
 - **The table stakes** nginx and HAProxy both ship in open source: TCP, TLS passthrough with SNI routing, ALPN routing, L4 TLS termination, upstream TLS, PROXY protocol v1 and v2 both ways, round robin plus least conn and hash, passive failure detection, allow/deny, IPv6, connect and idle timeouts, and, on the nginx side, UDP with request/response bounds. HAProxy adds active TCP checks with send/expect, which nginx keeps paid. Missing any one of these reads as "not a real L4 proxy".
 - **UDP defaults across the field** are short: 3 s idle (Traefik), 10 s (HAProxy Enterprise), 30 s (caddy-l4), 1 min (Envoy). nginx and HAProxy Enterprise both expose a responses-per-request bound. D6's defaults are the state of the art, extended to bytes because a count alone does not bound reflection.
 - **Three gaps the field leaves open:** no open-source product has active UDP health checks; nginx has no new-connection rate limit; no competitor transfers established TCP connections or UDP session state across an upgrade (Envoy forwards in-flight UDP datagrams, not sessions). The rate limit is Phase 1; the other two are Phase 2.
+- **Connection handover across an upgrade, surveyed again on 2026-12-12** for Story 12.16. nginx, HAProxy, Envoy, Pingora, Traefik, Caddy and Cloudflare's ecdysis hand over listening sockets only and drain established connections. Meta's Zero Downtime Release (SIGCOMM 2020) considered handing over accepted sockets and rejected it, and drains. Envoy's hot restart leaves UDP sessions on the parent until their idle timeout and forwards to it, through a bounded and counted queue, the datagrams the child receives for sessions it does not hold (udp_proxy sticky sessions, Envoy 1.40). Two systems do transfer established TCP connections: MOSN (Ant Group), which ships the connection's read buffer in the transfer message, and Cloudflare's internal Oxy Splicer, which pauses its tasks at once and sends them to the new process. Neither waits for a quiesce point, which is what Story 12.16's spike found on its own. Sozu applies the spike's ordering rule: a replacement worker holds its sockets with ingress paused until it reports ready. No surveyed system transfers UDP session state. Sources: [Envoy hot restart](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/operations/hot_restart), [MOSN smooth upgrade](https://mosn.github.io/en/docs/concept/smooth-upgrade), [Oxy Splicer](https://blog.cloudflare.com/oxy-fish-bumblebee-splicer-subsystems-to-improve-reliability), [Sozu](https://github.com/sozu-proxy/sozu/blob/main/doc/how_to_use.md), [Zero Downtime Release](https://par.nsf.gov/servlets/purl/10211855), [HAProxy management guide](https://docs.haproxy.org/3.2/management.html), [nginx control](https://nginx.org/en/docs/control.html), [Pingora graceful upgrade](https://github.com/cloudflare/pingora/blob/main/docs/user_guide/graceful.md).
+- **A check port separate from the traffic port**, checked on 2026-12-12 for Story 12.14: HAProxy's `port` on a `server` line, Envoy's per-endpoint `health_check_config.port_value`, and nginx Plus's `health_check port=` in `ngx_stream_upstream_hc_module`. Sources: [HAProxy health checks](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/reliability/health-checks/), [Envoy health checking](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/health_checking), [ngx_stream_upstream_hc_module](https://nginx.org/docs/stream/ngx_stream_upstream_hc_module.html).
 
 ### Sources
 
@@ -490,7 +501,7 @@ so that "on a par" is a measured claim before Phase 2 starts.
 
 # Phase 2: Beyond parity (v1.12.0)
 
-Stories are built in number order, starting from the Phase 1 head that passed Story 12.12 IV1. Phase 2 ends when Story 12.18 passes, and 1.12.0 is released from it.
+Stories are built in number order, starting from the Phase 1 head that passed Story 12.12 IV1. Phase 2 ends when Story 12.18 passes, and 1.12.0 is released from it. *Amended 2026-12-12:* the starting point is 1.11.2 (`1e079c78`), which carries Phase 1 and the 1.11.1 and 1.11.2 patch releases; the cycle branch is `feat/v1.12.0`.
 
 ## Story 12.13: Weighted P2C and transparent proxying
 
@@ -512,6 +523,19 @@ so that I do not trade them away by choosing Lorica.
 
 - **Decide the replication rule for format 4 before this story starts.** `decode_canonical` (`lorica-config/src/canonical.rs`) refuses any blob whose format version is not `CANONICAL_FORMAT_VERSION`, so every shape-changing rollout freezes replication from the moment the control plane moves until each follower has. Format 4 is certain in Phase 2: this story's P2C variant changes `LoadBalancing`, and Story 12.15 adds its read mode. Decide, and write in this story, whether a node accepts an N-1 blob, treating the tables N-1 lacks as "keep local", never as "empty", or keeps the strict equality and documents the freeze in the upgrade order.
 
+### Decided at the start of the 1.12.0 cycle (2026-12-12)
+
+- **Format 4, strict (owner decision).** The decoder keeps strict equality. `CANONICAL_FORMAT_VERSION` moves from 3 to 4 once for 1.12.0 and carries every Phase 2 shape change: the P2C variant, `transparent`, Story 12.14's check kinds and `health_check_port`, and Story 12.15's read mode. `docs/cluster.md` gains "From 1.11.x to 1.12.0" in the shape of the 1.10.x to 1.11.0 section: followers first, the control plane last; no configuration change reaches any node in between; traffic is unaffected. Every follower is upgraded before the control plane: once the control plane carries the 1.12.0 migrations, the schema gate refuses a follower still on 1.11.x.
+- **Why the format moves, unlike 1.11.2.** 1.11.2 added `ip_blocklist_*` and `acme_contact_email` to the blob with serde defaults and kept format 3, relying on the schema gate. That does not carry over: a control plane rolled back to 1.11.x would send a blob without `transparent` and without the read mode, and its followers would default both, silently turning transparency and detection off. This story writes that reason next to the version bump.
+- **Rollback to 1.11.x.** A 1.11.x binary reads `load_balancing` with `LoadBalancing::from_str` (`route_from_row` in `lorica-config/src/store/row_helpers.rs`, and the stream row reader in `store/streams.rs`), so a stored `p2c` is `ConfigError::Corrupt` there; this story establishes whether that fails one row or the whole load. A 1.11.x binary also ignores the `transparent` column, so a transparent stream serves from the node's own address. `docs/hot-upgrade.md` states both and what to do before rolling back, and the rollback scenario covers them.
+- **AC #1, P2C defined.** Two distinct candidates drawn from the healthy set with probability proportional to `weight`; the one with fewer open connections in `SelectionState.connections` wins, ties to the first draw. Valid on HTTP routes, TCP streams and UDP streams (UDP sessions count as connections), unlike `peak_ewma`, which `Stream::validate` refuses on UDP. HTTP and streams share `select_index` (`lorica/src/proxy_wiring/lb.rs`); the tests extended are `select_index_*` and `test_least_conn_*` in `lorica/src/proxy_wiring/tests.rs` and `lorica/tests/stream_engine_adapters.rs`.
+- **Every copy of the variant list is derived or pinned.** `lorica-api/openapi.yaml` spells the `LoadBalancing` values four times and the three route copies already omit `least_conn`, which this story fixes; the dashboard has `StreamLoadBalancing` in `api.ts` and `LOAD_BALANCING_LABELS` in `proxy-wording.ts`. The canonical shape guard (`every_enum_field_of_the_inventory_has_a_variant_line`) already catches the new variant.
+- **AC #2, transparent is TCP only.** A UDP stream refuses it: a per-client source address breaks the source-port budget UDP sessions are sized on (`usable_udp_source_ports`, `BindFailureKind::SourcePorts`). It excludes `source_addresses`, and when PROXY accept is on, the source used is the address the PROXY header carried. `proxy_bind ... transparent` in `docs/streams.md` points to this field.
+- **AC #2, the cost of the capability, stated precisely.** The backend connect runs in the worker (`lorica-stream/src/tcp/connect.rs`), so workers need the capability. The unit's `RestrictAddressFamilies` leaves out `AF_PACKET`, so `CAP_NET_RAW` grants raw IP sockets, and with them spoofing, not link-layer capture; the hardening guide and the threat model say "raw IP sockets, not packet capture", replacing their 1.11.0 placeholders ("What the unit does not grant", and the threat-model row marked "Not applicable in 1.11.0"). That `IP_TRANSPARENT` accepts `CAP_NET_RAW` as an alternative to `CAP_NET_ADMIN` is checked against the kernel source before the drop-in is written.
+- **AC #3, the failed state.** A new `BindFailureKind` (`transparent_capability`, `lorica-worker/src/stream_sockets.rs`), checked by the supervisor before binding, reported through `BindState::Failed` with the existing `stream.bind_failed` audit row and alert. `from_name` reads an unknown kind as `None`, so an older control plane copes.
+- **Handed over by Story 12.10:** the `transparent` kind of `StreamBadgeKind`, the field in the Connection tab's `fieldsFor`, and the key in `AUTOMATION_READ_FIELD_NAMES`.
+- **IV1 needs the harness.** The proxy service of the L4 compose has neither the capability nor policy routing today; this story adds both to the scenario.
+
 ---
 
 ## Story 12.14: Active health checks for UDP backends
@@ -523,18 +547,28 @@ so that a dead DNS resolver leaves the pool although its port is "open".
 ### Acceptance Criteria
 
 1. **UDP send/expect**: a datagram to send, a response to expect within a timeout. No open-source competitor ships this.
-2. **Named templates** (DNS query, RADIUS status) become the default check for new UDP backends; existing UDP backends keep passive detection until an operator picks one.
+2. **Named templates** (DNS query) are offered, never applied by default (amended 2026-12-12). A backend has no protocol until it is linked, and a DNS check on a syslog, game or WireGuard backend would take it out of the pool. A UDP backend gets an active check only by an explicit choice; the form suggests the template that matches the stream port (53 for DNS). Existing UDP backends keep passive detection until an operator picks a check. The RADIUS template is dropped: see "Refused, in writing".
 3. Payload rules of Story 12.7 AC #4 apply.
+4. **A check port** (added 2026-12-12, owner decision). An optional `health_check_port` on every backend: when set, a probe of any kind targets it instead of the traffic port, as HAProxy's `port`, Envoy's `health_check_config.port_value` and nginx Plus's `health_check port=` do. On a portless backend (a range stream's, Story 12.3 D-g) it is the only way to enable an active check, and the check then proves one port for the whole range, consistent with the single circuit per range backend. The local-backend rules of Story 12.3 AC #11 apply to the check port as to a traffic port. It is a port, not a payload: `backends:write` and the MCP config tier may set it. It is an HTTP-visible change, with a non-regression test that a backend without it probes exactly as before.
 
 ### Integration Verification
 
-- IV1: A DNS resolver that stops answering is marked down by its UDP check and leaves the stream within the configured thresholds.
+- IV1: A DNS resolver that stops answering is marked down by its UDP check and leaves the stream within three failed probes at the backend's `health_check_interval_s` (`HEALTH_FLIP_THRESHOLD`, `lorica/src/health.rs`; amended 2026-12-12, the thresholds are not configurable).
+- IV2 (added 2026-12-12): A range stream whose portless backend carries a `health_check_port` loses that backend when the checked port stops answering, and `close_on_backend_down` closes its sessions.
 
 ### Constraints recorded by the Phase 1 audit (2026-11-21)
 
 - **These checks are what detects a silent UDP backend.** By the maintainer's decision on finding C1 (Story 12.5 D-i, amended the same day), the circuit breaker counts only ICMP errors on UDP, never a session left unanswered, because whether a datagram is answered is chosen by whoever sends it. Passive detection therefore no longer sees a UDP backend that stops answering without sending ICMP; IV1 is the proof that this story covers it.
 - **`close_on_backend_down` on UDP is lifted here.** Nothing writes `Down` for a UDP backend in 1.11.0, so the audit's code lot for C20 refuses the field on a UDP stream; this story allows it again once UDP checks ship.
 - **Range streams with portless links.** A range stream's backend carries no port and its breaker is one circuit for every port of the range (Story 12.3 D-g, `docs/streams.md`). Decide whether an active check on such a backend probes a representative port, and which, or whether portless links stay without checks; `close_on_backend_down` on such a stream is inert until that is decided.
+
+### Decided at the start of the 1.12.0 cycle (2026-12-12)
+
+- **Range streams: the operator names the port** (owner decision, AC #4). Lorica never picks a "representative" port: one portless backend can serve several range streams with different ranges, and health is stored per backend. `AttachmentRule::PortlessWithActiveChecks` narrows to a portless backend with an active check and no `health_check_port`. `close_on_backend_down` on a range stream is refused unless its backends carry a check, replacing the "accepted and never fires" of `docs/streams.md`.
+- **The link rule.** Story 12.1 AC #4's "a UDP backend has active checks disabled" is implemented as a refusal to link (`AttachmentRule::UdpWithActiveChecks`, `lorica-config/src/models/stream.rs`). This story replaces it with a rule on the check kind: a non-UDP kind on a backend linked to a UDP stream is refused, and a UDP kind on one linked to a route or a TCP stream.
+- **Catalogue and kinds.** A UDP catalogue beside `TCP_CHECK_TEMPLATES` (`lorica-automation-policy/src/health_templates.rs`), with `udp_template` and `udp_send_expect` check kinds, rendered to the same three consumers as the TCP one: `TcpCheckTemplateName`'s counterpart, the generated TypeScript fixture (`lorica-api/tests/health_check_template_fixture.rs`) and the MCP schema (`lorica-mcp/src/tools.rs`). The DNS template is a fixed query matched on its response with the transaction ID and flags as prefix alternatives, which the `CheckTemplate` shape already expresses. In `carries_raw_payload` (`lorica-api/src/automation/write.rs`), the single enforcement point of D9, `udp_send_expect` is true and `udp_template` false.
+- **`close_on_backend_down` on UDP is lifted** by removing its `OnUdp::KeepsDefault` entry and inverting the test `close_on_backend_down_is_refused_on_udp_until_udp_backends_have_checks`. The runtime already closes tracked UDP sessions on `Down` (`table_changed`, `lorica-stream/src/runtime.rs`).
+- **Where probes run.** UDP probes run in the health loop (`probe_for`, `probe`), not in the stream engine, like TCP probes: they use no `source_addresses`, and the connect-time local check of the engine does not run on them. `docs/streams.md` says so.
 
 ---
 
@@ -550,7 +584,7 @@ so that I can cover network setups where only one port is open.
 2. **The silent-client matcher (D7)** for server-first protocols, pointed at one backend, fired only when the client sent no byte within N ms, badged, counted, and requiring a source allowlist or an explicit acknowledgement. SSH clients that wait for the server banner are silent clients: they reach SSH only where the silent-client matcher points at it. Validation refuses a stream that mixes the silent-client matcher with a matcher whose clients may wait before sending (SSH, OpenVPN).
 3. **Unrecognised bytes are refused** with `refused` (no match), never forwarded to a default.
 4. **Bounded detection** in bytes and time, with a default timeout that accounts for OpenVPN clients that wait (sslh recommends 5 s), ending with `detection_timeout`; the bytes read are forwarded unchanged. Pending detections count against Story 12.6 AC #5.
-5. HTTP detected on a stream port is forwarded as bytes. Sharing 443 with Lorica's own HTTPS is the documented hairpin: HTTPS moves to another port, the stream on 443 sends TLS to Lorica's HTTPS listener with PROXY v2, and that listener accepts PROXY from loopback (Story 12.8). This is the one documented use of `allow_local_backend` towards a reserved port, and validation allows it only in that shape.
+5. HTTP detected on a stream port is forwarded as bytes. Sharing 443 with Lorica's own HTTPS is the documented hairpin: HTTPS moves to another port, the stream on 443 sends TLS to Lorica's HTTPS listener with PROXY v2, and that listener accepts PROXY from loopback (Story 12.8). *Amended 2026-12-12:* it is a carve-out of the reserved-port rule, which `allow_local_backend` does not lift, in both places that rule lives (`local_backend_conflicts` in `lorica-config/src/listen_ports.rs`, `LocalCheck::check` in `lorica-stream/src/local.rs`). The configuration check allows it only in that shape: a loopback backend on the node's reserved HTTPS port, with `proxy_protocol_send` v2. The HTTPS listener's PROXY mode and trust list are node-local and never replicated (Story 12.8 D-d), so each node checks at bind and at connect that its HTTPS listener trusts loopback (`ProxyProtocolGate::trusts`), and reports a named failure on the stream when it does not.
 
 ### Integration Verification
 
@@ -562,6 +596,14 @@ so that I can cover network setups where only one port is open.
 ### Constraints recorded by the Phase 1 audit (2026-11-21)
 
 - **`tls_mode` cannot carry detection.** In 1.11.0 one field, `tls_mode` (`StreamTlsMode` in `lorica-config/src/models/stream.rs`), decides both what the stream reads before choosing a backend (`reads_client_hello`) and what it does with TLS. The non-TLS matchers of AC #1 fit neither value. Add a `detect` read mode or a separate `read` field, and land it in the same format-4 change as Story 12.13 (see its constraints), so the canonical format moves once in the release.
+
+### Decided at the start of the 1.12.0 cycle (2026-12-12)
+
+- **The read mode drives the read path.** `reads_client_hello()` has four call sites (two in `lorica-stream/src/tcp/engine.rs`, one in the attachment checks of `lorica-config/src/models/stream.rs`, one in `lorica-api/src/streams.rs`). Detection must set the engine's `pending` (today `trusted || tls_mode.reads_client_hello()`), so pending detections count against Story 12.6 AC #5, and the `LinkWithoutRule` and `RuleOnNonTlsStream` checks key on the read mode, not on `tls_mode`.
+- **What exists is reused.** `StreamEndReason::DetectionTimeout`, `StreamRefusal::NoMatch`, the `detected_protocol` column of the record, the stream log table and the automation read plane already exist, and `StreamMatcher` is where the new matcher kinds go. AC #3 and #4 need no new end reason, refusal or log field.
+- **One read deadline.** `clienthello_timeout_ms` (1 to 60 s, default 5 s, today refused when `tls_mode` is `none`) also bounds detection; there is no second timeout. Its default already matches sslh's recommendation for waiting OpenVPN clients.
+- **The detection byte bound** is at least `CLIENTHELLO_BUFFER` (17,408 bytes), so the TLS matcher reads a whole ClientHello; the X25519MLKEM768 key share 1.11.1 added grows it by about 1.2 KB and fits.
+- **IV4 and SNI.** The TLS matcher requires at least one server name, so a PostgreSQL 17 client connecting by IP address sends no SNI and matches only through the "no SNI" matcher, which needs a source allowlist or an acknowledgement (D7). IV4 states which of the two it runs.
 
 ---
 
@@ -578,25 +620,40 @@ A time-boxed spike runs during the 1.11.0 cycle, without production code: a prot
 ### Acceptance Criteria
 
 1. **Transfer of TCP passthrough connections** (both sockets) and **UDP sessions** (session entry and backend socket) from the old generation to the new, which continues forwarding with no reconnect seen by either side.
-2. **Quiesce with a bound.** A connection transfers only when no forwarded bytes are held in userspace; one that does not reach that point within `transfer_timeout` (default 1 s, configurable) drains under Story 12.11. Connections still in a PROXY-header, ClientHello or detection read are not eligible and drain.
+2. **Park at once, carry the held bytes** (amended 2026-12-12, from the spike). A connection parks immediately and the bytes its two forwarding buffers hold (at most one buffer per direction) travel in the transfer message; the new generation writes them first, in each direction, before reading anything new. There is no quiesce wait. `transfer_timeout` (default 1 s, configurable) bounds the new generation's readiness, not the connection: past it, every connection drains under Story 12.11. Connections still in a PROXY-header, ClientHello or detection read are not eligible and drain.
 3. **State that moves with the connection**: stream and backend ids, start time, byte counters, the client address taken from an accepted PROXY header, the detection result, total-duration timer, bandwidth budget. Cap permits re-register in the new generation's tables before the old ones are released, so caps are never exceeded across the handover.
 4. **All-or-fallback per connection.** A transfer that fails at any step leaves the connection with the old generation, which drains it. No connection is served by both generations or by neither.
-5. **UDP affinity across worker replacement**: a worker the supervisor replaces hands its sessions over the same way, so a session keeps one worker for its whole life.
+5. **UDP affinity across the upgrade** (amended 2026-12-12, from the spike): the sessions of old worker slot `k` are adopted by new worker slot `k` (Story 12.11 D-e), so a session keeps one worker slot across the handover. A worker the supervisor replaces after it exited has nothing left to hand over (`restart_worker` runs only on `WorkerEvent::Exited` or `Crashed`); its sessions are re-created, as in 1.11.0.
 6. **Transfer is an event, not an end.** The old generation writes a transfer event; the final access-log row carries cumulative counters from the start of the connection, so nothing is counted twice in logs or SLA.
 7. **Preview and report**: before the upgrade, per stream, the connections eligible for transfer and those that will drain (TLS, pending reads); after it, the actual split.
 8. TLS-terminated and TLS-originating streams always drain (D8).
+9. **UDP datagrams in hand travel with the session** (added 2026-12-12, owner decision). The old generation stops reading a slot socket before it snapshots the sessions on it; datagrams it has read but not yet forwarded travel in the transfer message, and the new generation forwards them before reading the slot. Slot sockets get an explicit `SO_RCVBUF` sized for the handover pause (today none is set; only upstream sockets get one), and kernel overflow during the pause is measured per socket (`SO_RXQ_OVFL`) and counted. A datagram is then lost only to a kernel receive-queue overflow, and every such loss is counted.
+10. **A UDP session that fails adoption is still served** (added 2026-12-12, owner decision, after Envoy's hot restart). It stays with the old generation, and the new generation forwards that session's client datagrams to it through a bounded queue whose drops are counted, until the session ends or the old generation's drain ends. The new generation never opens a second backend session for a client the old one still holds.
+11. **Transfer can be switched off** (added 2026-12-12, owner decision). `UpgradePolicy` gains `transfer`, on by default; off, every connection drains as in 1.11.0. The preview and the report show which applied.
 
 ### Integration Verification
 
 - IV1: An SSH session through a passthrough stream stays interactive across a hot upgrade.
 - IV2: A DNS client with a live UDP session keeps getting answers across a hot upgrade with no session re-created on the backend.
-- IV3: A transfer forced to fail mid-way (test hook) leaves the connection draining on the old generation, and the connection completes normally.
-- IV4: Under continuous bidirectional traffic with injected loss and reordering, 50 consecutive hot upgrades transfer a TCP passthrough connection and a UDP session with no byte lost, duplicated or reordered, checked by checksums at both ends.
+- IV3: A transfer forced to fail mid-way (test hook) leaves the connection draining on the old generation, and the connection completes normally; a UDP session forced to fail adoption keeps getting answers through forwarding, with no second backend session.
+- IV4 (amended 2026-12-12, from the spike): Under continuous bidirectional traffic with injected loss and reordering, 50 consecutive hot upgrades transfer a TCP passthrough connection with no byte lost, duplicated or reordered, checked by checksums at both ends, and a UDP session with no datagram duplicated, no session re-created on the backend (one source port per client for the whole run), and every datagram lost to the handover counted as a receive-queue overflow.
+- IV5 (added 2026-12-12): With `transfer` off, the same upgrade drains every connection with `drained_by_upgrade`, as in 1.11.0.
 
 ### Constraints recorded by the Phase 1 audit (2026-11-21)
 
 - **AC #3's "caps never exceeded across the handover" holds for transferred connections only.** Each process generation counts in caps regions of its own (`lorica-shmem/src/stream_caps.rs`: regions are never shared across generations, which is why `STREAM_CAPS_LAYOUT_VERSION` has no upgrade consequence), so the connections that drain on the old generation keep the up-to-twice-the-caps window of the threat model's residual risk #19. Recommended reading, kept unless the story finds a reason against it: a transferred connection re-registers its permit in the new generation's region before the old one is released, and the drained remainder keeps the 2x window. Making the new generation count the old one's drained remainder would mean sharing a region across generations, which gives up the "no upgrade consequence" property of the layout version. The per-source rate state (GCRA cells) also starts fresh in each generation, so every upgrade grants each source a fresh burst; residual risk #19 is to name it when this story ships.
 - **A transfer channel of its own.** `stream_ctl` (`lorica-worker/src/stream_ctl.rs`) carries text messages of space-separated tokens in one fixed-size payload buffer, and fds from the supervisor to a worker only. A transfer needs held bytes and fds out of a worker. Use a separate, length-prefixed channel for it, keeping `stream_ctl`'s stop-and-wait flow control and its bound of one message's fds in flight per worker (in-flight `SCM_RIGHTS` fds are charged to the sender's `RLIMIT_NOFILE`).
+
+### Decided at the start of the 1.12.0 cycle (2026-12-12)
+
+- **Scope (owner decision).** The spike's "ships reduced" is adopted as written (`docs/stories/story-12.16-live-transfer.md`, "Spike outcome"): AC #2, AC #5 and IV4 above are rewritten from it. AC #9 to #11 are added from the 2026-12-12 survey. The two ordering rules the spike found are part of the contract: the new generation reads a slot socket only after it has adopted the sessions on it, which changes Story 12.11 D-e's overlap for transferring streams; and on an abort the new generation closes its descriptors, never `shutdown`s them, so the engine's close path (`shutdown(Both)` then drop, `lorica-stream/src/tcp/forward.rs`) never runs on a socket being handed over.
+- **Eligible streams** are those for which `Stream::drains_on_upgrade()` is false: `tls_mode` none or passthrough, no upstream TLS. "TCP passthrough" in this story means that, not only `tls_mode: passthrough`.
+- **Workers mode only.** Single-process mode has no handoff (`UpgradePreview.handoff_available` is false there; it only stages the binary), so it has no transfer either, and the documentation says so.
+- **The transfer channel's bound.** `stream_ctl` payloads are capped at 8 KiB and 32 fds (`PAYLOAD_BUF_SIZE`, `lorica-worker/src/fd_passing.rs`), and a parked connection carries up to two forwarding buffers (2 x `FORWARD_BUFFER_SIZE`, 32 KiB), plus its state. The length-prefixed channel the audit called for is sized on that bound per connection, and on the datagrams of AC #9 per UDP session.
+- **AC #3, caps.** The audit's recommended reading is adopted: a transferred connection re-registers its permit in the new generation's region before the old one is released; the drained remainder keeps the up-to-twice-the-caps window, and threat-model residual risk #19 names the fresh per-source rate burst each upgrade grants.
+- **AC #6, the event.** `StreamLogEntryKind` has `Ended` and `RefusalsSuppressed`; this story adds `Transferred`, which moves its `ALL` list on the API, automation and MCP surfaces. The accept time crosses with the connection, so `duration_ms` keeps meaning "accepted to end".
+- **AC #7, the preview and the report exist in part.** `GET /api/v1/system/upgrade/preview` (`UpgradePreviewStream { established, on_upgrade, drains_on_upgrade }`), `lorica upgrade --preview` and `BinaryUpgradeTab.svelte` give one `established` count per stream; this story splits it into eligible and draining (TLS, pending reads). The report is today `drain-report.<pid>.json`, turned into metrics and one log line, served by no API: this story adds `transferred` to `StreamDrainCounts` and as an `outcome` of `lorica_hot_upgrade_stream_connections_total`, and serves the report beside the preview.
+- **Where the IVs run.** Upgrade scenarios live in `tests-e2e-docker/test-runner/run-hot-upgrade-smoke.sh` (profile `hot-upgrade`), not under `l4/scenarios/`; IV4's loss and reordering need `tc netem` in that profile.
 
 ---
 
@@ -618,6 +675,17 @@ so that the migration costs me minutes, not an afternoon.
 
 - IV1: A reference nginx configuration with TCP, UDP, SNI preread and PROXY protocol imports into streams that pass the L4 e2e scenarios unchanged.
 
+### Decided at the start of the 1.12.0 cycle (2026-12-12)
+
+- **What Story 12.0 left.** `nginx-parser.ts` already collects `streamServers` (`listen`, `proxy_pass`, directives with their lines) and `streamUpstreams`, and warns "not imported" per stream server. It drops the upstream `server` parameters (only the address is kept), drops `hash`, `least_conn` and `random` without a diagnostic, and skips `map` blocks. Parsing those three comes before AC #2 and #3 can hold. 1.11.2 touched the wizard cosmetically only; `ApplyResult.type` gains `stream`.
+- **AC #2, corrected.** `max_fails` and `fail_timeout` have no stream field: the stream breaker uses the global thresholds (`docs/streams.md`, "Passive failure detection"). They produce a diagnostic saying so, not a mapping. `limit_conn` maps only when its zone is keyed on the client address; any other key is a diagnostic. `proxy_bind ... transparent` maps to Story 12.13's `transparent`, TCP only.
+- **Weights.** `weight` lives on `Backend`, not on the `stream_backends` link, so a deduplicated backend has one weight. An imported weight that differs from an existing backend's is a diagnostic, and the existing weight is kept: changing it would move the HTTP routes that share the backend, and a second backend at the same address would split its health state (D2).
+- **One `listen_address` per stream.** Several `listen` lines in one nginx `server` (IPv4 and IPv6, for instance) become several streams, shown as such in the preview.
+- **Deduplication respects every `AttachmentRule`**, not only the UDP-only rule: shared UDP and route, shared UDP and TCP, a UDP backend with a non-UDP check, a ported backend on a range stream, a portless backend on a single-port stream, a managed backend.
+- **D6 at import.** A UDP stream on a non-local address without a source allowlist or a per-source cap is refused by validation; the preview shows it and asks for one before applying.
+- **AC #5.** The equivalence table exists in `docs/streams.md` ("Directive by directive"). A vitest reads it with `readFileSync`, as `wizard-css.test.ts` reads CSS, and asserts it against the importer's exported directive map.
+- **IV1.** The e2e images cannot run the TypeScript importer. Its output on the reference configuration is committed as a JSON fixture, a vitest asserts the fixture equals the importer's current output, and the L4 harness applies the fixture.
+
 ---
 
 ## Story 12.18: Beyond-parity verification
@@ -630,11 +698,18 @@ so that the release ships measured, not hoped for.
 
 1. The L4 e2e phase gains every Integration Verification of Stories 12.13 to 12.17 as a named scenario.
 2. The performance phase of Story 12.12 is re-run on the Phase 2 head with the same method and thresholds, plus TCP passthrough throughput during a hot upgrade with live transfer.
-3. Every existing e2e profile passes unchanged.
+3. Every existing e2e profile passes unchanged, relative to the 1.11.2 harness (amended 2026-12-12: 1.11.1 edited about twenty smoke scripts, so "unchanged" needs that reference).
+4. **The e2e profile table is generated, not transcribed** (added 2026-12-12). Every smoke script ends with one uniform `E2E-RESULT <profile> <passed> <failed>` line; today 15 of 24 end through `print_results` and the others print a summary of their own. `test-runner/l4/report.py` generates the per-profile table of `CONTRIBUTING.md` from the release run's log, or checks it, and the table gains the profiles it lacks (`adcs`, `streams`, `streams-single`).
 
 ### Integration Verification
 
 - IV1: The local release run of the full e2e suite passes on the release candidate.
+
+### Decided at the start of the 1.12.0 cycle (2026-12-12)
+
+- **Scenario registry.** Stories 12.13 to 12.17 register their IVs in `tests-e2e-docker/l4/scenarios.tsv` with the existing naming (`<story>-<kind>-<slug>`, kind `iv<n>`, `ac<n>`, `x` or `matrix`), scripts in `l4/scenarios/12.N.sh`, checked by `test-runner/l4/report.py`. The registry's `lot` column, defined as "the Story 12.12 Lot", is widened to Phase 2. Story 12.16's IVs live in the `hot-upgrade` profile instead (see its decisions).
+- **AC #2, baseline and upgrade.** The NFR1 baseline is 1.11.2: `NFR1_BASELINE` in `tests-e2e-docker/perf/analyse.py`, `LORICA_BASELINE_VERSION` and the `perf-lorica-baseline` image tag in `docker-compose.perf.yml` (held equal by `perf/test_analyse.py`), and the check labels that hardcode "1.11.0". Throughput during a hot upgrade needs a second binary staged in the perf compose project, which the perf phase does not have today.
+- **Rollback scenarios** move from 1.10.7 to 1.11.2: `docker-compose.l4.yml`, `docker-compose.yml`, `l4/build-images.sh`, `l4/scenarios/12.1.sh`. Story 12.13's rollback cases (a `p2c` row, a transparent stream) join them.
 
 ---
 
@@ -642,7 +717,7 @@ so that the release ships measured, not hoped for.
 
 # Non-Functional Requirements
 
-- **NFR1 - No HTTP regression.** Against the 1.10.7 binary in the same run (Story 12.12 AC #4): HTTP median throughput at least 0.95 x and p99 latency at most 1.05 x, and every existing e2e profile passes untouched.
+- **NFR1 - No HTTP regression.** Against the latest release's binary in the same run (Story 12.12 AC #4; 1.10.10 for Phase 1 since the 2026-11-25 amendment, 1.11.2 for Phase 2 since the 2026-12-12 one): HTTP median throughput at least 0.95 x and p99 latency at most 1.05 x, and every existing e2e profile passes untouched.
 - **NFR2 - Bounded everything.** Every per-connection buffer, session table, cap table, PROXY header read, ClientHello read, detection read, pending-connection count and port range has a hard ceiling with a documented default. No stream setting can make memory or fd use grow with attacker-controlled input, and the HTTP fd reserve cannot be consumed by streams.
 - **NFR3 - Safe defaults.** A stream created with only a port and a backend is not an open relay: D6's bounds apply, PROXY accept is off, transparent mode is off, local backends are refused, detection refuses unknown bytes.
 - **NFR4 - Performance.** The ratios of Story 12.12.
@@ -659,6 +734,7 @@ These items are not shipped by this epic, and not deferred either: each is a dec
 - **HAProxy-style generic stick tables.** Persistence is covered by consistent hashing on the source address, as nginx does; per-source counters by Story 12.6. A general key-value table with expressions is a configuration language of its own.
 - **Hashing on an arbitrary key** (nginx `hash $variable`). Layer 4 has no variables beyond the addresses Lorica already hashes on.
 - **Agent checks.** Only HAProxy has them; send/expect covers the need.
+- **A RADIUS Status-Server check template** (decided 2026-12-12). RFC 5997 requires a Status-Server packet to carry a Message-Authenticator keyed with the client's shared secret, and a RADIUS server drops packets from clients it does not know, so no fixed template can work: it would need a stored per-backend secret and the node registered as a RADIUS client, a secret-bearing check D9 would have to carve out. RADIUS backends keep passive detection, or a TCP check on a check port where the server exposes one.
 - **Arbitrary payload inspection** (HAProxy `tcp-request content` on payload, njs, Wasm). Story 12.15's closed matcher set covers the legitimate need; a programmable inspector is arbitrary execution on the data path.
 - **Matchers beyond Story 12.15's set** (caddy-l4's DNS, QUIC, WireGuard, SOCKS, XMPP, regexp) **and protocol detection on UDP.** Each has no user in the matrix, and UDP detection on spoofable traffic adds an attack surface for no parity row.
 - **QUIC routing** at layer 4. It belongs with HTTP/3 in 2.0.0.
