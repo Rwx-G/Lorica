@@ -429,14 +429,27 @@ pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
     })
 }
 
-/// Whether a 1.11.x binary would probe a backend wrongly if it probed
-/// it at all (Story 12.14): a UDP check, which it reads as a kind it
-/// does not know and so as a TCP connect, or any check aimed at a
-/// `health_check_port`, a column it never reads, so it would probe the
-/// traffic port instead. Either way it would mark a healthy UDP or
-/// portless backend down and take it out of the pool.
-fn check_outruns_1_11(check: &HealthCheck, port: Option<u16>) -> bool {
-    check.probes_over_udp() || port.is_some()
+/// `health_check_enabled_ext` for a check aimed at a `health_check_port`
+/// on a kind 1.11.x knows: it never reads the column, so it would probe
+/// the traffic port instead.
+const EXT_CHECK_PORT: i64 = 1;
+/// `health_check_enabled_ext` for a UDP check, with or without a check
+/// port: 1.11.x reads the kind as one it does not know, and so as a TCP
+/// connect.
+const EXT_UDP_KIND: i64 = 2;
+
+/// Why a 1.11.x binary would probe a backend wrongly if it probed it at
+/// all (Story 12.14), as the `health_check_enabled_ext` value naming it,
+/// or `None` when it would probe it right. A wrong probe marks a
+/// healthy UDP or portless backend down and takes it out of the pool.
+fn hidden_from_1_11_because(check: &HealthCheck, port: Option<u16>) -> Option<i64> {
+    if check.probes_over_udp() {
+        Some(EXT_UDP_KIND)
+    } else if port.is_some() {
+        Some(EXT_CHECK_PORT)
+    } else {
+        None
+    }
 }
 
 /// The `health_check_enabled` and `health_check_enabled_ext` columns a
@@ -444,18 +457,15 @@ fn check_outruns_1_11(check: &HealthCheck, port: Option<u16>) -> bool {
 /// 12.14).
 ///
 /// A 1.11.x binary probes every backend whose `health_check_enabled`
-/// column is set. So an enabled check it cannot run correctly
-/// ([`check_outruns_1_11`]) is stored as `health_check_enabled = 0`
-/// with `health_check_enabled_ext = 1`, and a rolled-back node serves
-/// that backend with passive detection only. Any other backend stores
-/// its flag as before and `ext` NULL.
-pub(super) fn health_check_enabled_to_columns(backend: &Backend) -> (bool, Option<bool>) {
-    if backend.health_check_enabled
-        && check_outruns_1_11(&backend.health_check, backend.health_check_port)
-    {
-        (false, Some(true))
-    } else {
-        (backend.health_check_enabled, None)
+/// column is set. So an enabled check it cannot run correctly is stored
+/// as `health_check_enabled = 0` with `health_check_enabled_ext` naming
+/// why ([`EXT_UDP_KIND`] or [`EXT_CHECK_PORT`]), and a rolled-back node
+/// serves that backend with passive detection only. Any other backend
+/// stores its flag as before and `ext` NULL.
+pub(super) fn health_check_enabled_to_columns(backend: &Backend) -> (bool, Option<i64>) {
+    match hidden_from_1_11_because(&backend.health_check, backend.health_check_port) {
+        Some(reason) if backend.health_check_enabled => (false, Some(reason)),
+        _ => (backend.health_check_enabled, None),
     }
 }
 
@@ -463,20 +473,31 @@ pub(super) fn health_check_enabled_to_columns(backend: &Backend) -> (bool, Optio
 /// two columns [`health_check_enabled_to_columns`] writes, beside the
 /// check and the check port the row is read as.
 ///
-/// `ext` is honoured only while the legacy column is 0 and the check
-/// still needs it. A 1.11.x binary edits `health_check_enabled` and the
-/// check, never `ext` nor the port: a row it switched on reads as on,
-/// and a row whose UDP check it replaced (its path written over the
-/// typed check, see [`HealthCheck::reconcile`]) without a check port
-/// reads as it left it, off. The edit a rolled-back node made survives
-/// the roll-forward.
+/// `ext` is honoured only while the legacy column is 0 and the reason it
+/// names still holds: [`EXT_UDP_KIND`] while the stored check is still a
+/// UDP kind, [`EXT_CHECK_PORT`] while a check port is still set. A 1.11.x
+/// binary edits `health_check_enabled` and the check, never `ext` nor
+/// the port: a row it switched on reads as on, and a row whose UDP check
+/// it replaced (with `tcp_connect`, or its path written over the typed
+/// check, see [`HealthCheck::reconcile`]) reads as it left it, off,
+/// whether or not a check port is set.
+///
+/// One edit does not survive: a 1.11.x node that switches a port-checked
+/// backend on and then off again leaves a row identical to one it never
+/// touched (legacy 0, `ext` and the port as written), so it reads back
+/// as on.
 pub(super) fn health_check_enabled_from_columns(
     legacy: bool,
-    ext: Option<bool>,
+    ext: Option<i64>,
     check: &HealthCheck,
     port: Option<u16>,
 ) -> bool {
-    legacy || (ext == Some(true) && check_outruns_1_11(check, port))
+    legacy
+        || match ext {
+            Some(EXT_UDP_KIND) => check.probes_over_udp(),
+            Some(EXT_CHECK_PORT) => port.is_some(),
+            _ => false,
+        }
 }
 
 pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
@@ -522,7 +543,7 @@ pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
     };
     let health_check_enabled = health_check_enabled_from_columns(
         row.get(6)?,
-        row.get::<_, Option<bool>>(20)?,
+        row.get::<_, Option<i64>>(20)?,
         &health_check,
         health_check_port,
     );

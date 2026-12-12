@@ -194,7 +194,8 @@ l4l_wait_api() {
 # `udp_send_expect` behind a UDP stream, and a portless one checked by a
 # TCP connect on its health_check_port behind a TCP range stream, both
 # healthy and stored with the legacy `health_check_enabled` 0 and
-# `health_check_enabled_ext` 1, beside the send/expect backend stored as
+# `health_check_enabled_ext` naming why (2 for the UDP kind, 1 for the
+# check port), beside the send/expect backend stored as
 # 1.11.x stores it. 1.11.2 reads both checks as off, counts no failed
 # probe for either over the threshold's intervals, and serves both
 # streams through them; back on this tree both checks read as before,
@@ -250,7 +251,7 @@ scenario_12_1_ac3_rollback_cold_1_11_2() {
     stored_udp=$(l4l_stored_check "$L4_NODE" "$udp_checked")
     stored_port=$(l4l_stored_check "$L4_NODE" "$port_checked")
     stored_se=$(l4l_stored_check "$L4_NODE" "$echo")
-    [ "$stored_udp" = "0|1|" ] || fail "the UDP-checked backend is stored as ${stored_udp} (enabled|ext|port), not 0|1|"
+    [ "$stored_udp" = "0|2|" ] || fail "the UDP-checked backend is stored as ${stored_udp} (enabled|ext|port), not 0|2|"
     [ "$stored_port" = "0|1|${L4S_TCP_ECHO_PORT}" ] || fail "the port-checked backend is stored as ${stored_port}, not 0|1|${L4S_TCP_ECHO_PORT}"
     [ "$stored_se" = "1||" ] || fail "the send/expect backend, a check 1.11.x runs, is stored as ${stored_se}, not 1||"
     l4s_wait_bind "$stream" bound 5 >/dev/null || fail "the plain stream did not bind under this tree"

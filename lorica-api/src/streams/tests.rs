@@ -4534,7 +4534,9 @@ async fn an_edit_that_changes_the_shape_sends_only_the_new_shape() {
 async fn a_local_backend_s_check_port_answers_to_the_rule_its_traffic_port_does() {
     // Story 12.3 AC #11 rule B, held to the port every probe reaches:
     // a check port on a node's port or a stream's is refused as the
-    // traffic port would be, from the backend side and the stream side.
+    // traffic port would be while checks are on, from the backend side
+    // and the stream side. With checks off nothing probes it, and
+    // switching them on is the backend update that refuses it.
     let node = Node::standalone().await;
     node.created(tcp("pg", 6100)).await;
     let backend = node.backend("127.0.0.1:5999").await;
@@ -4550,7 +4552,11 @@ async fn a_local_backend_s_check_port_answers_to_the_rule_its_traffic_port_does(
         (THIS_NODE.management, "management"),
     ] {
         let (status, answer) = node
-            .call("PUT", &uri, Some(json!({ "health_check_port": port })))
+            .call(
+                "PUT",
+                &uri,
+                Some(json!({ "health_check_port": port, "health_check_enabled": true })),
+            )
             .await;
         let message = local_backend_conflict(status, &answer);
         assert!(
@@ -4564,6 +4570,17 @@ async fn a_local_backend_s_check_port_answers_to_the_rule_its_traffic_port_does(
         Value::Null,
         "nothing set"
     );
+    let (status, answer) = node
+        .call("PUT", &uri, Some(json!({ "health_check_port": 6100 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "checks off: {answer}");
+    let (status, answer) = node
+        .call("PUT", &uri, Some(json!({ "health_check_enabled": true })))
+        .await;
+    let message = local_backend_conflict(status, &answer);
+    assert!(message.contains("`pg`"), "{message}");
+    let (_, read) = node.call("GET", &uri, None).await;
+    assert_eq!(read["data"]["health_check_enabled"], false, "{read}");
     let (status, answer) = node
         .call("PUT", &uri, Some(json!({ "health_check_port": 5998 })))
         .await;

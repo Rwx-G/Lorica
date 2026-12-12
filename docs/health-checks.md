@@ -152,10 +152,9 @@ In the dashboard, the backend form's "Health Check Type" offers every
 kind, the UDP ones marked for UDP streams only. The text field of a
 payload takes the escapes `\r`, `\n`, `\t` and `\\`, since a text input
 cannot hold a carriage return; any other byte is sent as hex. When the
-backend serves a UDP stream whose ports include one the dashboard knows
-a template for (`UDP_TEMPLATE_BY_PORT` in
-`lorica-dashboard/frontend/src/routes/Backends.svelte`, which pairs the
-DNS port with `dns`), the form suggests that template; it
+backend serves a UDP stream whose ports include a UDP template's
+well-known port (`well_known_port` in `UDP_CHECK_TEMPLATES`, the
+"Suggested for port" column below), the form suggests that template; it
 is applied only on a click, and on a portless backend the click also
 fills the check port with that stream port. The form says before the
 save when the chosen kind does not fit what the backend serves, and
@@ -169,24 +168,24 @@ and adds "on port N" when a check port is set.
 <!-- BEGIN health-check-templates: rendered by lorica-api/tests/health_check_template_fixture.rs, never edit by hand -->
 `tcp_template` (`TCP_CHECK_TEMPLATES`):
 
-| Template | Sends | Expects, any of | What it proves |
-|---|---|---|---|
-| `redis_ping` | `PING\r\n` (hex `50494e470d0a`) | prefix `+PONG`, prefix `-NOAUTH` | Redis: PING answered by +PONG, or by -NOAUTH from a server that requires authentication (it is up and speaking its protocol) |
-| `smtp_banner` | nothing | prefix `220` | SMTP: the server's greeting starts with 220 |
-| `postgresql_ssl_request` | `\x00\x00\x00\x08\x04\xd2\x16/` (hex `0000000804d2162f`) | prefix `S`, prefix `N` | PostgreSQL: an SSLRequest answered by S (TLS offered) or N (TLS declined) |
+| Template | Sends | Expects, any of | What it proves | Suggested for port |
+|---|---|---|---|---|
+| `redis_ping` | `PING\r\n` (hex `50494e470d0a`) | prefix `+PONG`, prefix `-NOAUTH` | Redis: PING answered by +PONG, or by -NOAUTH from a server that requires authentication (it is up and speaking its protocol) | none |
+| `smtp_banner` | nothing | prefix `220` | SMTP: the server's greeting starts with 220 | none |
+| `postgresql_ssl_request` | `\x00\x00\x00\x08\x04\xd2\x16/` (hex `0000000804d2162f`) | prefix `S`, prefix `N` | PostgreSQL: an SSLRequest answered by S (TLS offered) or N (TLS declined) | none |
 
 `udp_template` (`UDP_CHECK_TEMPLATES`):
 
-| Template | Sends | Expects, any of | What it proves |
-|---|---|---|---|
-| `dns` | `Lo\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01` (hex `4c6f000000010000000000000000020001`) | prefix `Lo\x80`, prefix `Lo\x81`, prefix `Lo\x82`, prefix `Lo\x83`, prefix `Lo\x84`, prefix `Lo\x85`, prefix `Lo\x86`, prefix `Lo\x87` | DNS: a query for the root name servers, answered by any DNS response carrying its transaction ID, whatever its response code (the server answers, whether or not a name resolves) |
+| Template | Sends | Expects, any of | What it proves | Suggested for port |
+|---|---|---|---|---|
+| `dns` | `Lo\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01` (hex `4c6f000000010000000000000000020001`) | prefix `Lo\x80`, prefix `Lo\x81`, prefix `Lo\x82`, prefix `Lo\x83`, prefix `Lo\x84`, prefix `Lo\x85`, prefix `Lo\x86`, prefix `Lo\x87` | DNS: a query for the root name servers, answered by any DNS response carrying its transaction ID, whatever its response code (the server answers, whether or not a name resolves) | 53 |
 
 | Limit | Meaning | Value |
 |---|---|---|
 | `SEND_MAX_BYTES` | most bytes a custom `send` carries, decoded | 1024 |
 | `EXPECT_MAX_ALTERNATIVES` | most alternatives a custom `expect` lists | 8 |
 | `EXPECT_MAX_BYTES` | most bytes one expected alternative carries, decoded | 256 |
-| `PROBE_READ_MAX_BYTES` | most bytes one probe reads, whatever the check says | 4096 |
+| `PROBE_READ_MAX_BYTES` | most bytes one TCP probe reads, whatever the check says (a UDP probe matches each datagram whole) | 4096 |
 | `PROBE_TIMEOUT_MS_MIN` | shortest `timeout_ms` a check may set | 100 |
 | `PROBE_TIMEOUT_MS_MAX` | longest `timeout_ms` a check may set | 10000 |
 | `PROBE_TIMEOUT_MS_DEFAULT` | `timeout_ms` of a check that sets none | 5000 |
@@ -233,8 +232,9 @@ A `udp_template` or `udp_send_expect` probe (`udp_probe` in
 
 1. Takes one deadline, `timeout_ms` from now, for the whole probe:
    resolving the address, sending and waiting for an answer. A host
-   name is resolved by the system resolver, and the first address it
-   returns is probed.
+   name is resolved by the system resolver, and its addresses are tried
+   in the order it returns them: the first one a socket connects to is
+   probed, as a TCP probe falls back across them.
 2. Opens one UDP socket per probe, on an ephemeral port of the
    target's address family, and connects it to the target. A connected
    socket takes datagrams from that peer only, and reports an ICMP
@@ -243,10 +243,9 @@ A `udp_template` or `udp_send_expect` probe (`udp_probe` in
    a lost datagram is a failed probe, which one probe alone never turns
    into a state change (below).
 4. Waits for datagrams until the deadline. Each one is matched whole and
-   alone against the expected answers, read into a buffer sized as in
-   step 3 of the TCP probe (a longer datagram is cut to it, so a
-   `contains` answer is looked for in its first `PROBE_READ_MAX_BYTES`
-   bytes). The first datagram that matches ends the probe healthy. One
+   alone against the expected answers, read into a buffer that holds
+   the largest datagram UDP carries, so a `suffix` or `contains` answer
+   is matched on the whole datagram, never on a cut prefix. The first datagram that matches ends the probe healthy. One
    that does not match is not a failure by itself, since it may be a
    stray reply: the probe keeps waiting.
 5. Fails at once on an ICMP port unreachable (`connect_failed`), and at
@@ -507,7 +506,11 @@ column 1.11.x reads and enabled in one only 1.12.0 reads, so the
 rolled-back node serves those backends with passive detection alone
 instead of taking a healthy UDP or portless backend out of the pool.
 The check runs again on re-upgrade, and an edit made under 1.11.x
-wins: `docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x".
+wins, with one exception: a port-checked backend whose check was
+switched off there, or on and then off again, comes back on, since
+1.11.x already reads it off and that row is identical to one it never
+touched. `docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x", has the
+details.
 
 More generally, a stored check of a kind or a template this binary does
 not know (written by a later release, then rolled back) reads as

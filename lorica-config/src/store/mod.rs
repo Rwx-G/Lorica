@@ -3285,7 +3285,7 @@ mod migration_tests {
 
     /// The two stored columns of `id`: `health_check_enabled` as a
     /// 1.11.x binary reads it, and `health_check_enabled_ext`.
-    fn stored_check_flags(store: &ConfigStore, id: &str) -> (bool, Option<bool>) {
+    fn stored_check_flags(store: &ConfigStore, id: &str) -> (bool, Option<i64>) {
         store
             .conn
             .query_row(
@@ -3330,9 +3330,9 @@ mod migration_tests {
         let mut port_off = backend("b-port-off", "192.0.2.11:5432", false);
         port_off.health_check_port = Some(9187);
         for (b, stored, read_on) in [
-            (&udp, (false, Some(true)), true),
-            (&port, (false, Some(true)), true),
-            (&portless, (false, Some(true)), true),
+            (&udp, (false, Some(2)), true),
+            (&port, (false, Some(1)), true),
+            (&portless, (false, Some(2)), true),
             (&plain, (true, None), true),
             (&udp_off, (false, None), false),
             (&port_off, (false, None), false),
@@ -3349,7 +3349,7 @@ mod migration_tests {
         let mut toggled = plain.clone();
         toggled.health_check_port = Some(9187);
         store.update_backend(&toggled).expect("a port added");
-        assert_eq!(stored_check_flags(&store, "b-plain"), (false, Some(true)));
+        assert_eq!(stored_check_flags(&store, "b-plain"), (false, Some(1)));
         toggled.health_check_port = None;
         store.update_backend(&toggled).expect("the port removed");
         assert_eq!(stored_check_flags(&store, "b-plain"), (true, None));
@@ -3420,6 +3420,41 @@ mod migration_tests {
         );
         assert_eq!(read.health_check_port, Some(9187));
         assert!(read.health_check_enabled);
+        assert_eq!(read.weight, 7);
+    }
+
+    /// Story 12.14 review, triage row 1: a backend with a UDP check and a
+    /// check port, saved by a node rolled back to 1.11.2. It wrote the
+    /// check back as a TCP connect and left the legacy flag at 0, `ext`
+    /// and the port untouched. `ext` named the UDP kind, which is gone,
+    /// so the check reads back off, as 1.11.2 left it, rather than as an
+    /// enabled TCP connect aimed at a UDP port.
+    #[test]
+    fn a_udp_check_with_a_check_port_rewritten_by_1_11_reads_back_off() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut backend = crate::models::sample_stream_backend("b-udp-port", "192.0.2.53:53");
+        backend.health_check_enabled = true;
+        backend.set_health_check(dns_check());
+        backend.health_check_port = Some(5353);
+        store.create_backend(&backend).expect("test setup: backend");
+        assert_eq!(stored_check_flags(&store, "b-udp-port"), (false, Some(2)));
+
+        store
+            .conn
+            .execute(
+                "UPDATE backends SET health_check_json = '{\"kind\":\"tcp_connect\"}', \
+                 health_check_enabled = 0, weight = 7 WHERE id = 'b-udp-port'",
+                [],
+            )
+            .expect("test setup: a 1.11.2 edit");
+        assert_eq!(stored_check_flags(&store, "b-udp-port"), (false, Some(2)));
+        let read = store
+            .get_backend("b-udp-port")
+            .expect("reads")
+            .expect("kept");
+        assert_eq!(read.health_check, crate::models::HealthCheck::TcpConnect);
+        assert_eq!(read.health_check_port, Some(5353));
+        assert!(!read.health_check_enabled);
         assert_eq!(read.weight, 7);
     }
 

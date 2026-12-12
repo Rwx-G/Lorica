@@ -473,10 +473,10 @@ its columns, so it never reads or writes any new one.
   with no port at all. Either way it would mark a healthy UDP or range
   backend down. So 1.12.0 stores an enabled check that is a UDP kind or
   carries a check port with `health_check_enabled` at 0, the column
-  1.11.x probes by,
-  and `health_check_enabled_ext` at 1; every other check stores
-  `health_check_enabled` as before and `ext` empty
-  (`health_check_enabled_to_columns` in
+  1.11.x probes by, and `health_check_enabled_ext` naming why: 2 for a
+  UDP kind, with or without a check port, 1 for a check port on a kind
+  1.11.x knows. Every other check stores `health_check_enabled` as
+  before and `ext` empty (`health_check_enabled_to_columns` in
   `lorica-config/src/store/row_helpers.rs`). The rolled-back node shows
   those backends with checks off and judges them by its circuit breaker
   only: a UDP backend that goes silent without ICMP stays in the pool
@@ -485,19 +485,31 @@ its columns, so it never reads or writes any new one.
   backend up, or, under 1.11.x, send the backend an update with
   `health_check_enabled: false`, which puts its status back to unknown
   (that save rewrites its check, as the next point says).
-- **Back on 1.12.0, an edit made under 1.11.x wins here too.** 1.12.0
-  reads `ext` only while `health_check_enabled` is 0 and the stored
-  check is still one 1.11.x cannot run. 1.11.x never writes `ext` or the
-  check port, but any save of a backend under it writes back the check
-  as it read it: a UDP-checked backend saved there, for any field, comes
-  back as a disabled `tcp_connect` (or as the HTTP check of a path set
-  there), and needs its UDP check picked again. A port-checked backend
-  keeps its port, so it comes back with its check on, under whatever
-  kind 1.11.x saved, even if it was switched off there: 1.11.x already
-  reads it off, so that save changes nothing stored. 1.11.x refuses to
-  switch checks on for a backend of a UDP stream or a portless one; a
-  port-checked backend it switches on is probed there on its traffic
-  port, and stays on back on 1.12.0.
+- **Back on 1.12.0, an edit made under 1.11.x wins here too, with one
+  exception.** 1.12.0 reads `ext` only while `health_check_enabled` is
+  0 and the reason it names still holds: 2 while the stored check is
+  still a UDP kind, 1 while a check port is still set. 1.11.x never
+  writes `ext` or the check port, but any save of a backend under it
+  writes back the check as it read it: a UDP-checked backend saved
+  there, for any field, comes back as a disabled `tcp_connect` (or as
+  the HTTP check of a path set there), with or without a check port,
+  and needs its UDP check picked again. A port-checked backend whose
+  kind 1.11.x knows keeps its port, so it comes back with its check on,
+  under whatever kind 1.11.x saved. The exception: switching its check
+  off there changes nothing stored, since 1.11.x already reads it off,
+  and switching it on and then off again leaves a row identical to one
+  1.11.x never touched, so either way it comes back on. Switch it off
+  again under 1.12.0. 1.11.x refuses to switch checks on for a backend
+  of a UDP stream or a portless one; a port-checked backend it switches
+  on is probed there on its traffic port, and stays on back on 1.12.0.
+- **A UDP stream setting `close_on_backend_down` cannot be edited under
+  1.11.x.** 1.12.0 accepts the setting on UDP; 1.11.x refuses it there
+  on every write of the stream (its `Stream::validate` requires the
+  default on UDP), while it reads and serves the stream as stored, so
+  any save of that stream fails with that refusal, and its dashboard
+  hides the field, so the form cannot clear it either. The way out is
+  an API update of the stream with `close_on_backend_down: false`,
+  under 1.12.0 before the rollback or under 1.11.x after it.
 - **The seccomp filter.** 1.11.x installs none. A hot downgrade still
   runs under the filter of the 1.12.0 process it replaces, since a
   filter is inherited and cannot be removed, until the next restart. A

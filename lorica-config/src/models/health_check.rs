@@ -50,8 +50,10 @@ pub const EXPECT_MAX_ALTERNATIVES: usize = 8;
 /// many times per alternative.
 pub const EXPECT_MAX_BYTES: usize = 256;
 
-/// The most one probe ever reads from a backend, whatever its check
-/// says. Not configurable: a backend cannot make a probe buffer more.
+/// The most one TCP probe ever reads from a backend, whatever its check
+/// says. Not configurable: a backend cannot make a probe buffer more. A
+/// UDP probe receives each datagram whole instead, since `recv` drops
+/// what a shorter buffer cannot hold; the UDP length field bounds it.
 pub const PROBE_READ_MAX_BYTES: usize = 4096;
 
 /// The shortest probe timeout a check may set, in milliseconds.

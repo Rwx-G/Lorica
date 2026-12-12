@@ -1006,12 +1006,13 @@ async fn send_expect_probe(address: &str, exchange: &Exchange) -> ProbeOutcome {
 /// One deadline, `exchange.timeout`, covers resolution, send and
 /// receive.
 ///
-/// Each datagram is matched whole and alone, read into a buffer of
-/// [`read_budget`] (a longer datagram is truncated to it, which a
-/// prefix match never needs past). A datagram that does not match is
-/// not a failure by itself, it may be a stray reply: only the deadline
-/// fails the probe, `no_match` when a datagram came back,
-/// `response_timeout` when none did. A match slower than
+/// Each datagram is matched whole and alone, received into a buffer of
+/// [`UDP_DATAGRAM_MAX_BYTES`]: unlike a TCP read, a datagram's bytes
+/// past the buffer are discarded by `recv`, so a smaller buffer would
+/// hide the end of the answer from a `contains` match. A datagram that
+/// does not match is not a failure by itself, it may be a stray reply:
+/// only the deadline fails the probe, `no_match` when a datagram came
+/// back, `response_timeout` when none did. A match slower than
 /// [`DEGRADED_THRESHOLD_MS`] is `Degraded`.
 async fn udp_probe(address: &str, exchange: &Exchange) -> ProbeOutcome {
     let start = Instant::now();
@@ -1037,7 +1038,7 @@ async fn udp_probe(address: &str, exchange: &Exchange) -> ProbeOutcome {
         Err(_) => return ProbeOutcome::down(ProbeFailure::SendFailed, &[]),
     }
 
-    let mut buffer = vec![0u8; read_budget(&exchange.expect)];
+    let mut buffer = vec![0u8; UDP_DATAGRAM_MAX_BYTES];
     let mut unmatched: Option<ReadSample> = None;
     loop {
         match timeout_at(deadline, socket.recv(&mut buffer)).await {
@@ -1072,23 +1073,48 @@ async fn udp_probe(address: &str, exchange: &Exchange) -> ProbeOutcome {
     }
 }
 
-/// A UDP socket connected to the first address `address` resolves to,
-/// bound to an ephemeral port on the unspecified address of its family.
+/// The largest datagram a UDP probe can receive: the 16-bit UDP length
+/// field bounds every datagram below it.
+const UDP_DATAGRAM_MAX_BYTES: usize = 65_535;
+
+/// A UDP socket connected to one of the addresses `address` resolves
+/// to: the first, in resolution order, a socket connects to, as a TCP
+/// probe tries every address.
 async fn connected_udp_socket(address: &str) -> std::io::Result<UdpSocket> {
-    let target = tokio::net::lookup_host(address)
-        .await?
-        .next()
-        .ok_or_else(|| {
-            std::io::Error::new(ErrorKind::NotFound, "the address resolves to nothing")
-        })?;
-    let local: SocketAddr = if target.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = UdpSocket::bind(local).await?;
-    socket.connect(target).await?;
-    Ok(socket)
+    first_connected_udp_socket(tokio::net::lookup_host(address).await?).await
+}
+
+/// A UDP socket connected to the first of `targets` it can be, bound to
+/// an ephemeral port on the unspecified address of that target's
+/// family; the last error when none can, `NotFound` when there is none.
+async fn first_connected_udp_socket(
+    targets: impl IntoIterator<Item = SocketAddr>,
+) -> std::io::Result<UdpSocket> {
+    let mut last_error =
+        std::io::Error::new(ErrorKind::NotFound, "the address resolves to nothing");
+    for target in targets {
+        let local: SocketAddr = if target.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let socket = match UdpSocket::bind(local).await {
+            Ok(socket) => socket,
+            Err(e) => {
+                debug!(target = %target, error = %e, "UDP health check: no socket of this family");
+                last_error = e;
+                continue;
+            }
+        };
+        match socket.connect(target).await {
+            Ok(()) => return Ok(socket),
+            Err(e) => {
+                debug!(target = %target, error = %e, "UDP health check: address not connectable");
+                last_error = e;
+            }
+        }
+    }
+    Err(last_error)
 }
 
 /// Whether one whole `datagram` is an expected answer: any datagram
@@ -2702,9 +2728,17 @@ mod tests {
     /// while the returned flag is set, and with nothing otherwise, as a
     /// paused resolver that sends no ICMP. Returns its address.
     async fn udp_backend(answer: Answer) -> (String, Arc<std::sync::atomic::AtomicBool>) {
-        let socket = UdpSocket::bind("127.0.0.1:0")
+        udp_backend_on("127.0.0.1:0", answer)
             .await
-            .expect("test setup: UDP socket");
+            .expect("test setup: UDP socket")
+    }
+
+    /// [`udp_backend`] bound to `bind`, or the error binding it.
+    async fn udp_backend_on(
+        bind: &str,
+        answer: Answer,
+    ) -> std::io::Result<(String, Arc<std::sync::atomic::AtomicBool>)> {
+        let socket = UdpSocket::bind(bind).await?;
         let address = socket
             .local_addr()
             .expect("test setup: local address")
@@ -2722,7 +2756,7 @@ mod tests {
                 }
             }
         });
-        (address, answering)
+        Ok((address, answering))
     }
 
     /// A DNS response to `query`: its transaction ID, QR and RA set,
@@ -2841,6 +2875,77 @@ mod tests {
         .await;
         let outcome = udp_probe(&address, &udp_exchange(udp_template("dns", 2_000))).await;
         assert_eq!(outcome.result, ProbeResult::Healthy);
+    }
+
+    /// An answer is matched whole, however long: the expected bytes at
+    /// the end of the largest datagram IPv4 carries, far past
+    /// [`PROBE_READ_MAX_BYTES`], pass, and different ones there fail.
+    #[tokio::test]
+    async fn a_contains_answer_at_the_end_of_a_long_datagram_is_found() {
+        const IPV4_UDP_PAYLOAD_MAX: usize = 65_507;
+        let check = HealthCheck::UdpSendExpect {
+            send: lorica_config::models::Payload::Text("ping".to_string()),
+            expect: vec![lorica_config::models::Expectation {
+                anchor: MatchAnchor::Contains,
+                bytes: lorica_config::models::Payload::Text("tail-ok".to_string()),
+            }],
+            timeout_ms: 300,
+        };
+        for (tail, expected) in [
+            (b"tail-ok", ProbeResult::Healthy),
+            (b"tail-no", ProbeResult::Down(ProbeFailure::NoMatch)),
+        ] {
+            let mut reply = vec![b'x'; IPV4_UDP_PAYLOAD_MAX - tail.len()];
+            reply.extend_from_slice(tail);
+            assert!(reply.len() > PROBE_READ_MAX_BYTES * 2);
+            let (address, _) = udp_backend(Arc::new(move |_: &[u8]| vec![reply.clone()])).await;
+            let outcome = udp_probe(&address, &udp_exchange(check.clone())).await;
+            assert_eq!(outcome.result, expected);
+            assert_eq!(outcome.read.total, IPV4_UDP_PAYLOAD_MAX);
+        }
+    }
+
+    /// The IPv6 branch of the probe socket: a backend on `[::1]` is
+    /// probed from an IPv6 socket. Skipped, saying so, only where the
+    /// test host has no IPv6 loopback to bind.
+    #[tokio::test]
+    async fn a_udp_backend_on_ipv6_loopback_is_probed() {
+        let (address, _) = match udp_backend_on("[::1]:0", answering_dns(0)).await {
+            Ok(backend) => backend,
+            Err(e) => {
+                eprintln!("skipped: this host cannot bind [::1] ({e})");
+                return;
+            }
+        };
+        assert!(address.starts_with("[::1]:"), "{address}");
+        let outcome = udp_probe(&address, &udp_exchange(udp_template("dns", 2_000))).await;
+        assert_eq!(outcome.result, ProbeResult::Healthy);
+    }
+
+    /// An address that cannot be connected to (limited broadcast without
+    /// `SO_BROADCAST`, refused by `connect`) is skipped for the next.
+    #[tokio::test]
+    async fn the_udp_socket_falls_back_to_the_next_resolved_address() {
+        let unconnectable: SocketAddr = (Ipv4Addr::BROADCAST, 9).into();
+        let (address, _) = udp_backend(answering_dns(0)).await;
+        let reachable: SocketAddr = address.parse().expect("test setup: a socket address");
+        let socket = first_connected_udp_socket([unconnectable, reachable])
+            .await
+            .expect("the second address connects");
+        assert_eq!(socket.peer_addr().expect("a connected socket"), reachable);
+
+        let refused = first_connected_udp_socket([unconnectable])
+            .await
+            .expect_err("no address connects");
+        assert_ne!(
+            refused.kind(),
+            ErrorKind::NotFound,
+            "the last error is kept"
+        );
+        let nothing = first_connected_udp_socket(Vec::<SocketAddr>::new())
+            .await
+            .expect_err("nothing to connect to");
+        assert_eq!(nothing.kind(), ErrorKind::NotFound);
     }
 
     /// Range backend: a portless backend is probed on its check port.

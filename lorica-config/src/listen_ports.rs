@@ -364,7 +364,8 @@ impl std::error::Error for LocalBackendConflict {}
 /// The ports reached are the backend's own, or every port of the
 /// candidate's range for a portless backend, which therefore always
 /// meets the candidate itself, and its `health_check_port` when it sets
-/// one, which every probe reaches (Story 12.14). A node with no reported reserved ports is
+/// one with checks enabled, which every probe then reaches (Story
+/// 12.14). A node with no reported reserved ports is
 /// checked against its streams only: `stream_port_conflicts` already
 /// refuses the candidate there. The addresses of a node's interfaces are
 /// unknown here; the engine's connect-time check covers them.
@@ -395,8 +396,14 @@ pub fn local_backend_conflicts(
                 Err(_) => Vec::new(),
             };
             // The check port is reached on the same host by every probe
-            // (Story 12.14), so it answers to the same rule.
-            if let Some(check_port) = backend.health_check_port {
+            // (Story 12.14), so it answers to the same rule, while checks
+            // are on: nothing probes it otherwise. Switching them on is a
+            // backend update, which runs this rule again
+            // (`refuse_local_backend_on_its_streams` in lorica-api).
+            if let Some(check_port) = backend
+                .health_check_port
+                .filter(|_| backend.health_check_enabled)
+            {
                 if !ports.contains(&check_port) {
                     ports.push(check_port);
                     ports.sort_unstable();
@@ -835,13 +842,15 @@ mod tests {
     }
 
     /// Story 12.14: a local backend's check port is held to rule B as
-    /// its traffic port is, on a reserved port and on a stream's.
+    /// its traffic port is, on a reserved port and on a stream's, while
+    /// its checks are on; with them off nothing probes it.
     #[test]
     fn a_local_backend_s_check_port_answers_to_the_same_rule() {
         let nodes = standalone(distinct());
         let candidate = on("c", "c", StreamProtocol::Tcp, "0.0.0.0", (5000, 5000));
         let other = on("o", "dns", StreamProtocol::Udp, "192.0.2.10", (53, 53));
         let mut backend = sample_stream_backend("b", "127.0.0.1:6000");
+        backend.health_check_enabled = true;
         let found = |backend: &Backend| {
             local_backend_conflicts(
                 &candidate,
@@ -862,6 +871,12 @@ mod tests {
                 listener: ReservedListener::Management
             }
         );
+        let mut unchecked = backend.clone();
+        unchecked.health_check_enabled = false;
+        assert!(
+            found(&unchecked).is_empty(),
+            "checks off, the port is never probed"
+        );
 
         backend.health_check_port = Some(53);
         let on_stream = found(&backend);
@@ -875,6 +890,7 @@ mod tests {
 
         // A remote backend's check port reaches no node.
         let mut remote = sample_stream_backend("r", "192.0.2.10:6000");
+        remote.health_check_enabled = true;
         remote.health_check_port = Some(9443);
         assert!(found(&remote).is_empty());
     }
@@ -886,6 +902,7 @@ mod tests {
         let nodes = standalone(distinct());
         let candidate = on("c", "game", StreamProtocol::Udp, "0.0.0.0", (27000, 27002));
         let mut backend = sample_stream_backend("b", "localhost");
+        backend.health_check_enabled = true;
         backend.health_check_port = Some(27001);
         let ports: Vec<u16> =
             local_backend_conflicts(&candidate, std::slice::from_ref(&backend), &nodes, &[])

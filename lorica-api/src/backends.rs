@@ -804,10 +804,16 @@ fn finish_drained_delete(
     } else {
         store.routes_naming_backend(backend_id)?
     };
-    if let Some(mut backend) = store.get_backend(backend_id)? {
-        backend.lifecycle_state = lorica_config::models::LifecycleState::Normal;
-        backend.updated_at = Utc::now();
-        store.update_backend(&backend)?;
+    // Lifecycle only: a whole-row write would run the management rules
+    // again, and refuse a backend under a range stream that inherited
+    // `close_on_backend_down` from 1.11.x (`check_range_close_backends`).
+    match store.set_backend_lifecycle_state(
+        backend_id,
+        &lorica_config::models::LifecycleState::Normal,
+        Utc::now(),
+    ) {
+        Ok(()) | Err(lorica_config::ConfigError::NotFound(_)) => {}
+        Err(e) => return Err(e),
     }
     Ok(DrainedDelete::Kept {
         named_by_routes,
@@ -915,10 +921,16 @@ pub(crate) async fn delete_backend_as(
             }
             let links_at_delete = LinksAtDelete::of(store, &id_db)?;
 
-            // Transition to Closing - proxy stops routing new requests to this backend
+            // Transition to Closing - proxy stops routing new requests to this backend.
+            // Lifecycle only, as in `finish_drained_delete`: the delete
+            // edits nothing the management rules weigh.
             backend.lifecycle_state = lorica_config::models::LifecycleState::Closing;
             backend.updated_at = Utc::now();
-            store.update_backend(&backend)?;
+            store.set_backend_lifecycle_state(
+                &backend.id,
+                &backend.lifecycle_state,
+                backend.updated_at,
+            )?;
             Ok::<_, ApiError>((backend, false, stream_links, links_at_delete))
         })
         .await?;
@@ -2279,5 +2291,112 @@ mod tests {
             .list_routes_for_backend(&backend_id)
             .expect("store read")
             .is_empty());
+    }
+
+    /// Story 12.14 review, triage row 3: a backend without a check under
+    /// a port-range stream that inherited `close_on_backend_down` from
+    /// 1.11.x (applied here as a follower takes it) breaks the range rule
+    /// the management writes hold, and the drain delete is no such write.
+    /// It marks the backend closing, and the end of the drain puts it
+    /// back in service or removes it, without being refused.
+    #[tokio::test]
+    async fn a_backend_under_an_inherited_closing_range_is_drain_deleted() {
+        use super::{finish_drained_delete, DrainedDelete, LinksAtDelete};
+        use lorica_config::canonical::{canonical_config, encode_canonical, sha256_hex};
+        use lorica_config::models::LifecycleState;
+
+        let node = Node::new().await;
+        let (status, answer) = node
+            .create(json!({ "address": "game.example.com", "health_check_enabled": false }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let backend_id = answer["data"]["id"].as_str().expect("an id").to_string();
+        let (status, answer) = node
+            .call(
+                "POST",
+                "/api/v1/streams",
+                json!({
+                    "name": "game",
+                    "protocol": "tcp",
+                    "listen_address": "0.0.0.0",
+                    "port_first": 27000,
+                    "port_last": 27015,
+                    "backend_ids": [backend_id],
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        {
+            let store = node.state.store.lock().await;
+            let mut config = canonical_config(&store).expect("test setup: snapshot");
+            config.streams[0].close_on_backend_down = true;
+            let blob = encode_canonical(&config).expect("test setup: encode");
+            let hash = sha256_hex(&blob);
+            let config = lorica_config::ConfigStore::prepare_replica(&blob, &hash)
+                .expect("a follower accepts it");
+            store
+                .apply_replica(&config, "edge-1", 1, &hash)
+                .expect("test setup: applied");
+            let mut unchanged = store
+                .get_backend(&backend_id)
+                .expect("store read")
+                .expect("stored");
+            unchanged.weight += 1;
+            assert!(
+                store.update_backend(&unchanged).is_err(),
+                "test setup: a management write over the backend is refused"
+            );
+        }
+
+        // The end of a drain that keeps the backend puts it back in
+        // service: here a stream the delete was not decided with.
+        {
+            let store = node.state.store.lock().await;
+            store
+                .set_backend_lifecycle_state(
+                    &backend_id,
+                    &LifecycleState::Closing,
+                    chrono::Utc::now(),
+                )
+                .expect("test setup: closing");
+            let stream_id = store.list_streams().expect("store read")[0].id.to_string();
+            assert_eq!(
+                finish_drained_delete(&store, &backend_id, &LinksAtDelete::default())
+                    .expect("finish"),
+                DrainedDelete::Kept {
+                    named_by_routes: Vec::new(),
+                    linked_by_routes: Vec::new(),
+                    linked_by_streams: vec![stream_id],
+                }
+            );
+            assert_eq!(
+                store
+                    .get_backend(&backend_id)
+                    .expect("store read")
+                    .expect("the backend is kept")
+                    .lifecycle_state,
+                LifecycleState::Normal
+            );
+        }
+
+        // The delete marks it closing, and the drain removes it.
+        let (status, answer) = node
+            .call(
+                "DELETE",
+                &format!("/api/v1/backends/{backend_id}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        node.state.task_tracker.close();
+        node.state.task_tracker.wait().await;
+        assert!(node
+            .state
+            .store
+            .lock()
+            .await
+            .get_backend(&backend_id)
+            .expect("store read")
+            .is_none());
     }
 }

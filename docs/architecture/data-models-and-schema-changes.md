@@ -132,7 +132,7 @@
 >   `backends.health_check_enabled_ext`, both nullable with no default:
 >   the port every probe targets instead of the traffic port, and where
 >   an enabled check a 1.11.x binary cannot run (a UDP kind, or any kind
->   with a check port) records that it is enabled, while
+>   with a check port) records that it is enabled and why, while
 >   `health_check_enabled` holds 0 for it so a rolled-back node does not
 >   probe it. The port replicates with the backend; the canonical blob
 >   carries one logical `health_check_enabled`, not the two columns.
@@ -186,7 +186,7 @@
 - `weight`: INTEGER - Load balancing weight (default: 100)
 - `health_status`: TEXT - `healthy`, `degraded`, `down`
 - `health_check_enabled`: BOOLEAN - Whether active health checks run. Since 1.12.0 it holds 0 for an enabled check a 1.11.x binary cannot run, which `health_check_enabled_ext` then records
-- `health_check_enabled_ext`: INTEGER (nullable, since 1.12.0) - 1 for an enabled check that is a UDP kind or carries a `health_check_port`, read only while `health_check_enabled` is 0 and the stored check still needs it (`health_check_enabled_to_columns` and `health_check_enabled_from_columns` in `lorica-config/src/store/row_helpers.rs`)
+- `health_check_enabled_ext`: INTEGER (nullable, since 1.12.0) - Why an enabled check is hidden from 1.11.x: 2 for a UDP kind, with or without a `health_check_port`, 1 for a `health_check_port` on another kind. Read only while `health_check_enabled` is 0 and that reason still holds (2: the stored check is still a UDP kind; 1: a check port is still set) (`health_check_enabled_to_columns` and `health_check_enabled_from_columns` in `lorica-config/src/store/row_helpers.rs`)
 - `health_check_port`: INTEGER (nullable, since 1.12.0) - The port every probe targets instead of the traffic port, NULL for the traffic port
 - `health_check_interval_s`: INTEGER - Seconds between checks (default: 10)
 - `lifecycle_state`: TEXT - `normal`, `closing`, `closed`
