@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The seccomp filter every Lorica process installs at start (Story
-//! 12.13): the supervisor and the single-process mode before the API or
-//! any listener starts, and each worker again before it opens a socket.
-//! Raw IP sockets, packet sockets and `io_uring` are refused with
+//! The seccomp filter every Lorica server process installs first thing
+//! in `main` (Story 12.13): the supervisor, the single-process mode and
+//! each worker after its `execv`, before any thread, listener or socket
+//! exists. Raw IP sockets, packet sockets and `io_uring` are refused with
 //! `EPERM`, whatever capabilities the process holds.
 //!
 //! Transparent streams need `CAP_NET_RAW` in the workers, and the unit's
@@ -42,10 +42,15 @@
 //!   `socketcall(2)` would be reached) fails with `EPERM`. On x86_64 the
 //!   x32 numbering of `socket` is matched as the native one.
 //!
-//! The filter covers every thread of the process (`SECCOMP_FILTER_FLAG_TSYNC`),
-//! the log appender's included, and every thread started later. It is
-//! built by hand from classic BPF for x86_64 and aarch64; on any other
-//! architecture the process logs that it runs unfiltered.
+//! It is installed with `prctl(PR_SET_SECCOMP)`, not `seccomp(2)`: the
+//! shipped unit's `SystemCallFilter=@system-service` allows `prctl` and
+//! not `seccomp`, and kills the process on a call it does not allow.
+//! `prctl` filters only the calling thread and the threads it starts
+//! afterwards, so [`install_process_filter`] refuses to install when the
+//! process already runs a second thread: one started earlier would stay
+//! unfiltered. It is built by hand from classic BPF for x86_64 and
+//! aarch64; on any other architecture the process logs that it runs
+//! unfiltered.
 //!
 //! A child inherits the filter across `fork` and `execv`, so a worker,
 //! which installs it again, runs under two identical filters, and each
@@ -53,8 +58,11 @@
 //! harmless: every filter answers the same, and the kernel refuses a new
 //! filter only once a process's filters total `MAX_INSNS_PER_PATH`
 //! (32768) instructions, each counting its length plus four
-//! (`kernel/seccomp.c`), which leaves room for more than a thousand hot
-//! upgrades without a restart (a test holds that bound).
+//! (`kernel/seccomp.c`). The shipped unit's own filters take a fixed
+//! share of that, measured at about 15300 instructions on Debian 12
+//! (systemd 252); what is left holds more than 800 hot upgrades without
+//! a restart (a test holds that bound). Past it, the next process that
+//! installs the filter refuses to start; a restart clears the lineage.
 //!
 //! What it leaves: `CAP_NET_RAW` also permits `SO_BINDTODEVICE`, which
 //! this filter does not cover; the hardening guide and the threat model
@@ -75,15 +83,18 @@ pub enum ProcessFilter {
     },
 }
 
-/// Install the filter on every thread of the calling process,
-/// after setting `no_new_privs` (which a filter installed without
-/// `CAP_SYS_ADMIN` requires, and which the packaged unit sets anyway).
-/// Irreversible, and inherited by any child.
+/// Install the filter on the calling process, which must still be
+/// single-threaded, after setting `no_new_privs` (which a filter
+/// installed without `CAP_SYS_ADMIN` requires, and which the packaged
+/// unit sets anyway). Irreversible, and inherited by every thread the
+/// process starts later and by any child.
 ///
 /// # Errors
 ///
-/// `prctl(PR_SET_NO_NEW_PRIVS)` or `seccomp(2)` failed, or a thread of
-/// the process could not be synchronised to the filter.
+/// The process already runs more than one thread (checked before
+/// anything is changed), its thread count could not be read from
+/// `/proc/self/status`, or `prctl(PR_SET_NO_NEW_PRIVS)` or
+/// `prctl(PR_SET_SECCOMP)` failed.
 pub fn install_process_filter() -> io::Result<ProcessFilter> {
     imp::install()
 }
@@ -263,7 +274,25 @@ mod imp {
         program
     }
 
+    /// The `Threads:` count of `/proc/self/status`.
+    pub(super) fn thread_count() -> io::Result<usize> {
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Threads:"))
+            .and_then(|count| count.trim().parse().ok())
+            .ok_or_else(|| io::Error::other("/proc/self/status carries no Threads: line"))
+    }
+
     pub(super) fn install() -> io::Result<ProcessFilter> {
+        let threads = thread_count()?;
+        if threads != 1 {
+            return Err(io::Error::other(format!(
+                "{threads} threads already run in this process, and a seccomp filter \
+                 installed with prctl covers only the calling thread and those it \
+                 starts later: install it before anything starts a thread"
+            )));
+        }
         nix::sys::prctl::set_no_new_privs().map_err(io::Error::from)?;
         let mut program = program();
         let fprog = libc::sock_fprog {
@@ -271,23 +300,18 @@ mod imp {
             filter: program.as_mut_ptr(),
         };
         // SAFETY: `fprog` points at `program`, which outlives the call;
-        // the kernel copies the program before `seccomp` returns.
+        // the kernel copies the program before `prctl` returns.
         let rc = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_SET_MODE_FILTER,
-                libc::SECCOMP_FILTER_FLAG_TSYNC,
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
                 &fprog as *const libc::sock_fprog,
             )
         };
-        match rc {
-            0 => Ok(ProcessFilter::Installed),
-            -1 => Err(io::Error::last_os_error()),
-            // With TSYNC, a positive return is the id of a thread that
-            // could not take the filter; nothing was installed.
-            tid => Err(io::Error::other(format!(
-                "thread {tid} could not be synchronised to the seccomp filter"
-            ))),
+        if rc == 0 {
+            Ok(ProcessFilter::Installed)
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
 }
@@ -514,14 +538,27 @@ mod tests {
     /// failed. Forked, so the filter never reaches this test binary's
     /// other threads.
     fn in_filtered_child(installs: usize, check: impl FnOnce() -> i32) -> i32 {
-        // SAFETY: the child only makes system calls and allocates through
-        // glibc's fork-safe allocator before `_exit`; it never returns
-        // into the test harness.
+        in_child(|| {
+            let installed = (0..installs)
+                .all(|_| matches!(install_process_filter(), Ok(ProcessFilter::Installed)));
+            if installed {
+                check()
+            } else {
+                100
+            }
+        })
+    }
+
+    /// The exit code of `body`, run in a forked child: single-threaded,
+    /// as a freshly executed Lorica process is when `main` installs the
+    /// filter.
+    fn in_child(body: impl FnOnce() -> i32) -> i32 {
+        // SAFETY: the child only makes system calls, starts threads and
+        // allocates through glibc's fork-safe allocator before `_exit`;
+        // it never returns into the test harness.
         match unsafe { fork() }.expect("fork") {
             ForkResult::Child => {
-                let installed = (0..installs)
-                    .all(|_| matches!(install_process_filter(), Ok(ProcessFilter::Installed)));
-                let code = if installed { check() } else { 100 };
+                let code = body();
                 // SAFETY: ends the child without running the harness's
                 // destructors.
                 unsafe { libc::_exit(code) }
@@ -595,6 +632,45 @@ mod tests {
         assert_eq!(code, 0, "unfiltered probe: {unfiltered:?}");
     }
 
+    fn seccomp_mode() -> String {
+        std::fs::read_to_string("/proc/self/status")
+            .expect("/proc/self/status")
+            .lines()
+            .find(|line| line.starts_with("Seccomp:"))
+            .map(str::to_string)
+            .expect("a Seccomp: line")
+    }
+
+    #[test]
+    fn a_process_already_running_a_second_thread_is_refused_and_left_unchanged() {
+        let code = in_child(|| {
+            let before = seccomp_mode();
+            let (_hold, parked) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || parked.recv());
+            let refused = match install_process_filter() {
+                Err(e) => e.to_string().starts_with("2 threads already run"),
+                Ok(_) => false,
+            };
+            i32::from(!refused) + 2 * i32::from(seccomp_mode() != before)
+        });
+        assert_eq!(
+            code, 0,
+            "1: not refused as expected, 2: the filter was installed"
+        );
+    }
+
+    #[test]
+    fn a_thread_started_after_the_filter_runs_under_it() {
+        let code = in_filtered_child(1, || {
+            let raw =
+                std::thread::spawn(|| socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP))
+                    .join()
+                    .expect("join");
+            i32::from(raw != Err(libc::EPERM))
+        });
+        assert_eq!(code, 0);
+    }
+
     #[test]
     fn every_jump_lands_inside_the_program_and_it_ends_on_returns() {
         let program = imp::program();
@@ -621,11 +697,19 @@ mod tests {
     }
 
     #[test]
-    fn more_than_a_thousand_stacked_filters_fit_the_kernels_limit() {
+    fn more_than_800_hot_upgrades_fit_what_the_shipped_unit_leaves() {
         // `MAX_INSNS_PER_PATH` and the four-instruction penalty per filter,
         // `kernel/seccomp.c`.
         let max_insns_per_path = (1 << 18) / std::mem::size_of::<libc::sock_filter>();
-        let stacked = max_insns_per_path / (imp::program().len() + 4);
-        assert!(stacked > 1000, "{stacked}");
+        // Measured, not derivable here: a process started by
+        // `dist/lorica.service` on Debian 12 (systemd 252) inherits 35
+        // filters and could then stack 3496 one-instruction filters
+        // (5 counted each) before ENOMEM.
+        let unit_share = max_insns_per_path - 1 - 5 * 3496;
+        let per_filter = imp::program().len() + 4;
+        // A worker of the N-th successor carries N + 2 of this filter: one
+        // per supervisor generation, and its own.
+        let hot_upgrades = (max_insns_per_path - unit_share) / per_filter - 2;
+        assert!(hot_upgrades > 800, "{hot_upgrades}");
     }
 }

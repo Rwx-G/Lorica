@@ -1396,24 +1396,29 @@ pub(crate) async fn try_init_otel_from_settings(
 }
 
 /// Install the process's seccomp filter (Story 12.13,
-/// [`lorica_worker::seccomp`]) and log what it did. A failure ends the
-/// process: under the unit's `CAP_NET_RAW` it would otherwise run able to
-/// open raw sockets.
-pub(crate) fn install_seccomp_filter(role: &str) {
-    match lorica_worker::seccomp::install_process_filter() {
-        Ok(lorica_worker::seccomp::ProcessFilter::Installed) => info!(
+/// [`lorica_worker::seccomp`]), first thing in `main` while the process
+/// is single-threaded. A failure ends the process with a line on stderr,
+/// logging not being up yet: under the unit's `CAP_NET_RAW` it would
+/// otherwise run able to open raw sockets.
+pub(crate) fn install_seccomp_filter() -> lorica_worker::seccomp::ProcessFilter {
+    lorica_worker::seccomp::install_process_filter().unwrap_or_else(|e| {
+        eprintln!("lorica: refusing to start, the seccomp filter could not be installed: {e}");
+        std::process::exit(1)
+    })
+}
+
+/// Log what [`install_seccomp_filter`] did, once logging is up.
+pub(crate) fn log_seccomp_filter(filter: lorica_worker::seccomp::ProcessFilter, role: &str) {
+    match filter {
+        lorica_worker::seccomp::ProcessFilter::Installed => info!(
             role,
             "seccomp filter installed: raw sockets, packet sockets and io_uring refused"
         ),
-        Ok(lorica_worker::seccomp::ProcessFilter::Unsupported { arch }) => warn!(
+        lorica_worker::seccomp::ProcessFilter::Unsupported { arch } => warn!(
             role,
             arch,
             "no seccomp filter for this architecture: the process can open raw sockets if it holds CAP_NET_RAW"
         ),
-        Err(e) => {
-            error!(role, error = %e, "failed to install the seccomp filter");
-            std::process::exit(1);
-        }
     }
 }
 

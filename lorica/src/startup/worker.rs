@@ -48,11 +48,6 @@ pub(crate) fn run_worker(
 
     info!(worker_id = id, cmd_fd = cmd_fd, "worker starting");
 
-    // Before any socket is opened (Story 12.13). The supervisor's filter
-    // already covers this process across `execv`; installing it here too
-    // keeps a worker filtered whoever started it.
-    super::install_seccomp_filter("worker");
-
     // Receive typed FDs from supervisor via SCM_RIGHTS. Listener entries
     // register with the Fds table; a `Shmem` entry (if present) is
     // adopted via `lorica_shmem::SharedRegion::open_worker`.
