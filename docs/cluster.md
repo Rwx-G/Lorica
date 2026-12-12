@@ -1631,6 +1631,57 @@ then aborts on their version refusal, so configuration changes stop
 replicating again until the control plane runs 1.11.0, while every node
 keeps serving.
 
+### From 1.11.x to 1.12.0
+
+1.12.0 carries schema migrations from 85 on (Story 12.13's: the
+`load_balancing_ext` column on routes and streams, and the stream's
+`transparent` flag) and moves the canonical format from version 3 to 4,
+once for the whole release: every Phase 2 shape change rides that one
+step, starting with the `p2c` algorithm, which a 1.11.x decoder refuses
+as an unknown value, and the stream's `transparent` field. The order is
+the usual one, **followers first, the control plane last**: once the
+control plane carries the 1.12.0 migrations, the schema gate refuses a
+follower still on 1.11.x.
+
+The window is the one of the 1.10.x to 1.11.0 step. As long as the
+control plane runs 1.11.x it stamps version 3, every upgraded follower
+refuses that blob by version, and one refusal aborts the round for the
+whole fleet. So **from the first follower's upgrade to the control
+plane's, no configuration change reaches any node**; traffic is
+unaffected, every node serving what it applied last. The procedure is
+the same: freeze configuration changes, upgrade the followers one at a
+time, upgrade the control plane immediately after the last one, resume
+changes. Each follower then pulls the version 4 blob of the current
+generation on its reconnect. A change made in the window is stored on
+the control plane and reaches the fleet once it runs 1.12.0.
+
+Why the format moves this time, when 1.11.2 added fields to the blob
+behind serde defaults and kept version 3: a control plane rolled back to
+1.11.x would send a blob without `transparent`, and without the Phase 2
+settings that follow it, and its 1.12.0 followers would read every
+missing field at its default, silently turning transparency off on
+every stream that had it. It would also send every `p2c` route and
+stream as `least_conn`, the value 1.11.x reads from the database
+(`docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x"). Refused by
+version, that blob leaves every follower serving what it holds instead
+(`CANONICAL_FORMAT_VERSION` in `lorica-config/src/canonical.rs` carries
+the same reason).
+
+**Rolling the control plane alone back to 1.11.x** is therefore the
+documented state of the previous step: 1.11.x opens the migrated
+database, serves its `p2c` routes and streams as `least_conn` and its
+transparent streams from its own address, and admits the 1.12.0
+followers, whose schema is ahead; every round then aborts on their
+version refusal until the control plane runs 1.12.0 again, while every
+node keeps serving.
+
+**Transparent streams are per node.** Each node asks its own kernel, at
+start, whether its processes may set `IP_TRANSPARENT`. A transparent
+stream targeted at a node without the capability is failed there with
+`transparent_capability`, which the fleet view's per-node bind state
+shows, and served on the nodes that hold it. Target such a stream with
+`node_selector` at the nodes given the hardening guide's drop-in.
+
 ## Failure Modes
 
 What converges on its own, what needs an operator, and what is lost,

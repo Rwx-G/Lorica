@@ -82,10 +82,10 @@ context:
 
 **Execution:**
 - [x] Lot 1 (cargo, first): `enums.rs`, `lb.rs`, `proxy_wiring/tests.rs`, `stream_engine_adapters.rs`, `models/tests.rs`, `stream.rs` validation -- P2C variant and selection, `VariantArray`, the rewritten least-conn tests, a seeded distribution test (seeds `0..N`, wide window), HTTP non-regression for every other algorithm.
-- [ ] Lot 2 (cargo, after 1): store and migrations 85+ (`load_balancing_ext` on routes and streams, `transparent`), the ext reader and writer rule, `transparent` model field and validation, canonical format 4 with its tests and digest, rollback tests on the stored values.
+- [x] Lot 2 (cargo, after 1): store and migrations 85+ (`load_balancing_ext` on routes and streams, `transparent`), the ext reader and writer rule, `transparent` model field and validation, canonical format 4 with its tests and digest, rollback tests on the stored values.
 - [x] Lot 3 (cargo, after 2): `connect.rs`, `selection.rs`, `stream_sockets.rs`, `stream_plane/bind.rs` and reconcile re-check, capability probe, `transparent_fallback` counter, the worker seccomp filter (`lorica-worker`, with tests that a raw socket is refused and a TCP, UDP and Unix socket is not).
 - [x] Lot 4 (cargo + frontend, after 2, parallel with 3): API structs, OpenAPI, rendered `LOAD_BALANCING_VALUES` fixture and its assertions, automation read field list, dashboard types, labels, help modal, stream form, badge, tests.
-- [ ] Lot 5 (docs, last): every doc in the Code Map, CHANGELOG under Added and Security, PRD wording fixes (`row_to_route`, the capability's real cost).
+- [x] Lot 5 (docs, last): every doc in the Code Map, CHANGELOG under Added and Security, PRD wording fixes (`row_to_route`, the capability's real cost).
 - [ ] Lot 6 (e2e, after 3): compose capability switch, policy routing in `streams-probe`, `12.13.sh` with IV1, the no-capability failed state, P2C spread, the rollback scenario moved to the 1.11.2 binary with a `p2c` route and stream (`docker-compose.l4.yml`, `docker-compose.yml`, `l4/build-images.sh`, `l4/scenarios/12.1.sh`), registry rows.
 
 **Acceptance Criteria:**

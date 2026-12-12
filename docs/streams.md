@@ -26,9 +26,11 @@ What a stream is not:
   through the management API and the dashboard only (see
   [Management plane only](#management-plane-only)).
 
-What is **not in 1.11.0** and is planned for 1.12.0 (PRD
-[Epic 12](prd/epic-12-v1.11.0.md), Phase 2): weighted power of two
-choices, transparent proxying from the client's address, active health
+1.12.0 (PRD [Epic 12](prd/epic-12-v1.11.0.md), Phase 2, Story 12.13)
+adds weighted power of two choices (`p2c`, see [Balancing](#balancing))
+and transparent proxying from the client's address (`transparent`, see
+[Transparent proxying](#transparent-proxying)). What is **still to come
+in 1.12.0**: active health
 checks for UDP backends, protocol detection on a shared TCP port with its
 "silent client" matcher, the **port 443 hairpin** that shares 443 between
 a stream and Lorica's own HTTPS listener (Story 12.15), live transfer of
@@ -122,7 +124,7 @@ in `log-forward` sections only).
 | [`least_conn`][n-least-conn] | [`balance leastconn`][h-balance] | `least_conn` |
 | [`random`][n-random] | [`balance random`][h-balance] | `random` |
 | [`least_time connect`][n-least-time] | no equivalent | `peak_ewma` (connect latency) |
-| [`random two`][n-random] | [`balance random(2)`][h-balance] | not in 1.11.0 (weighted P2C is 1.12.0) |
+| [`random two`][n-random] | [`balance random(2)`][h-balance] | `p2c` (weighted, fewer open connections wins; since 1.12.0) |
 | [`health_check`][n-hc] (commercial subscription) | [`option tcp-check`][h-tcp-check], [`tcp-check send`][h-tcp-check-send], [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check` of kind `tcp_template` or `tcp_send_expect` ([health checks](health-checks.md)) |
 | [`proxy_connect_timeout`][n-connect] | [`timeout connect`][h-t-connect] | `connect_timeout_ms` |
 | [`proxy_timeout`][n-timeout] | [`timeout client`][h-t-client] and [`timeout server`][h-t-server] (or [`timeout tunnel`][h-t-tunnel]) | `idle_timeout_s` |
@@ -132,7 +134,7 @@ in `log-forward` sections only).
 | none | [`on-marked-down shutdown-sessions`][h-on-marked-down] | `close_on_backend_down` |
 | [`proxy_protocol`][n-pp] `on` / `v2` | [`send-proxy`][h-send-proxy] / [`send-proxy-v2`][h-send-proxy-v2] | `proxy_protocol_send` `v1` / `v2` |
 | [`proxy_bind`][n-bind] | [`source`][h-source] | `source_addresses` (a list) |
-| [`proxy_bind ... transparent`][n-bind] | [`source ... usesrc client`][h-source] | not in 1.11.0 (1.12.0) |
+| [`proxy_bind ... transparent`][n-bind] | [`source ... usesrc client`][h-source] | `transparent` (TCP only; since 1.12.0) |
 | [`proxy_upload_rate`][n-up], [`proxy_download_rate`][n-down] | the [bandwidth limitation filters][h-bwlim] | `upload_rate_bps`, `download_rate_bps` |
 | [`proxy_buffer_size`][n-buf] | [`tune.bufsize`][h-bufsize] | `FORWARD_BUFFER_SIZE`, a constant |
 | [`proxy_half_close`][n-half] | [`timeout client-fin`][h-t-client-fin] | half-close always forwarded |
@@ -353,7 +355,7 @@ worker process counts on its own.
 
 | Field | Applies to | Scope | Default and range |
 |---|---|---|---|
-| `load_balancing` | both (`peak_ewma` TCP only) | per worker for `least_conn`, `peak_ewma` | `round_robin` |
+| `load_balancing` | both (`peak_ewma` TCP only) | per worker for `least_conn`, `p2c`, `peak_ewma` | `round_robin` |
 | `connect_timeout_ms` | TCP | per attempt | `DEFAULT_CONNECT_TIMEOUT_MS`, `CONNECT_TIMEOUT_MS_RANGE` |
 | `idle_timeout_s` | both | per connection or session | TCP: `DEFAULT_TCP_IDLE_TIMEOUT_S`, `TCP_IDLE_TIMEOUT_S_RANGE`; UDP: `DEFAULT_UDP_IDLE_TIMEOUT_S`, `UDP_IDLE_TIMEOUT_S_RANGE` |
 | `total_timeout_s` | both | per connection or session | off; `TOTAL_TIMEOUT_S_RANGE` |
@@ -363,6 +365,7 @@ worker process counts on its own.
 | `proxy_protocol_send` | both (`v1` TCP only) | | `off` |
 | `proxy_protocol_accept`, `proxy_protocol_trusted_cidrs` | TCP only, for good | | off; at most `PROXY_PROTOCOL_TRUSTED_CIDRS_MAX` entries |
 | `source_addresses` | both | per attempt (TCP), per session (UDP) | empty; at most `SOURCE_ADDRESSES_MAX` |
+| `transparent` | TCP only | per connection | off; exclusive with `source_addresses` |
 | `allow_local_backend` | both | | off |
 | `upload_rate_bps`, `download_rate_bps` | TCP | per connection | off; `RATE_BPS_RANGE` |
 | `max_connections` | TCP | per node | `DEFAULT_MAX_CONNECTIONS`, `MAX_CONNECTIONS_RANGE` |
@@ -437,13 +440,17 @@ in `lorica-stream/src/state.rs`, per stream and per node):
 
 `bind` is `null` on a node that does not bind the stream.
 
-The failure kinds are `StreamBindFailureKind` in `openapi.yaml`. A port
+The failure kinds are `StreamBindFailureKind` in `openapi.yaml`
+(`BindFailureKind` in `lorica-worker/src/stream_sockets.rs`). A port
 held by another process (`address_in_use`) or an address not on the node
 (`address_not_available`) is retried every
 `STREAM_BIND_RETRY_INTERVAL` (`lorica/src/startup/stream_plane/mod.rs`,
-10 s in 1.11.0); the others
-(`permission_denied`, `reserved_port`, `fd_budget`, `source_ports`,
-`other`) wait for the next configuration change. A failed bind is a
+10 s in 1.11.0); every other kind waits for the next configuration
+change (`retryable` in `lorica/src/startup/stream_plane/bind.rs`).
+`transparent_capability` (since 1.12.0) is a `transparent` stream on a
+node whose processes may not set `IP_TRANSPARENT`; only a restart with
+the capability clears it (see
+[Transparent proxying](#transparent-proxying)). A failed bind is a
 configuration error, not a crash: every other listener keeps serving. It
 is reported on the stream in the API and the dashboard (a "failed bind"
 badge naming each node), in the audit chain (`stream.bind_failed`, once
@@ -617,6 +624,21 @@ routes:
 - `least_conn` counts open connections, and `peak_ewma` is fed backend
   connect latency; **both are counted per worker process**, not per
   node.
+- `p2c` (weighted power of two choices, since 1.12.0, nginx's `random
+  two least_conn`, HAProxy's `balance random(2)`) draws two distinct
+  candidates, each with a probability proportional to its `weight`,
+  and keeps the one with fewer open connections, the first draw on a
+  tie; a single candidate is chosen as is. Like `least_conn` it reads
+  the worker's own connection counts, so it too is **per worker
+  process**. Both draws come from the one seed a selection carries
+  (`power_of_two_choices` in `lorica/src/proxy_wiring/lb.rs`, shared
+  with HTTP routes). `p2c` serves UDP streams too, a session counting
+  as a connection.
+
+A connection is counted from the moment its backend connect succeeds,
+so connects still in flight are not counted by `least_conn` or `p2c`:
+a burst of new connections arriving faster than backends accept them
+is spread on the counts of the established ones.
 
 A candidate is a linked backend whose health is not `down`, whose
 lifecycle is `normal` (not `closing` or `closed`), whose name resolves, whose
@@ -807,6 +829,68 @@ this node) fails the attempt; both are counted in
 `lorica_stream_candidates_skipped_total{reason}` and neither counts
 against the breaker. A list that shares no family with an IP-literal
 backend is refused at validation.
+
+### Transparent proxying
+
+`transparent` (since 1.12.0, off by default) is nginx's `proxy_bind
+$remote_addr transparent` and HAProxy's `source 0.0.0.0 usesrc
+client`: backend connections leave from the **client's own address**,
+so the backend sees the client as its TCP peer.
+
+- **The address** is the connection's client: the address a trusted
+  peer's PROXY header carried when `proxy_protocol_accept` supplied one,
+  the socket peer otherwise. A PROXY `LOCAL` header, or one carrying no
+  TCP addresses (a load balancer's health check), carries no client: that
+  connection leaves from the node's own address instead of being
+  refused, and is counted on
+  `lorica_stream_transparent_fallback_total{stream_id}`.
+- **The connect.** The backend socket sets `IP_TRANSPARENT`
+  (`IPV6_TRANSPARENT` for an IPv6 client) and binds `(client, 0)` with
+  `IP_BIND_ADDRESS_NO_PORT`, so the source port is the kernel's choice
+  per destination, never the client's own port. A backend of the other
+  family than the client is passed over for that connection
+  (`lorica_stream_candidates_skipped_total{reason="source_family_mismatch"}`);
+  a socket the kernel will not let set the option, or will not bind, fails the attempt
+  (`reason="source_bind_failed"`), which the breaker does not count.
+- **TCP only, and not with `source_addresses`.** A UDP stream refuses
+  it (`422` naming the field): one source address per client would
+  break the source-port budget UDP sessions are sized on. A stream
+  setting both `transparent` and `source_addresses` is refused (`422`):
+  the source is the client's. Switching a stream to UDP on an edit
+  resets `transparent` to off with the other TCP-only fields.
+- **The capability.** Setting `IP_TRANSPARENT` needs `CAP_NET_RAW` or
+  `CAP_NET_ADMIN` (Linux 3.2 and later accept `CAP_NET_RAW`), which the
+  packaged unit does not grant. The process that binds streams (the
+  supervisor, or the single process with `--workers 0`) asks the kernel
+  once, at start, by setting the option on a throwaway socket
+  (`probe_transparent_capability` in
+  `lorica-worker/src/stream_sockets.rs`); workers are started by it and
+  hold what it holds. On a node without it, a transparent stream is
+  `failed` with the kind `transparent_capability` before any bind, with
+  the `stream.bind_failed` audit row and the `stream_bind_failed`
+  notification, and every other stream and HTTP keep serving. A stream
+  already bound that an edit turns transparent is released (a
+  `stream.release` row with the cause `rebind`) and failed the same way
+  on the same configuration pass, since the edit does not change its
+  bind key. A hot upgrade inherits the capabilities of the process it
+  replaces, so only a restart after the drop-in changes the answer. The
+  drop-in is in the [hardening
+  guide](security/hardening-guide.md#transparent-streams-the-capability-drop-in),
+  with what the capability costs and how Lorica takes back the part of
+  it no stream needs.
+- **Routing, outside Lorica.** The backend answers the client's address,
+  so its replies must come back through the node, and the node must
+  deliver them to its own socket instead of forwarding them. Lorica
+  configures neither. One way, on Linux: on each backend a route for the
+  clients' addresses via the node, and on the node a policy rule that
+  looks the backends' replies up in a table with a `local` default
+  route (`ip rule add from <backend> lookup 100`, `ip route add local
+  0.0.0.0/0 dev lo table 100`), which is what the L4 e2e scenario sets
+  up. A backend that answers the client by another path breaks the
+  connection.
+- **What it widens.** The stream carries an orange "transparent"
+  badge. Like every other stream field it is written from the management
+  plane only; the automation and MCP reads return it.
 
 ### Local backends
 
@@ -1117,7 +1201,7 @@ session lives in its worker: if the worker dies, its sessions are lost
 with no access-log row.
 
 The algorithms are those of TCP except `peak_ewma` (a session has no
-connect latency); `least_conn` counts sessions. Backups, the circuit
+connect latency); `least_conn` and `p2c` count sessions. Backups, the circuit
 breaker, `total_timeout_s`, `source_addresses` and
 `allow_local_backend` apply per session, with the same meaning.
 `close_on_backend_down` is refused on UDP until Story 12.14 gives UDP
@@ -1595,8 +1679,8 @@ connections or sessions, accepted, ended by end reason, refused by
 refusal word, datagrams dropped by reason, bytes and datagrams each way,
 connect attempts, retries, breaker denials and skipped candidates; the
 PROXY header, ClientHello and handshake outcomes, the `no_sni`, ECH and
-SNI-mismatch counts and the matches per rule, UDP ceiling hits and
-unknown GeoIP lookups; and per (stream, backend):
+SNI-mismatch counts and the matches per rule, UDP ceiling hits,
+unknown GeoIP lookups and transparent fallbacks; and per (stream, backend):
 active connections, connects, bytes, connect failures by kind, connect
 latency as a histogram, upstream TLS failures; per backend, DNS failures
 and local exclusions. Examples:
@@ -1709,9 +1793,11 @@ each corresponds to a setting or a state described on this page (a
 failed bind's tooltip names each failing node, its kind, port, OS error
 and since when; the unbounded-responses and `no_sni` badges say
 "allowlisted" when the stream has a source allowlist, and the `no_sni`
-one "acknowledged" otherwise when `no_sni_acknowledged` is set). 1.11.0
-has no silent-client or transparent-mode
-badge, since neither feature is in this release.
+one "acknowledged" otherwise when `no_sni_acknowledged` is set). A
+`transparent_capability` failure's tooltip also says what to do: grant
+the capability with the hardening guide's drop-in and restart. There is
+no silent-client badge yet: protocol detection (Story 12.15) is not
+built yet.
 
 **Live counters are this node's.** The page polls `GET
 /api/v1/streams/status`, whose counters are the answering node's own

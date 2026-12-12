@@ -307,7 +307,9 @@ pull inherited listeners; aborting` (`EINVAL`) and exits. The 1.11.0
 generation logs that it sent the table chunked and, at the rollback,
 why the transfer failed; it counts `exec_failed`, quarantines the
 binary, and keeps serving every route and every stream with no request
-dropped (the e2e scenario `12.1-ac3-rollback-hot-1.10.7`). To go back
+dropped (proven against 1.10.7 during the 1.11.0 cycle by the e2e
+scenario that is now `12.1-ac3-rollback-hot-1.11.2`, which rolls back to
+1.11.2 since 1.12.0). To go back
 to 1.10.x on a node with streams, disable or delete its streams first
 and wait until the upgrade preview lists none (a UDP stream keeps its
 sockets while its sessions drain): the table then hands down as
@@ -420,6 +422,65 @@ networks have not changed meanwhile: an old list, whose age the status
 shows, for the few seconds a fetch takes. Deleting the file before
 upgrading again starts with none.
 
+**From 1.12.0 back to 1.11.x.** Story 12.13 adds two migrations: 85, a
+nullable `load_balancing_ext` column on `routes` and on `streams`, and
+86, `streams.transparent`, `INTEGER NOT NULL DEFAULT 0`. 1.11.2 opens
+a database carrying them and runs as before: its runner applies nothing
+above its own last migration (84), and both are additive, which
+`migrations_after_1_11_2_are_additive` holds every later migration to.
+Every statement 1.11.x runs on `routes` and `streams` names its columns,
+so it never reads or writes either new one.
+
+- **A `p2c` route or stream is served as `least_conn`, and the node
+  starts.** 1.11.x reads `load_balancing` with a parser that takes an
+  algorithm it does not know as a corrupt row, and one corrupt row fails
+  every read of the whole route or stream list, the configuration load
+  included. So 1.12.0 never writes
+  `p2c` to `load_balancing`. It writes `least_conn` there and `p2c` to
+  `load_balancing_ext`, and writes an algorithm 1.11.x knows as before,
+  with `load_balancing_ext` empty (`load_balancing_to_columns` in
+  `lorica-config/src/store/row_helpers.rs`). The rolled-back node
+  balances those routes and streams by least connections, and its API
+  and dashboard show `least_conn`.
+- **Back on 1.12.0, what was edited under 1.11.x wins.** 1.12.0 reads
+  `load_balancing_ext` only while `load_balancing` still holds
+  `least_conn`. A row saved under 1.11.x without changing its algorithm
+  is `p2c` again; one whose algorithm was changed there keeps that
+  change. One changed and then set back to `least_conn` under 1.11.x
+  reads `p2c` again, since 1.11.x never clears the column. A route or a
+  stream created under 1.11.x has no `load_balancing_ext`.
+- **A transparent stream connects from the node's own address.** 1.11.x
+  binds it as a plain TCP stream, whether or not the node holds
+  `CAP_NET_RAW` (a node without it, which holds the stream failed under
+  1.12.0, serves it under 1.11.x), and its backends see the node as the
+  client. Before rolling back, disable any transparent stream whose
+  backends must not see that address, one that admits clients by source
+  address for instance. The flag stays stored: 1.11.x never writes it,
+  and a stream it creates is not transparent. Back on 1.12.0 the stream
+  is transparent again.
+- **The seccomp filter.** 1.11.x installs none. A hot downgrade still
+  runs under the filter of the 1.12.0 process it replaces, since a
+  filter is inherited and cannot be removed, until the next restart. A
+  package downgrade with a restart runs unfiltered: if the transparent
+  drop-in of the hardening guide is installed, every 1.11.x process then
+  holds `CAP_NET_RAW` with raw sockets open to it. Remove the drop-in
+  before downgrading by package, or before the first restart after a
+  hot downgrade.
+- **Hot-downgrading a node that serves streams is not refused for its
+  format**, as it is towards 1.10.x: 1.11.x reads the chunked listener
+  table. The e2e scenario `12.1-ac3-rollback-hot-1.11.2` hot-downgrades
+  to 1.11.2 a node holding a `p2c` stream, under HTTP traffic, and
+  requires that no request fails and that the stream still forwards; its
+  cold twin, `12.1-ac3-rollback-cold-1.11.2`, runs 1.11.2 on a migrated
+  database holding a `p2c` route, a `p2c` stream and a transparent stream,
+  and back.
+
+In a fleet, rolling the control plane alone back to 1.11.x stops
+configuration replication until it runs 1.12.0 again: its blobs carry
+the canonical format 3, which every 1.12.0 follower refuses. The nodes
+keep serving. `docs/cluster.md`, "From 1.11.x to 1.12.0", has the
+reason and the upgrade order.
+
 ## Metrics to watch
 
 - `lorica_hot_upgrade_total{outcome="ok"}` - a successful verify + stage.
@@ -465,6 +526,23 @@ rationale. When the new process is accepting it sends
 `sd_notify READY=1\nMAINPID=<newpid>`, and systemd reassigns the unit's
 main PID to the new supervisor while the old one drains and exits 0
 (a clean exit code that `Restart=on-failure` correctly ignores).
+
+The new supervisor is forked and exec'd by the old one, not started by
+systemd, so it runs with the capabilities, the `RLIMIT_NOFILE` and the
+seccomp filter of the process it replaces. A drop-in that changes what
+the unit grants (the transparent-stream capability of the hardening
+guide, a higher `LimitNOFILE`) takes effect at a restart, never at an
+upgrade. Each generation installs Lorica's seccomp filter again over the
+inherited one, so each hot upgrade stacks one more. With the shipped
+unit's own filters, about 870 hot upgrades fit between two restarts
+(measured on Debian 12, systemd 252; the hardening guide has the
+arithmetic). Past it, the new generation cannot install its filter and
+exits with status 1 before it is ready. The running generation, which
+never stopped accepting, sees the child exit, kills and reaps it,
+quarantines the staged binary as `lorica.failed.<unix_ts>`, counts
+`lorica_hot_upgrade_total{outcome="exec_failed"}` and keeps serving.
+Every later upload fails the same way until a restart clears the
+lineage.
 
 When `$NOTIFY_SOCKET` is unset (running outside systemd: a manual run or a
 plain Docker container) the `sd_notify` step is skipped cleanly and the

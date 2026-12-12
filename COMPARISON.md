@@ -69,7 +69,7 @@
 
 ### Gaps for Lorica
 
-- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is planned for v1.12.0.
+- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is v1.12.0: weighted power of two choices and transparent TCP streams are built, the rest of Epic 12 Phase 2 is planned.
 - **HTTP/3 (QUIC)** - Caddy (since 2.6), Traefik v3 and HAProxy (frontend QUIC since 2.8) have production support, BunkerWeb enables NGINX's QUIC by default, and Nginx still documents `ngx_http_v3_module` as experimental. Upstream Pingora has no QUIC code: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged. Long-term gap.
 
 ---
@@ -394,7 +394,7 @@ All table-stakes features (forward auth, basic auth, mTLS, retries, custom error
 | Gap | Plan |
 |---|---|
 | HTTP/3 (QUIC) | Planned for v2.0.0. Upstream Pingora has no QUIC code yet: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged |
-| Stream proxying beyond parity | Planned for v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted P2C, transparent proxying, active UDP health checks, protocol detection on a shared port, live stream handover across a hot upgrade, full nginx `stream {}` import |
+| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams) and transparent TCP streams from the client's address are built; still planned: active UDP health checks, protocol detection on a shared port, live stream handover across a hot upgrade, full nginx `stream {}` import |
 | Service discovery (Docker labels, K8s Ingress) | Out of scope by design. Lorica targets standalone edge / bastion, not in-cluster deployment |
 | Config providers (etcd, Consul) | Out of scope by design. Same rationale as service discovery |
 | ACME TLS-ALPN-01 | Low priority. HTTP-01 and DNS-01 cover all real-world scenarios |
