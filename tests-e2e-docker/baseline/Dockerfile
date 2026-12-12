@@ -17,7 +17,7 @@
 # In compose: `additional_contexts: { signing-key: ../docs }`.
 
 FROM debian:bookworm-20261104-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS fetch
-ARG LORICA_BASELINE_VERSION=1.10.7
+ARG LORICA_BASELINE_VERSION=1.11.2
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gnupg gpgv \
     && rm -rf /var/lib/apt/lists/*

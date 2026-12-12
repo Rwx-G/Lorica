@@ -808,19 +808,22 @@ services:
     networks:
       - e2e
 
-  # Story 12.1 AC #3, the hot rollback (Story 12.12 D-h, Lot L): copies
-  # the released 1.10.7 binary (baseline/Dockerfile, D-g) to the shared
-  # volume, where the smoke signs it and uploads it as an upgrade. Runs
-  # once and exits; the smoke depends on it.
+  # Story 12.1 AC #3, the hot rollback (Story 12.12 D-h, Lot L; moved to
+  # 1.11.2 with Story 12.13): copies the released 1.11.2 binary
+  # (baseline/Dockerfile, D-g) to the shared volume, where the smoke signs
+  # it and uploads it as an upgrade. Runs once and exits; the smoke
+  # depends on it.
   hot-upgrade-baseline:
     build:
       context: ./baseline
       additional_contexts:
         signing-key: ../docs
-    image: lorica-e2e/baseline:1.10.7
+      args:
+        LORICA_BASELINE_VERSION: "1.11.2"
+    image: lorica-e2e/baseline:1.11.2
     profiles: ["hot-upgrade"]
     user: "0:0"
-    entrypoint: ["sh", "-c", "cp /usr/local/bin/lorica /shared/.lorica-1.10.7.tmp && mv /shared/.lorica-1.10.7.tmp /shared/lorica-1.10.7"]
+    entrypoint: ["sh", "-c", "cp /usr/local/bin/lorica /shared/.lorica-1.11.2.tmp && mv /shared/.lorica-1.11.2.tmp /shared/lorica-1.11.2"]
     network_mode: none
     volumes:
       - shared-hot-upgrade:/shared

@@ -28,8 +28,9 @@ esac
 # Every profile, so profile-gated services resolve; the Lorica image,
 # the runner image and the perf-tools image (dns-loadgen, Story 12.5
 # IV2) are each named by one service of the `streams` profile and
-# shared by every other service that uses them. The 1.10.7 baseline
-# (Story 12.1's cold rollback) has a profile of its own.
+# shared by every other service that uses them. The 1.11.2 baseline
+# (Story 12.1's cold rollback, with Story 12.13's cases) has a profile of
+# its own.
 # shellcheck disable=SC2086 # the service list is word-split on purpose
 l4_compose --profile streams --profile streams-single --profile streams-single-baseline \
     --profile l4-report build $services

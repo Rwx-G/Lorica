@@ -86,7 +86,7 @@ context:
 - [x] Lot 3 (cargo, after 2): `connect.rs`, `selection.rs`, `stream_sockets.rs`, `stream_plane/bind.rs` and reconcile re-check, capability probe, `transparent_fallback` counter, the worker seccomp filter (`lorica-worker`, with tests that a raw socket is refused and a TCP, UDP and Unix socket is not).
 - [x] Lot 4 (cargo + frontend, after 2, parallel with 3): API structs, OpenAPI, rendered `LOAD_BALANCING_VALUES` fixture and its assertions, automation read field list, dashboard types, labels, help modal, stream form, badge, tests.
 - [x] Lot 5 (docs, last): every doc in the Code Map, CHANGELOG under Added and Security, PRD wording fixes (`row_to_route`, the capability's real cost).
-- [ ] Lot 6 (e2e, after 3): compose capability switch, policy routing in `streams-probe`, `12.13.sh` with IV1, the no-capability failed state, P2C spread, the rollback scenario moved to the 1.11.2 binary with a `p2c` route and stream (`docker-compose.l4.yml`, `docker-compose.yml`, `l4/build-images.sh`, `l4/scenarios/12.1.sh`), registry rows.
+- [x] Lot 6 (e2e, after 3): compose capability switch, policy routing in `streams-probe`, `12.13.sh` with IV1, the no-capability failed state, P2C spread, the rollback scenario moved to the 1.11.2 binary with a `p2c` route and stream (`docker-compose.l4.yml`, `docker-compose.yml`, `l4/build-images.sh`, `l4/scenarios/12.1.sh`), registry rows.
 
 **Acceptance Criteria:**
 - Given a route or stream on `p2c` with weights 1 and 9, when 10,000 selections run over seeds `0..10000` with equal loads, then the heavier backend wins between 80 % and 95 % of them, and with unequal loads the lighter-loaded draw always wins.

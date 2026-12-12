@@ -879,26 +879,27 @@ for name in $K_ALL; do
 done
 
 # =========================================================================
-# Story 12.1 AC #3, the hot rollback to 1.10.7 (Story 12.12 D-h and
-# Resolved 7, Lot L). Last in this smoke: it leaves the node on 1.10.7.
-# With exactly one TCP stream bound, the released 1.10.7 binary
+# Story 12.1 AC #3, the hot rollback (Story 12.12 D-h and Resolved 7,
+# Lot L), against the released 1.11.2 since Story 12.13. Last in this
+# smoke: it leaves the node on 1.11.2. With exactly one TCP stream bound,
+# on `p2c` (Story 12.13's rollback case), the released 1.11.2 binary
 # (published on the shared volume by `hot-upgrade-baseline`) is signed
 # with the smoke's key and uploaded as an upgrade, the rollback
 # docs/hot-upgrade.md describes, under sustained HTTP traffic.
 #
 # The outcomes Resolved 7 accepts pass, and the line says which: the
-# handoff completes (a new pid serves the management API without the
-# stream API, so 1.10.7; no request failed; the route still answers) and
-# the stream's port is not taken over by anything but the stream, or
-# 1.10.7 is refused (`exec_failed`) and the old generation keeps serving
-# the route and the stream. A crash, a failed request, or the stream's
-# listener lost to another use fails: the port answering HTTP after the
-# handoff is that last case.
+# handoff completes (a new pid serves a stream API whose streams carry no
+# `transparent` field, so 1.11.2; no request failed; the route still
+# answers), the stream reads `least_conn` there and still forwards to its
+# backend, or 1.11.2 is refused (`exec_failed`) and the old generation
+# keeps serving the route and the stream. A crash, a failed request, a
+# `p2c` stream 1.11.2 did not load, or the stream's listener lost to
+# another use fails.
 # Prints exactly one `L4-SCENARIO` line (Story 12.12 D-c).
 # =========================================================================
-log "=== 12.1 AC #3: hot rollback to 1.10.7 with a TCP stream bound ==="
-HR_NAME=12.1-ac3-rollback-hot-1.10.7
-HR_BIN=/shared/lorica-1.10.7
+log "=== 12.1 AC #3: hot rollback to 1.11.2 with a p2c TCP stream bound ==="
+HR_NAME=12.1-ac3-rollback-hot-1.11.2
+HR_BIN=/shared/lorica-1.11.2
 HR_PORT=7801
 hr_line() {
     echo "L4-SCENARIO $HR_NAME $1 $2"
@@ -919,23 +920,33 @@ hr_api() {
         hdr=$(mktemp)
         curl -sk -o /dev/null -D "$hdr" "$API/api/v1/auth/login" -X POST -H "Content-Type: application/json" \
             -d "$(jq -nc --arg pw "${NEW_PW:-$ADMIN_PW}" '{username: "admin", password: $pw}')" 2>/dev/null || true
-        # Whichever binary answers: 1.10.7 names its cookie lorica_session.
+        # Whichever binary answers: releases before 1.11.1 name their
+        # cookie lorica_session.
         grep -ioE '(__Host-)?lorica_session=[^;]+' "$hdr" | head -1 | tr -d '\r\n' > "$HR_SESSION"
         rm -f "$hdr"
         code=$(curl -sk -o "$HR_BODY" -w '%{http_code}' -b "$(cat "$HR_SESSION")" "$API$1" 2>/dev/null || echo 000)
     fi
     echo "$code"
 }
-# `<pid> <status of GET /api/v1/streams>`: the stream API is 1.11.0's,
-# 1.10.7 answers it 404. (The version in /api/v1/system is MAJOR.MINOR
-# and both binaries read 1.10 until the bump.)
+# `<pid> <status of GET /api/v1/streams> <transparent>`, the last `yes`
+# when the stream carries Story 12.13's `transparent` field, `no` when it
+# does not, which is 1.11.2 (the version in /api/v1/system is MAJOR.MINOR
+# and both binaries read 1.11 until the bump), `-` without a stream.
 hr_generation() {
-    local pid streams
+    local pid streams field=-
     [ "$(hr_api /api/v1/system)" = 200 ] && pid=$(jq -r '.data.proxy.pid // "-"' "$HR_BODY")
     rm -f "$HR_BODY"
     streams=$(hr_api /api/v1/streams)
+    [ "$streams" = 200 ] && field=$(jq -r '(.data.streams // [])[0] | if . == null then "-" elif has("transparent") then "yes" else "no" end' "$HR_BODY")
     rm -f "$HR_BODY"
-    echo "${pid:--} ${streams}"
+    echo "${pid:--} ${streams} ${field}"
+}
+# The balancing the node reads for the stream (`-` when it cannot).
+hr_stream_lb() {
+    local lb=-
+    [ "$(hr_api /api/v1/streams)" = 200 ] && lb=$(jq -r '(.data.streams // [])[0].load_balancing // "-"' "$HR_BODY")
+    rm -f "$HR_BODY"
+    echo "$lb"
 }
 hr_exec_failed() {
     local v
@@ -972,12 +983,12 @@ PY
 }
 hr() {
     local i ids backend_ip backend stream through preview sig code exec_before before after v consec=0 \
-        outcome="" total failed after_route after_api after_unrouted after_routed exec_after
+        outcome="" total failed after_route after_api after_unrouted after_routed exec_after after_lb
     for i in $(seq 1 60); do
         [ -s "$HR_BIN" ] && break
         sleep 1
     done
-    [ -s "$HR_BIN" ] || { hr_line FAIL "the 1.10.7 binary was not published at ${HR_BIN}"; return; }
+    [ -s "$HR_BIN" ] || { hr_line FAIL "the 1.11.2 binary was not published at ${HR_BIN}"; return; }
 
     # Exactly one stream on the node: an earlier section's streams would
     # change what the handoff table carries.
@@ -987,14 +998,14 @@ hr() {
     backend_ip=$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "${BACKEND1%%:*}")
     backend=$(api_post /api/v1/backends "{\"address\":\"${backend_ip}:${BACKEND1##*:}\",\"health_check_enabled\":false}" | jq -r '.data.id // empty')
     [ -n "$backend" ] || { hr_line FAIL "backend create refused"; return; }
-    stream=$(api_post /api/v1/streams "{\"name\":\"hr-stream\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${HR_PORT},\"backend_ids\":[\"${backend}\"]}" | jq -r '.data.id // empty')
-    [ -n "$stream" ] || { hr_line FAIL "stream create refused"; return; }
+    stream=$(api_post /api/v1/streams "{\"name\":\"hr-stream\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${HR_PORT},\"backend_ids\":[\"${backend}\"],\"load_balancing\":\"p2c\"}" | jq -r '.data.id // empty')
+    [ -n "$stream" ] || { hr_line FAIL "p2c stream create refused"; return; }
     for i in $(seq 1 30); do
         through=$(hr_on_stream_port backend1)
         [ "$through" = 200 ] && break
         sleep 1
     done
-    [ "$through" = 200 ] || { hr_line FAIL "the stream did not reach backend1 under 1.11.0: ${through}"; return; }
+    [ "$through" = 200 ] || { hr_line FAIL "the stream did not reach backend1 under this tree: ${through}"; return; }
     # A deleted UDP stream keeps its sockets while its sessions drain:
     # wait until the preview lists this stream alone.
     for i in $(seq 1 45); do
@@ -1008,10 +1019,10 @@ hr() {
     [ "$preview" = "$stream" ] || { hr_line FAIL "the node binds other streams than ${stream}: ${preview}"; return; }
 
     sig=$(openssl pkeyutl -sign -inkey "$PRIV_GOOD" -rawin -in "$HR_BIN" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
-    [ "${#sig}" = 128 ] || { hr_line FAIL "could not sign the 1.10.7 binary"; return; }
+    [ "${#sig}" = 128 ] || { hr_line FAIL "could not sign the 1.11.2 binary"; return; }
     exec_before=$(hr_exec_failed)
     before=$(hr_generation)
-    [ "${before#* }" = 200 ] || { hr_line FAIL "the node does not serve the stream API before the rollback: ${before}"; return; }
+    [ "${before#* }" = "200 yes" ] || { hr_line FAIL "the node does not serve this tree's stream API before the rollback: ${before}"; return; }
 
     local traffic=/tmp/hr_traffic.log flag=/tmp/hr_run_traffic bg
     : > "$traffic"
@@ -1029,13 +1040,13 @@ hr() {
         "$API/api/v1/system/upgrade" 2>/dev/null || echo 000)
     if [ "$code" != 200 ]; then
         rm -f "$flag"; wait "$bg" 2>/dev/null || true
-        hr_line FAIL "the signed 1.10.7 upload answered ${code}: $(tr '\n' ' ' < /tmp/hr_resp.json | head -c 200)"
+        hr_line FAIL "the signed 1.11.2 upload answered ${code}: $(tr '\n' ' ' < /tmp/hr_resp.json | head -c 200)"
         return
     fi
     # Settle on one outcome: the old supervisor counting exec_failed, or
-    # five reads in a row from one new pid that answers the stream API
-    # 404 (both generations answer the API during the overlap, as IV3
-    # above says).
+    # five reads in a row from one new pid whose stream carries no
+    # `transparent` field (both generations answer the API during the
+    # overlap, as IV3 above says).
     for i in $(seq 1 90); do
         exec_after=$(hr_exec_failed)
         if [ "$exec_after" -gt "$exec_before" ] 2>/dev/null; then
@@ -1043,7 +1054,7 @@ hr() {
             break
         fi
         v=$(hr_generation)
-        if [ "${v#* }" = 404 ] && [ "${v%% *}" != "${before%% *}" ] && [ "${v%% *}" != - ]; then
+        if [ "${v#* }" = "200 no" ] && [ "${v%% *}" != "${before%% *}" ] && [ "${v%% *}" != - ]; then
             if [ "$v" = "${after:-}" ]; then consec=$((consec + 1)); else after="$v"; consec=1; fi
             if [ "$consec" -ge 5 ]; then outcome=completed; break; fi
         else
@@ -1062,31 +1073,32 @@ hr() {
     after_api=$(hr_generation)
     after_unrouted=$(hr_on_stream_port backend1)
     after_routed=$(hr_on_stream_port "$PROXY_HOST")
+    after_lb=$(hr_stream_lb)
 
+    # Through the stream, backend1 answers 200 for any host; an HTTP
+    # listener holding the port would route by host, and no route names
+    # backend1.
     case "$outcome" in
         completed)
-            if [ "$failed" != 0 ] || [ "${after_route:0:1}" != 2 ] || [ "${after_api#* }" != 404 ]; then
-                hr_line FAIL "handoff to 1.10.7 completed (pid and stream API ${before} -> ${after}) but ${failed} of ${total} requests failed, route now ${after_route}, API now ${after_api}"
+            if [ "$failed" != 0 ] || [ "${after_route:0:1}" != 2 ] || [ "${after_api#* }" != "200 no" ]; then
+                hr_line FAIL "handoff to 1.11.2 completed (pid, stream API and transparent field ${before} -> ${after}) but ${failed} of ${total} requests failed, route now ${after_route}, API now ${after_api}"
+            elif [ "$after_lb" != least_conn ]; then
+                hr_line FAIL "handoff to 1.11.2 completed (${before} -> ${after}), ${total} requests 0 failed, but 1.11.2 reads the p2c stream as '${after_lb}', not least_conn"
+            elif [ "$after_unrouted" != 200 ]; then
+                hr_line FAIL "handoff to 1.11.2 completed (${before} -> ${after}), ${total} requests 0 failed, but the stream's port ${HR_PORT} no longer reaches backend1 (Host backend1: ${after_unrouted}, Host ${PROXY_HOST}: ${after_routed})"
             else
-                case "$after_unrouted $after_routed" in
-                    [0-9][0-9][0-9]\ [0-9][0-9][0-9])
-                        hr_line FAIL "handoff to 1.10.7 completed (pid and stream API ${before} -> ${after}), ${total} requests across it, 0 failed; but 1.10.7 serves HTTP on the stream's port ${HR_PORT}: the stream listener was handed over and adopted as an HTTP proxy listener (Host ${PROXY_HOST}: ${after_routed}, Host backend1: ${after_unrouted}; through the stream backend1 answered 200 for any host)"
-                        ;;
-                    *)
-                        hr_line PASS "handoff to 1.10.7 completed (pid and stream API ${before} -> ${after}), ${total} requests across it, 0 failed; route ${after_route}; the stream's port ${HR_PORT}: ${after_unrouted}"
-                        ;;
-                esac
+                hr_line PASS "handoff to 1.11.2 completed (pid, stream API and transparent field ${before} -> ${after}), ${total} requests across it, 0 failed; route ${after_route}; the p2c stream read as ${after_lb} and still forwarding on ${HR_PORT} (${after_unrouted})"
             fi
             ;;
         refused)
             if [ "$failed" != 0 ] || [ "${after_route:0:1}" != 2 ] || [ "$after_api" != "$before" ] || [ "$after_unrouted" != 200 ]; then
-                hr_line FAIL "1.10.7 refused (exec_failed ${exec_before} -> ${exec_after}) but ${failed} of ${total} requests failed, route ${after_route}, pid and stream API ${after_api} (were ${before}), stream ${after_unrouted}"
+                hr_line FAIL "1.11.2 refused (exec_failed ${exec_before} -> ${exec_after}) but ${failed} of ${total} requests failed, route ${after_route}, pid, stream API and transparent field ${after_api} (were ${before}), stream ${after_unrouted}"
             else
-                hr_line PASS "1.10.7 refused the handoff (exec_failed ${exec_before} -> ${exec_after}): the old generation (${before}) kept serving, ${total} requests 0 failed, route ${after_route}, backend1 through the stream ${after_unrouted}"
+                hr_line PASS "1.11.2 refused the handoff (exec_failed ${exec_before} -> ${exec_after}): the old generation (${before}) kept serving, ${total} requests 0 failed, route ${after_route}, backend1 through the p2c stream ${after_unrouted}"
             fi
             ;;
         *)
-            hr_line FAIL "no outcome within 90 s: pid and stream API ${after_api} (were ${before}), exec_failed ${exec_before} -> ${exec_after}, ${failed} of ${total} requests failed, route ${after_route}, stream port ${after_unrouted}"
+            hr_line FAIL "no outcome within 90 s: pid, stream API and transparent field ${after_api} (were ${before}), exec_failed ${exec_before} -> ${exec_after}, ${failed} of ${total} requests failed, route ${after_route}, stream port ${after_unrouted}"
             ;;
     esac
 }

@@ -20,8 +20,8 @@
 # load generator also uses. The baseline is baseline/Dockerfile built
 # here at the NFR1 baseline version (perf/analyse.py's NFR1_BASELINE,
 # which test_analyse.py holds this file to), not l4/build-images.sh's
-# 1.10.7 image: that one serves the rollback scenarios, which keep
-# 1.10.7.
+# 1.11.2 image: that one serves the rollback scenarios, whose version
+# moves on its own schedule.
 name: lorica-e2e-perf
 
 x-proxy: &proxy
