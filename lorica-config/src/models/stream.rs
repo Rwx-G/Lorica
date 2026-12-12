@@ -2421,8 +2421,9 @@ pub fn binds_here_when_enabled(stream: &Stream, role: NodeRole<'_>) -> bool {
     }
 }
 
-/// What [`check_backend_attachments`] reads: the backends to check, and
-/// every stream and link that may reach them. Links naming a backend
+/// What [`check_backend_attachments`] and [`check_range_close_backends`]
+/// read: the backends to check, and every stream and link that may reach
+/// them. Links naming a backend
 /// absent from `backends` are not checked, so a caller narrows the check
 /// to the backends a write touched by passing only those.
 #[derive(Debug, Clone, Copy)]
@@ -2486,7 +2487,8 @@ pub enum AttachmentRule {
     PortlessWithActiveChecks,
     /// A port-range stream sets `close_on_backend_down` and links a
     /// backend without an enabled check, which nothing would ever mark
-    /// down (Story 12.14).
+    /// down (Story 12.14). Raised by [`check_range_close_backends`], on
+    /// the store's management writes only.
     RangeCloseWithoutCheck,
     /// A backend whose address is local or a cloud instance metadata
     /// literal (`crate::local_address::needs_local_backend_flag`) is
@@ -2653,9 +2655,7 @@ impl std::error::Error for AttachmentConflict {}
 ///    to a stream must not change a backend another surface may share);
 /// 3. a backend with a port on a port-range stream, a portless one on a
 ///    single-port stream or a route, or portless with active checks on
-///    and no `health_check_port`; and (Story 12.14) a backend without an
-///    enabled check on a port-range stream that sets
-///    `close_on_backend_down`;
+///    and no `health_check_port`;
 /// 4. (Story 12.3) a local backend on a stream without
 ///    `allow_local_backend` (D-m rule A, IP literals and `localhost`
 ///    names: a name is not resolved here), a backup link on a stream
@@ -2669,6 +2669,9 @@ impl std::error::Error for AttachmentConflict {}
 ///
 /// Backends are checked in snapshot order and their streams by name, so
 /// the first conflict reported is deterministic.
+///
+/// The range-stream rule of `close_on_backend_down` is not among these:
+/// it runs on the management writes alone ([`check_range_close_backends`]).
 ///
 /// # Errors
 ///
@@ -2782,12 +2785,6 @@ pub fn check_backend_attachments(
                     AttachmentRule::PortlessOnSinglePortStream,
                 ));
             }
-            if stream.is_range() && stream.close_on_backend_down && !backend.health_check_enabled {
-                return Err(conflict(
-                    Some(stream),
-                    AttachmentRule::RangeCloseWithoutCheck,
-                ));
-            }
         }
         if portless {
             if let Some(route_id) = first_route {
@@ -2859,6 +2856,55 @@ pub fn check_backend_attachments(
                     return Err(conflict(Some(stream), AttachmentRule::SourceFamilyMismatch));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// The range-stream rule of `close_on_backend_down` (Story 12.14):
+/// refused, for each backend of the snapshot without an enabled check, a
+/// link to a port-range stream that sets the flag, since nothing would
+/// ever mark that backend down.
+///
+/// Run by the store's management writes beside
+/// [`check_backend_attachments`], and deliberately not by the replica
+/// apply nor the import. 1.11.x accepted the flag on such a stream, where
+/// it never fired; refusing it there would stop replication on a follower
+/// upgraded before its control plane, and fail the import of a 1.11.x
+/// export. Accepted that way, the flag behaves as it did in 1.11.x:
+/// sessions close only on a backend stored `down`, and the health loop
+/// probes only backends whose check is enabled.
+///
+/// Backends are checked in snapshot order and their streams by name, as
+/// in [`check_backend_attachments`].
+///
+/// # Errors
+///
+/// The first [`AttachmentConflict`] found, with
+/// [`AttachmentRule::RangeCloseWithoutCheck`].
+pub fn check_range_close_backends(
+    snapshot: &AttachmentSnapshot<'_>,
+) -> Result<(), AttachmentConflict> {
+    let closing_ranges: BTreeMap<&str, &Stream> = snapshot
+        .streams
+        .iter()
+        .filter(|s| s.is_range() && s.close_on_backend_down)
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    for backend in snapshot.backends.iter().filter(|b| !b.health_check_enabled) {
+        let first = snapshot
+            .stream_backends
+            .iter()
+            .filter(|link| link.backend_id == backend.id)
+            .filter_map(|link| closing_ranges.get(link.stream_id.as_str()).copied())
+            .min_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        if let Some(stream) = first {
+            return Err(AttachmentConflict {
+                backend_id: backend.id.clone(),
+                backend_address: backend.address.clone(),
+                stream: Some(stream.name.clone()),
+                rule: AttachmentRule::RangeCloseWithoutCheck,
+            });
         }
     }
     Ok(())
@@ -3494,13 +3540,21 @@ pub(crate) mod tests {
     }
 
     impl Fixture {
-        fn check(&self) -> Result<(), AttachmentConflict> {
-            check_backend_attachments(&AttachmentSnapshot {
+        fn snapshot(&self) -> AttachmentSnapshot<'_> {
+            AttachmentSnapshot {
                 backends: &self.backends,
                 streams: &self.streams,
                 stream_backends: &self.stream_backends,
                 route_backends: &self.route_backends,
-            })
+            }
+        }
+
+        fn check(&self) -> Result<(), AttachmentConflict> {
+            check_backend_attachments(&self.snapshot())
+        }
+
+        fn check_range_close(&self) -> Result<(), AttachmentConflict> {
+            check_range_close_backends(&self.snapshot())
         }
     }
 
@@ -3573,18 +3627,6 @@ pub(crate) mod tests {
         let udp_checked_on_tcp = refused(&fixture(udp_checked("192.0.2.10:25"), vec![tcp()], &[]));
         assert_eq!(udp_checked_on_tcp.rule, AttachmentRule::UdpCheckOnTcpStream);
 
-        let mut closing_range = range("g", "game", StreamProtocol::Udp);
-        closing_range.close_on_backend_down = true;
-        let close_without_check = refused(&fixture(
-            backend("b", "backend.example.com"),
-            vec![closing_range],
-            &[],
-        ));
-        assert_eq!(
-            close_without_check.rule,
-            AttachmentRule::RangeCloseWithoutCheck
-        );
-
         let mut managed = backend("b", "192.0.2.10:25");
         managed.managed_by = Some(ManagedBy::Automation {
             environment: "env-1".to_string(),
@@ -3610,7 +3652,6 @@ pub(crate) mod tests {
             &shared_with_tcp,
             &with_checks,
             &udp_checked_on_tcp,
-            &close_without_check,
             &managed,
             &portless_single,
             &ported_range,
@@ -3725,7 +3766,9 @@ pub(crate) mod tests {
     }
 
     /// Story 12.14: a range stream may close sessions on a backend going
-    /// down only when every backend it links can be marked down.
+    /// down only when every backend it links can be marked down. The
+    /// attachment rule itself accepts the pair: 1.11.x stored it, and the
+    /// replica apply and the import run that rule alone.
     #[test]
     fn close_on_backend_down_on_a_range_needs_a_checked_backend() {
         let closing = || {
@@ -3735,14 +3778,17 @@ pub(crate) mod tests {
         };
         let mut checked = udp_checked("backend.example.com");
         checked.health_check_port = Some(53);
-        assert!(fixture(checked, vec![closing()], &[]).check().is_ok());
+        let with_check = fixture(checked, vec![closing()], &[]);
+        assert!(with_check.check().is_ok());
+        assert!(with_check.check_range_close().is_ok());
 
-        let unchecked = refused(&fixture(
-            backend("b", "backend.example.com"),
-            vec![closing()],
-            &[],
-        ));
+        let without_check = fixture(backend("b", "backend.example.com"), vec![closing()], &[]);
+        assert!(without_check.check().is_ok());
+        let unchecked = without_check
+            .check_range_close()
+            .expect_err("a management write refuses it");
         assert_eq!(unchecked.rule, AttachmentRule::RangeCloseWithoutCheck);
+        assert_eq!(unchecked.stream.as_deref(), Some("game"));
         assert!(unchecked.to_string().contains("`game`"), "{unchecked}");
         assert!(
             unchecked.to_string().contains("close_on_backend_down"),
@@ -3754,7 +3800,7 @@ pub(crate) mod tests {
         open.close_on_backend_down = false;
         assert!(
             fixture(backend("b", "backend.example.com"), vec![open], &[])
-                .check()
+                .check_range_close()
                 .is_ok()
         );
         // A single-port stream needs no check for it: a check, if any,
@@ -3762,7 +3808,7 @@ pub(crate) mod tests {
         let mut single = stream("s", "edge", StreamProtocol::Tcp, 25);
         single.close_on_backend_down = true;
         assert!(fixture(backend("b", "192.0.2.10:25"), vec![single], &[])
-            .check()
+            .check_range_close()
             .is_ok());
     }
 

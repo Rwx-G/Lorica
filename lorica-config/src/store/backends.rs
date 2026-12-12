@@ -408,10 +408,12 @@ impl ConfigStore {
         Ok(links)
     }
 
-    /// Apply the stream attachment rule (`check_backend_attachments`) to
-    /// the stored backends among `backend_ids`, against every stored
-    /// stream and link. Only the backends a write touched are checked,
-    /// so a write is never refused for a row it did not change.
+    /// Apply the stream attachment rule (`check_backend_attachments`),
+    /// then the range-stream rule of `close_on_backend_down` that only
+    /// management writes run (`check_range_close_backends`), to the
+    /// stored backends among `backend_ids`, against every stored stream
+    /// and link. Only the backends a write touched are checked, so a
+    /// write is never refused for a row it did not change.
     ///
     /// # Errors
     ///
@@ -429,12 +431,14 @@ impl ConfigStore {
         let streams = self.list_streams()?;
         let stream_backends = self.list_stream_backends()?;
         let route_backends = self.list_route_backends()?;
-        check_backend_attachments(&AttachmentSnapshot {
+        let snapshot = AttachmentSnapshot {
             backends: &backends,
             streams: &streams,
             stream_backends: &stream_backends,
             route_backends: &route_backends,
-        })
-        .map_err(|conflict| ConfigError::Validation(conflict.to_string()))
+        };
+        check_backend_attachments(&snapshot)
+            .and_then(|()| check_range_close_backends(&snapshot))
+            .map_err(|conflict| ConfigError::Validation(conflict.to_string()))
     }
 }

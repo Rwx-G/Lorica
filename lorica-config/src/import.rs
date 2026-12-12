@@ -352,6 +352,9 @@ fn validate_backend_health_checks(data: &ImportData) -> Result<()> {
 /// The stream half of [`validate_structure`] (Story 12.1, D-6 and D-9):
 /// each stream's own rules, unique names, links naming an imported
 /// stream and backend, and the attachment rule once on the whole file.
+/// Not the range-stream rule of `close_on_backend_down`
+/// (`check_range_close_backends`): a 1.11.x export may hold a stream that
+/// breaks it, and the management writes hold it to the rule afterwards.
 ///
 /// Checked here, before any write, because [`import_to_store`] writes
 /// through the store's unchecked writers: a consistent file written row
@@ -864,6 +867,40 @@ mod tests {
             target.list_stream_backends().expect("links"),
             source.list_stream_backends().expect("links")
         );
+    }
+
+    /// A 1.11.x export may hold a port-range stream setting
+    /// `close_on_backend_down` over a backend without a check, which
+    /// 1.11.x accepted and never acted on: it imports as written, and a
+    /// management write over that stream is then held to the rule.
+    #[test]
+    fn a_closing_range_over_an_unchecked_backend_imports() {
+        let source = store_with_streams();
+        let mut value = exported(&source);
+        let game = value
+            .get_mut("streams")
+            .and_then(toml::Value::as_array_mut)
+            .and_then(|streams| {
+                streams
+                    .iter_mut()
+                    .find(|s| s.get("name").and_then(toml::Value::as_str) == Some("game"))
+            })
+            .and_then(toml::Value::as_table_mut)
+            .expect("test setup: the range stream is exported");
+        game.insert("close_on_backend_down".into(), toml::Value::Boolean(true));
+
+        let target = ConfigStore::open_in_memory().expect("target");
+        let data = parse_toml(&toml::to_string(&value).expect("re-encode")).expect("parses");
+        import_to_store(&target, &data).expect("imports");
+        let stored = target
+            .get_stream(&sid("s-game"))
+            .expect("reads")
+            .expect("stored");
+        assert!(stored.close_on_backend_down);
+        let err = target
+            .update_stream(&stored)
+            .expect_err("a management write is held to the rule");
+        assert!(err.to_string().contains("close_on_backend_down"), "{err}");
     }
 
     #[test]

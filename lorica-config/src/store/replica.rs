@@ -90,15 +90,20 @@ use crate::canonical::{
     decode_canonical, key_material_digest, secret_digest, sha256_hex, CanonicalConfig,
 };
 use crate::error::{ConfigError, Result};
-use crate::models::{check_backend_attachments, AttachmentSnapshot, Certificate, Route, Stream};
+use crate::models::{
+    check_backend_attachments, check_range_close_backends, AttachmentSnapshot, Certificate, Route,
+    Stream,
+};
 use crate::route_selection::{self, RouteNames};
 
 /// The rows of a decoded snapshot holding a value a write on this node
 /// would refuse but the apply keeps, one line per row naming it: a
-/// backend whose `http` path breaks the path rule, and a custom
-/// security preset whose name breaks the name rules. A line names the
-/// rule and the row, never a secret; the preset name is escaped, since
-/// it is what broke the charset.
+/// backend whose `http` path breaks the path rule, a backend without an
+/// enabled check that a port-range stream setting
+/// `close_on_backend_down` links ([`check_range_close_backends`]), and a
+/// custom security preset whose name breaks the name rules. A line names
+/// the rule and the row, never a secret; the preset name is escaped,
+/// since it is what broke the charset.
 fn kept_outside_write_rules(config: &CanonicalConfig) -> Vec<String> {
     let mut kept: Vec<String> = config
         .backends
@@ -110,6 +115,16 @@ fn kept_outside_write_rules(config: &CanonicalConfig) -> Vec<String> {
                 .map(|reason| format!("backend {}: {reason}", backend.id))
         })
         .collect();
+    kept.extend(config.backends.iter().filter_map(|backend| {
+        check_range_close_backends(&AttachmentSnapshot {
+            backends: std::slice::from_ref(backend),
+            streams: &config.streams,
+            stream_backends: &config.stream_backends,
+            route_backends: &config.route_backends,
+        })
+        .err()
+        .map(|conflict| format!("backend {}: {conflict}", backend.id))
+    }));
     kept.extend(
         crate::validation::settings::security_preset_name_refusals(
             &config.global.custom_security_presets,
@@ -229,7 +244,9 @@ impl ConfigStore {
     ///
     /// Not refused: a value a write on this node would refuse but an
     /// older control plane may have stored before the rule existed, a
-    /// backend's `http` path and the custom security preset names. A
+    /// backend's `http` path, the custom security preset names, and a
+    /// port-range stream setting `close_on_backend_down` over a backend
+    /// without an enabled check ([`check_range_close_backends`]). A
     /// follower that stopped replicating over one would serve a stale
     /// configuration fleet-wide for a field it can serve as it is; each
     /// such row is logged once per round instead
@@ -1343,6 +1360,48 @@ mod tests {
         let clean = canonical_bytes(&source).expect("encode");
         let config = ConfigStore::prepare_replica(&clean, &sha256_hex(&clean)).expect("accepted");
         assert!(kept_outside_write_rules(&config).is_empty());
+    }
+
+    /// 1.11.x accepted `close_on_backend_down` on a port-range stream
+    /// whose backends carry no check, where it never fired. A follower
+    /// upgraded before its control plane applies such a snapshot and
+    /// names the row once for the log; a management write over that
+    /// stream is still held to the rule.
+    #[test]
+    fn a_closing_range_over_an_unchecked_backend_replicates_and_is_named_once() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        source
+            .create_backend(&sample_stream_backend("b-game", "game.example.com"))
+            .expect("test setup: portless backend");
+        let mut game = sample_stream("s-game", "game", StreamProtocol::Udp, 27000);
+        game.port_last = 27015;
+        source.create_stream(&game).expect("test setup: stream");
+        source
+            .set_stream_backends(&game.id, &["b-game".to_string()])
+            .expect("test setup: link");
+        // What a 1.11.x control plane holds: no 1.12.0 write stores it.
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&canonical_bytes(&source).expect("encode")).expect("json");
+        root["streams"][0]["close_on_backend_down"] = serde_json::Value::Bool(true);
+        let blob = serde_json::to_vec(&root).expect("re-encode");
+        let hash = sha256_hex(&blob);
+
+        let config = ConfigStore::prepare_replica(&blob, &hash).expect("accepted");
+        let kept = kept_outside_write_rules(&config);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].starts_with("backend b-game: "), "{kept:?}");
+        assert!(kept[0].contains("close_on_backend_down"), "{kept:?}");
+
+        target
+            .apply_replica(&config, "edge-1", 1, &hash)
+            .expect("applied");
+        let stored = target.get_stream(&game.id).expect("reads").expect("stored");
+        assert!(stored.close_on_backend_down);
+        let err = target
+            .update_stream(&stored)
+            .expect_err("a management write is held to the rule");
+        assert!(err.to_string().contains("close_on_backend_down"), "{err}");
     }
 
     /// A channel's secrets ride the blob as digests and are never

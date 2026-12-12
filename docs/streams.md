@@ -812,10 +812,12 @@ accepts it only while every backend it links has an enabled check,
 which on a portless backend means a `health_check_port`: otherwise the
 write is refused (`422`, naming the stream and the backend), and so is
 a later write that disables the check of a backend the stream links. A
-range stream 1.11.x saved with the setting and unchecked backends is
-refused the same way after the upgrade, its writes and the replication
-of the configuration that holds it included: switch the setting off
-before upgrading ([cluster](cluster.md), "From 1.11.x to 1.12.0").
+range stream 1.11.x saved with the setting and unchecked backends keeps
+it after the upgrade: the replica apply and the import do not run this
+rule, so it replicates and imports, and stays as inert as it was. The
+next management write to that stream or to one of its backends is
+refused until the setting is switched off or those backends carry a
+check ([cluster](cluster.md), "From 1.11.x to 1.12.0").
 
 ### Forwarding, buffers and half-close
 

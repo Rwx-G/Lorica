@@ -948,6 +948,64 @@ mod tests {
         ));
     }
 
+    /// Story 12.14: the management writes hold a range stream's
+    /// `close_on_backend_down` to checked backends, both ways: switching
+    /// the setting on over an unchecked backend, and disabling the check
+    /// of a backend such a stream links.
+    #[test]
+    fn a_management_write_refuses_a_closing_range_over_an_unchecked_backend() {
+        let refused_for_close = |err: &ConfigError| {
+            matches!(err, ConfigError::Validation(m)
+                if m.contains("`game`") && m.contains("close_on_backend_down"))
+        };
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut checked = sample_stream_backend("b-1", "backend.example.com");
+        checked.health_check_enabled = true;
+        checked.health_check_port = Some(9187);
+        store.create_backend(&checked).expect("test setup: backend");
+        let mut range = sample_stream("s-1", "game", StreamProtocol::Tcp, 27000);
+        range.port_last = 27015;
+        range.close_on_backend_down = true;
+        store.create_stream(&range).expect("create");
+        store
+            .set_stream_backends(&sid("s-1"), &["b-1".to_string()])
+            .expect("a checked backend serves a closing range");
+
+        let mut unchecked = checked.clone();
+        unchecked.health_check_enabled = false;
+        let err = store
+            .update_backend(&unchecked)
+            .expect_err("disabling the check is refused");
+        assert!(refused_for_close(&err), "{err}");
+        assert!(
+            store
+                .get_backend("b-1")
+                .expect("get")
+                .expect("exists")
+                .health_check_enabled,
+            "the refused update left the row as it was"
+        );
+
+        range.close_on_backend_down = false;
+        store.update_stream(&range).expect("switched off");
+        store
+            .update_backend(&unchecked)
+            .expect("the check may go once the setting is off");
+        range.close_on_backend_down = true;
+        let err = store
+            .update_stream(&range)
+            .expect_err("switching it on over an unchecked backend is refused");
+        assert!(refused_for_close(&err), "{err}");
+        assert!(
+            !store
+                .get_stream(&sid("s-1"))
+                .expect("get")
+                .expect("exists")
+                .close_on_backend_down,
+            "the refused update left the row as it was"
+        );
+    }
+
     #[test]
     fn links_cascade_on_stream_and_on_backend_deletion() {
         let store = store_with_backends(&[("b-1", "192.0.2.10:25"), ("b-2", "192.0.2.20:25")]);

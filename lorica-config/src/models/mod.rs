@@ -143,11 +143,11 @@ pub(crate) use stream::tests::{
 };
 pub use stream::{
     binds_here, binds_here_when_enabled, canonical_server_name, check_backend_attachments,
-    is_canonical_stream_id, is_unexposed_udp_listen_address, udp_exposure_check,
-    AttachmentConflict, AttachmentRule, AttachmentSnapshot, DatagramDropReason, NodeRole, OnUdp,
-    Stream, StreamBackend, StreamEndKind, StreamEndReason, StreamMatchRule, StreamMatcher,
-    StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode, StreamTlsTerminate,
-    StreamUpstreamTls, TcpEngineField, UdpSettings, UpgradePolicy, UpstreamServerName,
-    STREAM_ID_LEN, STREAM_NAME_MAX_LEN, STREAM_PORT_RANGE_MAX, TCP_ENGINE_FIELDS,
-    UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
+    check_range_close_backends, is_canonical_stream_id, is_unexposed_udp_listen_address,
+    udp_exposure_check, AttachmentConflict, AttachmentRule, AttachmentSnapshot, DatagramDropReason,
+    NodeRole, OnUdp, Stream, StreamBackend, StreamEndKind, StreamEndReason, StreamMatchRule,
+    StreamMatcher, StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode,
+    StreamTlsTerminate, StreamUpstreamTls, TcpEngineField, UdpSettings, UpgradePolicy,
+    UpstreamServerName, STREAM_ID_LEN, STREAM_NAME_MAX_LEN, STREAM_PORT_RANGE_MAX,
+    TCP_ENGINE_FIELDS, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
 };

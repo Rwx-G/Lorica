@@ -1659,15 +1659,15 @@ changes. Each follower then pulls the version 4 blob of the current
 generation on its reconnect. A change made in the window is stored on
 the control plane and reaches the fleet once it runs 1.12.0.
 
-**Before upgrading, switch `close_on_backend_down` off on every
-port-range stream whose backends carry no enabled check.** 1.11.x
-accepted the setting there, where it never fired; 1.12.0 refuses it
-unless every backend the range stream links is checked, and a follower
-applies a blob only once the whole snapshot passes that rule. A control
-plane still holding such a stream after its upgrade sends a blob every
-1.12.0 follower refuses, so replication stays stopped until the setting
-is switched off or each of those backends gets a check with a
-`health_check_port`.
+**A port-range stream that carries `close_on_backend_down` over
+backends without an enabled check replicates as it is.** 1.11.x
+accepted the setting there, where it never fired; 1.12.0 refuses it on
+a management write unless every backend the range stream links is
+checked, but the follower's apply and the import do not run that rule,
+so such a stream keeps the setting, keeps replicating, and stays as
+inert as it was. The next management write to that stream or to one of
+its backends is refused (`422`) until the setting is switched off or
+each of those backends gets a check with a `health_check_port`.
 
 Why the format moves this time, when 1.11.2 added fields to the blob
 behind serde defaults and kept version 3: a control plane rolled back to

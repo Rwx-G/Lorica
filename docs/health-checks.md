@@ -352,7 +352,10 @@ With checks disabled, a backend may carry any kind: nothing runs it.
 The rules are those of `check_backend_attachments`
 (`lorica-config/src/models/stream.rs`), run on every write path: the
 management API for backends and streams, the replica apply and the
-import.
+import. The `close_on_backend_down` one is the exception: it is
+`check_range_close_backends`, run on the management writes alone, since
+1.11.x accepted the setting over unchecked backends and a follower or an
+import must keep taking a configuration that holds one.
 
 ## How often a backend is probed, and when it changes state
 
