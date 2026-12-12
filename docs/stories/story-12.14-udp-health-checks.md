@@ -2,7 +2,7 @@
 title: 'Story 12.14: Active health checks for UDP backends'
 type: 'feature'
 created: '2026-12-12'
-status: 'in-review'
+status: 'done'
 baseline_commit: 'ca6b59b0c1ecf8aba57ca013c6c5f42c9eb5dac3'
 route: 'dispatch'
 review_loop_iteration: 1
